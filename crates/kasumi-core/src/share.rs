@@ -1427,7 +1427,9 @@ fn build_tuic(p: &Tuic) -> String {
     if !p.tls.alpn.is_empty() {
         q.set("alpn", p.tls.alpn.join(","));
     }
-    if p.tls.allow_insecure {
+    // TUIC share links cannot carry a pin. If an active pin is present, it is
+    // lost on export, so allow_insecure must not be preserved.
+    if p.tls.allow_insecure && p.tls.pcs.is_empty() {
         q.set("allow_insecure", "1");
     }
     format!(
@@ -1491,14 +1493,13 @@ fn build_naive(p: &Naive) -> String {
     if p.tls.fingerprint != Fingerprint::Empty {
         q.set("fp", wire(&p.tls.fingerprint));
     }
-    if export_insecure(&p.tls) {
+    // Naive cannot enforce certificate or public-key pins. If an active pin is
+    // present, it is lost on export, so allow_insecure must not be preserved.
+    if p.tls.allow_insecure && p.tls.pcs.is_empty() {
         q.set("allowInsecure", "1");
     }
     if !p.tls.ech.is_empty() {
         q.set("ech", p.tls.ech.clone());
-    }
-    if let Some(pin) = link_pin(&p.tls) {
-        q.set("pcs", pin.to_string());
     }
     let qs = q.finish();
     let qs = if qs.is_empty() {
@@ -1889,6 +1890,61 @@ mod tests {
             ),
             "{link}"
         );
+    }
+
+    #[test]
+    fn tuic_export_drops_allow_insecure_when_active_pin_is_lost() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pinned = parse_share_link(
+            "tuic://11111111-1111-1111-1111-111111111111:pw@t.ex:443?sni=t.ex&allow_insecure=1",
+            None,
+        )
+        .unwrap();
+        pinned.tls_mut().unwrap().pcs = pin.into();
+
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            let link = build_share_link(&pinned);
+            assert!(!link.contains("allow_insecure"), "{link}");
+            assert!(!link.contains("pcs="), "{link}");
+            let reimported = parse_share_link(&link, None).unwrap();
+            assert!(!reimported.tls().unwrap().allow_insecure);
+            assert!(reimported.tls().unwrap().pcs.is_empty());
+        }
+
+        // Without a pin, allow_insecure is preserved.
+        let mut unpinned = pinned.clone();
+        unpinned.tls_mut().unwrap().pcs.clear();
+        let link = build_share_link(&unpinned);
+        assert!(link.contains("allow_insecure=1"), "{link}");
+        let reimported = parse_share_link(&link, None).unwrap();
+        assert!(reimported.tls().unwrap().allow_insecure);
+    }
+
+    #[test]
+    fn naive_export_drops_allow_insecure_and_pcs_when_pin_is_present() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pinned =
+            parse_share_link("naive+https://u:p@n.ex:443?sni=n.ex&allowInsecure=1", None).unwrap();
+        pinned.tls_mut().unwrap().pcs = pin.into();
+
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            let link = build_share_link(&pinned);
+            assert!(!link.contains("allowInsecure"), "{link}");
+            assert!(!link.contains("pcs="), "{link}");
+            let reimported = parse_share_link(&link, None).unwrap();
+            assert!(!reimported.tls().unwrap().allow_insecure);
+            assert!(reimported.tls().unwrap().pcs.is_empty());
+        }
+
+        // Without a pin, allowInsecure is preserved.
+        let mut unpinned = pinned.clone();
+        unpinned.tls_mut().unwrap().pcs.clear();
+        let link = build_share_link(&unpinned);
+        assert!(link.contains("allowInsecure=1"), "{link}");
+        let reimported = parse_share_link(&link, None).unwrap();
+        assert!(reimported.tls().unwrap().allow_insecure);
     }
 
     #[test]

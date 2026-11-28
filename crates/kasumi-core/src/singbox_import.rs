@@ -6,7 +6,7 @@
 // Transport/Tls carry many fields of which an outbound sets a handful.
 #![allow(clippy::field_reassign_with_default)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use happ_sub::meta::{normalize_untrusted_text, single_line};
 use serde_json::Value;
@@ -77,7 +77,7 @@ fn server(o: &Value) -> Option<Profile> {
     let port = || port_of(o, "server_port");
     let profile = match text(o, "type").as_str() {
         "vless" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Vless(Vless {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -95,7 +95,7 @@ fn server(o: &Value) -> Option<Profile> {
             })
         }
         "vmess" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Vmess(Vmess {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -121,7 +121,7 @@ fn server(o: &Value) -> Option<Profile> {
             })
         }
         "trojan" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Trojan(Trojan {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -156,7 +156,7 @@ fn server(o: &Value) -> Option<Profile> {
                 .and_then(|p| p.trim().parse().ok());
             let obfs = o.get("obfs");
             let salamander = obfs.is_some_and(|x| text(x, "type") == "salamander");
-            let tls = tls(o, true);
+            let tls = tls(o, true)?;
             // Hysteria2's share-link `pinSHA256` is a whole-certificate hash, so only a
             // certificate pin belongs there; an SPKI pin stays in the TLS block, where
             // its kind reaches the sing-box builder.
@@ -193,7 +193,7 @@ fn server(o: &Value) -> Option<Profile> {
         "tuic" => Profile::Tuic(Tuic {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             uuid: required(o, "uuid")?,
             password: text(o, "password"),
             congestion_control: as_cc(Some(&text(o, "congestion_control"))),
@@ -205,7 +205,7 @@ fn server(o: &Value) -> Option<Profile> {
         "anytls" => Profile::Anytls(Anytls {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             password: required(o, "password")?,
             idle_session_check_interval: text(o, "idle_session_check_interval"),
             idle_session_timeout: text(o, "idle_session_timeout"),
@@ -214,7 +214,7 @@ fn server(o: &Value) -> Option<Profile> {
         "naive" => Profile::Naive(Naive {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             username: text(o, "username"),
             password: text(o, "password"),
             naive_quic: flag(o, "quic"),
@@ -224,7 +224,7 @@ fn server(o: &Value) -> Option<Profile> {
         "shadowtls" => Profile::Shadowtls(Shadowtls {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             version: Some(number(o, "version"))
                 .filter(|v| *v != 0)
                 .unwrap_or(3)
@@ -291,7 +291,7 @@ fn wireguard(o: &Value, m: Meta) -> Option<Profile> {
 }
 
 /// `always` for the protocols whose share links are TLS-only.
-fn tls(o: &Value, always: bool) -> Tls {
+fn tls(o: &Value, always: bool) -> Option<Tls> {
     let mut tls = Tls::default();
     let t = o.get("tls").filter(|t| flag(t, "enabled"));
     let reality = t
@@ -304,7 +304,7 @@ fn tls(o: &Value, always: bool) -> Tls {
         (None, None) => Security::None,
     };
     let Some(t) = t else {
-        return tls;
+        return Some(tls);
     };
     tls.sni = text(t, "server_name");
     tls.disable_sni = flag(t, "disable_sni");
@@ -315,26 +315,41 @@ fn tls(o: &Value, always: bool) -> Tls {
     tls.tls_cipher_suites = strings(t, "cipher_suites");
     tls.tls_curve_preferences = strings(t, "curve_preferences");
     tls.cert = strings(t, "certificate").join("\n");
-    // `certificate_sha256` is a whole-certificate hash, the same thing the `pcs`
-    // share-link parameter means; `certificate_public_key_sha256` is an SPKI hash no
-    // share link can carry. Record which one the pin came from so the builders write
-    // it back to the field sing-box will match it against.
-    let cert_pins = strings(t, "certificate_sha256");
-    let (pins, kind) = if !cert_pins.is_empty() {
-        (cert_pins, PinKind::Cert)
-    } else {
-        (strings(t, "certificate_public_key_sha256"), PinKind::Spki)
+    let pins = |key| -> Option<BTreeSet<String>> {
+        match t.get(key) {
+            None | Some(Value::Null) => Some(BTreeSet::new()),
+            Some(Value::String(pin)) => Some(BTreeSet::from([normalize_cert_pin_hex(pin)?])),
+            Some(Value::Array(pins)) => pins
+                .iter()
+                .map(|pin| normalize_cert_pin_hex(pin.as_str()?))
+                .collect(),
+            _ => None,
+        }
     };
-    tls.pcs = pins
-        .into_iter()
-        .next()
-        .map(|p| normalize_cert_pin_hex(&p).unwrap_or_else(|| p.trim().to_string()))
-        .unwrap_or_default();
-    tls.pcs_kind = if tls.pcs.is_empty() {
-        PinKind::Cert
+    let mut cert_dedup = pins("certificate_sha256")?;
+    let mut spki_dedup = pins("certificate_public_key_sha256")?;
+
+    // If both pin kinds are present, or if either list has multiple distinct pins,
+    // the single-pin schema cannot represent the accepted set without loss.
+    // Reject unrepresentable pin configurations explicitly rather than silently
+    // changing the accepted set.
+    if (!cert_dedup.is_empty() && !spki_dedup.is_empty())
+        || cert_dedup.len() > 1
+        || spki_dedup.len() > 1
+    {
+        return None;
+    }
+
+    if let Some(pin) = cert_dedup.pop_first() {
+        tls.pcs = pin;
+        tls.pcs_kind = PinKind::Cert;
+    } else if let Some(pin) = spki_dedup.pop_first() {
+        tls.pcs = pin;
+        tls.pcs_kind = PinKind::Spki;
     } else {
-        kind
-    };
+        tls.pcs = String::new();
+        tls.pcs_kind = PinKind::Cert;
+    }
     if let Some(u) = t.get("utls").filter(|u| flag(u, "enabled")) {
         tls.fingerprint = as_fingerprint(Some(&text(u, "fingerprint")));
     }
@@ -362,7 +377,7 @@ fn tls(o: &Value, always: bool) -> Tls {
             }
         }
     }
-    tls
+    Some(tls)
 }
 
 /// `None` for a transport Kasumi has no profile field for.
@@ -891,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn import_singbox_outbound_prefers_certificate_sha256_over_public_key_sha256() {
+    fn import_singbox_outbound_with_both_pin_kinds_is_rejected() {
         let imported = import_singbox(&json!({
             "outbounds": [{
                 "type": "vless",
@@ -907,12 +922,126 @@ mod tests {
                 }
             }]
         }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn unusable_pin_is_not_imported_as_insecure_tls() {
+        for key in ["certificate_sha256", "certificate_public_key_sha256"] {
+            for pin in [
+                json!([""]),
+                json!(["  "]),
+                json!([null]),
+                json!("not-a-hash"),
+            ] {
+                let outbound = json!({"tls": {"enabled": true, "insecure": true, (key): pin}});
+                assert!(tls(&outbound, false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_multiple_distinct_cert_pins_is_rejected() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-multi-cert",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "//////////////////////////////////////////8="
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_multiple_distinct_spki_pins_is_rejected() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-multi-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "//////////////////////////////////////////8="
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn import_singbox_outbound_deduplicates_identical_cert_pins() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-dedup-cert",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef",
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    ]
+                }
+            }]
+        }));
         assert_eq!(imported.profiles.len(), 1);
         let tls = imported.profiles[0].tls().unwrap();
         assert_eq!(
             tls.pcs,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
+        assert_eq!(tls.pcs_kind, PinKind::Cert);
+    }
+
+    #[test]
+    fn import_singbox_outbound_deduplicates_identical_spki_pins() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-dedup-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(tls.pcs_kind, PinKind::Spki);
     }
 
     #[test]
