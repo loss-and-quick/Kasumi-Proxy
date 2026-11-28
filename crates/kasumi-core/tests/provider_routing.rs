@@ -52,25 +52,73 @@ fn find_asset_dir() -> PathBuf {
     binaries_dir()
 }
 
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn is_candidate_binary(path: &Path, prefix: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with(prefix) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !name.ends_with(".exe") {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if name.ends_with(".dll") || name.ends_with(".exe") {
+            return false;
+        }
+    }
+    is_executable(path)
+}
+
+fn find_matching_core(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        if is_candidate_binary(&path, prefix) {
+            candidates.push(path);
+        }
+    }
+    let arch = std::env::consts::ARCH;
+    if let Some(matching) = candidates.iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains(arch))
+            .unwrap_or(false)
+    }) {
+        return Some(matching.clone());
+    }
+    candidates.into_iter().next()
+}
+
 fn find_xray_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("KASUMI_XRAY_BIN") {
         let path = PathBuf::from(&p);
-        if !path.is_file() {
-            panic!("KASUMI_XRAY_BIN is set to '{p}', but binary does not exist or is not a file");
+        if !is_executable(&path) {
+            panic!(
+                "KASUMI_XRAY_BIN is set to '{p}', but binary does not exist or is not executable"
+            );
         }
         return Some(path);
     }
-    let dir = binaries_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with("xray") && !name_str.ends_with(".dll") {
-                return Some(e.path());
-            }
-        }
-    }
-    None
+    find_matching_core(&binaries_dir(), "xray")
 }
 
 /// RAII guard ensuring the Xray child process is killed and reaped on test exit or panic.
@@ -307,32 +355,152 @@ fn handle_mock_connection(
     let _ = stream.flush();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestErrorKind {
+    /// Any phase (TCP connect, greeting, connect request, HTTP write, HTTP read) timed out.
+    Timeout,
+    /// Connection was actively refused (TCP RST / ECONNREFUSED) or rejected by the proxy with a SOCKS error status.
+    Refused,
+    /// Connection was closed by the peer (clean EOF, FIN, or ECONNRESET on read).
+    Closed,
+    /// Unrelated / unexpected error (protocol error, OS permission error, etc.).
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestError {
+    kind: RequestErrorKind,
+    message: String,
+    io_kind: Option<std::io::ErrorKind>,
+    socks_status: Option<u8>,
+}
+
+impl RequestError {
+    fn timeout(message: impl Into<String>, io_kind: Option<std::io::ErrorKind>) -> Self {
+        Self {
+            kind: RequestErrorKind::Timeout,
+            message: message.into(),
+            io_kind,
+            socks_status: None,
+        }
+    }
+
+    fn refused(
+        message: impl Into<String>,
+        io_kind: Option<std::io::ErrorKind>,
+        socks_status: Option<u8>,
+    ) -> Self {
+        Self {
+            kind: RequestErrorKind::Refused,
+            message: message.into(),
+            io_kind,
+            socks_status,
+        }
+    }
+
+    fn closed(message: impl Into<String>, io_kind: Option<std::io::ErrorKind>) -> Self {
+        Self {
+            kind: RequestErrorKind::Closed,
+            message: message.into(),
+            io_kind,
+            socks_status: None,
+        }
+    }
+
+    fn other(message: impl Into<String>, io_kind: Option<std::io::ErrorKind>) -> Self {
+        Self {
+            kind: RequestErrorKind::Other,
+            message: message.into(),
+            io_kind,
+            socks_status: None,
+        }
+    }
+
+    fn is_timeout(&self) -> bool {
+        self.kind == RequestErrorKind::Timeout
+    }
+
+    fn is_refused(&self) -> bool {
+        self.kind == RequestErrorKind::Refused
+    }
+
+    fn is_closed(&self) -> bool {
+        self.kind == RequestErrorKind::Closed
+    }
+
+    fn is_refusal_or_closed(&self) -> bool {
+        matches!(
+            self.kind,
+            RequestErrorKind::Refused | RequestErrorKind::Closed
+        )
+    }
+
+    fn from_io(context: &str, err: std::io::Error) -> Self {
+        let kind = err.kind();
+        let message = format!("{context}: {err}");
+        match kind {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                Self::timeout(message, Some(kind))
+            }
+            std::io::ErrorKind::ConnectionRefused => Self::refused(message, Some(kind), None),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected => Self::closed(message, Some(kind)),
+            _ => Self::other(message, Some(kind)),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for RequestError {}
+
 fn send_socks5_http_request(
     force_port: u16,
     target_host: &str,
     target_port: u16,
     path: &str,
-) -> Result<String, String> {
+) -> Result<String, RequestError> {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{force_port}"))
-        .map_err(|e| format!("connect to force-in port {force_port} failed: {e}"))?;
+        .map_err(|e| RequestError::from_io("connect to force-in port", e))?;
 
     let timeout = Some(Duration::from_secs(3));
     stream
         .set_read_timeout(timeout)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RequestError::from_io("set socket read timeout", e))?;
     stream
         .set_write_timeout(timeout)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RequestError::from_io("set socket write timeout", e))?;
 
     stream
         .write_all(&[0x05, 0x01, 0x00])
-        .map_err(|e| format!("write greeting failed: {e}"))?;
+        .map_err(|e| RequestError::from_io("write socks5 greeting", e))?;
     let mut greeting_resp = [0u8; 2];
     stream
         .read_exact(&mut greeting_resp)
-        .map_err(|e| format!("read greeting failed: {e}"))?;
-    if greeting_resp != [0x05, 0x00] {
-        return Err(format!("socks5 greeting rejected: {:?}", greeting_resp));
+        .map_err(|e| RequestError::from_io("read socks5 greeting response", e))?;
+    if greeting_resp[0] != 0x05 {
+        return Err(RequestError::other(
+            format!(
+                "invalid socks version in greeting response: 0x{:02x}",
+                greeting_resp[0]
+            ),
+            None,
+        ));
+    }
+    if greeting_resp[1] != 0x00 {
+        return Err(RequestError::other(
+            format!(
+                "unexpected SOCKS5 authentication method: 0x{:02x}",
+                greeting_resp[1]
+            ),
+            None,
+        ));
     }
 
     let host_bytes = target_host.as_bytes();
@@ -341,16 +509,25 @@ fn send_socks5_http_request(
     connect_req.extend_from_slice(&target_port.to_be_bytes());
     stream
         .write_all(&connect_req)
-        .map_err(|e| format!("write connect req failed: {e}"))?;
+        .map_err(|e| RequestError::from_io("write socks5 connect request", e))?;
 
     let mut connect_resp = [0u8; 4];
     stream
         .read_exact(&mut connect_resp)
-        .map_err(|e| format!("read connect resp failed: {e}"))?;
-    if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
-        return Err(format!(
-            "socks5 connect failed with status: 0x{:02x}",
-            connect_resp[1]
+        .map_err(|e| RequestError::from_io("read socks5 connect response", e))?;
+    if connect_resp[0] != 0x05 {
+        return Err(RequestError::other(
+            format!(
+                "invalid socks version in connect response: 0x{:02x}",
+                connect_resp[0]
+            ),
+            None,
+        ));
+    }
+    if connect_resp[2] != 0x00 || connect_resp[1] > 0x08 {
+        return Err(RequestError::other(
+            format!("invalid SOCKS5 connect response header: {connect_resp:02x?}"),
+            None,
         ));
     }
     match connect_resp[3] {
@@ -358,35 +535,51 @@ fn send_socks5_http_request(
             let mut rem = [0u8; 6];
             stream
                 .read_exact(&mut rem)
-                .map_err(|e| format!("read connect rem ipv4 failed: {e}"))?;
+                .map_err(|e| RequestError::from_io("read connect rem ipv4", e))?;
         }
         0x03 => {
             let mut len = [0u8; 1];
             stream
                 .read_exact(&mut len)
-                .map_err(|e| format!("read connect len failed: {e}"))?;
+                .map_err(|e| RequestError::from_io("read connect len", e))?;
             let mut rem = vec![0u8; len[0] as usize + 2];
             stream
                 .read_exact(&mut rem)
-                .map_err(|e| format!("read connect rem domain failed: {e}"))?;
+                .map_err(|e| RequestError::from_io("read connect rem domain", e))?;
         }
         0x04 => {
             let mut rem = [0u8; 18];
             stream
                 .read_exact(&mut rem)
-                .map_err(|e| format!("read connect rem ipv6 failed: {e}"))?;
+                .map_err(|e| RequestError::from_io("read connect rem ipv6", e))?;
         }
-        _ => return Err("invalid atyp in socks5 connect response".to_string()),
+        _ => {
+            return Err(RequestError::other(
+                "invalid atyp in socks5 connect response".to_string(),
+                None,
+            ));
+        }
+    }
+
+    if connect_resp[1] != 0x00 {
+        return Err(RequestError::refused(
+            format!(
+                "SOCKS5 connect failed with status: 0x{:02x}",
+                connect_resp[1]
+            ),
+            None,
+            Some(connect_resp[1]),
+        ));
     }
 
     let http_req =
         format!("GET {path} HTTP/1.1\r\nHost: {target_host}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(http_req.as_bytes())
-        .map_err(|e| format!("write http req failed: {e}"))?;
+        .map_err(|e| RequestError::from_io("write http request", e))?;
     stream
         .flush()
-        .map_err(|e| format!("flush http req failed: {e}"))?;
+        .map_err(|e| RequestError::from_io("flush http request", e))?;
 
     let mut resp = String::new();
     let mut chunk = [0u8; 1024];
@@ -399,18 +592,9 @@ fn send_socks5_http_request(
                     break;
                 }
             }
-            // A read that times out is a hang, not a failed connection: the proxy
-            // never finished the hand-off. Callers distinguish the two, because a
-            // re-entry loop looks exactly like this.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(format!("timeout: no answer within {:?}", e));
+            Err(e) => {
+                return Err(RequestError::from_io("read http response", e));
             }
-            Err(e) => return Err(format!("read error: {e}")),
         }
     }
     Ok(resp)
@@ -870,11 +1054,8 @@ fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_witho
         return;
     };
 
-    // A profile with unreachable balancer members and NO fallbackTag on the balancer.
-    // In PR 415, empty balancer selection dispatched to default handler = proxy loopback,
-    // causing an infinite loop (15k re-entries, 4GB RSS).
-    // With explicit default fallback, empty balancer selection routes to default_handler (outbound 0),
-    // failing the connection cleanly without loopback recursion.
+    // Without an explicit fallback, an empty balancer selection can re-enter its
+    // own loopback instead of closing the connection.
     let (socks_port, http_port, force_port) = allocate_kasumi_inbound_ports();
     let settings = AdvancedSettings {
         local_socks_port: Some(socks_port),
@@ -996,20 +1177,38 @@ fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_witho
         duration < Duration::from_secs(5),
         "request took too long: {duration:?}"
     );
-    // A hang is not a failure. The client gives up after three seconds, below that
-    // bound, so the timing alone cannot tell a refusal from a loop that never
-    // answers; require an actual closed or refused connection.
-    assert!(
-        !matches!(&res, Err(e) if e.starts_with("timeout")),
-        "the request hung instead of failing: {res:?}\nLog tail:\n{}",
-        read_log_tail(&log_path, 40)
-    );
-    // When the proxy fails to connect to the upstream, it closes the connection (returns EOF -> empty resp or Err)
-    if let Ok(ref s) = res {
-        assert!(
-            s.is_empty(),
-            "expected empty response on failed upstream, got: {s}"
-        );
+
+    // Verify child is still alive: an Xray crash or exit is not a successful termination.
+    match guard.0.as_mut().unwrap().try_wait() {
+        Ok(Some(status)) => {
+            let tail = read_log_tail(&log_path, 40);
+            panic!("xray exited prematurely with status {status}:\n{tail}");
+        }
+        Ok(None) => {}
+        Err(e) => panic!("failed to query xray child process status: {e}"),
+    }
+
+    // A hang is not a failure. Any phase timeout (connect, handshake, read) means the
+    // proxy hung or dropped the connection without cleanly refusing or closing it.
+    match &res {
+        Ok(resp) => {
+            assert!(
+                resp.is_empty(),
+                "expected empty response on failed upstream, got: {resp}"
+            );
+        }
+        Err(err) => {
+            assert!(
+                !err.is_timeout(),
+                "the request hung instead of failing: {err}\nLog tail:\n{}",
+                read_log_tail(&log_path, 40)
+            );
+            assert!(
+                err.is_refusal_or_closed(),
+                "expected clean refusal or peer close, got unrelated error: {err}\nLog tail:\n{}",
+                read_log_tail(&log_path, 40)
+            );
+        }
     }
 
     // At info level Xray records the force-in hand-off, the loopback context
@@ -1036,16 +1235,26 @@ fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_witho
     );
     let loopback_opens = log_content
         .lines()
-        .filter(|line| line.contains("proxy/loopback:"))
+        .filter(|line| line.contains("proxy/loopback: opening connection"))
         .count();
     assert!(
-        force_to_proxy <= 1 && routed_sources.len() == 1 && loopback_opens <= LOOPBACK_OPENS,
+        force_to_proxy == 1 && routed_sources.len() == 1 && loopback_opens == LOOPBACK_OPENS,
         "expected no proxy re-entry, but saw {force_to_proxy} proxy detours, {routed_sources:?} routed through, and {loopback_opens} loopback hand-offs. Log:\n{log_content}"
     );
     assert!(
         log_content.contains("app/router: fallback to ["),
         "expected Xray to record the explicit balancer fallback. Log:\n{log_content}"
     );
+
+    // Verify child is still alive after routing inspection
+    match guard.0.as_mut().unwrap().try_wait() {
+        Ok(Some(status)) => {
+            let tail = read_log_tail(&log_path, 40);
+            panic!("xray exited prematurely after routing assertion with status {status}:\n{tail}");
+        }
+        Ok(None) => {}
+        Err(e) => panic!("failed to query xray child process status: {e}"),
+    }
 }
 
 fn server(tag: &str) -> Value {
@@ -1664,4 +1873,70 @@ fn compiled_config_with_costs_accepted_by_pinned_xray() {
         "xray with leastLoad costs did not become ready within 3s. Log:\n{}",
         read_log_tail(&log_path, 40)
     );
+}
+
+#[test]
+fn request_error_classifies_timeout_on_would_block_and_timed_out() {
+    let wb = std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "resource temporarily unavailable",
+    );
+    let err_wb = RequestError::from_io("handshake", wb);
+    assert!(err_wb.is_timeout());
+    assert!(!err_wb.is_refused());
+    assert!(!err_wb.is_closed());
+    assert!(!err_wb.is_refusal_or_closed());
+    assert_eq!(err_wb.io_kind, Some(std::io::ErrorKind::WouldBlock));
+
+    let to = std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
+    let err_to = RequestError::from_io("read", to);
+    assert!(err_to.is_timeout());
+    assert_eq!(err_to.io_kind, Some(std::io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn request_error_classifies_refusal_on_connection_refused_or_socks_status() {
+    let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+    let err = RequestError::from_io("connect", refused);
+    assert!(err.is_refused());
+    assert!(err.is_refusal_or_closed());
+    assert!(!err.is_timeout());
+    assert_eq!(err.io_kind, Some(std::io::ErrorKind::ConnectionRefused));
+
+    let socks_err = RequestError::refused("connect rejected", None, Some(0x05));
+    assert!(socks_err.is_refused());
+    assert!(socks_err.is_refusal_or_closed());
+    assert_eq!(socks_err.socks_status, Some(0x05));
+}
+
+#[test]
+fn request_error_classifies_closed_on_eof_reset_or_broken_pipe() {
+    for kind in [
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::NotConnected,
+    ] {
+        let io_err = std::io::Error::new(kind, "peer terminated");
+        let err = RequestError::from_io("transfer", io_err);
+        assert!(err.is_closed(), "expected is_closed for {kind:?}");
+        assert!(err.is_refusal_or_closed());
+        assert!(!err.is_timeout());
+        assert_eq!(err.io_kind, Some(kind));
+    }
+}
+
+#[test]
+fn request_error_classifies_other_for_unrelated_io_or_protocol_errors() {
+    let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+    let err = RequestError::from_io("bind", perm);
+    assert_eq!(err.kind, RequestErrorKind::Other);
+    assert!(!err.is_timeout());
+    assert!(!err.is_refusal_or_closed());
+    assert_eq!(err.io_kind, Some(std::io::ErrorKind::PermissionDenied));
+
+    let proto = RequestError::other("invalid atyp in socks response", None);
+    assert_eq!(proto.kind, RequestErrorKind::Other);
+    assert!(!proto.is_timeout());
+    assert!(!proto.is_refusal_or_closed());
 }
