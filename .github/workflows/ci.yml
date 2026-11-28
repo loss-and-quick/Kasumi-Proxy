@@ -181,22 +181,19 @@ jobs:
 
       - name: clippy + test + codegen drift
         run: |
-          nix develop --command bash -euo pipefail -c '
-            cargo clippy --workspace --all-targets -- -D warnings
-            # Fail rather than silently skip when the staged cores are missing: a
-            # skipped real-core suite is exactly the blind spot this job closes.
-            target="$(rustc -vV | sed -n "s/^host: //p")"
-            export KASUMI_XRAY_BIN="$PWD/src-tauri/binaries/xray-$target"
-            export KASUMI_SINGBOX_BIN="$PWD/src-tauri/binaries/sing-box-$target"
-            test -x "$KASUMI_XRAY_BIN"
-            test -x "$KASUMI_SINGBOX_BIN"
-            test -s "src-tauri/binaries/libcronet.so"
-            cargo test --workspace
-            # The generated frontend bindings/schemas/defaults must match the Rust
-            # source — regenerate and fail on any diff.
-            cargo run -p kasumi-desktop --example codegen
-            git diff --exit-code -- frontend/src/generated
-          '
+          nix develop --command bash -euo pipefail -s <<'BASH'
+          cargo clippy --workspace --all-targets -- -D warnings
+          # Fail rather than silently skip when the staged cores are missing.
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          export KASUMI_XRAY_BIN="$PWD/src-tauri/binaries/xray-$target"
+          export KASUMI_SINGBOX_BIN="$PWD/src-tauri/binaries/sing-box-$target"
+          test -x "$KASUMI_XRAY_BIN"
+          test -x "$KASUMI_SINGBOX_BIN"
+          test -s "src-tauri/binaries/libcronet.so"
+          cargo test --workspace
+          cargo run -p kasumi-desktop --example codegen
+          git diff --exit-code -- frontend/src/generated
+          BASH
 
   # ── Realise the desktop package derivation. The `rust` job only runs cargo in the
   #    devshell, never `nix build .#kasumi-desktop`, so installPhase / wrapper / icon
