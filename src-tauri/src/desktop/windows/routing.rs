@@ -270,46 +270,93 @@ fn best_route() -> Option<DefaultRoute> {
     let first = unsafe { std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>() };
     let rows = unsafe { std::slice::from_raw_parts(first, num) };
 
-    let mut best: Option<(DefaultRoute, u32)> = None;
-    for row in rows {
-        // DestinationPrefix must be 0.0.0.0/0 specifically (excludes /1 split-default).
-        if row.DestinationPrefix.PrefixLength != 0 {
-            continue;
-        }
-        let family = unsafe { row.DestinationPrefix.Prefix.si_family };
-        if family != AF_INET {
-            continue;
-        }
-        let next_hop = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr };
-        if row.InterfaceIndex == 0 {
-            continue;
-        }
-
-        // Effective metric is route metric + interface metric.
+    let (best_idx, _) = select_best_default_row(rows, AF_INET, |row| {
         let mut if_row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
         unsafe { InitializeIpInterfaceEntry(&mut if_row) };
         if_row.Family = AF_INET;
         if_row.InterfaceLuid = row.InterfaceLuid;
         if_row.InterfaceIndex = row.InterfaceIndex;
-        let if_metric = if unsafe { GetIpInterfaceEntry(&mut if_row) } == 0 {
-            if_row.Metric
-        } else {
+        (unsafe { GetIpInterfaceEntry(&mut if_row) } == 0).then_some(if_row.Metric)
+    })?;
+
+    let row = &rows[best_idx];
+    let next_hop = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr };
+    Some(DefaultRoute {
+        ifindex: row.InterfaceIndex,
+        next_hop,
+    })
+}
+
+/// The IPv6 default route (`::/0`) with the lowest effective metric (route metric
+/// plus interface metric), or `None` when offline.
+fn best_route_v6_ifindex() -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+        MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: table is a valid out-pointer; non-zero is an error.
+    if unsafe { GetIpForwardTable2(AF_INET6, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
+    struct TableGuard(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for TableGuard {
+        fn drop(&mut self) {
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+    let _guard = TableGuard(table);
+
+    let num = unsafe { (*table).NumEntries as usize };
+    let first = unsafe { std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>() };
+    let rows = unsafe { std::slice::from_raw_parts(first, num) };
+
+    let (best_idx, _) = select_best_default_row(rows, AF_INET6, |row| {
+        let mut if_row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpInterfaceEntry(&mut if_row) };
+        if_row.Family = AF_INET6;
+        if_row.InterfaceLuid = row.InterfaceLuid;
+        if_row.InterfaceIndex = row.InterfaceIndex;
+        (unsafe { GetIpInterfaceEntry(&mut if_row) } == 0).then_some(if_row.Metric)
+    })?;
+
+    Some(rows[best_idx].InterfaceIndex)
+}
+
+fn select_best_default_row<F>(
+    rows: &[windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2],
+    family: u16,
+    mut get_if_metric: F,
+) -> Option<(usize, u32)>
+where
+    F: FnMut(&windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2) -> Option<u32>,
+{
+    let mut best: Option<(usize, u32)> = None;
+    for (i, row) in rows.iter().enumerate() {
+        // DestinationPrefix must be 0.0.0.0/0 or ::/0 specifically (excludes /1 split-default).
+        if row.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
+        let row_family = unsafe { row.DestinationPrefix.Prefix.si_family };
+        if row_family != family {
+            continue;
+        }
+        if row.InterfaceIndex == 0 {
+            continue;
+        }
+
+        let Some(if_metric) = get_if_metric(row) else {
             continue;
         };
         let effective_metric = row.Metric.saturating_add(if_metric);
 
         if best.is_none_or(|(_, m)| effective_metric < m) {
-            best = Some((
-                DefaultRoute {
-                    ifindex: row.InterfaceIndex,
-                    next_hop,
-                },
-                effective_metric,
-            ));
+            best = Some((i, effective_metric));
         }
     }
-
-    best.map(|(r, _)| r)
+    best
 }
 
 /// `10.0.0.1` from a routing-table address (network byte order in a `u32`).
@@ -884,9 +931,11 @@ pub async fn bind_uplink(
         IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET, SOCKET_ERROR, setsockopt,
     };
 
-    // Take the interface index straight from the best route rather than resolving
-    // the alias back through PowerShell.
-    let Some(index) = best_route().map(|r| r.ifindex) else {
+    let index = match dest {
+        std::net::IpAddr::V4(_) => best_route().map(|r| r.ifindex),
+        std::net::IpAddr::V6(_) => best_route_v6_ifindex(),
+    };
+    let Some(index) = index else {
         return Ok(false);
     };
     // The IPv4 option takes the index in network byte order, the IPv6 one in host order.
@@ -992,6 +1041,83 @@ mod tests {
         );
         assert!(parse_cidr("1.2.3.4/33").is_err());
         assert!(parse_cidr("not-an-ip").is_err());
+    }
+
+    fn mock_route_row(
+        prefix_len: u8,
+        family: u16,
+        ifindex: u32,
+        metric: u32,
+    ) -> windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2 {
+        let mut row: windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2 =
+            unsafe { std::mem::zeroed() };
+        row.DestinationPrefix.PrefixLength = prefix_len;
+        row.DestinationPrefix.Prefix.si_family = family;
+        row.InterfaceIndex = ifindex;
+        row.Metric = metric;
+        row
+    }
+
+    #[test]
+    fn selects_lowest_metric_default_route_for_matching_family() {
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        let rows = vec![
+            mock_route_row(0, AF_INET6, 12, 50),
+            mock_route_row(0, AF_INET6, 15, 20),
+            mock_route_row(0, AF_INET, 10, 5),
+        ];
+
+        let best_v6 = select_best_default_row(&rows, AF_INET6, |row| match row.InterfaceIndex {
+            12 => Some(10),
+            15 => Some(15),
+            _ => None,
+        });
+        assert_eq!(best_v6, Some((1, 35)));
+
+        let best_v4 = select_best_default_row(&rows, AF_INET, |row| {
+            (row.InterfaceIndex == 10).then_some(5)
+        });
+        assert_eq!(best_v4, Some((2, 10)));
+    }
+
+    #[test]
+    fn skips_split_default_and_unreadable_interface_metrics() {
+        use windows_sys::Win32::Networking::WinSock::AF_INET6;
+
+        let rows = vec![
+            mock_route_row(1, AF_INET6, 12, 10),
+            mock_route_row(0, AF_INET6, 14, 20),
+            mock_route_row(0, AF_INET6, 0, 10),
+            mock_route_row(0, AF_INET6, 16, 100),
+        ];
+
+        let best = select_best_default_row(&rows, AF_INET6, |row| match row.InterfaceIndex {
+            12 => Some(5),
+            14 => None,
+            16 => Some(10),
+            _ => None,
+        });
+        assert_eq!(best, Some((3, 110)));
+    }
+
+    #[test]
+    fn returns_none_when_no_default_route_exists_for_family() {
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        let v4_only = vec![mock_route_row(0, AF_INET, 10, 20)];
+        assert_eq!(
+            select_best_default_row(&v4_only, AF_INET6, |_| Some(10)),
+            None
+        );
+
+        let v6_only = vec![mock_route_row(0, AF_INET6, 12, 20)];
+        assert_eq!(
+            select_best_default_row(&v6_only, AF_INET, |_| Some(10)),
+            None
+        );
+
+        assert_eq!(select_best_default_row(&[], AF_INET6, |_| Some(10)), None);
     }
 
     // The alias and the bypass routes must name the same adapter: both come from
