@@ -102,6 +102,10 @@ pub enum CoreConflict {
     /// A certificate or public-key pin on a Naive profile: Naive runs on Cronet,
     /// which does not support TLS certificate pinning.
     NaivePinUnsupported,
+    /// A leaf certificate pin from sing-box, on a profile whose protocol or
+    /// transport xray alone can run: xray matches certificates across the whole chain,
+    /// not the leaf alone.
+    LeafCertPinNeedsSingBox,
     /// A proxy chain that no single core can build: every hop is an outbound of the
     /// one config, and these two profiles of it each run on a different core only.
     ChainCoreConflict {
@@ -143,6 +147,11 @@ impl std::fmt::Display for CoreConflict {
             ),
             Self::NaivePinUnsupported => f.write_str(
                 "Naive uses Cronet for TLS, which does not support certificate or public-key pinning: remove the pin in the editor",
+            ),
+            Self::LeafCertPinNeedsSingBox => f.write_str(
+                "the pinned hash is a leaf certificate pin, which only sing-box checks, \
+                 and this profile's protocol or transport needs xray: pin the certificate \
+                 itself (SHA-256) instead",
             ),
             Self::ChainCoreConflict { xray, sing_box } => write!(
                 f,

@@ -28,4 +28,11 @@ describe("coreConflictText", () => {
     expect(text).toContain("“exit”");
     expect(text).toContain("“hop”");
   });
+
+  it("explains a leaf certificate pin needing sing-box", () => {
+    const text = coreConflictText((key, vars) => translate("en", key, vars), {
+      kind: "leafCertPinNeedsSingBox",
+    });
+    expect(text).toContain("leaf certificate pin");
+  });
 });

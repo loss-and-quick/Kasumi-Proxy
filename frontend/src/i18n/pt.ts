@@ -744,6 +744,8 @@ const pt = {
     "Não é possível iniciar: o Naive usa o Cronet para TLS, que não suporta a fixação de certificados ou chaves públicas. Remova a fixação no editor.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Não é possível iniciar: a impressão fixada é a chave pública do certificado, que só o sing-box verifica, e este perfil precisa do xray. Fixe a impressão do certificado (SHA-256).",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "Não é possível iniciar: a impressão fixada é do certificado final, que só o sing-box verifica, e este perfil precisa do xray. Fixe a impressão do certificado (SHA-256).",
   // subscriptions extra
   "subs.saved": "Assinatura salva",
   "subs.deleted": "Assinatura excluída",

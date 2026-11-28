@@ -160,7 +160,9 @@ fn server(o: &Value) -> Option<Profile> {
             // Hysteria2's share-link `pinSHA256` is a whole-certificate hash, so only a
             // certificate pin belongs there; an SPKI pin stays in the TLS block, where
             // its kind reaches the sing-box builder.
-            let (pin_sha256, tls) = if tls.pcs_kind == PinKind::Cert && !tls.pcs.is_empty() {
+            let (pin_sha256, tls) = if matches!(tls.pcs_kind, PinKind::Cert | PinKind::LeafCert)
+                && !tls.pcs.is_empty()
+            {
                 let pin = tls.pcs.clone();
                 (
                     pin,
@@ -342,7 +344,7 @@ fn tls(o: &Value, always: bool) -> Option<Tls> {
 
     if let Some(pin) = cert_dedup.pop_first() {
         tls.pcs = pin;
-        tls.pcs_kind = PinKind::Cert;
+        tls.pcs_kind = PinKind::LeafCert;
     } else if let Some(pin) = spki_dedup.pop_first() {
         tls.pcs = pin;
         tls.pcs_kind = PinKind::Spki;
@@ -1013,7 +1015,7 @@ mod tests {
             tls.pcs,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
-        assert_eq!(tls.pcs_kind, PinKind::Cert);
+        assert_eq!(tls.pcs_kind, PinKind::LeafCert);
     }
 
     #[test]
@@ -1123,7 +1125,10 @@ mod tests {
                 }
             }]
         }));
-        assert_eq!(imported.profiles[0].tls().unwrap().pcs_kind, PinKind::Cert);
+        assert_eq!(
+            imported.profiles[0].tls().unwrap().pcs_kind,
+            PinKind::LeafCert
+        );
     }
 
     #[test]

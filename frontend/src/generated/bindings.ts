@@ -756,6 +756,12 @@ export type CoreConflict =
  */
 { kind: "naivePinUnsupported" } | 
 /**
+ *  A leaf certificate pin from sing-box, on a profile whose protocol or
+ *  transport xray alone can run: xray matches certificates across the whole chain,
+ *  not the leaf alone.
+ */
+{ kind: "leafCertPinNeedsSingBox" } | 
+/**
  *  A proxy chain that no single core can build: every hop is an outbound of the
  *  one config, and these two profiles of it each run on a different core only.
  */
@@ -1349,7 +1355,7 @@ export type PendingChange_Serialize = {
 };
 
 /**  What a TLS pin's SHA-256 is taken over. See [`Tls::pcs_kind`]. */
-export type PinKind = "cert" | "spki";
+export type PinKind = "cert" | "spki" | "leafcert";
 
 /**  Two local listeners set to one port: only one of them could bind it. */
 export type PortCollision = {

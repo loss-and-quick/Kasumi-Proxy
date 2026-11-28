@@ -261,7 +261,7 @@ fn build_singbox_tls(p: &Profile, force: bool, s: &AdvancedSettings) -> Option<V
     // matches each field against what it names, so the kind picks the field.
     if let (Some(pin_b64), Some((_, kind))) = (pin_base64, recorded) {
         let field = match kind {
-            PinKind::Cert => "certificate_sha256",
+            PinKind::Cert | PinKind::LeafCert => "certificate_sha256",
             PinKind::Spki => "certificate_public_key_sha256",
         };
         t[field] = json!([pin_b64]);
@@ -1548,20 +1548,16 @@ fn attach_chain(
     let Some(first) = hops.first() else {
         return Ok(());
     };
+    if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
+        return Err(conflict.to_string());
+    }
     ob["detour"] = first.meta().id.as_str().into();
     for (i, hop) in hops.iter().enumerate() {
         let tag = &hop.meta().id;
         if !emitted.insert(tag.clone()) {
             continue;
         }
-        if crate::core::invalid_tls_pin(hop) {
-            return Err(format!(
-                "proxy chain hop \"{}\": {}",
-                hop.meta().remarks,
-                crate::contract::CoreConflict::InvalidTlsPin
-            ));
-        }
-        if let Some(conflict) = crate::core::core_conflict(hop) {
+        if let Some(conflict) = crate::core::singbox_admission_conflict(hop) {
             return Err(format!(
                 "proxy chain hop \"{}\": {}",
                 hop.meta().remarks,
@@ -1602,10 +1598,10 @@ pub fn build_singbox_config(
         return Err("custom profiles run on Xray, not sing-box".to_string());
     }
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
-    if crate::core::invalid_tls_pin(p) {
-        return Err(crate::contract::CoreConflict::InvalidTlsPin.to_string());
+    if let Some(conflict) = crate::core::singbox_admission_conflict(p) {
+        return Err(conflict.to_string());
     }
-    if let Some(conflict) = crate::core::core_conflict(p) {
+    if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
         return Err(conflict.to_string());
     }
     let mut proxy = build_singbox_outbound(p, s);
@@ -2853,5 +2849,87 @@ mod tests {
         .unwrap();
         let out = build_singbox_outbound(&p, &AdvancedSettings::default());
         assert_eq!(out["tls"]["insecure"], json!(true));
+    }
+
+    #[test]
+    fn admitted_hop_with_unpinned_insecure_tls_and_xray_only_option_builds() {
+        let target = chained("trojan://pw@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "vless://u@hop.ex:443?type=ws&security=tls&allowInsecure=1",
+            "hop",
+            None,
+        );
+        if let Profile::Vless(v) = &mut hop
+            && let Transport::Ws(w) = &mut v.transport
+        {
+            w.heartbeat_period = 10;
+        }
+        let profiles = [target, hop];
+        let cfg = build_singbox_config(
+            &profiles[0],
+            &AdvancedSettings::default(),
+            &[],
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().any(|o| o["tag"] == "hop"));
+    }
+
+    #[test]
+    fn conflicting_hop_or_chain_fails_config_generation() {
+        let target = chained("trojan://pw@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "vless://u@hop.ex:443?type=xhttp&security=tls&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#hop",
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs_kind = PinKind::Spki;
+        let profiles = [target, hop];
+        let err = build_singbox_config(
+            &profiles[0],
+            &AdvancedSettings::default(),
+            &[],
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("proxy chain hop \"hop\":"));
+        assert!(err.contains("the pinned hash is a certificate public key"));
+
+        let target_xray = chained(
+            "vless://u@exit.ex:443?type=xhttp&security=tls",
+            "exit",
+            Some("hop"),
+        );
+        let hop_singbox = chained("tuic://u:pw@hop.ex:443?sni=hop.ex", "hop", None);
+        let conflict_profiles = [target_xray, hop_singbox];
+        let err2 = build_singbox_config(
+            &conflict_profiles[0],
+            &AdvancedSettings::default(),
+            &[],
+            &conflict_profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(err2.contains("proxy chain needs two cores"));
+    }
+
+    #[test]
+    fn leaf_cert_pin_emits_certificate_sha256() {
+        let mut p = crate::share::parse_share_link(
+            "vless://u@vl.example:443?type=ws&security=tls&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        p.tls_mut().unwrap().pcs_kind = PinKind::LeafCert;
+        let out = build_singbox_outbound(&p, &AdvancedSettings::default());
+        let tls = &out["tls"];
+        assert_eq!(
+            tls["certificate_sha256"],
+            json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
+        );
+        assert!(tls.get("certificate_public_key_sha256").is_none());
     }
 }

@@ -744,6 +744,8 @@ const es = {
     "No se puede iniciar: Naive usa Cronet para TLS, que no admite la fijación de certificados ni de claves públicas. Elimina la fijación en el editor.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "No se puede iniciar: la huella fijada es la clave pública del certificado, que solo comprueba sing-box, y este perfil necesita xray. Fija la huella del certificado (SHA-256).",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "No se puede iniciar: la huella fijada es de un certificado final, que solo comprueba sing-box, y este perfil necesita xray. Fija la huella del certificado (SHA-256).",
   // subscriptions extra
   "subs.saved": "Suscripción guardada",
   "subs.deleted": "Suscripción eliminada",

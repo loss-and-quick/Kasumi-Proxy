@@ -477,6 +477,11 @@ fn xray_refusal(p: &Profile) -> String {
                 pin the certificate itself (SHA-256) instead, or run the profile on sing-box"
             .to_string();
     }
+    if let Some((_, PinKind::LeafCert)) = xray_tls_pin(p) {
+        return "the pinned hash is a leaf certificate pin, which only sing-box checks: \
+                pin the certificate itself (SHA-256) instead, or run the profile on sing-box"
+            .to_string();
+    }
     format!("{:?} requires sing-box", p.protocol())
 }
 
@@ -1310,6 +1315,18 @@ mod tests {
         pinned.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Spki;
         let err = build_xray_config(&pinned, &AdvancedSettings::default(), &[], &[]).unwrap_err();
         assert!(err.contains("public key"), "{err}");
+    }
+
+    #[test]
+    fn a_leaf_cert_pinned_profile_is_refused() {
+        let mut pinned = crate::share::parse_share_link(
+            "vless://u@e.ex:443?type=ws&security=tls&sni=e.ex&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        pinned.tls_mut().unwrap().pcs_kind = PinKind::LeafCert;
+        let err = build_xray_config(&pinned, &AdvancedSettings::default(), &[], &[]).unwrap_err();
+        assert!(err.contains("leaf certificate pin"), "{err}");
     }
 
     #[test]

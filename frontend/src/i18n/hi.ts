@@ -714,6 +714,8 @@ const hi = {
     "शुरू नहीं हो सकता: Naive TLS के लिए Cronet का उपयोग करता है, जो प्रमाणपत्र या सार्वजनिक-कुंजी पिनिंग का समर्थन नहीं करता है। संपादक में पिन हटाएं।",
   "profiles.conflict.spkiPinNeedsSingBox":
     "शुरू नहीं हो सकता: पिन किया गया fingerprint प्रमाणपत्र की सार्वजनिक कुंजी है, जिसे केवल sing-box जाँचता है, और इस प्रोफ़ाइल को xray चाहिए। प्रमाणपत्र का ही SHA-256 पिन करें।",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "शुरू नहीं हो सकता: पिन किया गया fingerprint लीफ़ प्रमाणपत्र है, जिसे केवल sing-box जाँचता है, और इस प्रोफ़ाइल को xray चाहिए। प्रमाणपत्र का ही SHA-256 पिन करें।",
   // subscriptions extra
   "subs.saved": "सदस्यता सहेज दी गई",
   "subs.deleted": "सदस्यता हटा दी गई",

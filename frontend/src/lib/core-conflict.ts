@@ -17,6 +17,8 @@ export function coreConflictText(t: Translate, conflict: CoreConflict): string {
       });
     case "spkiPinNeedsSingBox":
       return t("profiles.conflict.spkiPinNeedsSingBox");
+    case "leafCertPinNeedsSingBox":
+      return t("profiles.conflict.leafCertPinNeedsSingBox");
     case "invalidTlsPin":
       return t("profiles.conflict.invalidTlsPin");
     case "naivePinUnsupported":

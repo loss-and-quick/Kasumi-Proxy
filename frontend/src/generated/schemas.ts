@@ -239,7 +239,7 @@ export const SecuritySchema = z.union([z.literal("none"), z.literal("reality"), 
 export type Security = z.infer<typeof SecuritySchema>;
 
 
-export const PinKindSchema = z.union([z.literal("cert"), z.literal("spki")]);
+export const PinKindSchema = z.union([z.literal("cert"), z.literal("leafcert"), z.literal("spki")]);
 export type PinKind = z.infer<typeof PinKindSchema>;
 
 
@@ -1893,6 +1893,8 @@ export const CoreConflictSchema = z.union([z.object({
 	kind: z.literal("customAllowInsecure"),
 }), z.object({
 	kind: z.literal("invalidTlsPin"),
+}), z.object({
+	kind: z.literal("leafCertPinNeedsSingBox"),
 }), z.object({
 	kind: z.literal("naivePinUnsupported"),
 }), z.object({

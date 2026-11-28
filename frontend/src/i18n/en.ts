@@ -743,6 +743,8 @@ const en = {
     "Can't start: Naive uses Cronet for TLS, which does not support certificate or public-key pinning. Remove the pin in the editor.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Can’t start: the pinned hash is the certificate’s public key, which only sing-box checks, and this profile needs xray. Pin the certificate itself (SHA-256) instead.",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "Can’t start: the pinned hash is a leaf certificate pin, which only sing-box checks, and this profile needs xray. Pin the certificate itself (SHA-256) instead.",
   // subscriptions extra
   "subs.saved": "Subscription saved",
   "subs.deleted": "Subscription deleted",

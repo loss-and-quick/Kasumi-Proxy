@@ -726,6 +726,8 @@ const vi = {
     "Không thể khởi động: Naive sử dụng Cronet cho TLS, vốn không hỗ trợ ghim chứng chỉ hoặc khóa công khai. Hãy xóa ghim trong trình chỉnh sửa.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Không khởi động được: dấu vân tay được ghim là khóa công khai của chứng chỉ, chỉ sing-box kiểm tra, còn hồ sơ này cần xray. Hãy ghim dấu vân tay của chính chứng chỉ (SHA-256).",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "Không khởi động được: dấu vân tay được ghim là chứng chỉ lá, chỉ sing-box kiểm tra, còn hồ sơ này cần xray. Hãy ghim dấu vân tay của chính chứng chỉ (SHA-256).",
   // subscriptions extra
   "subs.saved": "Đã lưu đăng ký",
   "subs.deleted": "Đã xóa đăng ký",

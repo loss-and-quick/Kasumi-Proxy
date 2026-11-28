@@ -243,6 +243,7 @@ pub enum PinKind {
     #[default]
     Cert,
     Spki,
+    LeafCert,
 }
 
 impl Tls {
