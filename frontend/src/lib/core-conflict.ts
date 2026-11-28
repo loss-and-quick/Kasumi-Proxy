@@ -17,6 +17,8 @@ export function coreConflictText(t: Translate, conflict: CoreConflict): string {
       });
     case "spkiPinNeedsSingBox":
       return t("profiles.conflict.spkiPinNeedsSingBox");
+    case "invalidTlsPin":
+      return t("profiles.conflict.invalidTlsPin");
     case "chainCoreConflict":
       return t("editor.engineChainConflict", {
         xray: conflict.xray,

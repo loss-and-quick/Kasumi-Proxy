@@ -11,9 +11,10 @@ use crate::chain::chain_hops;
 use crate::config_shared::{
     build_ws_path, normalize_cert_pin_hex, parse_pem_chain, split_delimited, split_list,
 };
-use crate::core::{core_conflict, xray_builds};
+use crate::core::{core_conflict, rule_target_fallback, xray_builds, xray_tls_pin};
 use crate::custom_sanitize::drop_pinned_allow_insecure;
 use crate::custom_target::Target;
+use crate::enums::CoreEngine;
 use crate::enums::{Fingerprint, HeaderType, Security};
 use crate::mixins::{PinKind, Transport};
 use crate::profile::{CustomOrigin, Profile, WG_DEFAULT_LOCAL_ADDRESS};
@@ -256,7 +257,7 @@ fn build_tls_security(p: &Profile) -> Value {
     // never a public key, so an SPKI pin has no field here (see `core` selection).
     // It also takes hex, so a share link's base64 pin is rewritten; an unusable pin
     // never reaches here (`build_outbound` refuses the profile).
-    if let Some((pin, PinKind::Cert)) = crate::core::recorded_pin(p)
+    if let Some((pin, PinKind::Cert)) = xray_tls_pin(p)
         && let Some(hex) = normalize_cert_pin_hex(pin)
     {
         m.insert("pinnedPeerCertSha256".into(), hex.into());
@@ -471,40 +472,17 @@ fn xray_refusal(p: &Profile) -> String {
     if let Some(conflict) = core_conflict(p) {
         return conflict.to_string();
     }
-    match crate::core::recorded_pin(p) {
-        Some((_, PinKind::Spki)) => {
-            return "the pinned hash is a certificate public key, which only sing-box checks: \
-                    pin the certificate itself (SHA-256) instead, or run the profile on sing-box"
-                .to_string();
-        }
-        Some((pin, PinKind::Cert)) if normalize_cert_pin_hex(pin).is_none() => {
-            return "the pinned certificate hash is not a SHA-256 digest: fix the pin in the \
-                    editor, or run the profile on sing-box"
-                .to_string();
-        }
-        _ => {}
+    if let Some((_, PinKind::Spki)) = xray_tls_pin(p) {
+        return "the pinned hash is a certificate public key, which only sing-box checks: \
+                pin the certificate itself (SHA-256) instead, or run the profile on sing-box"
+            .to_string();
     }
     format!("{:?} requires sing-box", p.protocol())
 }
 
-/// Whether xray can carry the profile's pin: none, or a certificate hash it can
-/// compare (hex). An unusable pin must stop the build — dropping it would dial with
-/// the user's pin silently unenforced.
-fn pin_fits_xray(p: &Profile) -> bool {
-    match crate::core::recorded_pin(p) {
-        None => true,
-        Some((pin, PinKind::Cert)) => normalize_cert_pin_hex(pin).is_some(),
-        Some((_, PinKind::Spki)) => false,
-    }
-}
-
 /// Build the outbound `proxy` object for a profile (None if it can't run on xray).
 fn build_outbound(p: &Profile, s: &AdvancedSettings) -> Option<Value> {
-    // Xray has no public-key pin, so a profile pinned that way would build an
-    // outbound that checks the certificate ordinarily: the pin the user set would
-    // be silently unenforced. Refuse it here, where every outbound of this config
-    // is built — the active one, a routing target and a chain hop alike.
-    if !xray_builds(p) || !pin_fits_xray(p) {
+    if !xray_builds(p) {
         return None;
     }
     let mut outbound = build_outbound_base(p)?;
@@ -688,19 +666,23 @@ fn build_profile_outbounds(
                 continue;
             }
             match profiles.iter().find(|p| p.meta().id == id) {
-                Some(profile) => match build_outbound(profile, s) {
-                    Some(mut ob) => {
-                        if let Some(obj) = ob.as_object_mut() {
-                            obj.insert("tag".into(), id.clone().into());
+                Some(profile)
+                    if rule_target_fallback(profile, CoreEngine::Xray, profiles).is_none() =>
+                {
+                    match build_outbound(profile, s) {
+                        Some(mut ob) => {
+                            if let Some(obj) = ob.as_object_mut() {
+                                obj.insert("tag".into(), id.clone().into());
+                            }
+                            outbounds.push(ob);
+                            resolved.insert(id.clone(), id);
                         }
-                        outbounds.push(ob);
-                        resolved.insert(id.clone(), id);
+                        None => {
+                            resolved.insert(id, "proxy".to_string());
+                        }
                     }
-                    None => {
-                        resolved.insert(id, "proxy".to_string());
-                    }
-                },
-                None => {
+                }
+                _ => {
                     resolved.insert(id, "proxy".to_string());
                 }
             }
@@ -1573,8 +1555,6 @@ mod tests {
 
     #[test]
     fn a_rule_target_xray_cannot_build_goes_through_the_proxy() {
-        use crate::core::rule_target_fallback;
-        use crate::enums::CoreEngine;
         let s = AdvancedSettings {
             routing_mode: crate::state::RoutingMode::Rules,
             ..Default::default()
@@ -1587,6 +1567,7 @@ mod tests {
             "vless://u@e.x:443?type=xhttp&security=tls&sni=e.x&allowInsecure=1",
             "vless://u@e.x:443?type=xhttp&security=tls&sni=e.x",
             "hysteria2://pw@h.x:443?sni=h.x",
+            "vless://u@e.x:443?type=ws&security=tls&pcs=aabb",
         ]
         .iter()
         .map(|uri| crate::share::parse_share_link(uri, None).unwrap())
@@ -1611,12 +1592,15 @@ mod tests {
                 .iter()
                 .find(|r| r.get("domain").is_some())
                 .unwrap();
-            let falls_back = rule_target_fallback(t, CoreEngine::Xray).is_some();
+            let falls_back = rule_target_fallback(t, CoreEngine::Xray, &all).is_some();
             let expected = if falls_back { "proxy" } else { id.as_str() };
             assert_eq!(rule["outboundTag"], expected, "{t:?}");
             fell_back.push(falls_back);
         }
-        assert_eq!(fell_back, [true, true, true, true, false, false, true]);
+        assert_eq!(
+            fell_back,
+            [true, true, true, true, false, false, true, true]
+        );
     }
 
     #[test]

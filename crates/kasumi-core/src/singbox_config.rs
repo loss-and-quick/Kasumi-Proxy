@@ -192,7 +192,7 @@ fn build_singbox_tls(p: &Profile, force: bool, s: &AdvancedSettings) -> Option<V
     // (`pinSHA256`, `pcs`) are always whole certificates, and only an imported
     // `certificate_public_key_sha256` is an SPKI pin. Reading the two from different
     // fields would pin a certificate hash as if it were a public key.
-    let recorded = crate::core::recorded_pin(p);
+    let recorded = crate::core::singbox_tls_pin(p);
     let pin_base64 = recorded
         .as_ref()
         .and_then(|(pin, _)| normalize_cert_pin_base64(pin));
@@ -1485,7 +1485,9 @@ fn build_singbox_profile_targets(
                 continue;
             }
             match profiles.iter().find(|p| p.meta().id == id) {
-                Some(profile) if rule_target_fallback(profile, CoreEngine::SingBox).is_none() => {
+                Some(profile)
+                    if rule_target_fallback(profile, CoreEngine::SingBox, profiles).is_none() =>
+                {
                     let mut target = build_singbox_outbound(profile, s);
                     if let Some(o) = target.as_object_mut() {
                         o.insert("tag".into(), id.clone().into());
@@ -1552,6 +1554,13 @@ fn attach_chain(
         if !emitted.insert(tag.clone()) {
             continue;
         }
+        if crate::core::invalid_tls_pin(hop) {
+            return Err(format!(
+                "proxy chain hop \"{}\": {}",
+                hop.meta().remarks,
+                crate::contract::CoreConflict::InvalidTlsPin
+            ));
+        }
         let mut hop_ob = build_singbox_outbound(hop, s);
         hop_ob["tag"] = tag.as_str().into();
         if let Some(next) = hops.get(i + 1) {
@@ -1586,6 +1595,9 @@ pub fn build_singbox_config(
         return Err("custom profiles run on Xray, not sing-box".to_string());
     }
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
+    if crate::core::invalid_tls_pin(p) {
+        return Err(crate::contract::CoreConflict::InvalidTlsPin.to_string());
+    }
     let mut proxy = build_singbox_outbound(p, s);
     let is_endpoint = matches!(p, Profile::Wireguard(_));
     let mut targets = build_singbox_profile_targets(p, s, routing_rules, profiles);
@@ -1885,6 +1897,46 @@ mod tests {
         p.meta_mut().id = id.into();
         p.meta_mut().via = via.map(str::to_string);
         p
+    }
+
+    #[test]
+    fn a_rule_target_with_an_invalid_pin_in_its_chain_falls_back() {
+        let active = chained("trojan://pw@active.ex:443?security=tls", "active", None);
+        let target = chained("trojan://pw@exit.ex:443?security=tls", "exit", Some("hop"));
+        let hop = chained("trojan://pw@hop.ex:443?security=tls&pcs=aabb", "hop", None);
+        let profiles = [active, target, hop];
+        let settings = AdvancedSettings {
+            routing_mode: RoutingMode::Rules,
+            ..Default::default()
+        };
+        let rules = [RoutingRule {
+            ip: Some(vec!["10.0.0.1/32".into()]),
+            ..source_rule("exit")
+        }];
+        let config = build_singbox_config(
+            &profiles[0],
+            &settings,
+            &rules,
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap();
+        let rule = config["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["ip_cidr"] == json!(["10.0.0.1/32"]))
+            .unwrap();
+        assert_eq!(rule["outbound"], "proxy");
+        let error = build_singbox_config(
+            &profiles[1],
+            &settings,
+            &[],
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("not a SHA-256 digest"));
     }
 
     #[test]
@@ -2674,20 +2726,24 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_pin_keeps_certificate_verification_on() {
-        // A pin we can't normalise must not leave an insecure dial with no pin:
-        // sing-box would then accept any certificate. Verification stays on.
+    fn unreadable_pin_prevents_config_generation() {
         let p = crate::share::parse_share_link(
             "hysteria2://pw@hy.example:443?sni=hy.example&insecure=1&pinSHA256=invalid-pin-not-32-bytes",
             None,
         )
         .unwrap();
-        assert!(p.tls().unwrap().allow_insecure, "the link sets insecure");
-        let out = build_singbox_outbound(&p, &AdvancedSettings::default());
-        let tls = &out["tls"];
-        assert!(tls.get("certificate_sha256").is_none());
-        assert!(tls.get("certificate_public_key_sha256").is_none());
-        assert_eq!(tls["insecure"], json!(false));
+        let error = build_singbox_config(
+            &p,
+            &AdvancedSettings::default(),
+            &[],
+            std::slice::from_ref(&p),
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            crate::contract::CoreConflict::InvalidTlsPin.to_string()
+        );
     }
 
     #[test]
@@ -2702,6 +2758,24 @@ mod tests {
         let out = build_singbox_outbound(&p, &AdvancedSettings::default());
         assert_eq!(out["tls"]["insecure"], json!(false));
         assert!(out["tls"].get("certificate_sha256").is_none());
+    }
+
+    #[test]
+    fn reality_does_not_send_a_stored_tls_pin_to_singbox() {
+        let mut p = crate::share::parse_share_link(
+            "vless://u@e.x:443?security=tls&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        p.tls_mut().unwrap().security = Security::Reality;
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            p.tls_mut().unwrap().pcs_kind = kind;
+            let out = build_singbox_outbound(&p, &AdvancedSettings::default());
+            let tls = &out["tls"];
+            assert_eq!(tls["reality"]["enabled"], true);
+            assert!(tls.get("certificate_sha256").is_none());
+            assert!(tls.get("certificate_public_key_sha256").is_none());
+        }
     }
 
     #[test]

@@ -1892,6 +1892,8 @@ export const CoreConflictSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("customAllowInsecure"),
 }), z.object({
+	kind: z.literal("invalidTlsPin"),
+}), z.object({
 	kind: z.literal("spkiPinNeedsSingBox"),
 }), z.object({
 	kind: z.literal("unpinnedInsecureTls"),

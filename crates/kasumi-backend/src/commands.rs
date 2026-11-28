@@ -884,7 +884,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                             sees_processes: kasumi_core::app_process::sees_processes(
                                 resolved, &settings,
                             ),
-                            rule_target_fallback: rule_target_fallbacks(p),
+                            rule_target_fallback: rule_target_fallbacks(p, &all),
                             xray_only_settings: xray_only_settings(p),
                         }
                     })

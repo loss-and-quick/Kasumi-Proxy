@@ -98,6 +98,7 @@ pub enum CoreConflict {
     /// A pin over the certificate's public key, on a profile whose protocol or
     /// transport xray alone can run: only sing-box checks an SPKI pin.
     SpkiPinNeedsSingBox,
+    InvalidTlsPin,
     /// A proxy chain that no single core can build: every hop is an outbound of the
     /// one config, and these two profiles of it each run on a different core only.
     ChainCoreConflict {
@@ -133,6 +134,9 @@ impl std::fmt::Display for CoreConflict {
                 "the pinned hash is a certificate public key, which only sing-box checks, \
                  and this profile's protocol or transport needs xray: pin the certificate \
                  itself (SHA-256) instead",
+            ),
+            Self::InvalidTlsPin => f.write_str(
+                "the pinned TLS hash is not a SHA-256 digest: fix the pin in the editor",
             ),
             Self::ChainCoreConflict { xray, sing_box } => write!(
                 f,

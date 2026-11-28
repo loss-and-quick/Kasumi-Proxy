@@ -749,7 +749,7 @@ export type CoreConflict =
  *  A pin over the certificate's public key, on a profile whose protocol or
  *  transport xray alone can run: only sing-box checks an SPKI pin.
  */
-{ kind: "spkiPinNeedsSingBox" } | 
+{ kind: "spkiPinNeedsSingBox" } | { kind: "invalidTlsPin" } | 
 /**
  *  A proxy chain that no single core can build: every hop is an outbound of the
  *  one config, and these two profiles of it each run on a different core only.
