@@ -857,6 +857,16 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
 
   // Dev stub: best-effort share string from the nested profile.
   async buildShareLink(p: Profile): Promise<string> {
+    const tls = "tls" in p ? p.tls : undefined;
+    const pcs = tls?.pcs;
+    if (pcs) {
+      if (p.protocol === "tuic" || p.protocol === "naive") {
+        throw new Error(`${p.protocol} share links do not support TLS pinning`);
+      }
+      if (tls?.pcsKind === "spki") {
+        throw new Error(`${p.protocol} share links do not support public key (SPKI) pinning`);
+      }
+    }
     const at = profileAddress(p) ? `${profileAddress(p)}:${profilePort(p) ?? ""}` : p.protocol;
     return `${p.protocol}://${at}#${encodeURIComponent(p.meta.remarks)}`;
   },

@@ -36,4 +36,33 @@ describe("mockBridge", () => {
     ).rejects.toBeInstanceOf(ZodError);
     expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
   });
+
+  it("exports unpinned profile and refuses pinned tuic or spki profile", async () => {
+    const unpinnedTuic = {
+      protocol: "tuic",
+      meta: { id: "t1", remarks: "TuicNode" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+    } as Profile;
+    expect(await mockBridge.buildShareLink(unpinnedTuic)).toContain("tuic://");
+
+    const pinnedTuic = {
+      protocol: "tuic",
+      meta: { id: "t2", remarks: "PinnedTuic" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { pcs: "abcdef" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(pinnedTuic)).rejects.toThrow(
+      "tuic share links do not support TLS pinning",
+    );
+
+    const spkiVless = {
+      protocol: "vless",
+      meta: { id: "v1", remarks: "SpkiVless" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { pcs: "abcdef", pcsKind: "spki" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(spkiVless)).rejects.toThrow(
+      "vless share links do not support public key (SPKI) pinning",
+    );
+  });
 });

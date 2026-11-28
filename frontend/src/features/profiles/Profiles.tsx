@@ -220,8 +220,8 @@ export default function Profiles({
         return;
       }
       notify((await copyText(link)) ? t("profiles.shareCopied") : link);
-    } catch {
-      notify(t("profiles.qr.unsupported"));
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t("profiles.qr.unsupported"));
     }
   }
 
@@ -245,8 +245,8 @@ export default function Profiles({
           ? t("profiles.shareCopiedMany", { count: selectedIds.length })
           : text,
       );
-    } catch {
-      notify(t("profiles.qr.unsupported"));
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t("profiles.qr.unsupported"));
     }
   }
 
@@ -258,8 +258,8 @@ export default function Profiles({
         return;
       }
       setQrPayload({ title: profile.meta.remarks || t("qr.show.title"), text: link });
-    } catch {
-      notify(t("profiles.qr.unsupported"));
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t("profiles.qr.unsupported"));
     }
   }
 
