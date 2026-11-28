@@ -198,8 +198,11 @@ fn build_tls_security(p: &Profile) -> Value {
         .map(|t| t.host().to_string())
         .unwrap_or_default();
     let address = p.endpoint().map(|e| e.address.clone()).unwrap_or_default();
-    let server_name = if !tls.sni.is_empty() {
-        tls.sni.clone()
+    let sni = tls.sni.trim();
+    let host = host.trim();
+    let address = address.trim();
+    let server_name = if !sni.is_empty() {
+        sni
     } else if !host.is_empty() {
         host
     } else {
@@ -280,7 +283,7 @@ fn build_tls_security(p: &Profile) -> Value {
 fn build_reality_security(p: &Profile) -> Value {
     let tls = p.tls().unwrap();
     let mut m = Map::new();
-    m.insert("serverName".into(), tls.sni.clone().into());
+    m.insert("serverName".into(), tls.sni.trim().into());
     if tls.fingerprint != Fingerprint::Empty {
         m.insert("fingerprint".into(), wire(&tls.fingerprint).into());
     }
@@ -2450,5 +2453,38 @@ mod tests {
             2 * 1024 * 1024,
             "{out}"
         );
+    }
+
+    #[test]
+    fn xray_tls_server_name_trims_and_ignores_grpc_authority_fallback() {
+        let mut p = crate::share::parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@server.example:443?type=grpc&serviceName=test&security=tls&sni=%20%20custom.example%20%20",
+            None,
+        )
+        .unwrap();
+        let tls = build_tls_security(&p);
+        assert_eq!(tls["serverName"], "custom.example");
+
+        p.tls_mut().unwrap().sni = "   ".into();
+        {
+            let Profile::Vless(v) = &mut p else {
+                unreachable!()
+            };
+            let Transport::Grpc(g) = &mut v.transport else {
+                unreachable!()
+            };
+            g.authority = "  grpc.example  ".into();
+        }
+        let tls = build_tls_security(&p);
+        assert_eq!(tls["serverName"], "server.example");
+
+        let mut ws = crate::share::parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@server.example:443?type=ws&path=%2F&host=%20%20ws.example%20%20&security=tls",
+            None,
+        )
+        .unwrap();
+        ws.tls_mut().unwrap().sni = "   ".into();
+        let tls = build_tls_security(&ws);
+        assert_eq!(tls["serverName"], "ws.example");
     }
 }

@@ -25,6 +25,8 @@ export function SecuritySection({
   isTls,
   isReality,
   isQuic,
+  canProbe,
+  probeDisableSni,
   endpoint,
   transportName,
 }: {
@@ -34,6 +36,9 @@ export function SecuritySection({
   isTls: boolean;
   isReality: boolean;
   isQuic: boolean;
+  /** Whether the transport/protocol is eligible for a TCP TLS certificate probe. */
+  canProbe?: boolean;
+  probeDisableSni?: boolean;
   endpoint?: Endpoint;
   /** The transport's authority/host: the SNI fallback the config builders use. */
   transportName: string;
@@ -43,6 +48,7 @@ export function SecuritySection({
   const notify = useAppStore((s) => s.notify);
   const [probing, setProbing] = useState(false);
   const security = tls.security ?? "none";
+  const probeEligible = isTls && !isQuic && (canProbe ?? true);
   const [probed, setProbed] = useState<{
     cert: TlsCertInfo;
     host: string;
@@ -57,13 +63,14 @@ export function SecuritySection({
   } | null>(null);
 
   const handleProbeCert = async () => {
+    if (!probeEligible) return;
     const host = endpoint?.address?.trim();
     const port = endpoint?.port;
     if (!host || !port) {
       notify(t("editor.fetchCertMissingEndpoint"));
       return;
     }
-    const disableSni = !!tls.disableSni;
+    const disableSni = !!probeDisableSni;
     // The name the core will put in its ClientHello, resolved the way the config
     // builders resolve it: an explicit SNI, then the transport's authority/host, then
     // the endpoint. Probing a different name reads a different certificate — the
@@ -76,7 +83,7 @@ export function SecuritySection({
         port,
         sni,
         insecure: true,
-        disableSni: !!tls.disableSni,
+        disableSni,
       });
       setProbed({ cert, host, port, sni, disableSni, security });
     } catch (e) {
@@ -90,9 +97,10 @@ export function SecuritySection({
     if (!probed) return;
     const currentHost = endpoint?.address?.trim() ?? "";
     const currentPort = endpoint?.port ?? 0;
-    const currentDisableSni = !!tls.disableSni;
-    const currentSni = tls.disableSni ? null : tls.sni?.trim() || transportName || currentHost;
+    const currentDisableSni = !!probeDisableSni;
+    const currentSni = currentDisableSni ? null : tls.sni?.trim() || transportName || currentHost;
     if (
+      !probeEligible ||
       currentHost !== probed.host ||
       currentPort !== probed.port ||
       currentSni !== probed.sni ||
@@ -192,10 +200,10 @@ export function SecuritySection({
                 hint={t("settings.pinnedCertHint")}
               />
             </div>
-            {/* A QUIC protocol's pin is its own (Hysteria2 `pinSHA256`), and a TCP
+            {/* A QUIC/UDP protocol's pin is its own (or unsupported for TCP probe), and a TCP
                 probe of the same numeric port reads a certificate from a service that
                 has nothing to do with the node. */}
-            {!isQuic && (
+            {probeEligible && (
               <div style={{ marginTop: 22 }}>
                 <IconBtn
                   name="download"

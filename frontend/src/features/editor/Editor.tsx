@@ -153,13 +153,19 @@ export default function Editor({
   // The core-resolution matrix lives in Rust too; resolve the draft's engine
   // through the bridge on every edit (same pattern as the share preview). `null`
   // until the first reply lands, which just hides the engine hint.
-  const [coreResolution, setCoreResolution] = useState<CoreResolution | null>(null);
+  const [resolvedDraft, setResolvedDraft] = useState<{
+    draft: Profile;
+    resolution: CoreResolution;
+  } | null>(null);
+  const coreResolution = resolvedDraft?.draft === draft ? resolvedDraft.resolution : null;
   useEffect(() => {
     let alive = true;
     bridge
       .resolveCores([draft])
-      .then((rs) => alive && setCoreResolution(rs[0] ?? null))
-      .catch(() => alive && setCoreResolution(null));
+      .then(([resolution]) => {
+        if (alive) setResolvedDraft(resolution ? { draft, resolution } : null);
+      })
+      .catch(() => alive && setResolvedDraft(null));
     return () => {
       alive = false;
     };
@@ -288,14 +294,26 @@ export default function Editor({
   const isTls = security === "tls";
   const isQuic = proto === "hysteria2" || proto === "tuic";
   const network = "transport" in draft && draft.transport ? draft.transport.kind : "tcp";
-  // The name the core sends when the profile leaves SNI blank: gRPC's authority, else
-  // the transport's Host. Resolved here so the certificate probe asks for the same
-  // name the connection will use.
+  const isQuicTransport =
+    network === "quic" ||
+    network === "kcp" ||
+    (proto === "naive" && "naiveQuic" in draft && !!draft.naiveQuic);
+  const resolvedEngine = coreResolution?.resolved ?? null;
+  const canProbe = resolvedEngine !== null && !coreResolution?.conflict && !isQuicTransport;
+  // The name the core sends when the profile leaves SNI blank: sing-box falls back
+  // to gRPC's authority, then the transport's Host, then the endpoint address.
+  // Xray falls back to the transport's Host (empty for gRPC), then the endpoint address
+  // — it does not use gRPC authority for TLS serverName. Resolved here using the
+  // draft's resolved engine so the certificate probe asks for the same name the
+  // connection will use.
   const transportName = (() => {
     if (!("transport" in draft) || !draft.transport) return "";
     const t = draft.transport;
-    const authority = "authority" in t ? (t.authority ?? "") : "";
-    const host = "host" in t ? (t.host ?? "") : "";
+    const host = "host" in t && typeof t.host === "string" ? t.host : "";
+    if (resolvedEngine === "xray") {
+      return host.trim();
+    }
+    const authority = "authority" in t && typeof t.authority === "string" ? t.authority : "";
     return authority.trim() || host.trim();
   })();
   const needsHostPath = ["ws", "grpc", "httpupgrade", "xhttp", "h2"].includes(network);
@@ -376,6 +394,8 @@ export default function Editor({
           isTls={isTls}
           isReality={isReality}
           isQuic={isQuic}
+          canProbe={canProbe}
+          probeDisableSni={resolvedEngine === "sing-box" && !!draft.tls.disableSni}
           endpoint={"endpoint" in draft && draft.endpoint ? draft.endpoint : undefined}
           transportName={transportName}
         />

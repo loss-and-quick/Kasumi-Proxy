@@ -61,3 +61,53 @@ describe("list settings render in an input that can hold their separator", () =>
     expect(html).not.toContain("1\n2\n3");
   });
 });
+
+describe("certificate probe button eligibility", () => {
+  it("renders the probe button for TCP TLS profiles", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+        canProbe: true,
+        transportName: "",
+      }),
+    );
+    expect(html).toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("omits the probe button when the protocol is QUIC", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: true,
+        canProbe: false,
+        transportName: "",
+      }),
+    );
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("omits the probe button when the transport is ineligible for TCP probe", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+        canProbe: false,
+        transportName: "",
+      }),
+    );
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
+  });
+});

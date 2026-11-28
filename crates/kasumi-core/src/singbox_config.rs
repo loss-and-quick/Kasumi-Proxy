@@ -203,8 +203,12 @@ fn build_singbox_tls(p: &Profile, force: bool, s: &AdvancedSettings) -> Option<V
     let pin_unusable = recorded.is_some() && pin_base64.is_none();
     let certs = parse_pem_chain(&tls.cert);
     let address = p.endpoint().map(|e| e.address.clone()).unwrap_or_default();
-    let server_name = if !tls.sni.is_empty() {
-        tls.sni.clone()
+    let sni = tls.sni.trim();
+    let authority = authority.trim();
+    let host = host.trim();
+    let address = address.trim();
+    let server_name = if !sni.is_empty() {
+        sni
     } else if !authority.is_empty() {
         authority
     } else if !host.is_empty() {
@@ -2996,5 +3000,41 @@ mod tests {
             json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
         );
         assert!(tls.get("certificate_public_key_sha256").is_none());
+    }
+
+    #[test]
+    fn singbox_tls_server_name_trims_sni_and_grpc_authority() {
+        let mut p = crate::share::parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@server.example:443?type=grpc&serviceName=test&security=tls&sni=%20%20custom.example%20%20",
+            None,
+        )
+        .unwrap();
+        let tls = build_singbox_tls(&p, false, &AdvancedSettings::default()).unwrap();
+        assert_eq!(tls["server_name"], "custom.example");
+
+        p.tls_mut().unwrap().sni = "   ".into();
+        {
+            let Profile::Vless(v) = &mut p else {
+                unreachable!()
+            };
+            let Transport::Grpc(g) = &mut v.transport else {
+                unreachable!()
+            };
+            g.authority = "  grpc.example  ".into();
+        }
+        let tls = build_singbox_tls(&p, false, &AdvancedSettings::default()).unwrap();
+        assert_eq!(tls["server_name"], "grpc.example");
+
+        {
+            let Profile::Vless(v) = &mut p else {
+                unreachable!()
+            };
+            let Transport::Grpc(g) = &mut v.transport else {
+                unreachable!()
+            };
+            g.authority = "   ".into();
+        }
+        let tls = build_singbox_tls(&p, false, &AdvancedSettings::default()).unwrap();
+        assert_eq!(tls["server_name"], "server.example");
     }
 }
