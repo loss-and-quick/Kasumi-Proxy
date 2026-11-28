@@ -52,7 +52,7 @@ jobs:
           match() { printf '%s\n' "$files" | grep -Eq "$1"; }
           fe=false; rs=false; dk=false; nx=false
           match '^(frontend/|package\.json|bun\.lock|biome\.json)' && fe=true
-          match '^(crates/|\.github/actions/setup-rust/|src-tauri/|Cargo\.(toml|lock)|rust-toolchain\.toml|flake\.(nix|lock))' && rs=true
+          match '^(crates/|\.github/actions/setup-rust/|src-tauri/|Cargo\.(toml|lock)|rust-toolchain\.toml|flake\.(nix|lock)|scripts/(fetch-binaries\.sh|binary-versions\.sh|binaries\.json))' && rs=true
           match '^(crates/|src-tauri/|frontend/|Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/actions/setup-rust/)' && dk=true
           match '^(nix/|flake\.(nix|lock))' && nx=true
           {
@@ -164,7 +164,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: src-tauri/binaries
-          key: cores-${{ runner.os }}-${{ hashFiles('scripts/binary-versions.sh', 'scripts/binaries.json') }}
+          key: cores-${{ runner.os }}-${{ hashFiles('scripts/fetch-binaries.sh', 'scripts/binary-versions.sh', 'scripts/binaries.json') }}
 
       - name: Stage the cores for the real-core tests
         if: steps.cores.outputs.cache-hit != 'true'
@@ -185,7 +185,12 @@ jobs:
             cargo clippy --workspace --all-targets -- -D warnings
             # Fail rather than silently skip when the staged cores are missing: a
             # skipped real-core suite is exactly the blind spot this job closes.
-            ls src-tauri/binaries/xray-* src-tauri/binaries/sing-box-* >/dev/null
+            target="$(rustc -vV | sed -n "s/^host: //p")"
+            export KASUMI_XRAY_BIN="$PWD/src-tauri/binaries/xray-$target"
+            export KASUMI_SINGBOX_BIN="$PWD/src-tauri/binaries/sing-box-$target"
+            test -x "$KASUMI_XRAY_BIN"
+            test -x "$KASUMI_SINGBOX_BIN"
+            test -s "src-tauri/binaries/libcronet.so"
             cargo test --workspace
             # The generated frontend bindings/schemas/defaults must match the Rust
             # source — regenerate and fail on any diff.
