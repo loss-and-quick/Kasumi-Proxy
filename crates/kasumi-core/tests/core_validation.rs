@@ -19,8 +19,14 @@
 //! catches what needs no core. Point at custom binaries with `KASUMI_XRAY_BIN` /
 //! `KASUMI_SINGBOX_BIN`.
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use strum::IntoEnumIterator;
@@ -39,8 +45,8 @@ use kasumi_core::profile::{Profile, Protocol};
 use kasumi_core::share::parse_share_link;
 use kasumi_core::singbox_config::{SINGBOX_ESCAPE_MARK, apply_singbox_cache_file};
 use kasumi_core::state::{
-    AdvancedSettings, DomainStrategy, LogLevel, MuxXudp443, RoutingMode, RoutingRule,
-    SingboxFragment, SingboxStack,
+    AdvancedSettings, DomainStrategy, LogLevel, MuxXudp443, ProxyMode, RoutingMode, RoutingRule,
+    SingboxFragment, SingboxStack, force_socks_port,
 };
 use kasumi_core::sub_ingest::{IngestInput, ingest};
 use kasumi_core::xray_config::{
@@ -2340,4 +2346,399 @@ fn every_shadowsocks_cipher_validates_on_a_core_that_runs_it() {
         }
     }
     validate_all(cases);
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn leaf_cert_sha256(cert_pem_path: &Path) -> (String, String) {
+    let pem = std::fs::read_to_string(cert_pem_path).expect("read cert pem fixture");
+    let der_b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(&der_b64)
+        .expect("decode cert der");
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&der);
+    let hex = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+    (hex, b64)
+}
+
+fn socks5_connect_ipv4(
+    socks_port: u16,
+    target_ip: [u8; 4],
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{socks_port}"))
+        .map_err(|e| format!("connect to socks port failed: {e}"))?;
+    let timeout = Some(Duration::from_secs(3));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("write socks5 greeting failed: {e}"))?;
+    let mut greeting_resp = [0u8; 2];
+    stream
+        .read_exact(&mut greeting_resp)
+        .map_err(|e| format!("read socks5 greeting failed: {e}"))?;
+    if greeting_resp != [0x05, 0x00] {
+        return Err(format!("socks5 greeting rejected: {:?}", greeting_resp));
+    }
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&target_ip);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("write socks5 connect req failed: {e}"))?;
+
+    let mut connect_resp = [0u8; 4];
+    stream
+        .read_exact(&mut connect_resp)
+        .map_err(|e| format!("read socks5 connect resp failed: {e}"))?;
+    if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
+        return Err(format!(
+            "socks5 connect rejected with status 0x{:02x}",
+            connect_resp[1]
+        ));
+    }
+    match connect_resp[3] {
+        0x01 => {
+            let mut addr = [0u8; 6];
+            let _ = stream.read_exact(&mut addr);
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            let _ = stream.read_exact(&mut len);
+            let mut rem = vec![0u8; len[0] as usize + 2];
+            let _ = stream.read_exact(&mut rem);
+        }
+        0x04 => {
+            let mut addr = [0u8; 18];
+            let _ = stream.read_exact(&mut addr);
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
+
+fn wait_for_port(port: u16, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{port}")) {
+            drop(s);
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "port {port} did not become available in {timeout:?}"
+    ))
+}
+
+/// Proves with the pinned real sing-box core and a benign localhost TLS fixture that:
+/// 1. The app-generated leaf certificate pin (`certificate_sha256`) accepts the correct
+///    digest and successfully completes the TLS handshake to the local server fixture.
+/// 2. The same local handshake rejects a different digest with an unrecognized peer certificate error.
+#[test]
+fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
+    let Some(singbox_bin) = find_core("KASUMI_SINGBOX_BIN", "sing-box") else {
+        eprintln!("sing-box binary not found: skipping real-core TLS handshake pin test");
+        return;
+    };
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cert_path = manifest_dir.join("tests/fixtures/localhost-cert.pem");
+    let mut key_path = manifest_dir.join("tests/fixtures/localhost-key.pem");
+    if !cert_path.is_file() {
+        cert_path = manifest_dir.join("../kasumi-backend/tests/fixtures/localhost-cert.pem");
+        key_path = manifest_dir.join("../kasumi-backend/tests/fixtures/localhost-key.pem");
+    }
+    assert!(
+        cert_path.is_file(),
+        "localhost-cert.pem must exist at {}",
+        cert_path.display()
+    );
+    assert!(
+        key_path.is_file(),
+        "localhost-key.pem must exist at {}",
+        key_path.display()
+    );
+
+    let (correct_hex, correct_b64) = leaf_cert_sha256(&cert_path);
+    let wrong_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    // 1. Benign localhost echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind echo listener");
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_running = Arc::new(AtomicBool::new(true));
+    let r = echo_running.clone();
+    let echo_thread = thread::spawn(move || {
+        echo_listener.set_nonblocking(true).unwrap();
+        while r.load(Ordering::Relaxed) {
+            match echo_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHELLO-FIXTURE");
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Benign localhost TLS Trojan server using the localhost fixture
+    let server_listener = TcpListener::bind("127.0.0.1:0").expect("bind server listener");
+    let server_port = server_listener.local_addr().unwrap().port();
+    drop(server_listener);
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let server_cfg_path = server_dir.path().join("server.json");
+    let server_config = json!({
+        "log": { "level": "warn" },
+        "inbounds": [
+            {
+                "type": "trojan",
+                "tag": "trojan-in",
+                "listen": "127.0.0.1",
+                "listen_port": server_port,
+                "users": [{ "password": "fixture-password" }],
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate_path": cert_path.to_str().unwrap(),
+                    "key_path": key_path.to_str().unwrap()
+                }
+            }
+        ],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "rules": [
+                {
+                    "outbound": "direct",
+                    "override_address": "127.0.0.1",
+                    "override_port": echo_port
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &server_cfg_path,
+        serde_json::to_string_pretty(&server_config).unwrap(),
+    )
+    .unwrap();
+
+    let server_log_path = server_dir.path().join("server.log");
+    let server_log_file = std::fs::File::create(&server_log_path).unwrap();
+    let server_log_file_err = server_log_file.try_clone().unwrap();
+
+    let server_child = Command::new(&singbox_bin)
+        .current_dir(server_dir.path())
+        .args(["run", "-c"])
+        .arg(&server_cfg_path)
+        .stdout(server_log_file)
+        .stderr(server_log_file_err)
+        .spawn()
+        .expect("spawn sing-box server");
+    let _server_guard = ChildGuard(Some(server_child));
+
+    wait_for_port(server_port, Duration::from_secs(3)).expect("server started");
+
+    // 3. Client with MATCHING leaf certificate pin
+    let mut client_matching_profile = parse_share_link(
+        &format!(
+            "trojan://fixture-password@127.0.0.1:{server_port}?security=tls&sni=localhost&pcs={correct_hex}#matching-pin"
+        ),
+        None,
+    )
+    .expect("parse share link with matching pin");
+    client_matching_profile.meta_mut().core_type = Some(CoreEngine::SingBox);
+
+    let client_l1 = TcpListener::bind("127.0.0.1:0").expect("bind client socks listener");
+    let client_l2 = TcpListener::bind("127.0.0.1:0").expect("bind client http listener");
+    let client_socks_port = client_l1.local_addr().unwrap().port();
+    let client_http_port = client_l2.local_addr().unwrap().port();
+    let client_force_port = force_socks_port(client_socks_port, client_http_port);
+    drop(client_l1);
+    drop(client_l2);
+
+    let settings = AdvancedSettings {
+        local_socks_port: Some(client_socks_port),
+        local_http_port: Some(client_http_port),
+        proxy_mode: ProxyMode::ProxyOnly,
+        routing_mode: RoutingMode::Global,
+        ..Default::default()
+    };
+
+    let built_matching = build_core_config(
+        &client_matching_profile,
+        &settings,
+        &[],
+        std::slice::from_ref(&client_matching_profile),
+        "",
+        HOST,
+    )
+    .expect("build client config with matching pin");
+
+    // Verify app-generated configuration: leaf certificate pin is emitted under
+    // `certificate_sha256` in Base64, NOT `certificate_public_key_sha256`
+    let outbound_tls = &built_matching.config["outbounds"][0]["tls"];
+    assert_eq!(
+        outbound_tls["certificate_sha256"],
+        json!([correct_b64]),
+        "app must emit leaf certificate pin under certificate_sha256"
+    );
+    assert!(
+        outbound_tls.get("certificate_public_key_sha256").is_none(),
+        "app must not emit leaf certificate pin under certificate_public_key_sha256"
+    );
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_cfg_path = client_dir.path().join("client.json");
+    std::fs::write(
+        &client_cfg_path,
+        serde_json::to_string_pretty(&built_matching.config).unwrap(),
+    )
+    .unwrap();
+
+    let client_child = Command::new(&singbox_bin)
+        .current_dir(client_dir.path())
+        .args(["run", "-c"])
+        .arg(&client_cfg_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sing-box client");
+    let client_guard = ChildGuard(Some(client_child));
+
+    wait_for_port(client_force_port, Duration::from_secs(3)).expect("client started");
+
+    let mut stream = socks5_connect_ipv4(client_force_port, [127, 0, 0, 1], echo_port)
+        .expect("handshake with matching leaf certificate pin must succeed");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = [0u8; 128];
+    let n = stream.read(&mut resp).expect("read http response");
+    let resp_str = String::from_utf8_lossy(&resp[..n]);
+    assert!(
+        resp_str.contains("HELLO-FIXTURE"),
+        "must receive echo response through tunnel: {resp_str}"
+    );
+
+    drop(client_guard);
+
+    // 4. Client with DIFFERENT / MISMATCHING leaf certificate pin
+    let mut client_wrong_profile = parse_share_link(
+        &format!(
+            "trojan://fixture-password@127.0.0.1:{server_port}?security=tls&sni=localhost&pcs={wrong_hex}#wrong-pin"
+        ),
+        None,
+    )
+    .expect("parse share link with wrong pin");
+    client_wrong_profile.meta_mut().core_type = Some(CoreEngine::SingBox);
+
+    let client_wrong_l1 = TcpListener::bind("127.0.0.1:0").expect("bind client socks listener 2");
+    let client_wrong_l2 = TcpListener::bind("127.0.0.1:0").expect("bind client http listener 2");
+    let client_wrong_socks_port = client_wrong_l1.local_addr().unwrap().port();
+    let client_wrong_http_port = client_wrong_l2.local_addr().unwrap().port();
+    let client_wrong_force_port = force_socks_port(client_wrong_socks_port, client_wrong_http_port);
+    drop(client_wrong_l1);
+    drop(client_wrong_l2);
+
+    let settings_wrong = AdvancedSettings {
+        local_socks_port: Some(client_wrong_socks_port),
+        local_http_port: Some(client_wrong_http_port),
+        proxy_mode: ProxyMode::ProxyOnly,
+        routing_mode: RoutingMode::Global,
+        ..Default::default()
+    };
+
+    let built_wrong = build_core_config(
+        &client_wrong_profile,
+        &settings_wrong,
+        &[],
+        std::slice::from_ref(&client_wrong_profile),
+        "",
+        HOST,
+    )
+    .expect("build client config with wrong pin");
+
+    let wrong_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert_eq!(
+        built_wrong.config["outbounds"][0]["tls"]["certificate_sha256"],
+        json!([wrong_b64]),
+        "app must emit wrong leaf certificate pin under certificate_sha256"
+    );
+
+    let client_wrong_dir = tempfile::tempdir().unwrap();
+    let client_wrong_cfg_path = client_wrong_dir.path().join("client.json");
+    std::fs::write(
+        &client_wrong_cfg_path,
+        serde_json::to_string_pretty(&built_wrong.config).unwrap(),
+    )
+    .unwrap();
+
+    let client_wrong_child = Command::new(&singbox_bin)
+        .current_dir(client_wrong_dir.path())
+        .args(["run", "-c"])
+        .arg(&client_wrong_cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sing-box client with wrong pin");
+    let client_wrong_guard = ChildGuard(Some(client_wrong_child));
+
+    wait_for_port(client_wrong_force_port, Duration::from_secs(3))
+        .expect("wrong-pin client started");
+
+    let mut connect_result =
+        socks5_connect_ipv4(client_wrong_force_port, [127, 0, 0, 1], echo_port);
+    let mut data_received = false;
+    if let Ok(ref mut s) = connect_result {
+        let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut b = [0u8; 128];
+        let n = s.read(&mut b).unwrap_or(0);
+        data_received = n > 0;
+    }
+
+    drop(client_wrong_guard);
+
+    thread::sleep(Duration::from_millis(50));
+    let server_log = std::fs::read_to_string(&server_log_path).unwrap_or_default();
+
+    assert!(
+        !data_received,
+        "handshake with mismatching leaf certificate pin must not transfer data"
+    );
+    assert!(
+        server_log.contains("tls: bad certificate"),
+        "server must record TLS bad certificate rejection from client with wrong pin: {server_log}"
+    );
+
+    // 5. Clean up echo server
+    echo_running.store(false, Ordering::Relaxed);
+    let _ = echo_thread.join();
 }
