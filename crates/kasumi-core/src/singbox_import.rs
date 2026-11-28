@@ -157,12 +157,10 @@ fn server(o: &Value) -> Option<Profile> {
             let obfs = o.get("obfs");
             let salamander = obfs.is_some_and(|x| text(x, "type") == "salamander");
             let tls = tls(o, true)?;
-            // Hysteria2's share-link `pinSHA256` is a whole-certificate hash, so only a
-            // certificate pin belongs there; an SPKI pin stays in the TLS block, where
-            // its kind reaches the sing-box builder.
-            let (pin_sha256, tls) = if matches!(tls.pcs_kind, PinKind::Cert | PinKind::LeafCert)
-                && !tls.pcs.is_empty()
-            {
+            // Hysteria2's share-link `pinSHA256` is a whole-certificate hash without
+            // leaf-only provenance. Keep imported leaf-only and SPKI pins in the TLS
+            // block so their kind reaches core selection and the sing-box builder.
+            let (pin_sha256, tls) = if tls.pcs_kind == PinKind::Cert && !tls.pcs.is_empty() {
                 let pin = tls.pcs.clone();
                 (
                     pin,
@@ -876,11 +874,20 @@ mod tests {
         let Profile::Hysteria2(h) = &imported.profiles[0] else {
             panic!("expected Hysteria2 profile");
         };
+        assert!(h.pin_sha256.is_empty());
         assert_eq!(
-            h.pin_sha256,
+            h.tls.pcs,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
-        assert!(h.tls.pcs.is_empty());
+        assert_eq!(h.tls.pcs_kind, PinKind::LeafCert);
+        let out = crate::singbox_config::build_singbox_outbound(
+            &imported.profiles[0],
+            &crate::state::AdvancedSettings::default(),
+        );
+        assert_eq!(
+            out["tls"]["certificate_sha256"],
+            json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
+        );
     }
 
     #[test]

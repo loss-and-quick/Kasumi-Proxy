@@ -858,14 +858,37 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   // Dev stub: best-effort share string from the nested profile.
   async buildShareLink(p: Profile): Promise<string> {
     const tls = "tls" in p ? p.tls : undefined;
-    const pcs = tls?.pcs;
-    if (pcs) {
-      if (p.protocol === "tuic" || p.protocol === "naive") {
+    const hysteriaPin = p.protocol === "hysteria2" ? p.pinSha256 : undefined;
+    const pin = hysteriaPin || tls?.pcs;
+    const kind = hysteriaPin ? "cert" : (tls?.pcsKind ?? "cert");
+    const active =
+      pin &&
+      (["hysteria2", "tuic", "naive", "anytls", "shadowtls"].includes(p.protocol) ||
+        tls?.security === "tls");
+    if (active) {
+      if (!["vless", "trojan", "anytls", "hysteria2"].includes(p.protocol)) {
         throw new Error(`${p.protocol} share links do not support TLS pinning`);
       }
-      if (tls?.pcsKind === "spki") {
+      if (kind === "spki") {
         throw new Error(`${p.protocol} share links do not support public key (SPKI) pinning`);
       }
+      if (kind === "leafcert") {
+        throw new Error(`${p.protocol} share links do not support leaf-only certificate pinning`);
+      }
+      const bare = pin.trim().replace(/^sha256[-/]/, "");
+      const hex = bare.replace(/[:-]/g, "");
+      let valid = /^[0-9a-fA-F]{64}$/.test(hex);
+      const base64 = bare.trim();
+      if (!valid && /^(?:[A-Za-z0-9+/]{43}=?|[A-Za-z0-9_-]{43}=?)$/.test(base64)) {
+        try {
+          const standard = base64.replace(/-/g, "+").replace(/_/g, "/").replace(/=$/, "");
+          const decoded = atob(standard);
+          valid = decoded.length === 32 && btoa(decoded).replace(/=+$/, "") === standard;
+        } catch {
+          valid = false;
+        }
+      }
+      if (!valid) throw new Error(`${p.protocol} share link has an unreadable TLS pin`);
     }
     const at = profileAddress(p) ? `${profileAddress(p)}:${profilePort(p) ?? ""}` : p.protocol;
     return `${p.protocol}://${at}#${encodeURIComponent(p.meta.remarks)}`;
