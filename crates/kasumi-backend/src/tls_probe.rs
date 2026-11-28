@@ -80,6 +80,7 @@ pub async fn probe_tls_cert(
     host: &str,
     port: u16,
     sni: Option<&str>,
+    alpn: &[String],
     insecure: bool,
     disable_sni: bool,
 ) -> Result<TlsCertInfo, CommandError> {
@@ -87,6 +88,7 @@ pub async fn probe_tls_cert(
         host,
         port,
         sni,
+        alpn,
         insecure,
         disable_sni,
         tokio::net::TcpStream::connect((host, port)),
@@ -101,6 +103,7 @@ pub async fn probe_with(
     host: &str,
     port: u16,
     sni: Option<&str>,
+    alpn: &[String],
     insecure: bool,
     disable_sni: bool,
     dial: impl Future<Output = std::io::Result<tokio::net::TcpStream>>,
@@ -109,7 +112,7 @@ pub async fn probe_with(
         let stream = dial
             .await
             .map_err(|e| CommandError(format!("failed to connect to {host}:{port}: {e}")))?;
-        probe_over_stream(stream, host, port, sni, insecure, disable_sni).await
+        probe_over_stream(stream, host, port, sni, alpn, insecure, disable_sni).await
     })
     .await
     .map_err(|_| {
@@ -125,6 +128,7 @@ pub async fn probe_over_stream(
     host: &str,
     port: u16,
     sni: Option<&str>,
+    alpn: &[String],
     insecure: bool,
     disable_sni: bool,
 ) -> Result<TlsCertInfo, CommandError> {
@@ -153,6 +157,17 @@ pub async fn probe_over_stream(
     if disable_sni {
         config.enable_sni = false;
     }
+
+    if alpn
+        .iter()
+        .any(|protocol| protocol.is_empty() || protocol.len() > 255)
+    {
+        return Err(CommandError("invalid ALPN protocol length".into()));
+    }
+    config.alpn_protocols = alpn
+        .iter()
+        .map(|protocol| protocol.as_bytes().to_vec())
+        .collect();
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let tls_stream = connector
@@ -203,7 +218,7 @@ mod tests {
         let host = parsed.host_str().unwrap();
         let port = parsed.port().unwrap();
 
-        let cert = probe_tls_cert(host, port, Some("localhost"), true, false)
+        let cert = probe_tls_cert(host, port, Some("localhost"), &[], true, false)
             .await
             .expect("probe with insecure=true should succeed");
 
@@ -226,7 +241,7 @@ mod tests {
         let host = parsed.host_str().unwrap();
         let port = parsed.port().unwrap();
 
-        let cert = probe_tls_cert(host, port, None, true, true)
+        let cert = probe_tls_cert(host, port, None, &[], true, true)
             .await
             .expect("probe with disable_sni=true should succeed");
 
@@ -240,7 +255,7 @@ mod tests {
         let host = parsed.host_str().unwrap();
         let port = parsed.port().unwrap();
 
-        let res = probe_tls_cert(host, port, Some("localhost"), false, false).await;
+        let res = probe_tls_cert(host, port, Some("localhost"), &[], false, false).await;
         assert!(
             res.is_err(),
             "probe with insecure=false should reject self-signed cert"
@@ -249,7 +264,39 @@ mod tests {
 
     #[tokio::test]
     async fn probe_unreachable_endpoint_fails() {
-        let res = probe_tls_cert("127.0.0.1", 1, None, true, false).await;
+        let res = probe_tls_cert("127.0.0.1", 1, None, &[], true, false).await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_with_alpn_negotiates_advertised_protocol() {
+        let (url, _reqs) = crate::testutil::serve_tls(b"ok").await;
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let host = parsed.host_str().unwrap();
+        let port = parsed.port().unwrap();
+
+        let cert = probe_tls_cert(
+            host,
+            port,
+            Some("localhost"),
+            &["http/1.1".to_string()],
+            true,
+            false,
+        )
+        .await
+        .expect("probe with alpn should succeed");
+        assert_eq!(cert.sha256_hex.len(), 64);
+
+        let cert_h2 = probe_tls_cert(
+            host,
+            port,
+            Some("localhost"),
+            &["h2".to_string()],
+            true,
+            false,
+        )
+        .await
+        .expect("probe with h2 alpn should succeed");
+        assert_eq!(cert_h2.sha256_hex.len(), 64);
     }
 }

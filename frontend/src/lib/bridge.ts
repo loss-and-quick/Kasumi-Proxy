@@ -135,6 +135,7 @@ export type ProbeTlsCertRequest = {
   host: string;
   port: number;
   sni?: string | null;
+  alpn?: string[];
   insecure?: boolean;
   disableSni?: boolean;
 };

@@ -10,7 +10,7 @@ import {
   SettingRow,
   Switch,
 } from "../../../components";
-import type { Endpoint, Security, Tls, TlsCertInfo } from "../../../generated/bindings";
+import type { Security, Tls, TlsCertInfo, TlsProbeDescriptor } from "../../../generated/bindings";
 import { FINGERPRINT_OPTS, SECURITY_OPTS } from "../../../generated/defaults";
 import { useFormatters, useT } from "../../../i18n";
 import { bridge } from "../../../lib/bridge-provider";
@@ -25,10 +25,7 @@ export function SecuritySection({
   isTls,
   isReality,
   isQuic,
-  canProbe,
-  probeDisableSni,
-  endpoint,
-  transportName,
+  tlsDescriptor,
 }: {
   tls: Tls;
   setTls: TlsSetter;
@@ -36,56 +33,36 @@ export function SecuritySection({
   isTls: boolean;
   isReality: boolean;
   isQuic: boolean;
-  /** Whether the transport/protocol is eligible for a TCP TLS certificate probe. */
-  canProbe?: boolean;
-  probeDisableSni?: boolean;
-  endpoint?: Endpoint;
-  /** The transport's authority/host: the SNI fallback the config builders use. */
-  transportName: string;
+  tlsDescriptor?: TlsProbeDescriptor;
 }) {
   const t = useT();
   const { formatDateTime } = useFormatters();
   const notify = useAppStore((s) => s.notify);
   const [probing, setProbing] = useState(false);
-  const security = tls.security ?? "none";
-  const probeEligible = isTls && !isQuic && (canProbe ?? true);
+  const probeEligible = isTls && !isQuic && tlsDescriptor?.eligible === true;
   const [probed, setProbed] = useState<{
     cert: TlsCertInfo;
-    host: string;
-    port: number;
-    sni: string | null;
-    // Kept apart from `sni`: a profile with no SNI text and `disableSni` off sends
-    // the server's own name, which is a different certificate than the probe without
-    // one reaches.
-    disableSni: boolean;
-    /** TLS vs Reality: the same endpoint asks for different certificates. */
-    security: Security;
+    descriptor: TlsProbeDescriptor;
   } | null>(null);
 
   const handleProbeCert = async () => {
-    if (!probeEligible) return;
-    const host = endpoint?.address?.trim();
-    const port = endpoint?.port;
+    if (!probeEligible || !tlsDescriptor) return;
+    const { host, port, serverName, alpn, disableSni } = tlsDescriptor;
     if (!host || !port) {
       notify(t("editor.fetchCertMissingEndpoint"));
       return;
     }
-    const disableSni = !!probeDisableSni;
-    // The name the core will put in its ClientHello, resolved the way the config
-    // builders resolve it: an explicit SNI, then the transport's authority/host, then
-    // the endpoint. Probing a different name reads a different certificate — the
-    // wrong virtual host on a shared address.
-    const sni = disableSni ? null : tls.sni?.trim() || transportName || host;
     setProbing(true);
     try {
       const cert = await bridge.probeTlsCert({
         host,
         port,
-        sni,
+        sni: serverName || null,
+        alpn,
         insecure: true,
         disableSni,
       });
-      setProbed({ cert, host, port, sni, disableSni, security });
+      setProbed({ cert, descriptor: tlsDescriptor });
     } catch (e) {
       notify(e instanceof Error ? e.message : t("editor.fetchCertFailed"));
     } finally {
@@ -95,17 +72,15 @@ export function SecuritySection({
 
   const handleApply = () => {
     if (!probed) return;
-    const currentHost = endpoint?.address?.trim() ?? "";
-    const currentPort = endpoint?.port ?? 0;
-    const currentDisableSni = !!probeDisableSni;
-    const currentSni = currentDisableSni ? null : tls.sni?.trim() || transportName || currentHost;
     if (
       !probeEligible ||
-      currentHost !== probed.host ||
-      currentPort !== probed.port ||
-      currentSni !== probed.sni ||
-      currentDisableSni !== probed.disableSni ||
-      (tls.security ?? "none") !== probed.security
+      !tlsDescriptor ||
+      tlsDescriptor.host !== probed.descriptor.host ||
+      tlsDescriptor.port !== probed.descriptor.port ||
+      tlsDescriptor.serverName !== probed.descriptor.serverName ||
+      tlsDescriptor.disableSni !== probed.descriptor.disableSni ||
+      tlsDescriptor.postPinEngine !== probed.descriptor.postPinEngine ||
+      JSON.stringify(tlsDescriptor.alpn) !== JSON.stringify(probed.descriptor.alpn)
     ) {
       notify(t("editor.tofu.targetMismatch"));
       setProbed(null);
@@ -309,8 +284,10 @@ export function SecuritySection({
                     wordBreak: "break-all",
                   }}
                 >
-                  {probed.host}:{probed.port}
-                  {probed.sni ? ` (${probed.sni})` : ""}
+                  {probed.descriptor.host}:{probed.descriptor.port}
+                  {probed.descriptor.serverName && !probed.descriptor.disableSni
+                    ? ` (${probed.descriptor.serverName})`
+                    : ""}
                 </div>
               </div>
               <div>

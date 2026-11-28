@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
+pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
 /// Canonical log-file identifiers (backend log paths ↔ UI log picker).
 #[derive(
@@ -53,6 +54,9 @@ pub struct CoreResolution {
     /// leaves them out of its config without saying so.
     #[serde(default)]
     pub xray_only_settings: Vec<XrayOnlySetting>,
+    /// TLS probe handshake descriptor for certificate pinning.
+    #[serde(default)]
+    pub tls_descriptor: Option<TlsProbeDescriptor>,
 }
 
 /// A setting sing-box can't carry, left out of the config it builds.

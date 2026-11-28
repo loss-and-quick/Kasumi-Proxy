@@ -148,12 +148,13 @@ impl Server {
                 host,
                 port,
                 sni,
+                alpn,
                 insecure,
                 disable_sni,
             } => PrivReply::TlsCert {
                 cert: self
                     .platform
-                    .probe_tls_cert(&host, port, sni.as_deref(), insecure, disable_sni)
+                    .probe_tls_cert(&host, port, sni.as_deref(), &alpn, insecure, disable_sni)
                     .await
                     .ok()
                     .map(Box::new),

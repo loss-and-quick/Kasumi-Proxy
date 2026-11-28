@@ -191,8 +191,10 @@ fn build_hysteria2_outbound(p: &Profile) -> Map<String, Value> {
 
 // ---------- stream settings builders ----------
 
-fn build_tls_security(p: &Profile) -> Value {
-    let tls = p.tls().unwrap();
+pub fn xray_tls_server_name(p: &Profile) -> String {
+    let Some(tls) = p.tls() else {
+        return String::new();
+    };
     let host = p
         .transport()
         .map(|t| t.host().to_string())
@@ -201,13 +203,18 @@ fn build_tls_security(p: &Profile) -> Value {
     let sni = tls.sni.trim();
     let host = host.trim();
     let address = address.trim();
-    let server_name = if !sni.is_empty() {
-        sni
+    if !sni.is_empty() {
+        sni.to_string()
     } else if !host.is_empty() {
-        host
+        host.to_string()
     } else {
-        address
-    };
+        address.to_string()
+    }
+}
+
+fn build_tls_security(p: &Profile) -> Value {
+    let tls = p.tls().unwrap();
+    let server_name = xray_tls_server_name(p);
     let mut m = Map::new();
     m.insert("serverName".into(), server_name.into());
     if tls.fingerprint != Fingerprint::Empty {

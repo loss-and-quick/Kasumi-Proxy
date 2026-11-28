@@ -1521,6 +1521,7 @@ export const Command_SerializeSchema = z.union([z.object({
 	host: z.string(),
 	port: z.number(),
 	sni: z.string().nullable(),
+	alpn: z.array(z.string()),
 	insecure: z.boolean(),
 	disableSni: z.boolean(),
 }), z.object({
@@ -1826,6 +1827,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 	host: z.string(),
 	port: z.number(),
 	sni: z.string().nullable().optional(),
+	alpn: z.array(z.string()).optional(),
 	insecure: z.boolean().optional(),
 	disableSni: z.boolean().optional(),
 }), z.object({
@@ -1924,6 +1926,20 @@ export type CoreConflict = z.infer<typeof CoreConflictSchema>;
 export const XrayOnlySettingSchema = z.union([z.literal("grpcServicePath"), z.literal("kcp"), z.literal("verifyPeerCertName"), z.literal("visionUdp443Flow"), z.literal("vlessEncryption"), z.literal("xhttp")]);
 export type XrayOnlySetting = z.infer<typeof XrayOnlySettingSchema>;
 
+export const TlsProbeDescriptorSchema = z.object({
+	eligible: z.boolean(),
+	host: z.string(),
+	port: z.number(),
+	serverName: z.string(),
+	alpn: z.array(z.string()),
+	disableSni: z.boolean(),
+	insecure: z.boolean(),
+	postPinEngine: CoreEngineSchema.nullable().optional(),
+	reason: z.string().nullable().optional(),
+});
+export type TlsProbeDescriptor = z.infer<typeof TlsProbeDescriptorSchema>;
+
+
 export const TargetFallbackSchema = z.union([z.object({
 	kind: z.literal("cantStart"),
 	conflict: CoreConflictSchema,
@@ -1943,6 +1959,7 @@ export const CoreResolutionSchema = z.object({
 	seesProcesses: z.boolean().optional(),
 	ruleTargetFallback: z.partialRecord(CoreEngineSchema, TargetFallbackSchema).optional(),
 	xrayOnlySettings: z.array(XrayOnlySettingSchema).optional(),
+	tlsDescriptor: TlsProbeDescriptorSchema.nullable().optional(),
 });
 export type CoreResolution = z.infer<typeof CoreResolutionSchema>;
 

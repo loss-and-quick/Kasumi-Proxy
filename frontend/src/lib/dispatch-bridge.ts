@@ -385,6 +385,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
         host: req.host,
         port: req.port,
         sni: req.sni ?? null,
+        alpn: req.alpn ?? [],
         insecure: req.insecure ?? true,
         disableSni: req.disableSni ?? false,
       });

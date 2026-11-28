@@ -311,6 +311,8 @@ pub enum Command {
         #[serde(default)]
         sni: Option<String>,
         #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
         insecure: bool,
         #[serde(default, rename = "disableSni")]
         disable_sni: bool,
@@ -894,6 +896,13 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                                     (resolved, own, None, Some(c))
                                 }
                             };
+                        let tls_descriptor = if p.tls().is_some() {
+                            Some(kasumi_core::contract::resolve_tls_probe_descriptor(
+                                p, &settings, &all,
+                            ))
+                        } else {
+                            None
+                        };
                         CoreResolution {
                             resolved,
                             forced,
@@ -904,6 +913,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                             ),
                             rule_target_fallback: rule_target_fallbacks(p, &all),
                             xray_only_settings: xray_only_settings(p),
+                            tls_descriptor,
                         }
                     })
                     .collect(),
@@ -931,11 +941,12 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             host,
             port,
             sni,
+            alpn,
             insecure,
             disable_sni,
         } => {
             let cert_info = platform
-                .probe_tls_cert(&host, port, sni.as_deref(), insecure, disable_sni)
+                .probe_tls_cert(&host, port, sni.as_deref(), &alpn, insecure, disable_sni)
                 .await?;
             Ok(Response::TlsCert(Box::new(cert_info)))
         }
@@ -2391,6 +2402,7 @@ mod tests {
                 host: u.host_str().unwrap().to_string(),
                 port: u.port().unwrap(),
                 sni: Some("localhost".into()),
+                alpn: vec![],
                 insecure: true,
                 disable_sni: false,
             },

@@ -16,7 +16,6 @@ const securityMarkup = (tls: Tls) =>
       isTls: true,
       isReality: false,
       isQuic: false,
-      transportName: "",
     }),
   );
 
@@ -63,7 +62,7 @@ describe("list settings render in an input that can hold their separator", () =>
 });
 
 describe("certificate probe button eligibility", () => {
-  it("renders the probe button for TCP TLS profiles", () => {
+  it("omits the probe button until the handshake is resolved", () => {
     const html = renderToStaticMarkup(
       createElement(SecuritySection, {
         tls: { security: "tls" },
@@ -72,11 +71,9 @@ describe("certificate probe button eligibility", () => {
         isTls: true,
         isReality: false,
         isQuic: false,
-        canProbe: true,
-        transportName: "",
       }),
     );
-    expect(html).toContain('aria-label="editor.fetchCert"');
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
   });
 
   it("omits the probe button when the protocol is QUIC", () => {
@@ -88,14 +85,12 @@ describe("certificate probe button eligibility", () => {
         isTls: true,
         isReality: false,
         isQuic: true,
-        canProbe: false,
-        transportName: "",
       }),
     );
     expect(html).not.toContain('aria-label="editor.fetchCert"');
   });
 
-  it("omits the probe button when the transport is ineligible for TCP probe", () => {
+  it("renders probe button when tlsDescriptor is eligible", () => {
     const html = renderToStaticMarkup(
       createElement(SecuritySection, {
         tls: { security: "tls" },
@@ -104,8 +99,39 @@ describe("certificate probe button eligibility", () => {
         isTls: true,
         isReality: false,
         isQuic: false,
-        canProbe: false,
-        transportName: "",
+        tlsDescriptor: {
+          eligible: true,
+          host: "server.example",
+          port: 443,
+          serverName: "server.example",
+          alpn: ["h2"],
+          disableSni: false,
+          insecure: true,
+        },
+      }),
+    );
+    expect(html).toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("omits probe button when tlsDescriptor is ineligible", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+        tlsDescriptor: {
+          eligible: false,
+          host: "server.example",
+          port: 443,
+          serverName: "server.example",
+          alpn: [],
+          disableSni: false,
+          insecure: true,
+          reason: "Naive handshake cannot be reproduced",
+        },
       }),
     );
     expect(html).not.toContain('aria-label="editor.fetchCert"');

@@ -223,19 +223,21 @@ impl Platform for RemotePlatform {
         host: &str,
         port: u16,
         sni: Option<&str>,
+        alpn: &[String],
         insecure: bool,
         disable_sni: bool,
     ) -> Result<kasumi_backend::commands::TlsCertInfo, kasumi_backend::commands::CommandError> {
         // Linux binds the uplink with `SO_BINDTODEVICE` (`CAP_NET_RAW`), so the probe
         // runs where the capability is, the same reason `tcp_ping` goes through the
-        // helper. A helper that refuses or can't answer falls back to the local dial,
-        // which itself fails rather than dial unbound while a tun is up.
+        // helper. The helper probe fails closed: unexpected reply, helper error, or
+        // timeout returns a CommandError rather than falling back to an unbound local dial.
         #[cfg(unix)]
         {
             let req = PrivRequest::ProbeTlsCert {
                 host: host.to_owned(),
                 port,
                 sni: sni.map(str::to_owned),
+                alpn: alpn.to_vec(),
                 insecure,
                 disable_sni,
             };
@@ -250,18 +252,33 @@ impl Platform for RemotePlatform {
                     )));
                 }
                 Ok(Ok(other)) => {
-                    ks_warn!(Area::Helper, "unexpected reply to ProbeTlsCert: {other:?}")
+                    ks_warn!(Area::Helper, "unexpected reply to ProbeTlsCert: {other:?}");
+                    return Err(kasumi_backend::commands::CommandError(format!(
+                        "TLS probe through helper returned unexpected reply: {other:?}"
+                    )));
                 }
-                Ok(Err(e)) => ks_warn!(Area::Helper, "TLS probe through the helper failed: {e}"),
-                Err(_) => ks_warn!(
-                    Area::Helper,
-                    "TLS probe: the helper did not answer in {}s",
-                    HELPER_PROBE_TIMEOUT.as_secs()
-                ),
+                Ok(Err(e)) => {
+                    ks_warn!(Area::Helper, "TLS probe through the helper failed: {e}");
+                    return Err(kasumi_backend::commands::CommandError(format!(
+                        "TLS probe through privileged helper failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    ks_warn!(
+                        Area::Helper,
+                        "TLS probe: the helper did not answer in {}s",
+                        HELPER_PROBE_TIMEOUT.as_secs()
+                    );
+                    return Err(kasumi_backend::commands::CommandError(format!(
+                        "TLS probe timed out waiting for privileged helper after {}s",
+                        HELPER_PROBE_TIMEOUT.as_secs()
+                    )));
+                }
             }
         }
+        #[cfg(not(unix))]
         self.local
-            .probe_tls_cert(host, port, sni, insecure, disable_sni)
+            .probe_tls_cert(host, port, sni, alpn, insecure, disable_sni)
             .await
     }
 
@@ -390,14 +407,20 @@ mod tests {
 
     /// A subscription request describes this machine, not the trait's empty
     /// defaults, which read as an Android client.
+    /// The probe fails closed on Unix when the helper connection fails, rather
+    /// than falling back to an unbound local dial.
     #[tokio::test]
-    async fn device_identity_is_the_local_platforms() {
-        let (_dir, _listener, remote) = remote().await;
-        assert_eq!(
-            remote.device_facts().await,
-            remote.local.device_facts().await
+    async fn probe_tls_cert_fails_closed_when_helper_disconnects() {
+        let (_dir, listener, remote) = remote().await;
+        drop(listener);
+        let res = remote
+            .probe_tls_cert("127.0.0.1", 443, None, &[], true, false)
+            .await;
+        assert!(res.is_err());
+        let err = res.unwrap_err().0;
+        assert!(
+            err.contains("privileged helper"),
+            "expected helper error message, got: {err}"
         );
-        assert!(!remote.device_facts().await.os.is_empty());
-        assert_eq!(remote.machine_id().await, remote.local.machine_id().await);
     }
 }

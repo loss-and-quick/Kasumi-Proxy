@@ -189,6 +189,7 @@ mod tests {
             host: &str,
             _port: u16,
             _sni: Option<&str>,
+            _alpn: &[String],
             _insecure: bool,
             _disable_sni: bool,
         ) -> Result<kasumi_backend::commands::TlsCertInfo, kasumi_backend::commands::CommandError>
@@ -301,6 +302,7 @@ mod tests {
                 host: "p.example".into(),
                 port: 443,
                 sni: Some("p.example".into()),
+                alpn: vec![],
                 insecure: true,
                 disable_sni: false,
             })

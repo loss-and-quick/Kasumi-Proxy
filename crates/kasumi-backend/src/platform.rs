@@ -401,6 +401,7 @@ pub trait Platform: Send + Sync {
         host: &str,
         port: u16,
         sni: Option<&str>,
+        alpn: &[String],
         insecure: bool,
         disable_sni: bool,
     ) -> Result<crate::commands::TlsCertInfo, crate::commands::CommandError> {
@@ -408,6 +409,7 @@ pub trait Platform: Send + Sync {
             host,
             port,
             sni,
+            alpn,
             insecure,
             disable_sni,
             self.probe_tls_dial(host, port),
