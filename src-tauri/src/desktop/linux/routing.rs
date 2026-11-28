@@ -346,7 +346,12 @@ fn parse_route_dev(out: &str) -> Option<&str> {
 /// test core binds its outbound to (`SO_BINDTODEVICE`) so it escapes an active tun.
 /// `None` when there's no default route (offline: nothing to test against anyway).
 pub async fn uplink_device() -> Option<String> {
-    let (code, out) = run_out(&[IP, "route", "show", "default"]).await;
+    uplink_device_for(false).await
+}
+
+async fn uplink_device_for(ipv6: bool) -> Option<String> {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let (code, out) = run_out(&[IP, family, "route", "show", "default"]).await;
     if code != 0 {
         return None;
     }
@@ -363,7 +368,7 @@ pub async fn bind_uplink(
     socket: &tokio::net::TcpSocket,
     dest: std::net::IpAddr,
 ) -> std::io::Result<bool> {
-    let Some(dev) = uplink_device().await else {
+    let Some(dev) = uplink_device_for(dest.is_ipv6()).await else {
         return Ok(false);
     };
     let tun_flags = std::path::Path::new("/sys/class/net")
@@ -433,6 +438,10 @@ mod tests {
         assert_eq!(
             parse_default_route(out),
             Some((Some("192.168.1.1".to_string()), "wlan0".to_string()))
+        );
+        assert_eq!(
+            parse_default_route("default via fe80::1 dev enp3s0 proto ra metric 100"),
+            Some((Some("fe80::1".into()), "enp3s0".into()))
         );
         assert_eq!(
             parse_default_route("default dev ppp0 scope link"),
