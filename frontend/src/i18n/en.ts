@@ -739,6 +739,8 @@ const en = {
     "Can't start: this config sets “{insecure}”, which xray no longer accepts. Add “{pin}” beside it or remove it.",
   "profiles.conflict.invalidTlsPin":
     "Can't start: the pinned TLS hash is not a valid SHA-256 digest.",
+  "profiles.conflict.naivePinUnsupported":
+    "Can't start: Naive uses Cronet for TLS, which does not support certificate or public-key pinning. Remove the pin in the editor.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Can’t start: the pinned hash is the certificate’s public key, which only sing-box checks, and this profile needs xray. Pin the certificate itself (SHA-256) instead.",
   // subscriptions extra

@@ -99,6 +99,9 @@ pub enum CoreConflict {
     /// transport xray alone can run: only sing-box checks an SPKI pin.
     SpkiPinNeedsSingBox,
     InvalidTlsPin,
+    /// A certificate or public-key pin on a Naive profile: Naive runs on Cronet,
+    /// which does not support TLS certificate pinning.
+    NaivePinUnsupported,
     /// A proxy chain that no single core can build: every hop is an outbound of the
     /// one config, and these two profiles of it each run on a different core only.
     ChainCoreConflict {
@@ -137,6 +140,9 @@ impl std::fmt::Display for CoreConflict {
             ),
             Self::InvalidTlsPin => f.write_str(
                 "the pinned TLS hash is not a SHA-256 digest: fix the pin in the editor",
+            ),
+            Self::NaivePinUnsupported => f.write_str(
+                "Naive uses Cronet for TLS, which does not support certificate or public-key pinning: remove the pin in the editor",
             ),
             Self::ChainCoreConflict { xray, sing_box } => write!(
                 f,

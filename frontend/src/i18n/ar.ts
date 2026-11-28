@@ -839,6 +839,8 @@ const ar = {
   "profiles.conflict.customAllowInsecure":
     "لا يمكن التشغيل: هذا الإعداد يستخدم «{insecure}»، الذي لم يعد xray يقبله. أضف «{pin}» بجانبه أو احذفه.",
   "profiles.conflict.invalidTlsPin": "لا يمكن التشغيل: بصمة TLS المثبتة ليست قيمة SHA-256 صالحة.",
+  "profiles.conflict.naivePinUnsupported":
+    "لا يمكن التشغيل: يستخدم Naive مكتبة Cronet لـ TLS، والتي لا تدعم تثبيت الشهادات أو المفاتيح العامة. أزل التثبيت في المحرر.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "لا يمكن التشغيل: البصمة المثبتة هي المفتاح العام للشهادة، ولا يتحقق منها إلا sing-box، وهذا الملف يحتاج xray. ثبّت بصمة الشهادة نفسها (SHA-256).",
   // subscriptions extra

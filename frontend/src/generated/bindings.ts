@@ -751,6 +751,11 @@ export type CoreConflict =
  */
 { kind: "spkiPinNeedsSingBox" } | { kind: "invalidTlsPin" } | 
 /**
+ *  A certificate or public-key pin on a Naive profile: Naive runs on Cronet,
+ *  which does not support TLS certificate pinning.
+ */
+{ kind: "naivePinUnsupported" } | 
+/**
  *  A proxy chain that no single core can build: every hop is an outbound of the
  *  one config, and these two profiles of it each run on a different core only.
  */

@@ -1561,6 +1561,13 @@ fn attach_chain(
                 crate::contract::CoreConflict::InvalidTlsPin
             ));
         }
+        if let Some(conflict) = crate::core::core_conflict(hop) {
+            return Err(format!(
+                "proxy chain hop \"{}\": {}",
+                hop.meta().remarks,
+                conflict
+            ));
+        }
         let mut hop_ob = build_singbox_outbound(hop, s);
         hop_ob["tag"] = tag.as_str().into();
         if let Some(next) = hops.get(i + 1) {
@@ -1597,6 +1604,9 @@ pub fn build_singbox_config(
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
     if crate::core::invalid_tls_pin(p) {
         return Err(crate::contract::CoreConflict::InvalidTlsPin.to_string());
+    }
+    if let Some(conflict) = crate::core::core_conflict(p) {
+        return Err(conflict.to_string());
     }
     let mut proxy = build_singbox_outbound(p, s);
     let is_endpoint = matches!(p, Profile::Wireguard(_));
@@ -2723,6 +2733,62 @@ mod tests {
             json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
         );
         assert!(tls.get("certificate_public_key_sha256").is_none());
+    }
+
+    #[test]
+    fn naive_with_pin_fails_config_generation() {
+        let p = crate::share::parse_share_link(
+            "naive+https://u:p@n.example:443?sni=n.example&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        let error = build_singbox_config(
+            &p,
+            &AdvancedSettings::default(),
+            &[],
+            std::slice::from_ref(&p),
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            crate::contract::CoreConflict::NaivePinUnsupported.to_string()
+        );
+    }
+
+    #[test]
+    fn naive_with_pin_in_chain_fails_config_generation() {
+        let target = chained("trojan://pw@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained("naive+https://u:p@hop.ex:443?sni=hop.ex#hop", "hop", None);
+        hop.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        let profiles = [target, hop];
+        let error = build_singbox_config(
+            &profiles[0],
+            &AdvancedSettings::default(),
+            &[],
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("proxy chain hop \"hop\":"));
+        assert!(error.contains("Naive uses Cronet for TLS"));
+    }
+
+    #[test]
+    fn naive_outbound_does_not_pass_pin_to_cronet() {
+        let mut p = crate::share::parse_share_link(
+            "naive+https://u:p@n.example:443?sni=n.example&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            p.tls_mut().unwrap().pcs_kind = kind;
+            let out = build_singbox_outbound(&p, &AdvancedSettings::default());
+            let tls = &out["tls"];
+            assert!(tls.get("certificate_sha256").is_none());
+            assert!(tls.get("certificate_public_key_sha256").is_none());
+        }
     }
 
     #[test]

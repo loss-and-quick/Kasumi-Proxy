@@ -1645,6 +1645,56 @@ mod tests {
     }
 
     #[test]
+    fn xray_falls_back_only_when_a_rule_target_hop_cannot_be_built() {
+        let settings = AdvancedSettings {
+            routing_mode: crate::state::RoutingMode::Rules,
+            ..Default::default()
+        };
+        let active = sample();
+        let parse = |id: &str, query: &str| {
+            let mut p = crate::share::parse_share_link(
+                &format!("vless://u@{id}.example:443?type=ws&security=tls{query}"),
+                None,
+            )
+            .unwrap();
+            p.meta_mut().id = id.into();
+            p
+        };
+        let mut target = parse("exit", "");
+        target.meta_mut().via = Some("middle".into());
+        let mut middle = parse("middle", "");
+        middle.meta_mut().via = Some("entry".into());
+        let hop = parse("entry", &format!("&pcs={DIG}"));
+        let rules = [RoutingRule {
+            domain: Some(vec!["example.com".into()]),
+            ..source_rule("exit")
+        }];
+        let mut profiles = [target, middle, hop];
+        for (kind, fallback, tag) in [
+            (
+                PinKind::Spki,
+                Some(crate::contract::TargetFallback::SingBoxOnly),
+                "proxy",
+            ),
+            (PinKind::Cert, None, "exit"),
+        ] {
+            profiles[2].tls_mut().unwrap().pcs_kind = kind;
+            assert_eq!(
+                rule_target_fallback(&profiles[0], CoreEngine::Xray, &profiles),
+                fallback
+            );
+            let config = build_xray_config(&active, &settings, &rules, &profiles).unwrap();
+            let rule = config["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|rule| rule["domain"] == json!(["example.com"]))
+                .unwrap();
+            assert_eq!(rule["outboundTag"], tag);
+        }
+    }
+
+    #[test]
     fn force_in_inbound_is_always_present_and_localhost_only() {
         let p = sample();
         let cfg = build_xray_config(

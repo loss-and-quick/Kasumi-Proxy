@@ -102,6 +102,9 @@ pub(crate) fn xray_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
 }
 
 pub(crate) fn singbox_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
+    if matches!(p, Profile::Naive(_)) {
+        return None;
+    }
     let security = p.tls()?.security;
     if security == Security::Tls
         || (security != Security::Reality
@@ -127,6 +130,9 @@ fn spki_pinned(p: &Profile) -> bool {
 pub fn core_conflict(p: &Profile) -> Option<CoreConflict> {
     if let Profile::Custom(c) = p {
         return custom_allows_insecure_unpinned(c).then_some(CoreConflict::CustomAllowInsecure);
+    }
+    if matches!(p, Profile::Naive(_)) && recorded_pin(p).is_some() {
+        return Some(CoreConflict::NaivePinUnsupported);
     }
     if invalid_tls_pin(p) {
         return Some(CoreConflict::InvalidTlsPin);
@@ -185,14 +191,22 @@ pub fn rule_target_fallback(
     if let Profile::Custom(_) = target {
         return Some(TargetFallback::CustomConfig);
     }
-    if invalid_tls_pin(target)
-        || chain_hops(target, profiles).is_ok_and(|hops| hops.into_iter().any(invalid_tls_pin))
-    {
-        return Some(TargetFallback::CantStart {
-            conflict: CoreConflict::InvalidTlsPin,
-        });
+    let hops = chain_hops(target, profiles).unwrap_or_default();
+    let members = || std::iter::once(target).chain(hops.iter().copied());
+    if let Some(conflict) = members().filter_map(core_conflict).find(|conflict| {
+        matches!(
+            conflict,
+            CoreConflict::InvalidTlsPin | CoreConflict::NaivePinUnsupported
+        )
+    }) {
+        return Some(TargetFallback::CantStart { conflict });
     }
-    (core == CoreEngine::Xray && !xray_builds(target)).then(|| match core_conflict(target) {
+    if core != CoreEngine::Xray {
+        return None;
+    }
+    let mut unsupported = members().filter(|p| !xray_builds(p)).peekable();
+    unsupported.peek()?;
+    Some(match unsupported.find_map(core_conflict) {
         Some(conflict) => TargetFallback::CantStart { conflict },
         None => TargetFallback::SingBoxOnly,
     })
@@ -705,6 +719,54 @@ mod tests {
             rule_target_fallbacks(&target, &[]),
             BTreeMap::from([(CoreEngine::Xray, TargetFallback::SingBoxOnly)])
         );
+    }
+
+    #[test]
+    fn naive_with_pin_reports_unsupported_pin_conflict() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let unpinned = p("naive+https://u:p@n.ex:443?sni=n.ex");
+        assert_eq!(core_conflict(&unpinned), None);
+
+        for (pin_val, kind) in [
+            (valid_hash, PinKind::Cert),
+            (valid_hash, PinKind::Spki),
+            ("aabb", PinKind::Cert),
+        ] {
+            let mut pinned = p(&format!(
+                "naive+https://u:p@n.ex:443?sni=n.ex&pcs={pin_val}"
+            ));
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert_eq!(
+                core_conflict(&pinned),
+                Some(CoreConflict::NaivePinUnsupported)
+            );
+            assert!(singbox_tls_pin(&pinned).is_none());
+            for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+                assert_eq!(
+                    rule_target_fallback(&pinned, core, &[]),
+                    Some(TargetFallback::CantStart {
+                        conflict: CoreConflict::NaivePinUnsupported,
+                    })
+                );
+            }
+        }
+
+        let target = chained("vless://u@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "naive+https://u:p@hop.ex:443?sni=hop.ex&pcs=aabb",
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs = valid_hash.into();
+        let profiles = [target, hop];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&profiles[0], core, &profiles),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::NaivePinUnsupported,
+                })
+            );
+        }
     }
 
     #[test]
