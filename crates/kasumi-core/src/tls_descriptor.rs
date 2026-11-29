@@ -141,12 +141,6 @@ pub fn resolve_tls_probe_descriptor(
         );
     }
 
-    if matches!(profile, Profile::Shadowsocks(_)) && post_pin_engine == CoreEngine::SingBox {
-        return TlsProbeDescriptor::ineligible(
-            "Shadowsocks plugin TLS on sing-box cannot enforce a certificate pin",
-        );
-    }
-
     let server_name = match post_pin_engine {
         CoreEngine::SingBox => singbox_tls_server_name(&post_pin),
         CoreEngine::Xray => xray_tls_server_name(&post_pin),
@@ -359,7 +353,7 @@ mod tests {
         assert!(
             desc.reason
                 .unwrap()
-                .contains("cannot enforce a certificate pin")
+                .contains("Shadowsocks plugin TLS does not support certificate")
         );
     }
 

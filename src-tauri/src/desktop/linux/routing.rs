@@ -359,9 +359,7 @@ async fn uplink_device_for(ipv6: bool) -> Option<String> {
 }
 
 /// Bind `socket` to the uplink device (`SO_BINDTODEVICE`, needs `CAP_NET_RAW`) and,
-/// when its family matches `dest`, the uplink's source address — the same pair
-/// `bind_uplink_outbounds` pins for test cores. No uplink leaves it unbound.
-/// Bind `socket` to the uplink device (and its source address). `Ok(false)` means
+/// when its family matches `dest`, the uplink's source address. `Ok(false)` means
 /// there is no uplink to bind to, so the socket stays free to follow the main
 /// routing table — a caller that needs the bind to hold must treat that as failure.
 pub async fn bind_uplink(

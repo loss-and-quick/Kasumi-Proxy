@@ -407,6 +407,17 @@ mod tests {
 
     /// A subscription request describes this machine, not the trait's empty
     /// defaults, which read as an Android client.
+    #[tokio::test]
+    async fn device_identity_is_the_local_platforms() {
+        let (_dir, _listener, remote) = remote().await;
+        assert_eq!(
+            remote.device_facts().await,
+            remote.local.device_facts().await
+        );
+        assert!(!remote.device_facts().await.os.is_empty());
+        assert_eq!(remote.machine_id().await, remote.local.machine_id().await);
+    }
+
     /// The probe fails closed on Unix when the helper connection fails, rather
     /// than falling back to an unbound local dial.
     #[tokio::test]
