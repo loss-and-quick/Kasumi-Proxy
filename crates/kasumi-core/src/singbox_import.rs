@@ -121,6 +121,8 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         }
     }
 
+    out.skipped += skip_cyclic_detours(&pending, &mut removed);
+
     let mut by_tag = HashMap::new();
     for (index, (profile, tag, _)) in pending.iter().enumerate() {
         if !removed[index] && !tag.is_empty() {
@@ -149,6 +151,73 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         out.profiles.push(p);
     }
     out
+}
+
+/// Skip outbounds whose detour chain loops: the members of a cycle and everything
+/// dialing into one. Each outbound follows at most one target — the first surviving
+/// outbound of its detour tag, exactly what `via` resolution picks — so the chains
+/// form a functional graph and one walk settles every node in linear time. Removing
+/// every cycle-reaching outbound at once is final: an outbound whose target was
+/// removed reaches the cycle itself and goes with it, so no surviving chain retargets.
+fn skip_cyclic_detours(pending: &[(Profile, String, String)], removed: &mut [bool]) -> u32 {
+    let mut canonical = HashMap::new();
+    for (index, (_, tag, _)) in pending.iter().enumerate() {
+        if !removed[index] && !tag.is_empty() {
+            canonical.entry(tag.as_str()).or_insert(index);
+        }
+    }
+    let target: Vec<Option<usize>> = pending
+        .iter()
+        .enumerate()
+        .map(|(index, (_, _, detour))| {
+            if removed[index] || detour.is_empty() || detour == "direct" {
+                None
+            } else {
+                canonical.get(detour.as_str()).copied()
+            }
+        })
+        .collect();
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reach {
+        Unseen,
+        OnPath,
+        Safe,
+        Cyclic,
+    }
+    let mut state = vec![Reach::Unseen; pending.len()];
+    let mut path = Vec::new();
+    let mut skipped = 0;
+    for start in 0..pending.len() {
+        if state[start] != Reach::Unseen {
+            continue;
+        }
+        path.clear();
+        let mut node = start;
+        let outcome = loop {
+            match state[node] {
+                Reach::OnPath => break Reach::Cyclic,
+                Reach::Safe => break Reach::Safe,
+                Reach::Cyclic => break Reach::Cyclic,
+                Reach::Unseen => {
+                    state[node] = Reach::OnPath;
+                    path.push(node);
+                    match target[node] {
+                        Some(next) => node = next,
+                        None => break Reach::Safe,
+                    }
+                }
+            }
+        };
+        for &n in &path {
+            state[n] = outcome;
+            if outcome == Reach::Cyclic {
+                removed[n] = true;
+                skipped += 1;
+            }
+        }
+    }
+    skipped
 }
 
 fn server(o: &Value) -> Option<Profile> {
@@ -935,6 +1004,77 @@ mod tests {
             .unwrap();
         assert_eq!(exit.meta().via.as_deref(), Some(mid.meta().id.as_str()));
         assert_eq!(mid.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+        assert_eq!(entry.meta().via, None);
+    }
+
+    #[test]
+    fn two_server_detour_cycle_is_skipped() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "a", "server": "a.example", "server_port": 443,
+              "uuid": UUID, "detour": "b" },
+            { "type": "trojan", "tag": "b", "server": "b.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 2);
+    }
+
+    #[test]
+    fn multi_hop_detour_cycle_is_skipped() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "a", "server": "a.example", "server_port": 443,
+              "uuid": UUID, "detour": "b" },
+            { "type": "shadowsocks", "tag": "b", "server": "b.example", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "detour": "c" },
+            { "type": "trojan", "tag": "c", "server": "c.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn dependent_dialing_into_a_cycle_is_skipped() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "x", "server": "x.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+            { "type": "vless", "tag": "a", "server": "a.example", "server_port": 443,
+              "uuid": UUID, "detour": "b" },
+            { "type": "trojan", "tag": "b", "server": "b.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn cyclic_group_is_skipped_without_touching_an_independent_chain() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "a", "server": "a.example", "server_port": 443,
+              "uuid": UUID, "detour": "b" },
+            { "type": "trojan", "tag": "b", "server": "b.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+            { "type": "trojan", "tag": "x", "server": "x.example", "server_port": 443,
+              "password": "pw", "detour": "a" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "entry" },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "direct" },
+            { "type": "direct", "tag": "direct" },
+        ]}));
+        assert_eq!(imported.skipped, 3);
+        assert_eq!(imported.profiles.len(), 2);
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "exit")
+            .unwrap();
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "entry")
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
         assert_eq!(entry.meta().via, None);
     }
 
