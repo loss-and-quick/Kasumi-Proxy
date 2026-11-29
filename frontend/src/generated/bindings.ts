@@ -756,6 +756,11 @@ export type CoreConflict =
  */
 { kind: "naivePinUnsupported" } | 
 /**
+ *  A certificate or public-key pin on a Shadowsocks profile with plugin TLS:
+ *  Shadowsocks plugin TLS does not support certificate or public-key pinning.
+ */
+{ kind: "shadowsocksPluginPinUnsupported" } | 
+/**
  *  A leaf certificate pin from sing-box, on a profile whose protocol or
  *  transport xray alone can run: xray matches certificates across the whole chain,
  *  not the leaf alone.

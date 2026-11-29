@@ -70,7 +70,9 @@ pub(crate) fn skips_cert_check_unpinned(p: &Profile) -> bool {
 }
 
 fn xray_uses_tls(p: &Profile) -> bool {
-    matches!(p, Profile::Hysteria2(_)) || p.tls().is_some_and(|tls| tls.security == Security::Tls)
+    matches!(p, Profile::Hysteria2(_))
+        || (!matches!(p, Profile::Shadowsocks(_))
+            && p.tls().is_some_and(|tls| tls.security == Security::Tls))
 }
 
 /// The pin a profile records, with what it hashes. Two fields can carry one:
@@ -104,7 +106,7 @@ pub(crate) fn xray_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
 }
 
 pub(crate) fn singbox_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
-    if matches!(p, Profile::Naive(_)) {
+    if matches!(p, Profile::Naive(_) | Profile::Shadowsocks(_)) {
         return None;
     }
     let security = p.tls()?.security;
@@ -132,6 +134,14 @@ fn leaf_cert_pinned(p: &Profile) -> bool {
     xray_tls_pin(p).is_some_and(|(_, kind)| kind == PinKind::LeafCert)
 }
 
+pub(crate) fn shadowsocks_plugin_pinned(p: &Profile) -> bool {
+    let Profile::Shadowsocks(ss) = p else {
+        return false;
+    };
+    (ss.tls.security == Security::Tls || matches!(ss.transport, Transport::Quic(_)))
+        && recorded_pin(p).is_some()
+}
+
 /// Why no core can run the profile as configured, if none can.
 pub fn core_conflict(p: &Profile) -> Option<CoreConflict> {
     if let Profile::Custom(c) = p {
@@ -139,6 +149,9 @@ pub fn core_conflict(p: &Profile) -> Option<CoreConflict> {
     }
     if matches!(p, Profile::Naive(_)) && recorded_pin(p).is_some() {
         return Some(CoreConflict::NaivePinUnsupported);
+    }
+    if shadowsocks_plugin_pinned(p) {
+        return Some(CoreConflict::ShadowsocksPluginPinUnsupported);
     }
     if invalid_tls_pin(p) {
         return Some(CoreConflict::InvalidTlsPin);
@@ -161,6 +174,7 @@ pub(crate) fn singbox_admission_conflict(p: &Profile) -> Option<CoreConflict> {
     match core_conflict(p)? {
         conflict @ (CoreConflict::InvalidTlsPin
         | CoreConflict::NaivePinUnsupported
+        | CoreConflict::ShadowsocksPluginPinUnsupported
         | CoreConflict::SpkiPinNeedsSingBox
         | CoreConflict::LeafCertPinNeedsSingBox) => Some(conflict),
         _ => None,
@@ -188,7 +202,14 @@ pub(crate) fn xray_builds(p: &Profile) -> bool {
     !(is_singbox_only(p.protocol())
         || p.protocol() == Protocol::Custom
         || matches!(p.transport(), Some(Transport::Quic(_) | Transport::H2(_)))
-        || matches!(p, Profile::Shadowsocks(ss) if plaintext_ss(ss.method))
+        || matches!(
+            p,
+            Profile::Shadowsocks(ss)
+                if plaintext_ss(ss.method)
+                    || ss.tls.security == Security::Tls
+                    || ss.transport.network() != Network::Tcp
+                    || ss.transport.header_type() == HeaderType::Http
+        )
         || skips_cert_check_unpinned(p)
         || xray_tls_pin(p)
             .is_some_and(|(pin, kind)| kind != PinKind::Cert || decode_cert_pin_32(pin).is_none()))
@@ -785,6 +806,100 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn shadowsocks_with_plugin_pin_reports_unsupported_pin_conflict() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let unpinned = p(
+            "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#ws-tls",
+        );
+        assert_eq!(core_conflict(&unpinned), None);
+        assert_eq!(singbox_tls_pin(&unpinned), None);
+        assert_eq!(
+            rule_target_fallback(&unpinned, CoreEngine::SingBox, &[]),
+            None
+        );
+        assert_eq!(
+            rule_target_fallback(&unpinned, CoreEngine::Xray, &[]),
+            Some(TargetFallback::SingBoxOnly)
+        );
+
+        for (pin_val, kind) in [
+            (valid_hash, PinKind::Cert),
+            (valid_hash, PinKind::Spki),
+            (valid_hash, PinKind::LeafCert),
+            ("aabb", PinKind::Cert),
+        ] {
+            let mut ws_pinned = p(&format!(
+                "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls&pcs={pin_val}#ws-tls"
+            ));
+            ws_pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert_eq!(
+                core_conflict(&ws_pinned),
+                Some(CoreConflict::ShadowsocksPluginPinUnsupported)
+            );
+            assert!(singbox_tls_pin(&ws_pinned).is_none());
+            assert!(xray_tls_pin(&ws_pinned).is_none());
+            for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+                assert_eq!(
+                    rule_target_fallback(&ws_pinned, core, &[]),
+                    Some(TargetFallback::CantStart {
+                        conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+                    })
+                );
+            }
+
+            let mut quic_pinned = p(&format!(
+                "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dquic%3Bhost%3Dq.example&pcs={pin_val}#q"
+            ));
+            quic_pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert_eq!(
+                core_conflict(&quic_pinned),
+                Some(CoreConflict::ShadowsocksPluginPinUnsupported)
+            );
+            assert!(singbox_tls_pin(&quic_pinned).is_none());
+            assert!(xray_tls_pin(&quic_pinned).is_none());
+            for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+                assert_eq!(
+                    rule_target_fallback(&quic_pinned, core, &[]),
+                    Some(TargetFallback::CantStart {
+                        conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+                    })
+                );
+            }
+        }
+
+        let target = chained("vless://u@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#hop",
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs = valid_hash.into();
+        let profiles = [target, hop];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&profiles[0], core, &profiles),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+                })
+            );
+        }
+
+        let err = crate::core_config::build_core_config(
+            &profiles[1],
+            &AdvancedSettings::default(),
+            &[],
+            &profiles,
+            "",
+            crate::data_path_plan::TEST_HOST,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CoreConflict::ShadowsocksPluginPinUnsupported.to_string()
+        );
     }
 
     #[test]

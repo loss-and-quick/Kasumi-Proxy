@@ -724,6 +724,8 @@ const vi = {
     "Không thể khởi động: dấu vân tay TLS đã ghim không phải là mã băm SHA-256 hợp lệ.",
   "profiles.conflict.naivePinUnsupported":
     "Không thể khởi động: Naive sử dụng Cronet cho TLS, vốn không hỗ trợ ghim chứng chỉ hoặc khóa công khai. Hãy xóa ghim trong trình chỉnh sửa.",
+  "profiles.conflict.shadowsocksPluginPinUnsupported":
+    "Không thể khởi động: Shadowsocks plugin TLS không hỗ trợ ghim chứng chỉ hoặc khóa công khai. Hãy xóa ghim trong trình chỉnh sửa.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Không khởi động được: dấu vân tay được ghim là khóa công khai của chứng chỉ, chỉ sing-box kiểm tra, còn hồ sơ này cần xray. Hãy ghim dấu vân tay của chính chứng chỉ (SHA-256).",
   "profiles.conflict.leafCertPinNeedsSingBox":

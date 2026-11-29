@@ -809,6 +809,8 @@ const ru = {
     "Не запустится: закреплённый отпечаток TLS не является корректным хешем SHA-256.",
   "profiles.conflict.naivePinUnsupported":
     "Не запустится: Naive использует Cronet для TLS, который не поддерживает закрепление сертификатов или публичных ключей. Удалите отпечаток в редакторе.",
+  "profiles.conflict.shadowsocksPluginPinUnsupported":
+    "Не запустится: Shadowsocks plugin TLS не поддерживает закрепление сертификатов или публичных ключей. Удалите отпечаток в редакторе.",
   "profiles.conflict.spkiPinNeedsSingBox":
     "Не запустится: закреплён отпечаток публичного ключа сертификата — его проверяет только sing-box, а этому профилю нужен xray. Закрепите отпечаток самого сертификата (SHA-256).",
   "profiles.conflict.leafCertPinNeedsSingBox":

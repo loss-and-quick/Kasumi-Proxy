@@ -1835,6 +1835,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_cores_reports_conflict_for_shadowsocks_with_plugin_pin() {
+        use kasumi_core::contract::{CoreConflict, TargetFallback};
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::mixins::PinKind;
+        use kasumi_core::share::parse_share_link;
+
+        let (p, _d) = TestPlatform::new();
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pinned_ss = parse_share_link(
+            &format!(
+                "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls&pcs={pin}#ss-ws-tls"
+            ),
+            None,
+        )
+        .unwrap();
+        pinned_ss.tls_mut().unwrap().pcs_kind = PinKind::Cert;
+
+        let Response::CoreResolutions(rs) = dispatch(
+            &p,
+            Command::ResolveCores {
+                profiles: vec![pinned_ss],
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+
+        assert_eq!(rs.len(), 1);
+        assert_eq!(
+            rs[0].conflict,
+            Some(CoreConflict::ShadowsocksPluginPinUnsupported)
+        );
+        assert_eq!(rs[0].resolved, CoreEngine::SingBox);
+        assert_eq!(rs[0].forced, Some(CoreEngine::SingBox));
+        assert_eq!(
+            rs[0].rule_target_fallback.get(&CoreEngine::Xray),
+            Some(&TargetFallback::CantStart {
+                conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+            })
+        );
+        assert_eq!(
+            rs[0].rule_target_fallback.get(&CoreEngine::SingBox),
+            Some(&TargetFallback::CantStart {
+                conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn resolve_cores_follows_the_proxy_chain() {
         use kasumi_core::contract::CoreConflict;
         use kasumi_core::enums::CoreEngine;

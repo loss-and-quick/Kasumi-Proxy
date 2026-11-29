@@ -698,6 +698,8 @@ const zh = {
   "profiles.conflict.invalidTlsPin": "无法启动：固定的 TLS 指纹不是有效的 SHA-256 哈希值。",
   "profiles.conflict.naivePinUnsupported":
     "无法启动：Naive 使用 Cronet 进行 TLS，不支持证书或公钥固定。请在编辑器中移除固定指纹。",
+  "profiles.conflict.shadowsocksPluginPinUnsupported":
+    "无法启动：Shadowsocks 插件 TLS 不支持证书或公钥固定。请在编辑器中移除固定指纹。",
   "profiles.conflict.spkiPinNeedsSingBox":
     "无法启动：固定的是证书公钥指纹，只有 sing-box 会校验它，而此配置需要 xray。请改为固定证书本身的 SHA-256 指纹。",
   "profiles.conflict.leafCertPinNeedsSingBox":
