@@ -86,7 +86,7 @@ export function SecuritySection({
       setProbed(null);
       return;
     }
-    setTls({ pcs: probed.cert.sha256Hex });
+    setTls({ pcs: probed.cert.sha256Hex, pcsKind: "cert" });
     setProbed(null);
   };
 

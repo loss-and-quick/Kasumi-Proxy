@@ -116,7 +116,9 @@ pub fn resolve_tls_probe_descriptor(
     }
 
     let mut post_pin = profile.clone();
-    post_pin.tls_mut().unwrap().pcs = "00".repeat(32);
+    let pin = post_pin.tls_mut().unwrap();
+    pin.pcs = "00".repeat(32);
+    pin.pcs_kind = crate::mixins::PinKind::Cert;
     if let Some(conflict) = core_conflict(&post_pin) {
         return TlsProbeDescriptor::ineligible(conflict.to_string());
     }
@@ -317,6 +319,28 @@ mod tests {
         )
         .unwrap();
         assert!(!resolve_tls_probe_descriptor(&kcp_profile, &settings, &[]).eligible);
+    }
+
+    #[test]
+    fn probe_resolution_replaces_imported_pin_kinds_with_certificate_pins() {
+        for kind in [
+            crate::mixins::PinKind::Spki,
+            crate::mixins::PinKind::LeafCert,
+        ] {
+            let mut p = parse_share_link(
+                "vless://u@server.example:443?type=ws&security=tls&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                None,
+            )
+            .unwrap();
+            p.tls_mut().unwrap().pcs_kind = kind;
+            let desc = resolve_tls_probe_descriptor(&p, &AdvancedSettings::default(), &[]);
+            assert!(
+                desc.eligible,
+                "{kind:?}: {}",
+                desc.reason.unwrap_or_default()
+            );
+            assert_eq!(desc.post_pin_engine, Some(CoreEngine::Xray));
+        }
     }
 
     #[test]
