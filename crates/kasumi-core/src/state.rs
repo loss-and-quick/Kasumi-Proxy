@@ -31,12 +31,21 @@ pub const DEFAULT_LOCAL_PAC_PORT: u16 = 10811;
 /// Sits at `socks + 2` (the default layout is socks, http = socks + 1, force =
 /// socks + 2). A custom `http_port` could land on `socks + 2`, so step past it when
 /// it does — `force-in` and `http-in` must never claim the same port or the core
-/// won't bind. Deterministic in `(socks, http)`, so the config builders and the
+/// won't bind. Near the top of the port range, step through port 1 instead of
+/// saturating. Deterministic in `(socks, http)`, so the config builders and the
 /// platform `proxy_status` compute the identical port without coordinating.
 pub const fn force_socks_port(socks: u16, http: u16) -> u16 {
-    let candidate = socks.saturating_add(2);
+    let candidate = if socks > u16::MAX - 2 {
+        socks - (u16::MAX - 2)
+    } else {
+        socks + 2
+    };
     if candidate == http {
-        socks.saturating_add(3)
+        if socks > u16::MAX - 3 {
+            socks - (u16::MAX - 3)
+        } else {
+            socks + 3
+        }
     } else {
         candidate
     }
@@ -770,6 +779,24 @@ mod tests {
         assert_eq!(force_socks_port(10808, 10810), 10811);
         // socks + 3 itself never collides (only reached when http == socks + 2).
         assert_eq!(force_socks_port(10808, 10811), 10810);
+    }
+
+    #[test]
+    fn force_socks_port_stays_distinct_at_the_port_range_boundary() {
+        assert_eq!(force_socks_port(65535, 10), 2);
+        assert_eq!(force_socks_port(65535, 2), 3);
+        assert_eq!(force_socks_port(65534, 65535), 1);
+        assert_eq!(force_socks_port(65534, 1), 2);
+        assert_eq!(force_socks_port(65533, 65535), 1);
+
+        for socks in [0, 1, 65532, 65533, 65534, 65535] {
+            for http in [0, 1, 2, 3, 65533, 65534, 65535, socks] {
+                let force = force_socks_port(socks, http);
+                assert_ne!(force, 0);
+                assert_ne!(force, socks);
+                assert_ne!(force, http);
+            }
+        }
     }
 
     #[test]
