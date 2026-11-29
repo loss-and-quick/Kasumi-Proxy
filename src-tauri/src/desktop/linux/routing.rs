@@ -46,28 +46,31 @@ struct RouteState {
 }
 
 /// The current default route's gateway + uplink device, or `None`.
+#[allow(dead_code)]
 pub async fn read_default_route() -> Option<(String, String)> {
     let (code, out) = run_out(&[IP, "route", "show", "default"]).await;
     if code != 0 {
         return None;
     }
-    parse_default_route(&out)
+    let (gw, dev) = parse_default_route(&out)?;
+    Some((gw?, dev))
 }
 
-/// Pull `(gw, dev)` from a `default via <gw> dev <dev> …` line.
-fn parse_default_route(out: &str) -> Option<(String, String)> {
+/// Pull `(gw, dev)` from a `default via <gw> dev <dev> …` line. The `via` gateway
+/// is optional (`default dev ppp0 scope link`); the device is required.
+fn parse_default_route(out: &str) -> Option<(Option<String>, String)> {
     let line = out
         .lines()
         .find(|l| l.trim_start().starts_with("default"))?;
     let toks: Vec<&str> = line.split_whitespace().collect();
-    let gw = toks
-        .windows(2)
-        .find(|w| w[0] == "via")
-        .map(|w| w[1].to_string())?;
     let dev = toks
         .windows(2)
         .find(|w| w[0] == "dev")
         .map(|w| w[1].to_string())?;
+    let gw = toks
+        .windows(2)
+        .find(|w| w[0] == "via")
+        .map(|w| w[1].to_string());
     Some((gw, dev))
 }
 
@@ -343,19 +346,37 @@ fn parse_route_dev(out: &str) -> Option<&str> {
 /// test core binds its outbound to (`SO_BINDTODEVICE`) so it escapes an active tun.
 /// `None` when there's no default route (offline: nothing to test against anyway).
 pub async fn uplink_device() -> Option<String> {
-    read_default_route().await.map(|(_, dev)| dev)
+    uplink_device_for(false).await
+}
+
+async fn uplink_device_for(ipv6: bool) -> Option<String> {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let (code, out) = run_out(&[IP, family, "route", "show", "default"]).await;
+    if code != 0 {
+        return None;
+    }
+    parse_default_route(&out).map(|(_, dev)| dev)
 }
 
 /// Bind `socket` to the uplink device (`SO_BINDTODEVICE`, needs `CAP_NET_RAW`) and,
-/// when its family matches `dest`, the uplink's source address — the same pair
-/// `bind_uplink_outbounds` pins for test cores. No uplink leaves it unbound.
+/// when its family matches `dest`, the uplink's source address. `Ok(false)` means
+/// there is no uplink to bind to, so the socket stays free to follow the main
+/// routing table — a caller that needs the bind to hold must treat that as failure.
 pub async fn bind_uplink(
     socket: &tokio::net::TcpSocket,
     dest: std::net::IpAddr,
-) -> std::io::Result<()> {
-    let Some(dev) = uplink_device().await else {
-        return Ok(());
+) -> std::io::Result<bool> {
+    let Some(dev) = uplink_device_for(dest.is_ipv6()).await else {
+        return Ok(false);
     };
+    let tun_flags = std::path::Path::new("/sys/class/net")
+        .join(&dev)
+        .join("tun_flags");
+    match tokio::fs::metadata(tun_flags).await {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     socket.bind_device(Some(dev.as_bytes()))?;
     let source = uplink_source(&dev).await;
     let pin = match dest {
@@ -365,7 +386,7 @@ pub async fn bind_uplink(
     if let Some(src) = pin.and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
         socket.bind(std::net::SocketAddr::new(src, 0))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The source addresses to pin alongside the uplink device `dev`, so a multi-homed
@@ -414,9 +435,26 @@ mod tests {
         let out = "default via 192.168.1.1 dev wlan0 proto dhcp metric 600";
         assert_eq!(
             parse_default_route(out),
-            Some(("192.168.1.1".to_string(), "wlan0".to_string()))
+            Some((Some("192.168.1.1".to_string()), "wlan0".to_string()))
+        );
+        assert_eq!(
+            parse_default_route("default via fe80::1 dev enp3s0 proto ra metric 100"),
+            Some((Some("fe80::1".into()), "enp3s0".into()))
+        );
+        assert_eq!(
+            parse_default_route("default dev ppp0 scope link"),
+            Some((None, "ppp0".to_string()))
         );
         assert_eq!(parse_default_route("unreachable default"), None);
+        assert_eq!(parse_default_route("default via 192.168.1.1"), None);
+    }
+
+    #[tokio::test]
+    async fn uplink_device_resolves_interface_from_default_route() {
+        if let Some((gw, dev)) = read_default_route().await {
+            assert!(!gw.is_empty());
+            assert_eq!(uplink_device().await, Some(dev));
+        }
     }
 
     #[test]

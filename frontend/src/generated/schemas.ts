@@ -1517,6 +1517,14 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
+	cmd: z.literal("probeTlsCert"),
+	host: z.string(),
+	port: z.number(),
+	sni: z.string().nullable(),
+	alpn: z.array(z.string()),
+	insecure: z.boolean(),
+	disableSni: z.boolean(),
+}), z.object({
 	cmd: z.literal("readState"),
 }), z.object({
 	cmd: z.literal("realPing"),
@@ -1815,6 +1823,14 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
+	cmd: z.literal("probeTlsCert"),
+	host: z.string(),
+	port: z.number(),
+	sni: z.string().nullable().optional(),
+	alpn: z.array(z.string()).optional(),
+	insecure: z.boolean().optional(),
+	disableSni: z.boolean().optional(),
+}), z.object({
 	cmd: z.literal("readState"),
 }), z.object({
 	cmd: z.literal("realPing"),
@@ -1910,6 +1926,20 @@ export type CoreConflict = z.infer<typeof CoreConflictSchema>;
 export const XrayOnlySettingSchema = z.union([z.literal("grpcServicePath"), z.literal("kcp"), z.literal("verifyPeerCertName"), z.literal("visionUdp443Flow"), z.literal("vlessEncryption"), z.literal("xhttp")]);
 export type XrayOnlySetting = z.infer<typeof XrayOnlySettingSchema>;
 
+export const TlsProbeDescriptorSchema = z.object({
+	eligible: z.boolean(),
+	host: z.string(),
+	port: z.number(),
+	serverName: z.string(),
+	alpn: z.array(z.string()),
+	disableSni: z.boolean(),
+	insecure: z.boolean(),
+	postPinEngine: CoreEngineSchema.nullable().optional(),
+	reason: z.string().nullable().optional(),
+});
+export type TlsProbeDescriptor = z.infer<typeof TlsProbeDescriptorSchema>;
+
+
 export const TargetFallbackSchema = z.union([z.object({
 	kind: z.literal("cantStart"),
 	conflict: CoreConflictSchema,
@@ -1929,6 +1959,7 @@ export const CoreResolutionSchema = z.object({
 	seesProcesses: z.boolean().optional(),
 	ruleTargetFallback: z.partialRecord(CoreEngineSchema, TargetFallbackSchema).optional(),
 	xrayOnlySettings: z.array(XrayOnlySettingSchema).optional(),
+	tlsDescriptor: TlsProbeDescriptorSchema.nullable().optional(),
 });
 export type CoreResolution = z.infer<typeof CoreResolutionSchema>;
 
@@ -2177,6 +2208,16 @@ export const WsInfoSchema = z.object({
 export type WsInfo = z.infer<typeof WsInfoSchema>;
 
 
+export const TlsCertInfoSchema = z.object({
+	sha256Hex: z.string(),
+	sha256Base64: z.string(),
+	subject: z.string(),
+	issuer: z.string(),
+	validUntil: z.string().nullable(),
+});
+export type TlsCertInfo = z.infer<typeof TlsCertInfoSchema>;
+
+
 export const SubscriptionUrlSecuritySchema = z.object({
 	isInsecureHttp: z.boolean(),
 	isLocalOrPrivate: z.boolean(),
@@ -2299,6 +2340,9 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("text"),
 	value: z.string(),
 }), z.object({
+	kind: z.literal("tlsCert"),
+	value: TlsCertInfoSchema,
+}), z.object({
 	kind: z.literal("wsInfo"),
 	value: WsInfoSchema.nullable(),
 })]);
@@ -2406,6 +2450,9 @@ export const Response_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("text"),
 	value: z.string(),
+}), z.object({
+	kind: z.literal("tlsCert"),
+	value: TlsCertInfoSchema,
 }), z.object({
 	kind: z.literal("wsInfo"),
 	value: WsInfoSchema.nullable(),

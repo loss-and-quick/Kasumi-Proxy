@@ -153,13 +153,19 @@ export default function Editor({
   // The core-resolution matrix lives in Rust too; resolve the draft's engine
   // through the bridge on every edit (same pattern as the share preview). `null`
   // until the first reply lands, which just hides the engine hint.
-  const [coreResolution, setCoreResolution] = useState<CoreResolution | null>(null);
+  const [resolvedDraft, setResolvedDraft] = useState<{
+    draft: Profile;
+    resolution: CoreResolution;
+  } | null>(null);
+  const coreResolution = resolvedDraft?.draft === draft ? resolvedDraft.resolution : null;
   useEffect(() => {
     let alive = true;
     bridge
       .resolveCores([draft])
-      .then((rs) => alive && setCoreResolution(rs[0] ?? null))
-      .catch(() => alive && setCoreResolution(null));
+      .then(([resolution]) => {
+        if (alive) setResolvedDraft(resolution ? { draft, resolution } : null);
+      })
+      .catch(() => alive && setResolvedDraft(null));
     return () => {
       alive = false;
     };
@@ -366,6 +372,7 @@ export default function Editor({
           isTls={isTls}
           isReality={isReality}
           isQuic={isQuic}
+          tlsDescriptor={coreResolution?.tlsDescriptor ?? undefined}
         />
       )}
 

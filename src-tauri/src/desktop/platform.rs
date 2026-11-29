@@ -728,6 +728,21 @@ impl Platform for DesktopPlatform {
         spawn_local_test_core(&bin, cfg_path, log_path, &dat).await
     }
 
+    async fn probe_tls_dial(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        // Persisted service state cannot prove that an unbound dial escapes the TUN.
+        if !can_bind_uplink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "certificate probing requires permission to bind the uplink",
+            ));
+        }
+        crate::desktop::net::uplink_connect_bound(host, port).await
+    }
+
     async fn tcp_ping(&self, host: &str, port: u16, timeout: Duration) -> Option<u64> {
         // Same escape as the test cores above; an unprivileged in-process run has
         // no managed tun to escape.

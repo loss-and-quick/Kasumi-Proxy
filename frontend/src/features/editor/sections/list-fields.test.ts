@@ -60,3 +60,80 @@ describe("list settings render in an input that can hold their separator", () =>
     expect(html).not.toContain("1\n2\n3");
   });
 });
+
+describe("certificate probe button eligibility", () => {
+  it("omits the probe button until the handshake is resolved", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+      }),
+    );
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("omits the probe button when the protocol is QUIC", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: true,
+      }),
+    );
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("renders probe button when tlsDescriptor is eligible", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+        tlsDescriptor: {
+          eligible: true,
+          host: "server.example",
+          port: 443,
+          serverName: "server.example",
+          alpn: ["h2"],
+          disableSni: false,
+          insecure: true,
+        },
+      }),
+    );
+    expect(html).toContain('aria-label="editor.fetchCert"');
+  });
+
+  it("omits probe button when tlsDescriptor is ineligible", () => {
+    const html = renderToStaticMarkup(
+      createElement(SecuritySection, {
+        tls: { security: "tls" },
+        setTls: noop,
+        errors: {},
+        isTls: true,
+        isReality: false,
+        isQuic: false,
+        tlsDescriptor: {
+          eligible: false,
+          host: "server.example",
+          port: 443,
+          serverName: "server.example",
+          alpn: [],
+          disableSni: false,
+          insecure: true,
+          reason: "Naive handshake cannot be reproduced",
+        },
+      }),
+    );
+    expect(html).not.toContain('aria-label="editor.fetchCert"');
+  });
+});

@@ -60,6 +60,7 @@ pub mod sub_changes;
 pub mod sub_ingest;
 pub mod sub_meta_types;
 pub mod sub_policy;
+pub mod tls_descriptor;
 pub mod tun;
 pub mod tun2socks_config;
 pub mod uid;

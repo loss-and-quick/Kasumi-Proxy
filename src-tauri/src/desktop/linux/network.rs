@@ -11,11 +11,11 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use super::os::IP;
-use super::routing::read_default_route;
+use super::routing::uplink_device;
 
 /// The uplink device currently owning the default route, or `None`.
 async fn active_uplink() -> Option<String> {
-    read_default_route().await.map(|(_, dev)| dev)
+    uplink_device().await
 }
 
 /// Watch for the active uplink changing and send `()` on each real switch. Runs

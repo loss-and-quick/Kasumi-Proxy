@@ -1,8 +1,21 @@
-import { Field, SectionLabel, Segmented, Select, SettingRow, Switch } from "../../../components";
-import type { Security, Tls } from "../../../generated/bindings";
+import { useState } from "react";
+import {
+  Btn,
+  Dialog,
+  Field,
+  IconBtn,
+  SectionLabel,
+  Segmented,
+  Select,
+  SettingRow,
+  Switch,
+} from "../../../components";
+import type { Security, Tls, TlsCertInfo, TlsProbeDescriptor } from "../../../generated/bindings";
 import { FINGERPRINT_OPTS, SECURITY_OPTS } from "../../../generated/defaults";
-import { useT } from "../../../i18n";
+import { useFormatters, useT } from "../../../i18n";
+import { bridge } from "../../../lib/bridge-provider";
 import { normalizeList, toText } from "../../../lib/utils";
+import { useAppStore } from "../../../store/useAppStore";
 import type { FieldErrors, TlsSetter } from "../types";
 
 export function SecuritySection({
@@ -12,6 +25,7 @@ export function SecuritySection({
   isTls,
   isReality,
   isQuic,
+  tlsDescriptor,
 }: {
   tls: Tls;
   setTls: TlsSetter;
@@ -19,8 +33,62 @@ export function SecuritySection({
   isTls: boolean;
   isReality: boolean;
   isQuic: boolean;
+  tlsDescriptor?: TlsProbeDescriptor;
 }) {
   const t = useT();
+  const { formatDateTime } = useFormatters();
+  const notify = useAppStore((s) => s.notify);
+  const [probing, setProbing] = useState(false);
+  const probeEligible = isTls && !isQuic && tlsDescriptor?.eligible === true;
+  const [probed, setProbed] = useState<{
+    cert: TlsCertInfo;
+    descriptor: TlsProbeDescriptor;
+  } | null>(null);
+
+  const handleProbeCert = async () => {
+    if (!probeEligible || !tlsDescriptor) return;
+    const { host, port, serverName, alpn, disableSni } = tlsDescriptor;
+    if (!host || !port) {
+      notify(t("editor.fetchCertMissingEndpoint"));
+      return;
+    }
+    setProbing(true);
+    try {
+      const cert = await bridge.probeTlsCert({
+        host,
+        port,
+        sni: serverName || null,
+        alpn,
+        insecure: true,
+        disableSni,
+      });
+      setProbed({ cert, descriptor: tlsDescriptor });
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t("editor.fetchCertFailed"));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleApply = () => {
+    if (!probed) return;
+    if (
+      !probeEligible ||
+      !tlsDescriptor ||
+      tlsDescriptor.host !== probed.descriptor.host ||
+      tlsDescriptor.port !== probed.descriptor.port ||
+      tlsDescriptor.serverName !== probed.descriptor.serverName ||
+      tlsDescriptor.disableSni !== probed.descriptor.disableSni ||
+      tlsDescriptor.postPinEngine !== probed.descriptor.postPinEngine ||
+      JSON.stringify(tlsDescriptor.alpn) !== JSON.stringify(probed.descriptor.alpn)
+    ) {
+      notify(t("editor.tofu.targetMismatch"));
+      setProbed(null);
+      return;
+    }
+    setTls({ pcs: probed.cert.sha256Hex, pcsKind: "cert" });
+    setProbed(null);
+  };
 
   return (
     <>
@@ -95,15 +163,33 @@ export function SecuritySection({
       )}
       {isTls && (
         <>
-          <Field
-            label={t("settings.pinnedCert")}
-            value={tls.pcs ?? ""}
-            placeholder={t("settings.pinnedCertPh")}
-            // The field is the certificate's SHA-256, so typing a value re-reads an
-            // imported public-key pin as a certificate pin.
-            onChange={(value) => setTls({ pcs: value, pcsKind: "cert" })}
-            hint={t("settings.pinnedCertHint")}
-          />
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              <Field
+                label={t("settings.pinnedCert")}
+                value={tls.pcs ?? ""}
+                placeholder={t("settings.pinnedCertPh")}
+                // The field is the certificate's SHA-256, so typing a value re-reads an
+                // imported public-key pin as a certificate pin.
+                onChange={(value) => setTls({ pcs: value, pcsKind: "cert" })}
+                hint={t("settings.pinnedCertHint")}
+              />
+            </div>
+            {/* A QUIC/UDP protocol's pin is its own (or unsupported for TCP probe), and a TCP
+                probe of the same numeric port reads a certificate from a service that
+                has nothing to do with the node. */}
+            {probeEligible && (
+              <div style={{ marginTop: 22 }}>
+                <IconBtn
+                  name="download"
+                  title={t("editor.fetchCert")}
+                  spinning={probing}
+                  disabled={probing}
+                  onClick={handleProbeCert}
+                />
+              </div>
+            )}
+          </div>
           <SettingRow title={t("editor.allowInsecure")}>
             <Switch
               on={!!tls.allowInsecure}
@@ -155,6 +241,132 @@ export function SecuritySection({
           </div>
         </>
       )}
+
+      <Dialog
+        open={!!probed}
+        icon="fingerprint"
+        iconColor={{ bg: "var(--primary-container)", fg: "var(--primary)" }}
+        title={t("editor.tofu.title")}
+        onClose={() => setProbed(null)}
+        actions={
+          <>
+            <Btn variant="text" onClick={() => setProbed(null)}>
+              {t("editor.tofu.cancel")}
+            </Btn>
+            <Btn variant="filled" onClick={handleApply}>
+              {t("editor.tofu.apply")}
+            </Btn>
+          </>
+        }
+      >
+        {probed && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--on-surface-variant)" }}>
+              {t("editor.tofu.description")}
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
+              <div>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    color: "var(--on-surface-variant)",
+                    fontSize: 11,
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {t("editor.tofu.endpoint")}
+                </div>
+                <div
+                  style={{
+                    color: "var(--on-surface)",
+                    fontFamily: "var(--font-mono, monospace)",
+                    fontSize: 12,
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {probed.descriptor.host}:{probed.descriptor.port}
+                  {probed.descriptor.serverName && !probed.descriptor.disableSni
+                    ? ` (${probed.descriptor.serverName})`
+                    : ""}
+                </div>
+              </div>
+              <div>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    color: "var(--on-surface-variant)",
+                    fontSize: 11,
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {t("editor.tofu.subject")}
+                </div>
+                <div style={{ color: "var(--on-surface)", wordBreak: "break-all" }}>
+                  {probed.cert.subject}
+                </div>
+              </div>
+              <div>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    color: "var(--on-surface-variant)",
+                    fontSize: 11,
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {t("editor.tofu.issuer")}
+                </div>
+                <div style={{ color: "var(--on-surface)", wordBreak: "break-all" }}>
+                  {probed.cert.issuer}
+                </div>
+              </div>
+              {probed.cert.validUntil && (
+                <div>
+                  <div
+                    style={{
+                      fontWeight: 600,
+                      color: "var(--on-surface-variant)",
+                      fontSize: 11,
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    {t("editor.tofu.validUntil")}
+                  </div>
+                  <div style={{ color: "var(--on-surface)" }}>
+                    {formatDateTime(new Date(probed.cert.validUntil))}
+                  </div>
+                </div>
+              )}
+              <div>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    color: "var(--on-surface-variant)",
+                    fontSize: 11,
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {t("editor.tofu.fingerprint")}
+                </div>
+                <div
+                  style={{
+                    fontFamily: "var(--font-mono, monospace)",
+                    fontSize: 11,
+                    color: "var(--primary)",
+                    background: "var(--sc-lowest)",
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    wordBreak: "break-all",
+                    userSelect: "all",
+                  }}
+                >
+                  {probed.cert.sha256Hex}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Dialog>
     </>
   );
 }
