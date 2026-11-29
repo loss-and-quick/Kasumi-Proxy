@@ -4,6 +4,8 @@
 //! sing-box `detour`, xray `sockopt.dialerProxy` — so the first hop in the list is
 //! the only server the device connects to directly.
 
+use std::collections::HashMap;
+
 use crate::profile::Profile;
 use crate::state::AppState;
 
@@ -14,6 +16,25 @@ use crate::state::AppState;
 /// silently shorter chain: dropping a link would connect straight to a server the
 /// user chose to reach only through another one.
 pub fn chain_hops<'a>(p: &Profile, profiles: &'a [Profile]) -> Result<Vec<&'a Profile>, String> {
+    hops_indexed(p, &index_profiles(profiles.iter()))
+}
+
+/// Index profiles by id, first occurrence winning — the same pick a linear
+/// `find` would make.
+fn index_profiles<'a>(
+    profiles: impl Iterator<Item = &'a Profile>,
+) -> HashMap<&'a str, &'a Profile> {
+    let mut by_id = HashMap::new();
+    for p in profiles {
+        by_id.entry(p.meta().id.as_str()).or_insert(p);
+    }
+    by_id
+}
+
+fn hops_indexed<'a>(
+    p: &Profile,
+    by_id: &HashMap<&str, &'a Profile>,
+) -> Result<Vec<&'a Profile>, String> {
     let mut hops: Vec<&Profile> = Vec::new();
     let mut seen = vec![p.meta().id.as_str()];
     let mut next = p.meta().via.as_deref();
@@ -24,7 +45,7 @@ pub fn chain_hops<'a>(p: &Profile, profiles: &'a [Profile]) -> Result<Vec<&'a Pr
                 p.meta().remarks
             ));
         }
-        let hop = profiles.iter().find(|x| x.meta().id == id).ok_or_else(|| {
+        let hop = by_id.get(id).copied().ok_or_else(|| {
             format!(
                 "proxy chain of \"{}\": profile {id} not found",
                 p.meta().remarks
@@ -49,37 +70,60 @@ pub fn chain_hops<'a>(p: &Profile, profiles: &'a [Profile]) -> Result<Vec<&'a Pr
 /// what the config builders will take. `p` may be an unsaved draft; it stands in
 /// for its stored copy (same id) while the chains are walked.
 pub fn chain_candidates(p: &Profile, profiles: &[Profile]) -> Vec<String> {
-    let mut state: Vec<Profile> = profiles
-        .iter()
-        .filter(|x| x.meta().id != p.meta().id)
-        .cloned()
-        .collect();
+    // The draft itself is never looked up mid-walk: its id is in `seen` from
+    // the start, so a chain reaching it errors as a loop first.
+    let by_id = index_profiles(profiles.iter().filter(|x| x.meta().id != p.meta().id));
     let mut draft = p.clone();
-    state.push(draft.clone());
-    let draft_idx = state.len() - 1;
     profiles
         .iter()
         .map(|c| c.meta().id.clone())
         .filter(|id| {
             draft.meta_mut().via = Some(id.clone());
-            state[draft_idx] = draft.clone();
-            chain_hops(&draft, &state).is_ok()
+            hops_indexed(&draft, &by_id).is_ok()
         })
         .collect()
 }
 
 /// Null every `via` that no longer points at another existing profile (the hop was
-/// deleted, dropped by a subscription update, or is the profile itself), so a
-/// removed hop turns the chain back into a direct connection instead of leaving a
-/// profile that can't start. Pure; idempotent.
+/// deleted, dropped by a subscription update, or is the profile itself) or that
+/// leads back to the profile through a cycle of hops, so a removed hop or a
+/// circular chain turns the participants back into direct connections instead of
+/// leaving profiles that can't start. A tail running into a cycle keeps its `via`:
+/// once the cycle is broken, the tail is a valid chain. Pure; idempotent.
 pub fn fixup_dangling_via(state: &mut AppState) {
-    let ids: Vec<String> = state.profiles.iter().map(|p| p.meta().id.clone()).collect();
-    for p in &mut state.profiles {
-        let meta = p.meta_mut();
-        if let Some(via) = &meta.via
-            && (*via == meta.id || !ids.contains(via))
-        {
-            meta.via = None;
+    let mut vias: HashMap<&str, Option<&str>> = HashMap::new();
+    for p in &state.profiles {
+        let meta = p.meta();
+        vias.entry(meta.id.as_str()).or_insert(meta.via.as_deref());
+    }
+    let on_cycle = |id: &str| {
+        let mut seen = vec![id];
+        let mut cur = id;
+        while let Some(next) = vias.get(cur).copied().flatten() {
+            if next == id {
+                return true;
+            }
+            if seen.contains(&next) {
+                return false;
+            }
+            seen.push(next);
+            cur = next;
+        }
+        false
+    };
+    let clear: Vec<bool> = state
+        .profiles
+        .iter()
+        .map(|p| {
+            let meta = p.meta();
+            meta.via
+                .as_deref()
+                .is_some_and(|via| !vias.contains_key(via) || on_cycle(&meta.id))
+        })
+        .collect();
+    for (p, clear) in state.profiles.iter_mut().zip(clear) {
+        if clear {
+            p.meta_mut().via = None;
         }
     }
 }
@@ -188,5 +232,99 @@ mod tests {
             .map(|p| p.meta().via.clone())
             .collect();
         assert_eq!(via, [Some("b".to_string()), None, None]);
+    }
+
+    fn vias(state: &crate::state::AppState) -> Vec<Option<String>> {
+        state
+            .profiles
+            .iter()
+            .map(|p| p.meta().via.clone())
+            .collect()
+    }
+
+    #[test]
+    fn two_hop_cycle_is_broken() {
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![profile("a", Some("b")), profile("b", Some("a"))];
+        fixup_dangling_via(&mut state);
+        assert_eq!(vias(&state), [None, None]);
+        assert!(
+            chain_hops(&state.profiles[0], &state.profiles)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            chain_hops(&state.profiles[1], &state.profiles)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn three_hop_cycle_is_broken() {
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![
+            profile("a", Some("b")),
+            profile("b", Some("c")),
+            profile("c", Some("a")),
+        ];
+        fixup_dangling_via(&mut state);
+        assert_eq!(vias(&state), [None, None, None]);
+        for p in &state.profiles {
+            assert!(chain_hops(p, &state.profiles).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn tail_into_cycle_keeps_its_via_once_the_cycle_is_broken() {
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![
+            profile("x", Some("a")),
+            profile("a", Some("b")),
+            profile("b", Some("a")),
+        ];
+        fixup_dangling_via(&mut state);
+        assert_eq!(vias(&state), [Some("a".to_string()), None, None]);
+        assert_eq!(
+            ids(&chain_hops(&state.profiles[0], &state.profiles).unwrap()),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn valid_linear_chains_are_left_untouched() {
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![
+            profile("exit", Some("mid")),
+            profile("mid", Some("entry")),
+            profile("entry", None),
+            profile("solo", None),
+        ];
+        let before = state.clone();
+        fixup_dangling_via(&mut state);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn fixup_is_idempotent_on_mixed_state() {
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![
+            profile("x", Some("a")),
+            profile("a", Some("b")),
+            profile("b", Some("c")),
+            profile("c", Some("a")),
+            profile("self", Some("self")),
+            profile("gone", Some("missing")),
+            profile("exit", Some("mid")),
+            profile("mid", Some("entry")),
+            profile("entry", None),
+        ];
+        fixup_dangling_via(&mut state);
+        let once = state.clone();
+        fixup_dangling_via(&mut state);
+        assert_eq!(state, once);
+        for p in &state.profiles {
+            assert!(chain_hops(p, &state.profiles).is_ok());
+        }
     }
 }
