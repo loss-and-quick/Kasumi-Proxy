@@ -6,16 +6,16 @@
 // Transport/Tls carry many fields of which an outbound sets a handful.
 #![allow(clippy::field_reassign_with_default)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use happ_sub::meta::{normalize_untrusted_text, single_line};
 use serde_json::Value;
 
-use crate::config_shared::parse_ws_early_data;
+use crate::config_shared::{normalize_cert_pin_hex, parse_ws_early_data};
 use crate::enums::{Flow, HeaderType, Hysteria2Obfs, PacketEncoding, Security, VmessEnc};
 use crate::mixins::{
-    Endpoint, GrpcTransport, H2Transport, HttpUpgradeTransport, Meta, QuicTransport, TcpTransport,
-    Tls, Transport, WsTransport,
+    Endpoint, GrpcTransport, H2Transport, HttpUpgradeTransport, Meta, PinKind, QuicTransport,
+    TcpTransport, Tls, Transport, WsTransport,
 };
 use crate::profile::{
     Anytls, Hysteria2, Naive, Profile, Shadowsocks, Shadowtls, Trojan, Tuic, Vless, Vmess,
@@ -43,27 +43,78 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         .filter_map(|k| config.get(k).and_then(Value::as_array))
         .flatten();
     let mut out = SingboxImport::default();
-    let mut by_tag = HashMap::new();
-    let mut detours = Vec::new();
+    let mut pending = Vec::new();
+    let mut rejected = Vec::new();
     for entry in entries {
+        let tag = text(entry, "tag");
         let Some(profile) = server(entry) else {
             if !ROUTING_TYPES.contains(&text(entry, "type").as_str()) {
                 out.skipped += 1;
+                if !tag.is_empty() {
+                    rejected.push(tag);
+                }
             }
             continue;
         };
-        let tag = text(entry, "tag");
-        if !tag.is_empty() {
-            by_tag.entry(tag).or_insert(profile.meta().id.clone());
-        }
-        detours.push(text(entry, "detour"));
-        out.profiles.push(profile);
+        pending.push((profile, tag, text(entry, "detour")));
     }
+
+    let mut remaining_by_tag = HashMap::new();
+    let mut dependents = HashMap::<String, Vec<usize>>::new();
+    for (index, (_, tag, detour)) in pending.iter().enumerate() {
+        if !tag.is_empty() {
+            *remaining_by_tag.entry(tag.clone()).or_insert(0usize) += 1;
+        }
+        if !detour.is_empty() {
+            dependents.entry(detour.clone()).or_default().push(index);
+        }
+    }
+    let mut rejected_tags: HashSet<String> = rejected
+        .into_iter()
+        .filter(|tag| !remaining_by_tag.contains_key(tag))
+        .collect();
+    let mut queue: VecDeque<String> = rejected_tags.iter().cloned().collect();
+    let mut removed = vec![false; pending.len()];
+
+    // Propagate rejection through detours without rescanning the whole config. A tag
+    // stays available while any importable outbound with that tag remains.
+    while let Some(tag) = queue.pop_front() {
+        for index in dependents.get(&tag).into_iter().flatten().copied() {
+            if removed[index] {
+                continue;
+            }
+            removed[index] = true;
+            out.skipped += 1;
+            let own_tag = &pending[index].1;
+            if own_tag.is_empty() {
+                continue;
+            }
+            let remaining = remaining_by_tag.get_mut(own_tag).unwrap();
+            *remaining -= 1;
+            if *remaining == 0 && rejected_tags.insert(own_tag.clone()) {
+                queue.push_back(own_tag.clone());
+            }
+        }
+    }
+
+    let mut by_tag = HashMap::new();
+    for (index, (profile, tag, _)) in pending.iter().enumerate() {
+        if !removed[index] && !tag.is_empty() {
+            by_tag
+                .entry(tag.clone())
+                .or_insert(profile.meta().id.clone());
+        }
+    }
+
     // `detour` dials through another outbound: Kasumi's chain, when that one is a
     // server here too.
-    for (p, detour) in out.profiles.iter_mut().zip(detours) {
+    for (index, (mut p, _, detour)) in pending.into_iter().enumerate() {
+        if removed[index] {
+            continue;
+        }
         let via = by_tag.get(&detour).filter(|id| **id != p.meta().id);
         p.meta_mut().via = via.cloned();
+        out.profiles.push(p);
     }
     out
 }
@@ -77,7 +128,7 @@ fn server(o: &Value) -> Option<Profile> {
     let port = || port_of(o, "server_port");
     let profile = match text(o, "type").as_str() {
         "vless" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Vless(Vless {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -95,7 +146,7 @@ fn server(o: &Value) -> Option<Profile> {
             })
         }
         "vmess" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Vmess(Vmess {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -121,7 +172,7 @@ fn server(o: &Value) -> Option<Profile> {
             })
         }
         "trojan" => {
-            let tls = tls(o, false);
+            let tls = tls(o, false)?;
             Profile::Trojan(Trojan {
                 meta: m,
                 endpoint: endpoint(address, port()?)?,
@@ -156,7 +207,22 @@ fn server(o: &Value) -> Option<Profile> {
                 .and_then(|p| p.trim().parse().ok());
             let obfs = o.get("obfs");
             let salamander = obfs.is_some_and(|x| text(x, "type") == "salamander");
-            let tls = tls(o, true);
+            let tls = tls(o, true)?;
+            // Hysteria2's share-link `pinSHA256` is a whole-certificate hash without
+            // leaf-only provenance. Keep imported leaf-only and SPKI pins in the TLS
+            // block so their kind reaches core selection and the sing-box builder.
+            let (pin_sha256, tls) = if tls.pcs_kind == PinKind::Cert && !tls.pcs.is_empty() {
+                let pin = tls.pcs.clone();
+                (
+                    pin,
+                    Tls {
+                        pcs: String::new(),
+                        ..tls
+                    },
+                )
+            } else {
+                (String::new(), tls)
+            };
             Profile::Hysteria2(Hysteria2 {
                 meta: m,
                 endpoint: endpoint(address, port().or(first_port)?)?,
@@ -171,21 +237,14 @@ fn server(o: &Value) -> Option<Profile> {
                 hop_interval: seconds(&text(o, "hop_interval")),
                 up_mbps: number(o, "up_mbps"),
                 down_mbps: number(o, "down_mbps"),
-                pin_sha256: o
-                    .get("tls")
-                    .map(|t| strings(t, "certificate_public_key_sha256"))
-                    .and_then(|pins| pins.into_iter().next())
-                    .unwrap_or_default(),
-                tls: Tls {
-                    pcs: String::new(),
-                    ..tls
-                },
+                pin_sha256,
+                tls,
             })
         }
         "tuic" => Profile::Tuic(Tuic {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             uuid: required(o, "uuid")?,
             password: text(o, "password"),
             congestion_control: as_cc(Some(&text(o, "congestion_control"))),
@@ -197,7 +256,7 @@ fn server(o: &Value) -> Option<Profile> {
         "anytls" => Profile::Anytls(Anytls {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             password: required(o, "password")?,
             idle_session_check_interval: text(o, "idle_session_check_interval"),
             idle_session_timeout: text(o, "idle_session_timeout"),
@@ -206,7 +265,7 @@ fn server(o: &Value) -> Option<Profile> {
         "naive" => Profile::Naive(Naive {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             username: text(o, "username"),
             password: text(o, "password"),
             naive_quic: flag(o, "quic"),
@@ -216,7 +275,7 @@ fn server(o: &Value) -> Option<Profile> {
         "shadowtls" => Profile::Shadowtls(Shadowtls {
             meta: m,
             endpoint: endpoint(address, port()?)?,
-            tls: tls(o, true),
+            tls: tls(o, true)?,
             version: Some(number(o, "version"))
                 .filter(|v| *v != 0)
                 .unwrap_or(3)
@@ -283,7 +342,7 @@ fn wireguard(o: &Value, m: Meta) -> Option<Profile> {
 }
 
 /// `always` for the protocols whose share links are TLS-only.
-fn tls(o: &Value, always: bool) -> Tls {
+fn tls(o: &Value, always: bool) -> Option<Tls> {
     let mut tls = Tls::default();
     let t = o.get("tls").filter(|t| flag(t, "enabled"));
     let reality = t
@@ -296,7 +355,7 @@ fn tls(o: &Value, always: bool) -> Tls {
         (None, None) => Security::None,
     };
     let Some(t) = t else {
-        return tls;
+        return Some(tls);
     };
     tls.sni = text(t, "server_name");
     tls.disable_sni = flag(t, "disable_sni");
@@ -307,10 +366,41 @@ fn tls(o: &Value, always: bool) -> Tls {
     tls.tls_cipher_suites = strings(t, "cipher_suites");
     tls.tls_curve_preferences = strings(t, "curve_preferences");
     tls.cert = strings(t, "certificate").join("\n");
-    tls.pcs = strings(t, "certificate_public_key_sha256")
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let pins = |key| -> Option<BTreeSet<String>> {
+        match t.get(key) {
+            None | Some(Value::Null) => Some(BTreeSet::new()),
+            Some(Value::String(pin)) => Some(BTreeSet::from([normalize_cert_pin_hex(pin)?])),
+            Some(Value::Array(pins)) => pins
+                .iter()
+                .map(|pin| normalize_cert_pin_hex(pin.as_str()?))
+                .collect(),
+            _ => None,
+        }
+    };
+    let mut cert_dedup = pins("certificate_sha256")?;
+    let mut spki_dedup = pins("certificate_public_key_sha256")?;
+
+    // If both pin kinds are present, or if either list has multiple distinct pins,
+    // the single-pin schema cannot represent the accepted set without loss.
+    // Reject unrepresentable pin configurations explicitly rather than silently
+    // changing the accepted set.
+    if (!cert_dedup.is_empty() && !spki_dedup.is_empty())
+        || cert_dedup.len() > 1
+        || spki_dedup.len() > 1
+    {
+        return None;
+    }
+
+    if let Some(pin) = cert_dedup.pop_first() {
+        tls.pcs = pin;
+        tls.pcs_kind = PinKind::LeafCert;
+    } else if let Some(pin) = spki_dedup.pop_first() {
+        tls.pcs = pin;
+        tls.pcs_kind = PinKind::Spki;
+    } else {
+        tls.pcs = String::new();
+        tls.pcs_kind = PinKind::Cert;
+    }
     if let Some(u) = t.get("utls").filter(|u| flag(u, "enabled")) {
         tls.fingerprint = as_fingerprint(Some(&text(u, "fingerprint")));
     }
@@ -338,7 +428,7 @@ fn tls(o: &Value, always: bool) -> Tls {
             }
         }
     }
-    tls
+    Some(tls)
 }
 
 /// `None` for a transport Kasumi has no profile field for.
@@ -660,6 +750,69 @@ mod tests {
     }
 
     #[test]
+    fn rejected_detour_skips_direct_and_transitive_dependents() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "outer", "server": "outer.example", "server_port": 443,
+              "password": "pw", "detour": "exit" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "entry" },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn rejected_duplicate_tag_does_not_hide_an_importable_detour() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "shared", "server": "bad.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+            { "type": "trojan", "tag": "shared", "server": "good.example", "server_port": 443,
+              "password": "pw" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "shared" },
+        ]}));
+        assert_eq!(imported.skipped, 1);
+        assert_eq!(imported.profiles.len(), 2);
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Trojan(_)))
+            .unwrap();
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Vless(_)))
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "bad", "server": "bad.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+            { "type": "trojan", "tag": "shared", "server": "first.example", "server_port": 443,
+              "password": "pw", "detour": "bad" },
+            { "type": "trojan", "tag": "shared", "server": "second.example", "server_port": 443,
+              "password": "pw" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "shared" },
+        ]}));
+        assert_eq!(imported.skipped, 2);
+        assert_eq!(imported.profiles.len(), 2);
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Trojan(_)))
+            .unwrap();
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Vless(_)))
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+    }
+
+    #[test]
     fn a_tailscale_endpoint_counts_as_a_server_kasumi_cannot_import() {
         // It joins a tailnet rather than naming a `server`, but it is still a way
         // out the provider offers that Kasumi leaves out, so the user hears of it.
@@ -789,5 +942,337 @@ mod tests {
             "plugin": "v2ray-plugin", "plugin_opts": "mode=websocket;host=cdn.example;path=/ws" }),
         );
         assert_eq!(ws.tls.security, Security::None);
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_certificate_sha256_base64_normalizes_to_hex() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-pin",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn import_singbox_hysteria2_with_certificate_sha256_base64_normalizes_to_hex() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "hysteria2",
+                "tag": "hy-pin",
+                "server": "hy.example",
+                "server_port": 443,
+                "password": "pw",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "hy.example",
+                    "certificate_sha256": "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let Profile::Hysteria2(h) = &imported.profiles[0] else {
+            panic!("expected Hysteria2 profile");
+        };
+        assert!(h.pin_sha256.is_empty());
+        assert_eq!(
+            h.tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(h.tls.pcs_kind, PinKind::LeafCert);
+        let out = crate::singbox_config::build_singbox_outbound(
+            &imported.profiles[0],
+            &crate::state::AdvancedSettings::default(),
+        );
+        assert_eq!(
+            out["tls"]["certificate_sha256"],
+            json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
+        );
+    }
+
+    #[test]
+    fn import_singbox_outbound_falls_back_to_certificate_public_key_sha256() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_both_pin_kinds_is_rejected() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-both",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="],
+                    "certificate_public_key_sha256": ["//////////////////////////////////////////8="]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn unusable_pin_is_not_imported_as_insecure_tls() {
+        for key in ["certificate_sha256", "certificate_public_key_sha256"] {
+            for pin in [
+                json!([""]),
+                json!(["  "]),
+                json!([null]),
+                json!("not-a-hash"),
+            ] {
+                let outbound = json!({"tls": {"enabled": true, "insecure": true, (key): pin}});
+                assert!(tls(&outbound, false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_multiple_distinct_cert_pins_is_rejected() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-multi-cert",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "//////////////////////////////////////////8="
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_multiple_distinct_spki_pins_is_rejected() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-multi-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "//////////////////////////////////////////8="
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 0);
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn import_singbox_outbound_deduplicates_identical_cert_pins() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-dedup-cert",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef",
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(tls.pcs_kind, PinKind::LeafCert);
+    }
+
+    #[test]
+    fn import_singbox_outbound_deduplicates_identical_spki_pins() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-dedup-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": [
+                        "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8=",
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    ]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(tls.pcs_kind, PinKind::Spki);
+    }
+
+    #[test]
+    fn import_singbox_spki_pin_keeps_its_kind_for_export() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-spki",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_public_key_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let profile = &imported.profiles[0];
+        let tls = profile.tls().unwrap();
+        assert_eq!(tls.pcs_kind, PinKind::Spki);
+        // Rebuilding must pin the same thing sing-box was told to match, or the
+        // node dies at handshake time with an unrecognised certificate.
+        let out = crate::singbox_config::build_singbox_outbound(
+            profile,
+            &crate::state::AdvancedSettings::default(),
+        );
+        assert_eq!(
+            out["tls"]["certificate_public_key_sha256"],
+            json!(["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="])
+        );
+        assert!(out["tls"].get("certificate_sha256").is_none());
+    }
+
+    #[test]
+    fn import_singbox_hysteria2_spki_pin_stays_out_of_the_share_link_pin() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "hysteria2",
+                "tag": "hy-spki",
+                "server": "hy.example",
+                "server_port": 443,
+                "password": "pw",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "hy.example",
+                    "certificate_public_key_sha256": "ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let Profile::Hysteria2(h) = &imported.profiles[0] else {
+            panic!("expected Hysteria2 profile");
+        };
+        // `pinSHA256` in a share link means a certificate hash, so an SPKI pin can't
+        // live there; it stays in the TLS block with its kind.
+        assert!(h.pin_sha256.is_empty());
+        assert_eq!(h.tls.pcs_kind, PinKind::Spki);
+        assert_eq!(
+            h.tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn import_singbox_certificate_pin_keeps_the_cert_kind() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-cert",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="]
+                }
+            }]
+        }));
+        assert_eq!(
+            imported.profiles[0].tls().unwrap().pcs_kind,
+            PinKind::LeafCert
+        );
+    }
+
+    #[test]
+    fn import_singbox_outbound_with_colon_separated_hex_pin_normalizes_to_hex() {
+        let imported = import_singbox(&json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vl-colon",
+                "server": "vl.example",
+                "server_port": 443,
+                "uuid": UUID,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "vl.example",
+                    "certificate_sha256": ["01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"]
+                }
+            }]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        let tls = imported.profiles[0].tls().unwrap();
+        assert_eq!(
+            tls.pcs,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
     }
 }

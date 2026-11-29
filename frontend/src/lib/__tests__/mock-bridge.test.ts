@@ -36,4 +36,86 @@ describe("mockBridge", () => {
     ).rejects.toBeInstanceOf(ZodError);
     expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
   });
+
+  it("exports unpinned profile and refuses pinned tuic or spki profile", async () => {
+    const unpinnedTuic = {
+      protocol: "tuic",
+      meta: { id: "t1", remarks: "TuicNode" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+    } as Profile;
+    expect(await mockBridge.buildShareLink(unpinnedTuic)).toContain("tuic://");
+
+    const pinnedTuic = {
+      protocol: "tuic",
+      meta: { id: "t2", remarks: "PinnedTuic" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { pcs: "abcdef" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(pinnedTuic)).rejects.toThrow(
+      "tuic share links do not support TLS pinning",
+    );
+
+    const spkiVless = {
+      protocol: "vless",
+      meta: { id: "v1", remarks: "SpkiVless" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { security: "tls", pcs: "abcdef", pcsKind: "spki" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(spkiVless)).rejects.toThrow(
+      "vless share links do not support public key (SPKI) pinning",
+    );
+  });
+
+  it("uses the same effective pin and validation as share export", async () => {
+    const validPin = "0123456789abcdef".repeat(4);
+    const malformedVless = {
+      protocol: "vless",
+      meta: { id: "v2", remarks: "Malformed" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { security: "tls", pcs: "bad", pcsKind: "cert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(malformedVless)).rejects.toThrow(
+      "vless share link has an unreadable TLS pin",
+    );
+
+    const noncanonicalVless = {
+      ...malformedVless,
+      tls: { security: "tls", pcs: `${"A".repeat(42)}B=`, pcsKind: "cert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(noncanonicalVless)).rejects.toThrow(
+      "vless share link has an unreadable TLS pin",
+    );
+
+    const prefixedBase64 = {
+      ...malformedVless,
+      tls: { security: "tls", pcs: `sha256- ${"A".repeat(43)}=`, pcsKind: "cert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(prefixedBase64)).resolves.toContain("vless://");
+
+    const dormantLeaf = {
+      ...malformedVless,
+      meta: { id: "v3", remarks: "Dormant" },
+      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(dormantLeaf)).resolves.toContain("vless://");
+
+    const hysteria = {
+      protocol: "hysteria2",
+      meta: { id: "h1", remarks: "Hysteria" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      pinSha256: validPin,
+      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(hysteria)).resolves.toContain("hysteria2://");
+
+    const shadowtls = {
+      protocol: "shadowtls",
+      meta: { id: "s1", remarks: "ShadowTLS" },
+      endpoint: { address: "1.2.3.4", port: 443 },
+      tls: { security: "none", pcs: validPin, pcsKind: "cert" },
+    } as unknown as Profile;
+    await expect(mockBridge.buildShareLink(shadowtls)).rejects.toThrow(
+      "shadowtls share links do not support TLS pinning",
+    );
+  });
 });

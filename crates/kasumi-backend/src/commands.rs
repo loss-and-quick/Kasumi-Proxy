@@ -40,7 +40,7 @@ use kasumi_core::route::{
     BlockCatchAllReport, Route, RoutePackage, RouteSharePayload, RuleBlock, analyze_rule_block,
     build_route_share, parse_route_package, parse_routing_rules_json,
 };
-use kasumi_core::share::{build_share_link, parse_share_links};
+use kasumi_core::share::{export_share_link, parse_share_links};
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
 use kasumi_core::state::{
     AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule,
@@ -741,7 +741,10 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             Ok(Response::Text(plain.into_owned()))
         }
 
-        Command::BuildShareLink { profile } => Ok(Response::Text(build_share_link(&profile))),
+        Command::BuildShareLink { profile } => {
+            let link = export_share_link(&profile).map_err(|e| err(e.to_string()))?;
+            Ok(Response::Text(link))
+        }
 
         Command::ValidateProfile { profile } => {
             let issues = validate_profile(&profile);
@@ -884,7 +887,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                             sees_processes: kasumi_core::app_process::sees_processes(
                                 resolved, &settings,
                             ),
-                            rule_target_fallback: rule_target_fallbacks(p),
+                            rule_target_fallback: rule_target_fallbacks(p, &all),
                             xray_only_settings: xray_only_settings(p),
                         }
                     })
@@ -1595,6 +1598,109 @@ mod tests {
             panic!()
         };
         assert!(link.starts_with("vless://"));
+    }
+
+    #[tokio::test]
+    async fn build_share_link_refuses_unsupported_pins_and_preserves_unpinned() {
+        use kasumi_core::mixins::PinKind;
+        use kasumi_core::share::parse_share_link;
+
+        let (p, _d) = TestPlatform::new();
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let mut pinned_tuic = parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        pinned_tuic.tls_mut().unwrap().pcs = pin.into();
+        let err = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(pinned_tuic),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.0
+                .contains("tuic share links do not support TLS pinning"),
+            "{err:?}"
+        );
+
+        let mut pinned_naive =
+            parse_share_link("naive+https://u:pw@n.ex:443?sni=n.ex", None).unwrap();
+        pinned_naive.tls_mut().unwrap().pcs = pin.into();
+        let err = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(pinned_naive),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.0
+                .contains("naive share links do not support TLS pinning"),
+            "{err:?}"
+        );
+
+        let mut spki_vless =
+            parse_share_link("vless://u@e.x:443?security=tls&sni=e.x", None).unwrap();
+        spki_vless.tls_mut().unwrap().pcs = pin.into();
+        spki_vless.tls_mut().unwrap().pcs_kind = PinKind::Spki;
+        let err = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(spki_vless),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.0
+                .contains("vless share links do not support public key (SPKI) pinning"),
+            "{err:?}"
+        );
+
+        let unpinned_tuic = parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        let Response::Text(link) = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(unpinned_tuic),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(link.starts_with("tuic://"));
+
+        let unpinned_naive =
+            parse_share_link("naive+https://u:pw@n.ex:443?sni=n.ex", None).unwrap();
+        let Response::Text(link) = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(unpinned_naive),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(link.starts_with("naive+https://"));
+
+        let mut cert_vless =
+            parse_share_link("vless://u@e.x:443?security=tls&sni=e.x", None).unwrap();
+        cert_vless.tls_mut().unwrap().pcs = pin.into();
+        cert_vless.tls_mut().unwrap().pcs_kind = PinKind::Cert;
+        let Response::Text(link) = dispatch(
+            &p,
+            Command::BuildShareLink {
+                profile: Box::new(cert_vless),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(link.contains("pcs="));
     }
 
     #[tokio::test]

@@ -28,8 +28,8 @@ use crate::enums::{
     Security, SsMethod, VmessEnc,
 };
 use crate::mixins::{
-    Endpoint, GrpcTransport, H2Transport, HttpUpgradeTransport, KcpTransport, Meta, QuicTransport,
-    TcpTransport, Tls, Transport, WsTransport, XhttpTransport,
+    Endpoint, GrpcTransport, H2Transport, HttpUpgradeTransport, KcpTransport, Meta, PinKind,
+    QuicTransport, TcpTransport, Tls, Transport, WsTransport, XhttpTransport,
 };
 use crate::profile::{
     Anytls, Http, Hysteria2, Naive, Profile, Shadowsocks, Shadowtls, Socks, Trojan, Tuic, Vless,
@@ -1009,6 +1009,43 @@ fn userinfo(username: &str, password: &str) -> String {
     }
 }
 
+/// Whether a link may say "skip the certificate check". Only alongside a pin the
+/// link can carry: a public-key pin has no share-link field, and a link that skips
+/// verification without a pin hands the importer an unauthenticated dial. A pin the
+/// link cannot spell is dropped, so it does not license the skip either.
+fn export_insecure(tls: &Tls) -> bool {
+    if !tls.allow_insecure {
+        return false;
+    }
+    // No pin at all: the profile itself checks nothing, and the link says so.
+    if tls.pcs.is_empty() {
+        return true;
+    }
+    // A pin the link cannot carry, or one the importer cannot read, must not license
+    // the skip: the profile it came from fails closed, so the link has to as well.
+    link_pin(tls).is_some()
+}
+
+/// The certificate pin a share link can carry for `tls`: one the fields spell, and
+/// one that decodes to a SHA-256 digest.
+fn link_pin(tls: &Tls) -> Option<&str> {
+    let usable = crate::config_shared::decode_cert_pin_32(&tls.pcs).is_some();
+    (tls.pcs_kind == PinKind::Cert && usable).then_some(tls.pcs.as_str())
+}
+
+/// The pin a Hysteria2 profile records: its own `pinSHA256` (always a certificate
+/// hash) or, for a profile that only has the TLS mixin's field, that one.
+fn hysteria2_pin(h: &Hysteria2) -> Option<(&str, PinKind)> {
+    let (pin, kind): (&str, PinKind) = if !h.pin_sha256.is_empty() {
+        (&h.pin_sha256, PinKind::Cert)
+    } else {
+        (&h.tls.pcs, h.tls.pcs_kind)
+    };
+    // Same rule as [`link_pin`]: an unreadable or public-key pin is not written.
+    let usable = crate::config_shared::decode_cert_pin_32(pin).is_some();
+    (kind == PinKind::Cert && usable).then_some((pin, kind))
+}
+
 fn build_vmess(p: &Vmess) -> String {
     let t = &p.transport;
     let mut c = serde_json::Map::new();
@@ -1218,7 +1255,7 @@ fn build_url_based(p: &Profile) -> String {
     if tls.fingerprint != Fingerprint::Empty {
         q.set("fp", wire(&tls.fingerprint));
     }
-    if tls.allow_insecure {
+    if export_insecure(tls) {
         q.set("allowInsecure", "1");
     }
     if tls.security == Security::Reality {
@@ -1238,8 +1275,8 @@ fn build_url_based(p: &Profile) -> String {
     if !tls.vcn.is_empty() {
         q.set("vcn", tls.vcn.clone());
     }
-    if !tls.pcs.is_empty() {
-        q.set("pcs", tls.pcs.clone());
+    if let Some(pin) = link_pin(tls) {
+        q.set("pcs", pin.to_string());
     }
     if !tls.pqv.is_empty() {
         q.set("pqv", tls.pqv.clone());
@@ -1341,7 +1378,11 @@ fn build_hysteria2(p: &Hysteria2) -> String {
     if !p.tls.alpn.is_empty() {
         q.set("alpn", p.tls.alpn.join(","));
     }
-    if p.tls.allow_insecure {
+    // The link may skip the check only with a pin it also carries, or with no pin at
+    // all (the profile checks nothing either).
+    if p.tls.allow_insecure
+        && (hysteria2_pin(p).is_some() || p.pin_sha256.is_empty() && p.tls.pcs.is_empty())
+    {
         q.set("insecure", "1");
     }
     if p.obfs_type == Hysteria2Obfs::Salamander && !p.obfs_password.is_empty() {
@@ -1351,8 +1392,10 @@ fn build_hysteria2(p: &Hysteria2) -> String {
     if !p.ports.is_empty() {
         q.set("mport", p.ports.replace(':', "-"));
     }
-    if !p.pin_sha256.is_empty() {
-        q.set("pinSHA256", p.pin_sha256.clone());
+    // `pinSHA256` is a certificate hash. A public-key pin has no field here, and
+    // writing it there would make Hysteria compare a key hash with a certificate.
+    if let Some((pin, PinKind::Cert)) = hysteria2_pin(p) {
+        q.set("pinSHA256", pin.to_string());
     }
     let qs = q.finish();
     let qs = if qs.is_empty() {
@@ -1384,7 +1427,9 @@ fn build_tuic(p: &Tuic) -> String {
     if !p.tls.alpn.is_empty() {
         q.set("alpn", p.tls.alpn.join(","));
     }
-    if p.tls.allow_insecure {
+    // TUIC share links cannot carry a pin. If an active pin is present, it is
+    // lost on export, so allow_insecure must not be preserved.
+    if p.tls.allow_insecure && p.tls.pcs.is_empty() {
         q.set("allow_insecure", "1");
     }
     format!(
@@ -1409,14 +1454,14 @@ fn build_anytls(p: &Anytls) -> String {
     if p.tls.fingerprint != Fingerprint::Empty {
         q.set("fp", wire(&p.tls.fingerprint));
     }
-    if p.tls.allow_insecure {
+    if export_insecure(&p.tls) {
         q.set("allowInsecure", "1");
     }
     if !p.tls.ech.is_empty() {
         q.set("ech", p.tls.ech.clone());
     }
-    if !p.tls.pcs.is_empty() {
-        q.set("pcs", p.tls.pcs.clone());
+    if let Some(pin) = link_pin(&p.tls) {
+        q.set("pcs", pin.to_string());
     }
     let qs = q.finish();
     let qs = if qs.is_empty() {
@@ -1448,14 +1493,13 @@ fn build_naive(p: &Naive) -> String {
     if p.tls.fingerprint != Fingerprint::Empty {
         q.set("fp", wire(&p.tls.fingerprint));
     }
-    if p.tls.allow_insecure {
+    // Naive cannot enforce certificate or public-key pins. If an active pin is
+    // present, it is lost on export, so allow_insecure must not be preserved.
+    if p.tls.allow_insecure && p.tls.pcs.is_empty() {
         q.set("allowInsecure", "1");
     }
     if !p.tls.ech.is_empty() {
         q.set("ech", p.tls.ech.clone());
-    }
-    if !p.tls.pcs.is_empty() {
-        q.set("pcs", p.tls.pcs.clone());
     }
     let qs = q.finish();
     let qs = if qs.is_empty() {
@@ -1650,9 +1694,84 @@ pub fn parse_share_links(text: &str, group_id: Option<&str>) -> Vec<Profile> {
 
 // ======================= build =======================
 
-/// Build a share link from a [`Profile`] (`""` for `custom`, which has no URI).
-pub fn build_share_link(p: &Profile) -> String {
-    match p {
+/// Why a profile cannot be exported as a share link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareExportError {
+    InvalidPin { protocol: String },
+    UnsupportedPinProtocol(String),
+    UnsupportedPinKind { protocol: String, kind: PinKind },
+}
+
+impl std::fmt::Display for ShareExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ShareExportError::InvalidPin { protocol } => {
+                write!(f, "{protocol} share link has an unreadable TLS pin")
+            }
+            ShareExportError::UnsupportedPinProtocol(proto) => {
+                write!(f, "{proto} share links do not support TLS pinning")
+            }
+            ShareExportError::UnsupportedPinKind { protocol, kind } => {
+                let kind_str = match kind {
+                    PinKind::Spki => "public key (SPKI)",
+                    PinKind::LeafCert => "leaf-only certificate",
+                    PinKind::Cert => "unsupported",
+                };
+                write!(
+                    f,
+                    "{protocol} share links do not support {kind_str} pinning"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShareExportError {}
+
+fn profile_has_active_pin(p: &Profile) -> Option<(&str, PinKind)> {
+    let (pin, kind) = crate::core::recorded_pin(p)?;
+    let is_tls = matches!(
+        p,
+        Profile::Hysteria2(_)
+            | Profile::Tuic(_)
+            | Profile::Naive(_)
+            | Profile::Anytls(_)
+            | Profile::Shadowtls(_)
+    ) || p.tls().is_some_and(|t| t.security == Security::Tls);
+    if is_tls && !pin.is_empty() {
+        Some((pin, kind))
+    } else {
+        None
+    }
+}
+
+/// Checked share link export. Returns an error if the profile carries an active
+/// authentication policy (such as a TLS pin) that the share link wire format
+/// cannot express.
+pub fn export_share_link(p: &Profile) -> Result<String, ShareExportError> {
+    if let Some((pin, kind)) = profile_has_active_pin(p) {
+        if !matches!(
+            p,
+            Profile::Vless(_) | Profile::Trojan(_) | Profile::Anytls(_) | Profile::Hysteria2(_)
+        ) {
+            return Err(ShareExportError::UnsupportedPinProtocol(wire(
+                &p.protocol(),
+            )));
+        }
+        if kind != PinKind::Cert {
+            return Err(ShareExportError::UnsupportedPinKind {
+                protocol: wire(&p.protocol()),
+                kind,
+            });
+        }
+        if crate::config_shared::decode_cert_pin_32(pin).is_none() {
+            return Err(ShareExportError::InvalidPin {
+                protocol: wire(&p.protocol()),
+            });
+        }
+    }
+
+    Ok(match p {
         Profile::Vmess(v) => build_vmess(v),
         Profile::Vless(_) | Profile::Trojan(_) => build_url_based(p),
         Profile::Shadowsocks(s) => build_ss(s),
@@ -1665,7 +1784,12 @@ pub fn build_share_link(p: &Profile) -> String {
         Profile::Socks(s) => build_socks(s),
         Profile::Http(h) => build_http(h),
         Profile::Custom(_) => String::new(),
-    }
+    })
+}
+
+/// Build a share link from a [`Profile`] (`""` for `custom` or if the export is refused).
+pub fn build_share_link(p: &Profile) -> String {
+    export_share_link(p).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1757,16 +1881,31 @@ mod tests {
             v
         };
         let mut checked = 0;
+        let mut malformed_pins = 0;
         for c in &cases {
             let uri = c["uri"].as_str().unwrap();
             let Some(first) = parse_share_link(uri, None) else {
                 continue;
             };
-            let s1 = build_share_link(&first);
+            let s1 = match export_share_link(&first) {
+                Ok(link) => link,
+                Err(ShareExportError::InvalidPin { .. }) => {
+                    assert!(
+                        ["pcs=abc123sha256", "pinSHA256=AA%3DBB", "pcs=pin"]
+                            .iter()
+                            .any(|marker| uri.contains(marker)),
+                        "unexpected unreadable pin for {uri}"
+                    );
+                    malformed_pins += 1;
+                    continue;
+                }
+                Err(err) => panic!("unexpected export error for {uri}: {err}"),
+            };
             assert!(!s1.is_empty(), "empty build for {uri}");
             let second = parse_share_link(&s1, None)
                 .unwrap_or_else(|| panic!("re-parse failed for {uri} → {s1}"));
-            let s2 = build_share_link(&second);
+            let s2 = export_share_link(&second)
+                .unwrap_or_else(|err| panic!("re-export failed for {uri}: {err}"));
             let third = parse_share_link(&s2, None).unwrap();
             assert_eq!(s1, s2, "build not idempotent for {uri}");
             assert_eq!(norm(&second), norm(&third), "round-trip drift for {uri}");
@@ -1776,6 +1915,242 @@ mod tests {
             checked >= 20,
             "expected most cases parseable, got {checked}"
         );
+        assert_eq!(malformed_pins, 3);
+    }
+
+    #[test]
+    fn a_link_never_skips_verification_without_the_pin_it_carries() {
+        // The link can't carry a public-key pin, so exporting `allowInsecure` alone
+        // would hand the importer a dial with no certificate check at all.
+        let mut profile = parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.x:443?security=tls&sni=e.x&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&allowInsecure=1",
+            None,
+        )
+        .unwrap();
+        profile.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Spki;
+        assert!(matches!(
+            export_share_link(&profile),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::Spki }) if protocol == "vless"
+        ));
+        assert_eq!(build_share_link(&profile), "");
+        // A certificate pin still travels with the flag.
+        profile.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Cert;
+        let link = export_share_link(&profile).unwrap();
+        assert!(link.contains("allowInsecure=1"), "{link}");
+        assert!(
+            link.contains("pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            "{link}"
+        );
+        // An unreadable active pin cannot be dropped to produce a weaker link.
+        profile.tls_mut().unwrap().pcs = "not-a-digest".into();
+        assert!(matches!(
+            export_share_link(&profile),
+            Err(ShareExportError::InvalidPin { ref protocol }) if protocol == "vless"
+        ));
+        assert_eq!(build_share_link(&profile), "");
+    }
+
+    #[test]
+    fn a_hysteria2_link_never_skips_verification_without_its_pin() {
+        let p = parse_share_link(
+            "hysteria2://pw@hy.example:443?sni=hy.example&insecure=1&pinSHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        let link = export_share_link(&p).unwrap();
+        assert!(link.contains("pinSHA256="), "{link}");
+        assert!(link.contains("insecure=1"), "{link}");
+
+        let mut spki = p.clone();
+        if let crate::profile::Profile::Hysteria2(h) = &mut spki {
+            h.pin_sha256.clear();
+            h.tls.pcs = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+            h.tls.pcs_kind = crate::mixins::PinKind::Spki;
+        }
+        assert!(matches!(
+            export_share_link(&spki),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::Spki }) if protocol == "hysteria2"
+        ));
+        assert_eq!(build_share_link(&spki), "");
+    }
+
+    #[test]
+    fn a_hysteria2_link_carries_a_certificate_pin_from_the_tls_mixin() {
+        let mut p = parse_share_link("hysteria2://pw@hy.example:443?sni=hy.example", None).unwrap();
+        if let crate::profile::Profile::Hysteria2(h) = &mut p {
+            h.tls.pcs = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        }
+        let link = export_share_link(&p).unwrap();
+        assert!(
+            link.contains(
+                "pinSHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "{link}"
+        );
+
+        {
+            let Profile::Hysteria2(h) = &mut p else {
+                unreachable!()
+            };
+            h.pin_sha256 =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
+            h.tls.pcs_kind = PinKind::LeafCert;
+        }
+        let link = export_share_link(&p).unwrap();
+        assert!(
+            link.contains(&format!("pinSHA256={}", "f".repeat(64))),
+            "{link}"
+        );
+
+        {
+            let Profile::Hysteria2(h) = &mut p else {
+                unreachable!()
+            };
+            h.pin_sha256 = "not-a-digest".into();
+            h.tls.pcs_kind = PinKind::Cert;
+        }
+        assert!(matches!(
+            export_share_link(&p),
+            Err(ShareExportError::InvalidPin { ref protocol }) if protocol == "hysteria2"
+        ));
+    }
+
+    #[test]
+    fn shadowtls_export_refuses_an_active_pin() {
+        let mut p = parse_share_link("shadowtls://pw@st.ex:443?version=3", None).unwrap();
+        p.tls_mut().unwrap().security = Security::None;
+        p.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        assert!(matches!(
+            export_share_link(&p),
+            Err(ShareExportError::UnsupportedPinProtocol(ref protocol)) if protocol == "shadowtls"
+        ));
+    }
+
+    #[test]
+    fn tuic_export_refuses_pinned_profiles_and_preserves_unpinned() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pinned = parse_share_link(
+            "tuic://11111111-1111-1111-1111-111111111111:pw@t.ex:443?sni=t.ex&allow_insecure=1",
+            None,
+        )
+        .unwrap();
+        pinned.tls_mut().unwrap().pcs = pin.into();
+
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert!(matches!(
+                export_share_link(&pinned),
+                Err(ShareExportError::UnsupportedPinProtocol(ref proto)) if proto == "tuic"
+            ));
+            assert_eq!(build_share_link(&pinned), "");
+        }
+
+        // Without a pin, allow_insecure is preserved.
+        let mut unpinned = pinned.clone();
+        unpinned.tls_mut().unwrap().pcs.clear();
+        let link = export_share_link(&unpinned).unwrap();
+        assert!(link.contains("allow_insecure=1"), "{link}");
+        let reimported = parse_share_link(&link, None).unwrap();
+        assert!(reimported.tls().unwrap().allow_insecure);
+    }
+
+    #[test]
+    fn naive_export_refuses_pinned_profiles_and_preserves_unpinned() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pinned =
+            parse_share_link("naive+https://u:p@n.ex:443?sni=n.ex&allowInsecure=1", None).unwrap();
+        pinned.tls_mut().unwrap().pcs = pin.into();
+
+        for kind in [PinKind::Cert, PinKind::Spki] {
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert!(matches!(
+                export_share_link(&pinned),
+                Err(ShareExportError::UnsupportedPinProtocol(ref proto)) if proto == "naive"
+            ));
+            assert_eq!(build_share_link(&pinned), "");
+        }
+
+        // Without a pin, allowInsecure is preserved.
+        let mut unpinned = pinned.clone();
+        unpinned.tls_mut().unwrap().pcs.clear();
+        let link = export_share_link(&unpinned).unwrap();
+        assert!(link.contains("allowInsecure=1"), "{link}");
+        let reimported = parse_share_link(&link, None).unwrap();
+        assert!(reimported.tls().unwrap().allow_insecure);
+    }
+
+    #[test]
+    fn share_export_accepts_only_whole_certificate_pins() {
+        let mut profile = parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.x:443?security=tls&sni=e.x&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+        )
+        .unwrap();
+        profile.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Spki;
+        assert!(matches!(
+            export_share_link(&profile),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::Spki }) if protocol == "vless"
+        ));
+        assert_eq!(build_share_link(&profile), "");
+
+        profile.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::LeafCert;
+        assert!(matches!(
+            export_share_link(&profile),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::LeafCert }) if protocol == "vless"
+        ));
+
+        profile.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Cert;
+        let link = export_share_link(&profile).unwrap();
+        assert!(
+            link.contains("pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn trojan_and_anytls_refuse_spki_pins() {
+        let mut trojan =
+            parse_share_link("trojan://pw@tr.ex:443?security=tls&sni=tr.ex", None).unwrap();
+        trojan.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        trojan.tls_mut().unwrap().pcs_kind = PinKind::Spki;
+        assert!(matches!(
+            export_share_link(&trojan),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::Spki }) if protocol == "trojan"
+        ));
+
+        let mut anytls = parse_share_link("anytls://pw@at.ex:443?sni=at.ex", None).unwrap();
+        anytls.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        anytls.tls_mut().unwrap().pcs_kind = PinKind::Spki;
+        assert!(matches!(
+            export_share_link(&anytls),
+            Err(ShareExportError::UnsupportedPinKind { ref protocol, kind: PinKind::Spki }) if protocol == "anytls"
+        ));
+    }
+
+    #[test]
+    fn protocols_without_pin_wire_support_refuse_export_when_pinned() {
+        let mut ss = parse_share_link("ss://YWVzLTI1Ni1nY206cHc=@s.ex:8388#S", None).unwrap();
+        ss.tls_mut().unwrap().security = Security::Tls;
+        ss.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        assert!(matches!(
+            export_share_link(&ss),
+            Err(ShareExportError::UnsupportedPinProtocol(ref proto)) if proto == "shadowsocks"
+        ));
+
+        let mut vmess = parse_share_link(
+            "vmess://eyJhZGQiOiJleC5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJuZXQiOiJ0Y3AiLCJzY3kiOiJhdXRvIiwidGxzIjoidGxzIiwidm1lc3NHbG9iYWxQYWRkaW5nIjpmYWxzZSwidm1lc3NBdXRoZW50aWNhdGVkTGVuZ3RoIjpmYWxzZX0=",
+            None,
+        )
+        .unwrap();
+        vmess.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        assert!(matches!(
+            export_share_link(&vmess),
+            Err(ShareExportError::UnsupportedPinProtocol(ref proto)) if proto == "vmess"
+        ));
     }
 
     #[test]

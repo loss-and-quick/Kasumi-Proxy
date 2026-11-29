@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 
 use crate::chain::{chain_candidates, chain_hops};
+use crate::config_shared::decode_cert_pin_32;
 use crate::contract::{CoreConflict, HopConflict, TargetFallback, XrayOnlySetting};
 use crate::custom_sanitize::{has_unpinned_allow_insecure, sanitize_provider_xray};
 use crate::enums::{
     CoreEngine, Flow, HeaderType, Network, PacketEncoding, Security, SsMethod, TunEngine,
 };
-use crate::mixins::Transport;
+use crate::mixins::{PinKind, Transport};
 use crate::profile::{Custom, CustomOrigin, Profile, Protocol};
 use crate::state::AdvancedSettings;
 
@@ -56,14 +57,79 @@ pub fn default_core_for(proto: Protocol) -> CoreEngine {
 /// if it's selectable. A profile with a [`core_conflict`] keeps the core its
 /// protocol or transport pins.
 pub fn forced_core(p: &Profile) -> Option<CoreEngine> {
-    capability_core(p).or_else(|| skips_cert_check_unpinned(p).then_some(CoreEngine::SingBox))
+    capability_core(p).or_else(|| {
+        (skips_cert_check_unpinned(p) || spki_pinned(p) || leaf_cert_pinned(p))
+            .then_some(CoreEngine::SingBox)
+    })
 }
 
 /// TLS that skips the certificate check without a pinned certificate. Xray no
 /// longer can (a pin is its only way past the check), so this takes sing-box.
 pub(crate) fn skips_cert_check_unpinned(p: &Profile) -> bool {
-    p.tls()
-        .is_some_and(|t| t.security == Security::Tls && t.allow_insecure && t.pcs.is_empty())
+    xray_uses_tls(p) && p.tls().is_some_and(|t| t.allow_insecure) && recorded_pin(p).is_none()
+}
+
+fn xray_uses_tls(p: &Profile) -> bool {
+    matches!(p, Profile::Hysteria2(_)) || p.tls().is_some_and(|tls| tls.security == Security::Tls)
+}
+
+/// The pin a profile records, with what it hashes. Two fields can carry one:
+/// Hysteria2 has its own `pinSHA256`, which is always a certificate hash, and the
+/// TLS mixin holds `pcs` — a certificate hash from a share link unless an import
+/// marked it as a public key. Reading them in different builders (or reading the
+/// hash from one and the kind from the other) is how a certificate hash ends up
+/// compared as a public key, so every builder asks here.
+pub(crate) fn recorded_pin(p: &Profile) -> Option<(&str, PinKind)> {
+    // Emptiness is tested on the raw value: a pin of spaces is a pin the user
+    // configured and we cannot read, which every builder must treat as fail-closed,
+    // not as the absence of a pin.
+    if let Profile::Hysteria2(h) = p
+        && !h.pin_sha256.is_empty()
+    {
+        return Some((&h.pin_sha256, PinKind::Cert));
+    }
+    let tls = p.tls()?;
+    if tls.pcs.is_empty() {
+        return None;
+    }
+    Some((&tls.pcs, tls.pcs_kind))
+}
+
+pub(crate) fn xray_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
+    if xray_uses_tls(p) {
+        recorded_pin(p)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn singbox_tls_pin(p: &Profile) -> Option<(&str, PinKind)> {
+    if matches!(p, Profile::Naive(_)) {
+        return None;
+    }
+    let security = p.tls()?.security;
+    if security == Security::Tls
+        || (security != Security::Reality
+            && (matches!(p, Profile::Hysteria2(_)) || is_singbox_only(p.protocol())))
+    {
+        recorded_pin(p)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn invalid_tls_pin(p: &Profile) -> bool {
+    xray_tls_pin(p)
+        .or_else(|| singbox_tls_pin(p))
+        .is_some_and(|(pin, _)| decode_cert_pin_32(pin).is_none())
+}
+
+fn spki_pinned(p: &Profile) -> bool {
+    xray_tls_pin(p).is_some_and(|(_, kind)| kind == PinKind::Spki)
+}
+
+fn leaf_cert_pinned(p: &Profile) -> bool {
+    xray_tls_pin(p).is_some_and(|(_, kind)| kind == PinKind::LeafCert)
 }
 
 /// Why no core can run the profile as configured, if none can.
@@ -71,8 +137,34 @@ pub fn core_conflict(p: &Profile) -> Option<CoreConflict> {
     if let Profile::Custom(c) = p {
         return custom_allows_insecure_unpinned(c).then_some(CoreConflict::CustomAllowInsecure);
     }
-    (capability_core(p) == Some(CoreEngine::Xray) && skips_cert_check_unpinned(p))
-        .then_some(CoreConflict::UnpinnedInsecureTls)
+    if matches!(p, Profile::Naive(_)) && recorded_pin(p).is_some() {
+        return Some(CoreConflict::NaivePinUnsupported);
+    }
+    if invalid_tls_pin(p) {
+        return Some(CoreConflict::InvalidTlsPin);
+    }
+    if capability_core(p) != Some(CoreEngine::Xray) {
+        return None;
+    }
+    // Xray can neither skip the certificate check nor compare a public-key hash,
+    // nor verify certificate pins with leaf-only scope.
+    if spki_pinned(p) {
+        return Some(CoreConflict::SpkiPinNeedsSingBox);
+    }
+    if leaf_cert_pinned(p) {
+        return Some(CoreConflict::LeafCertPinNeedsSingBox);
+    }
+    skips_cert_check_unpinned(p).then_some(CoreConflict::UnpinnedInsecureTls)
+}
+
+pub(crate) fn singbox_admission_conflict(p: &Profile) -> Option<CoreConflict> {
+    match core_conflict(p)? {
+        conflict @ (CoreConflict::InvalidTlsPin
+        | CoreConflict::NaivePinUnsupported
+        | CoreConflict::SpkiPinNeedsSingBox
+        | CoreConflict::LeafCertPinNeedsSingBox) => Some(conflict),
+        _ => None,
+    }
 }
 
 /// Checked on what xray would load: a provider config only once sanitised, so an
@@ -90,14 +182,16 @@ fn custom_allows_insecure_unpinned(c: &Custom) -> bool {
 
 /// Whether xray can build an outbound for `p`. It has dropped its QUIC and HTTP/2
 /// transports and rejects a config naming either, has no outbound for the
-/// sing-box-only protocols or a custom config, and would check the certificate
-/// of TLS that skips the check unpinned.
+/// sing-box-only protocols or a custom config, and cannot honor unpinned insecure
+/// TLS, public-key pins or unreadable certificate pins.
 pub(crate) fn xray_builds(p: &Profile) -> bool {
     !(is_singbox_only(p.protocol())
         || p.protocol() == Protocol::Custom
         || matches!(p.transport(), Some(Transport::Quic(_) | Transport::H2(_)))
         || matches!(p, Profile::Shadowsocks(ss) if plaintext_ss(ss.method))
-        || skips_cert_check_unpinned(p))
+        || skips_cert_check_unpinned(p)
+        || xray_tls_pin(p)
+            .is_some_and(|(pin, kind)| kind != PinKind::Cert || decode_cert_pin_32(pin).is_none()))
 }
 
 /// Xray dropped its plaintext Shadowsocks ciphers (`none` / `plain`) in 26.10;
@@ -109,21 +203,41 @@ fn plaintext_ss(method: SsMethod) -> bool {
 /// Why `core` can't build `target` as the outbound of another profile's routing
 /// rule. The config builders then send that rule's traffic through the active
 /// proxy rather than fail the whole config.
-pub fn rule_target_fallback(target: &Profile, core: CoreEngine) -> Option<TargetFallback> {
+pub fn rule_target_fallback(
+    target: &Profile,
+    core: CoreEngine,
+    profiles: &[Profile],
+) -> Option<TargetFallback> {
     if let Profile::Custom(_) = target {
         return Some(TargetFallback::CustomConfig);
     }
-    (core == CoreEngine::Xray && !xray_builds(target)).then(|| match core_conflict(target) {
+    if let Err(conflict) = chain_forced_core(target, profiles) {
+        return Some(TargetFallback::CantStart { conflict });
+    }
+    let hops = chain_hops(target, profiles).unwrap_or_default();
+    let members = || std::iter::once(target).chain(hops.iter().copied());
+    if let Some(conflict) = members().filter_map(singbox_admission_conflict).next() {
+        return Some(TargetFallback::CantStart { conflict });
+    }
+    if core != CoreEngine::Xray {
+        return None;
+    }
+    let mut unsupported = members().filter(|p| !xray_builds(p)).peekable();
+    unsupported.peek()?;
+    Some(match unsupported.find_map(core_conflict) {
         Some(conflict) => TargetFallback::CantStart { conflict },
         None => TargetFallback::SingBoxOnly,
     })
 }
 
 /// [`rule_target_fallback`] for every core that has one.
-pub fn rule_target_fallbacks(target: &Profile) -> BTreeMap<CoreEngine, TargetFallback> {
+pub fn rule_target_fallbacks(
+    target: &Profile,
+    profiles: &[Profile],
+) -> BTreeMap<CoreEngine, TargetFallback> {
     use strum::IntoEnumIterator;
     CoreEngine::iter()
-        .filter_map(|core| rule_target_fallback(target, core).map(|f| (core, f)))
+        .filter_map(|core| rule_target_fallback(target, core, profiles).map(|f| (core, f)))
         .collect()
 }
 
@@ -536,6 +650,33 @@ mod tests {
     }
 
     #[test]
+    fn a_hysteria2_certificate_pin_allows_xray_without_pki() {
+        let digest = PIN.strip_prefix("pcs=").unwrap();
+        let mut pinned = p(&format!(
+            "hysteria2://pw@h.x:443?insecure=1&pinSHA256={digest}"
+        ));
+        pinned.tls_mut().unwrap().vcn = "h.x".into();
+        assert_eq!(forced_core(&pinned), Some(CoreEngine::Xray));
+        assert_eq!(core_conflict(&pinned), None);
+        assert!(xray_builds(&pinned));
+    }
+
+    #[test]
+    fn dormant_pcs_does_not_constrain_xray_outside_tls() {
+        for security in [Security::None, Security::Reality] {
+            for kind in [PinKind::Cert, PinKind::Spki] {
+                let mut profile = p("vless://u@e.x:443?type=ws&security=tls&pcs=aabb");
+                let tls = profile.tls_mut().unwrap();
+                tls.security = security;
+                tls.pcs_kind = kind;
+                assert!(xray_tls_pin(&profile).is_none());
+                assert_ne!(forced_core(&profile), Some(CoreEngine::SingBox));
+                assert!(xray_builds(&profile));
+            }
+        }
+    }
+
+    #[test]
     fn an_xray_only_unpinned_insecure_profile_is_refused() {
         let xhttp = p(&format!("vless://u@e.x:443?type=xhttp&{INSECURE}"));
         assert_eq!(
@@ -561,9 +702,113 @@ mod tests {
     }
 
     #[test]
+    fn a_public_key_pinned_profile_runs_on_singbox() {
+        use CoreEngine::SingBox;
+        let mut spki = p(&format!(
+            "vless://u@e.x:443?type=ws&security=tls&sni=e.x&{PIN}"
+        ));
+        let tls = spki.tls_mut().unwrap();
+        tls.pcs_kind = crate::mixins::PinKind::Spki;
+        // Only sing-box compares a public-key hash, so the profile takes it.
+        assert_eq!(forced_core(&spki), Some(SingBox));
+        assert_eq!(core_conflict(&spki), None);
+        // Where xray is the only core that can build the transport, no core can
+        // honour the pin, and the reason names the pin rather than `allowInsecure`.
+        let mut xhttp = p(&format!(
+            "vless://u@e.x:443?type=xhttp&security=tls&sni=e.x&{PIN}"
+        ));
+        xhttp.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Spki;
+        assert_eq!(forced_core(&xhttp), Some(CoreEngine::Xray));
+        assert_eq!(
+            core_conflict(&xhttp),
+            Some(CoreConflict::SpkiPinNeedsSingBox)
+        );
+    }
+
+    #[test]
+    fn a_public_key_pinned_rule_target_falls_back() {
+        // Xray can build the transport, but it has no field for the pin, so the
+        // outbound would dial without it — the same answer as a sing-box-only target.
+        let mut target = p(&format!(
+            "vless://u@e.x:443?type=ws&security=tls&sni=e.x&{PIN}"
+        ));
+        target.tls_mut().unwrap().pcs_kind = crate::mixins::PinKind::Spki;
+        assert_eq!(
+            rule_target_fallbacks(&target, &[]),
+            BTreeMap::from([(CoreEngine::Xray, TargetFallback::SingBoxOnly)])
+        );
+    }
+
+    #[test]
+    fn naive_with_pin_reports_unsupported_pin_conflict() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let unpinned = p("naive+https://u:p@n.ex:443?sni=n.ex");
+        assert_eq!(core_conflict(&unpinned), None);
+
+        for (pin_val, kind) in [
+            (valid_hash, PinKind::Cert),
+            (valid_hash, PinKind::Spki),
+            ("aabb", PinKind::Cert),
+        ] {
+            let mut pinned = p(&format!(
+                "naive+https://u:p@n.ex:443?sni=n.ex&pcs={pin_val}"
+            ));
+            pinned.tls_mut().unwrap().pcs_kind = kind;
+            assert_eq!(
+                core_conflict(&pinned),
+                Some(CoreConflict::NaivePinUnsupported)
+            );
+            assert!(singbox_tls_pin(&pinned).is_none());
+            for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+                assert_eq!(
+                    rule_target_fallback(&pinned, core, &[]),
+                    Some(TargetFallback::CantStart {
+                        conflict: CoreConflict::NaivePinUnsupported,
+                    })
+                );
+            }
+        }
+
+        let target = chained("vless://u@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "naive+https://u:p@hop.ex:443?sni=hop.ex&pcs=aabb",
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs = valid_hash.into();
+        let profiles = [target, hop];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&profiles[0], core, &profiles),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::NaivePinUnsupported,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_pin_reports_a_conflict_instead_of_suggesting_singbox() {
+        for transport in ["ws", "xhttp"] {
+            let target = p(&format!(
+                "vless://u@e.x:443?type={transport}&security=tls&pcs=aabb"
+            ));
+            assert_eq!(core_conflict(&target), Some(CoreConflict::InvalidTlsPin));
+            for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+                assert_eq!(
+                    rule_target_fallback(&target, core, &[]),
+                    Some(TargetFallback::CantStart {
+                        conflict: CoreConflict::InvalidTlsPin,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rule_target_fallback_names_why() {
         use CoreEngine::{SingBox, Xray};
-        let fallbacks = |uri: &str| rule_target_fallbacks(&p(uri));
+        let fallbacks = |uri: &str| rule_target_fallbacks(&p(uri), &[]);
         assert_eq!(
             fallbacks("vless://u@e.x:443?type=tcp&security=tls"),
             BTreeMap::new()
@@ -600,7 +845,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            rule_target_fallbacks(&custom),
+            rule_target_fallbacks(&custom, &[]),
             BTreeMap::from([
                 (Xray, TargetFallback::CustomConfig),
                 (SingBox, TargetFallback::CustomConfig),
@@ -972,5 +1217,76 @@ mod tests {
             )),
             Some(CoreEngine::SingBox)
         );
+    }
+
+    #[test]
+    fn leaf_cert_pinned_profile_forces_singbox_or_reports_conflict() {
+        let mut leaf = p(&format!("vless://u@e.x:443?type=ws&security=tls&{PIN}"));
+        leaf.tls_mut().unwrap().pcs_kind = PinKind::LeafCert;
+        assert_eq!(forced_core(&leaf), Some(CoreEngine::SingBox));
+        assert_eq!(core_conflict(&leaf), None);
+
+        let mut xhttp = p(&format!("vless://u@e.x:443?type=xhttp&security=tls&{PIN}"));
+        xhttp.tls_mut().unwrap().pcs_kind = PinKind::LeafCert;
+        assert_eq!(forced_core(&xhttp), Some(CoreEngine::Xray));
+        assert_eq!(
+            core_conflict(&xhttp),
+            Some(CoreConflict::LeafCertPinNeedsSingBox)
+        );
+    }
+
+    #[test]
+    fn rule_target_fallback_handles_conflicting_hops_and_chains() {
+        let target = chained("vless://u@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            &format!("vless://u@hop.ex:443?type=xhttp&security=tls&{PIN}"),
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs_kind = PinKind::Spki;
+        let profiles = [target.clone(), hop];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&profiles[0], core, &profiles),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::SpkiPinNeedsSingBox,
+                })
+            );
+        }
+
+        let mut hop_leaf = chained(
+            &format!("vless://u@hop.ex:443?type=xhttp&security=tls&{PIN}"),
+            "hop",
+            None,
+        );
+        hop_leaf.tls_mut().unwrap().pcs_kind = PinKind::LeafCert;
+        let profiles_leaf = [target, hop_leaf];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&profiles_leaf[0], core, &profiles_leaf),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::LeafCertPinNeedsSingBox,
+                })
+            );
+        }
+
+        let xray_member = chained(
+            "vless://u@xray.ex:443?type=xhttp&security=tls",
+            "exit",
+            Some("sing"),
+        );
+        let singbox_member = chained("tuic://u:pw@sing.ex:443?sni=sing.ex", "sing", None);
+        let chain_conflict_profiles = [xray_member, singbox_member];
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&chain_conflict_profiles[0], core, &chain_conflict_profiles),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::ChainCoreConflict {
+                        xray: "exit".into(),
+                        sing_box: "sing".into(),
+                    },
+                })
+            );
+        }
     }
 }

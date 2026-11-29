@@ -500,3 +500,26 @@ describe("dispatch-bridge subscription filter and security", () => {
     });
   });
 });
+
+describe("dispatch-bridge share link building", () => {
+  it("buildShareLink dispatches buildShareLink and returns text", async () => {
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "text", value: "vless://example" }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const profile = { protocol: "vless" } as Profile;
+    expect(await bridge.buildShareLink(profile)).toBe("vless://example");
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "buildShareLink", profile });
+  });
+
+  it("buildShareLink propagates backend error on refusal", async () => {
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw new Error("tuic share links do not support TLS pinning");
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const profile = { protocol: "tuic" } as Profile;
+    await expect(bridge.buildShareLink(profile)).rejects.toThrow(
+      "tuic share links do not support TLS pinning",
+    );
+  });
+});

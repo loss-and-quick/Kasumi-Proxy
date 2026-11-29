@@ -19,8 +19,14 @@
 //! catches what needs no core. Point at custom binaries with `KASUMI_XRAY_BIN` /
 //! `KASUMI_SINGBOX_BIN`.
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use strum::IntoEnumIterator;
@@ -39,8 +45,8 @@ use kasumi_core::profile::{Profile, Protocol};
 use kasumi_core::share::parse_share_link;
 use kasumi_core::singbox_config::{SINGBOX_ESCAPE_MARK, apply_singbox_cache_file};
 use kasumi_core::state::{
-    AdvancedSettings, DomainStrategy, LogLevel, MuxXudp443, RoutingMode, RoutingRule,
-    SingboxFragment, SingboxStack,
+    AdvancedSettings, DomainStrategy, LogLevel, MuxXudp443, ProxyMode, RoutingMode, RoutingRule,
+    SingboxFragment, SingboxStack, force_socks_port,
 };
 use kasumi_core::sub_ingest::{IngestInput, ingest};
 use kasumi_core::xray_config::{
@@ -2391,4 +2397,544 @@ fn every_shadowsocks_cipher_validates_on_a_core_that_runs_it() {
         }
     }
     validate_all(cases);
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child process exists")
+    }
+
+    fn check_alive(&mut self) -> Result<(), String> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(());
+        };
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "child process exited prematurely with status {status}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct EchoWorkerGuard {
+    running: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for EchoWorkerGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn leaf_cert_sha256(cert_pem_path: &Path) -> (String, String) {
+    let pem = std::fs::read_to_string(cert_pem_path).expect("read cert pem fixture");
+    let der_b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(&der_b64)
+        .expect("decode cert der");
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&der);
+    let hex = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+    (hex, b64)
+}
+
+fn socks5_connect_ipv4(
+    socks_port: u16,
+    target_ip: [u8; 4],
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{socks_port}"))
+        .map_err(|e| format!("connect to socks port failed: {e}"))?;
+    let timeout = Some(Duration::from_secs(3));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("write socks5 greeting failed: {e}"))?;
+    let mut greeting_resp = [0u8; 2];
+    stream
+        .read_exact(&mut greeting_resp)
+        .map_err(|e| format!("read socks5 greeting failed: {e}"))?;
+    if greeting_resp != [0x05, 0x00] {
+        return Err(format!("socks5 greeting rejected: {:?}", greeting_resp));
+    }
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&target_ip);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("write socks5 connect req failed: {e}"))?;
+
+    let mut connect_resp = [0u8; 4];
+    stream
+        .read_exact(&mut connect_resp)
+        .map_err(|e| format!("read socks5 connect resp failed: {e}"))?;
+    if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
+        return Err(format!(
+            "socks5 connect rejected with status 0x{:02x}",
+            connect_resp[1]
+        ));
+    }
+    match connect_resp[3] {
+        0x01 => {
+            let mut addr = [0u8; 6];
+            let _ = stream.read_exact(&mut addr);
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            let _ = stream.read_exact(&mut len);
+            let mut rem = vec![0u8; len[0] as usize + 2];
+            let _ = stream.read_exact(&mut rem);
+        }
+        0x04 => {
+            let mut addr = [0u8; 18];
+            let _ = stream.read_exact(&mut addr);
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
+
+fn wait_for_child_port(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "child process exited prematurely with status {status} before port {port} opened"
+            ));
+        }
+        if let Ok(stream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
+            drop(stream);
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        return Err(format!(
+            "child process exited with status {status} while waiting for port {port}"
+        ));
+    }
+    Err(format!(
+        "port {port} did not become available within {timeout:?}"
+    ))
+}
+
+fn reserve_client_ports() -> Result<(u16, u16, u16), String> {
+    for _ in 0..100 {
+        let Ok(l_socks) = TcpListener::bind("127.0.0.1:0") else {
+            continue;
+        };
+        let socks = l_socks.local_addr().map_err(|e| e.to_string())?.port();
+
+        let Ok(l_http) = TcpListener::bind("127.0.0.1:0") else {
+            continue;
+        };
+        let http = l_http.local_addr().map_err(|e| e.to_string())?.port();
+
+        let force = force_socks_port(socks, http);
+        if force == socks || force == http {
+            continue;
+        }
+
+        let Ok(l_force) = TcpListener::bind(format!("127.0.0.1:{force}")) else {
+            continue;
+        };
+
+        drop(l_force);
+        drop(l_http);
+        drop(l_socks);
+        return Ok((socks, http, force));
+    }
+    Err("failed to reserve non-colliding client inbound ports (socks, http, force)".to_string())
+}
+
+fn read_http_response_body(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + timeout;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut response_buf = Vec::new();
+    let mut header_end = None;
+    let mut content_length = None;
+
+    while Instant::now() < deadline {
+        let mut chunk = [0u8; 512];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                response_buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = response_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let header_bytes = &response_buf[..pos];
+                    let header_str = String::from_utf8_lossy(header_bytes);
+                    for line in header_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(len) = v.trim().parse::<usize>()
+                        {
+                            content_length = Some(len);
+                        }
+                    }
+                    header_end = Some(pos + 4);
+                }
+                if let (Some(body_start), Some(cl)) = (header_end, content_length)
+                    && response_buf.len() >= body_start + cl
+                {
+                    return Ok(response_buf[body_start..body_start + cl].to_vec());
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("error reading HTTP response: {e}")),
+        }
+    }
+
+    if let (Some(body_start), Some(cl)) = (header_end, content_length) {
+        if response_buf.len() >= body_start + cl {
+            return Ok(response_buf[body_start..body_start + cl].to_vec());
+        }
+        return Err(format!(
+            "timed out reading complete HTTP body: expected {cl} bytes, got {}",
+            response_buf.len().saturating_sub(body_start)
+        ));
+    }
+
+    if let Some(body_start) = header_end
+        && !response_buf[body_start..].is_empty()
+    {
+        return Ok(response_buf[body_start..].to_vec());
+    }
+
+    Err(format!(
+        "timed out waiting for HTTP response headers within {timeout:?}"
+    ))
+}
+
+struct SpawnedClient {
+    guard: ChildGuard,
+    force_port: u16,
+    built_config: serde_json::Value,
+    _temp_dir: tempfile::TempDir,
+}
+
+fn spawn_trojan_client(
+    singbox_bin: &Path,
+    server_port: u16,
+    pin_hex: &str,
+    label: &str,
+) -> Result<SpawnedClient, String> {
+    let mut profile = parse_share_link(
+        &format!(
+            "trojan://fixture-password@127.0.0.1:{server_port}?security=tls&sni=localhost&pcs={pin_hex}#{label}"
+        ),
+        None,
+    )
+    .ok_or_else(|| "parse share link failed".to_string())?;
+    profile.meta_mut().core_type = Some(CoreEngine::SingBox);
+
+    let (socks_port, http_port, force_port) = reserve_client_ports()?;
+
+    let settings = AdvancedSettings {
+        local_socks_port: Some(socks_port),
+        local_http_port: Some(http_port),
+        proxy_mode: ProxyMode::ProxyOnly,
+        routing_mode: RoutingMode::Global,
+        ..Default::default()
+    };
+
+    let built = build_core_config(
+        &profile,
+        &settings,
+        &[],
+        std::slice::from_ref(&profile),
+        "",
+        HOST,
+    )
+    .map_err(|e| format!("build client config: {e}"))?;
+
+    let client_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let client_cfg_path = client_dir.path().join("client.json");
+    std::fs::write(
+        &client_cfg_path,
+        serde_json::to_string_pretty(&built.config).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let client_log_path = client_dir.path().join("client.log");
+    let client_log_file = std::fs::File::create(&client_log_path).map_err(|e| e.to_string())?;
+    let client_log_file_err = client_log_file.try_clone().map_err(|e| e.to_string())?;
+
+    let client_child = Command::new(singbox_bin)
+        .current_dir(client_dir.path())
+        .args(["run", "-c"])
+        .arg(&client_cfg_path)
+        .stdout(client_log_file)
+        .stderr(client_log_file_err)
+        .spawn()
+        .map_err(|e| format!("spawn sing-box client: {e}"))?;
+
+    let mut guard = ChildGuard::new(client_child);
+    wait_for_child_port(guard.child_mut(), force_port, Duration::from_secs(3)).map_err(|e| {
+        let log = std::fs::read_to_string(&client_log_path).unwrap_or_default();
+        format!(
+            "client ({label}) failed readiness check on port {force_port}: {e}\nclient log:\n{log}"
+        )
+    })?;
+
+    Ok(SpawnedClient {
+        guard,
+        force_port,
+        built_config: built.config,
+        _temp_dir: client_dir,
+    })
+}
+
+/// Proves with the pinned real sing-box core and a benign localhost TLS fixture that:
+/// 1. The app-generated leaf certificate pin (`certificate_sha256`) accepts the correct
+///    digest and successfully completes the TLS handshake to the local server fixture.
+/// 2. The same local handshake rejects a different digest with an unrecognized peer certificate error.
+#[test]
+fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
+    let Some(singbox_bin) = find_core("KASUMI_SINGBOX_BIN", "sing-box") else {
+        eprintln!("sing-box binary not found: skipping real-core TLS handshake pin test");
+        return;
+    };
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cert_path = manifest_dir.join("tests/fixtures/localhost-cert.pem");
+    let mut key_path = manifest_dir.join("tests/fixtures/localhost-key.pem");
+    if !cert_path.is_file() {
+        cert_path = manifest_dir.join("../kasumi-backend/tests/fixtures/localhost-cert.pem");
+        key_path = manifest_dir.join("../kasumi-backend/tests/fixtures/localhost-key.pem");
+    }
+    assert!(
+        cert_path.is_file(),
+        "localhost-cert.pem must exist at {}",
+        cert_path.display()
+    );
+    assert!(
+        key_path.is_file(),
+        "localhost-key.pem must exist at {}",
+        key_path.display()
+    );
+
+    let (correct_hex, correct_b64) = leaf_cert_sha256(&cert_path);
+    let wrong_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    // 1. Benign localhost echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind echo listener");
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    echo_listener
+        .set_nonblocking(true)
+        .expect("set nonblocking echo listener");
+    let echo_running = Arc::new(AtomicBool::new(true));
+    let r = echo_running.clone();
+    let echo_thread = thread::spawn(move || {
+        while r.load(Ordering::Relaxed) {
+            match echo_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let io_timeout = Some(Duration::from_secs(2));
+                    let _ = stream.set_read_timeout(io_timeout);
+                    let _ = stream.set_write_timeout(io_timeout);
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHELLO-FIXTURE",
+                    );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let _echo_guard = EchoWorkerGuard {
+        running: echo_running,
+        handle: Some(echo_thread),
+    };
+
+    // 2. Benign localhost TLS Trojan server using the localhost fixture
+    let server_listener = TcpListener::bind("127.0.0.1:0").expect("bind server listener");
+    let server_port = server_listener.local_addr().unwrap().port();
+    drop(server_listener);
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let server_cfg_path = server_dir.path().join("server.json");
+    let server_config = json!({
+        "log": { "level": "warn" },
+        "inbounds": [
+            {
+                "type": "trojan",
+                "tag": "trojan-in",
+                "listen": "127.0.0.1",
+                "listen_port": server_port,
+                "users": [{ "password": "fixture-password" }],
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate_path": cert_path.to_str().unwrap(),
+                    "key_path": key_path.to_str().unwrap()
+                }
+            }
+        ],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "rules": [
+                {
+                    "outbound": "direct",
+                    "override_address": "127.0.0.1",
+                    "override_port": echo_port
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &server_cfg_path,
+        serde_json::to_string_pretty(&server_config).unwrap(),
+    )
+    .unwrap();
+
+    let server_log_path = server_dir.path().join("server.log");
+    let server_log_file = std::fs::File::create(&server_log_path).unwrap();
+    let server_log_file_err = server_log_file.try_clone().unwrap();
+
+    let server_child = Command::new(&singbox_bin)
+        .current_dir(server_dir.path())
+        .args(["run", "-c"])
+        .arg(&server_cfg_path)
+        .stdout(server_log_file)
+        .stderr(server_log_file_err)
+        .spawn()
+        .expect("spawn sing-box server");
+    let mut server_guard = ChildGuard::new(server_child);
+
+    wait_for_child_port(
+        server_guard.child_mut(),
+        server_port,
+        Duration::from_secs(3),
+    )
+    .unwrap_or_else(|e| {
+        let log = std::fs::read_to_string(&server_log_path).unwrap_or_default();
+        panic!("server failed readiness check on port {server_port}: {e}\nserver log:\n{log}");
+    });
+
+    // 3. Client with MATCHING leaf certificate pin
+    let mut matching_client =
+        spawn_trojan_client(&singbox_bin, server_port, &correct_hex, "matching-pin")
+            .expect("spawn matching client");
+
+    let outbound_tls = &matching_client.built_config["outbounds"][0]["tls"];
+    assert_eq!(
+        outbound_tls["certificate_sha256"],
+        json!([correct_b64]),
+        "app must emit leaf certificate pin under certificate_sha256"
+    );
+    assert!(
+        outbound_tls.get("certificate_public_key_sha256").is_none(),
+        "app must not emit leaf certificate pin under certificate_public_key_sha256"
+    );
+
+    matching_client
+        .guard
+        .check_alive()
+        .expect("matching client child must remain alive");
+
+    let mut stream = socks5_connect_ipv4(matching_client.force_port, [127, 0, 0, 1], echo_port)
+        .expect("handshake with matching leaf certificate pin must succeed");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write http request");
+
+    let body = read_http_response_body(&mut stream, Duration::from_secs(3))
+        .expect("read complete HTTP body under deadline");
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        body_str.contains("HELLO-FIXTURE"),
+        "must receive echo response through tunnel: {body_str}"
+    );
+
+    drop(matching_client);
+
+    // 4. Client with DIFFERENT / MISMATCHING leaf certificate pin
+    let mut wrong_client = spawn_trojan_client(&singbox_bin, server_port, wrong_hex, "wrong-pin")
+        .expect("spawn wrong client");
+
+    let wrong_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert_eq!(
+        wrong_client.built_config["outbounds"][0]["tls"]["certificate_sha256"],
+        json!([wrong_b64]),
+        "app must emit wrong leaf certificate pin under certificate_sha256"
+    );
+
+    wrong_client
+        .guard
+        .check_alive()
+        .expect("wrong-pin client child must remain alive");
+
+    let mut connect_result =
+        socks5_connect_ipv4(wrong_client.force_port, [127, 0, 0, 1], echo_port);
+    let mut data_received = false;
+    if let Ok(ref mut s) = connect_result {
+        let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        if let Ok(body) = read_http_response_body(s, Duration::from_millis(500)) {
+            data_received = !body.is_empty();
+        } else {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut buf = [0u8; 128];
+            if let Ok(n) = s.read(&mut buf) {
+                data_received = n > 0;
+            }
+        }
+    }
+
+    drop(wrong_client);
+
+    thread::sleep(Duration::from_millis(50));
+    let server_log = std::fs::read_to_string(&server_log_path).unwrap_or_default();
+
+    assert!(
+        !data_received,
+        "handshake with mismatching leaf certificate pin must not transfer data"
+    );
+    assert!(
+        server_log.contains("tls: bad certificate"),
+        "server must record TLS bad certificate rejection from client with wrong pin: {server_log}"
+    );
 }

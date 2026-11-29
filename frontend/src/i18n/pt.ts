@@ -738,6 +738,14 @@ const pt = {
     "Não pode iniciar: este perfil só roda no xray, que não ignora mais a verificação de certificados. Preencha “{pin}” ou desative “{insecure}”.",
   "profiles.conflict.customAllowInsecure":
     "Não pode iniciar: esta configuração usa “{insecure}”, que o xray não aceita mais. Adicione “{pin}” ao lado ou remova-o.",
+  "profiles.conflict.invalidTlsPin":
+    "Não é possível iniciar: a impressão digital TLS fixada não é um hash SHA-256 válido.",
+  "profiles.conflict.naivePinUnsupported":
+    "Não é possível iniciar: o Naive usa o Cronet para TLS, que não suporta a fixação de certificados ou chaves públicas. Remova a fixação no editor.",
+  "profiles.conflict.spkiPinNeedsSingBox":
+    "Não é possível iniciar: a impressão fixada é a chave pública do certificado, que só o sing-box verifica, e este perfil precisa do xray. Fixe a impressão do certificado (SHA-256).",
+  "profiles.conflict.leafCertPinNeedsSingBox":
+    "Não é possível iniciar: a impressão fixada é do certificado final, que só o sing-box verifica, e este perfil precisa do xray. Fixe a impressão do certificado (SHA-256).",
   // subscriptions extra
   "subs.saved": "Assinatura salva",
   "subs.deleted": "Assinatura excluída",

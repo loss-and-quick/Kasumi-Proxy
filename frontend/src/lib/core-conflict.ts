@@ -15,6 +15,14 @@ export function coreConflictText(t: Translate, conflict: CoreConflict): string {
         insecure: "allowInsecure",
         pin: "pinnedPeerCertSha256",
       });
+    case "spkiPinNeedsSingBox":
+      return t("profiles.conflict.spkiPinNeedsSingBox");
+    case "leafCertPinNeedsSingBox":
+      return t("profiles.conflict.leafCertPinNeedsSingBox");
+    case "invalidTlsPin":
+      return t("profiles.conflict.invalidTlsPin");
+    case "naivePinUnsupported":
+      return t("profiles.conflict.naivePinUnsupported");
     case "chainCoreConflict":
       return t("editor.engineChainConflict", {
         xray: conflict.xray,
