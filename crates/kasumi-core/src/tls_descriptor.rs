@@ -96,6 +96,16 @@ pub fn resolve_tls_probe_descriptor(
         return TlsProbeDescriptor::ineligible("ECH handshakes cannot be probed");
     }
 
+    if !tls.tls_min_version.is_empty()
+        || !tls.tls_max_version.is_empty()
+        || !tls.tls_cipher_suites.is_empty()
+        || !tls.tls_curve_preferences.is_empty()
+    {
+        return TlsProbeDescriptor::ineligible(
+            "The probe cannot reproduce custom TLS versions, cipher suites, or curve preferences",
+        );
+    }
+
     let Some(ep) = profile.endpoint() else {
         return TlsProbeDescriptor::ineligible("Profile has no endpoint");
     };
@@ -307,6 +317,24 @@ mod tests {
         )
         .unwrap();
         assert!(!resolve_tls_probe_descriptor(&kcp_profile, &settings, &[]).eligible);
+    }
+
+    #[test]
+    fn custom_tls_handshake_constraints_are_ineligible() {
+        let constraints: [fn(&mut crate::mixins::Tls); 4] = [
+            |tls| tls.tls_min_version = "1.2".into(),
+            |tls| tls.tls_max_version = "1.2".into(),
+            |tls| tls.tls_cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()],
+            |tls| tls.tls_curve_preferences = vec!["X25519".into()],
+        ];
+        for apply in constraints {
+            let mut p =
+                parse_share_link("vless://u@server.example:443?security=tls", None).unwrap();
+            apply(p.tls_mut().unwrap());
+            let desc = resolve_tls_probe_descriptor(&p, &AdvancedSettings::default(), &[]);
+            assert!(!desc.eligible);
+            assert!(desc.reason.unwrap().contains("cannot reproduce custom TLS"));
+        }
     }
 
     #[test]
