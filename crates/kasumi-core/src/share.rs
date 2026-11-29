@@ -634,12 +634,14 @@ fn parse_ss(uri: &str, group_id: Option<&str>) -> Option<Profile> {
         body = body[..h].to_string();
     }
     let mut plugin = String::new();
+    let mut pcs = String::new();
     if let Some(qi) = body.find('?') {
         let qs = body[qi + 1..].to_string();
         for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
             if k == "plugin" {
                 plugin = v.into_owned();
-                break;
+            } else if k == "pcs" {
+                pcs = v.into_owned();
             }
         }
         body = body[..qi].to_string();
@@ -691,6 +693,9 @@ fn parse_ss(uri: &str, group_id: Option<&str>) -> Option<Profile> {
     };
 
     apply_ss_plugin(&mut p, &plugin);
+    if !pcs.is_empty() {
+        p.tls.pcs = pcs;
+    }
     Some(Profile::Shadowsocks(p))
 }
 
@@ -746,6 +751,9 @@ pub(crate) fn apply_ss_plugin(p: &mut Shadowsocks, plugin: &str) {
                 if !stored_host.is_empty() && p.tls.sni.is_empty() {
                     p.tls.sni = stored_host;
                 }
+            }
+            if let Some(pcs_opt) = field("pcs=") {
+                p.tls.pcs = pcs_opt;
             }
         }
     }
@@ -1737,6 +1745,10 @@ fn profile_has_active_pin(p: &Profile) -> Option<(&str, PinKind)> {
             | Profile::Naive(_)
             | Profile::Anytls(_)
             | Profile::Shadowtls(_)
+            | Profile::Shadowsocks(Shadowsocks {
+                transport: Transport::Quic(_),
+                ..
+            })
     ) || p.tls().is_some_and(|t| t.security == Security::Tls);
     if is_tls && !pin.is_empty() {
         Some((pin, kind))
@@ -2131,14 +2143,38 @@ mod tests {
 
     #[test]
     fn protocols_without_pin_wire_support_refuse_export_when_pinned() {
-        let mut ss = parse_share_link("ss://YWVzLTI1Ni1nY206cHc=@s.ex:8388#S", None).unwrap();
-        ss.tls_mut().unwrap().security = Security::Tls;
-        ss.tls_mut().unwrap().pcs =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
-        assert!(matches!(
-            export_share_link(&ss),
-            Err(ShareExportError::UnsupportedPinProtocol(ref proto)) if proto == "shadowsocks"
-        ));
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for uri in [
+            "ss://YWVzLTI1Ni1nY206cHc=@s.ex:8388#S",
+            "ss://YWVzLTI1Ni1nY206cHc=@s.ex:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#ws",
+            "ss://YWVzLTI1Ni1nY206cHc=@s.ex:8388?plugin=v2ray-plugin%3Bmode%3Dquic%3Bhost%3Dq.example#q",
+        ] {
+            let mut ss = parse_share_link(uri, None).unwrap();
+            ss.tls_mut().unwrap().security = Security::Tls;
+            ss.tls_mut().unwrap().pcs = pin.into();
+            for kind in [PinKind::Cert, PinKind::Spki, PinKind::LeafCert] {
+                ss.tls_mut().unwrap().pcs_kind = kind;
+                assert_eq!(
+                    export_share_link(&ss),
+                    Err(ShareExportError::UnsupportedPinProtocol(
+                        "shadowsocks".into()
+                    )),
+                    "failed for {uri} with {kind:?}"
+                );
+                assert_eq!(build_share_link(&ss), "");
+            }
+        }
+
+        let unpinned = parse_share_link(
+            "ss://YWVzLTI1Ni1nY206cHc=@s.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#ws",
+            None,
+        )
+        .unwrap();
+        let exported = export_share_link(&unpinned).unwrap();
+        assert!(exported.contains("plugin=v2ray-plugin"), "{exported}");
+        assert!(exported.contains("mode%3Dwebsocket"), "{exported}");
+        assert!(exported.contains("%3Btls"), "{exported}");
+        assert!(!exported.contains("pcs="), "{exported}");
 
         let mut vmess = parse_share_link(
             "vmess://eyJhZGQiOiJleC5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJuZXQiOiJ0Y3AiLCJzY3kiOiJhdXRvIiwidGxzIjoidGxzIiwidm1lc3NHbG9iYWxQYWRkaW5nIjpmYWxzZSwidm1lc3NBdXRoZW50aWNhdGVkTGVuZ3RoIjpmYWxzZX0=",

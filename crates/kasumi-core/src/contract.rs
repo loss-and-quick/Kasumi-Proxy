@@ -102,6 +102,9 @@ pub enum CoreConflict {
     /// A certificate or public-key pin on a Naive profile: Naive runs on Cronet,
     /// which does not support TLS certificate pinning.
     NaivePinUnsupported,
+    /// A certificate or public-key pin on a Shadowsocks profile with plugin TLS:
+    /// Shadowsocks plugin TLS does not support certificate or public-key pinning.
+    ShadowsocksPluginPinUnsupported,
     /// A leaf certificate pin from sing-box, on a profile whose protocol or
     /// transport xray alone can run: xray matches certificates across the whole chain,
     /// not the leaf alone.
@@ -147,6 +150,9 @@ impl std::fmt::Display for CoreConflict {
             ),
             Self::NaivePinUnsupported => f.write_str(
                 "Naive uses Cronet for TLS, which does not support certificate or public-key pinning: remove the pin in the editor",
+            ),
+            Self::ShadowsocksPluginPinUnsupported => f.write_str(
+                "Shadowsocks plugin TLS does not support certificate or public-key pinning: remove the pin in the editor",
             ),
             Self::LeafCertPinNeedsSingBox => f.write_str(
                 "the pinned hash is a leaf certificate pin, which only sing-box checks, \

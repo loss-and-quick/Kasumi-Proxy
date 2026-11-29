@@ -35,4 +35,11 @@ describe("coreConflictText", () => {
     });
     expect(text).toContain("leaf certificate pin");
   });
+
+  it("explains Shadowsocks plugin TLS not supporting pinning", () => {
+    const text = coreConflictText((key, vars) => translate("en", key, vars), {
+      kind: "shadowsocksPluginPinUnsupported",
+    });
+    expect(text).toContain("Shadowsocks plugin TLS");
+  });
 });

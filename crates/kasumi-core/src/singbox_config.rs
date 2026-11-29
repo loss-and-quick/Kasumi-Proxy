@@ -2772,6 +2772,71 @@ mod tests {
     }
 
     #[test]
+    fn shadowsocks_with_plugin_pin_fails_config_generation() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (transport, query) in [
+            (
+                "websocket",
+                format!(
+                    "plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls&pcs={pin}"
+                ),
+            ),
+            (
+                "quic",
+                format!("plugin=v2ray-plugin%3Bmode%3Dquic%3Bhost%3Dq.example&pcs={pin}"),
+            ),
+        ] {
+            let mut p = crate::share::parse_share_link(
+                &format!("ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?{query}#{transport}"),
+                None,
+            )
+            .unwrap();
+            for kind in [PinKind::Cert, PinKind::Spki, PinKind::LeafCert] {
+                p.tls_mut().unwrap().pcs_kind = kind;
+                let error = build_singbox_config(
+                    &p,
+                    &AdvancedSettings::default(),
+                    &[],
+                    std::slice::from_ref(&p),
+                    SingboxBuildOpts::default(),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error,
+                    crate::contract::CoreConflict::ShadowsocksPluginPinUnsupported.to_string()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shadowsocks_with_plugin_pin_in_chain_fails_config_generation() {
+        let target = chained("trojan://pw@exit.ex:443?security=tls", "exit", Some("hop"));
+        let mut hop = chained(
+            "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#hop",
+            "hop",
+            None,
+        );
+        hop.tls_mut().unwrap().pcs =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        let profiles = [target, hop];
+        let error = build_singbox_config(
+            &profiles[0],
+            &AdvancedSettings::default(),
+            &[],
+            &profiles,
+            SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("proxy chain hop \"hop\":"));
+        assert!(
+            error.contains(
+                "Shadowsocks plugin TLS does not support certificate or public-key pinning"
+            )
+        );
+    }
+
+    #[test]
     fn naive_outbound_does_not_pass_pin_to_cronet() {
         let mut p = crate::share::parse_share_link(
             "naive+https://u:p@n.example:443?sni=n.example&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

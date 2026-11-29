@@ -23,6 +23,8 @@ export function coreConflictText(t: Translate, conflict: CoreConflict): string {
       return t("profiles.conflict.invalidTlsPin");
     case "naivePinUnsupported":
       return t("profiles.conflict.naivePinUnsupported");
+    case "shadowsocksPluginPinUnsupported":
+      return t("profiles.conflict.shadowsocksPluginPinUnsupported");
     case "chainCoreConflict":
       return t("editor.engineChainConflict", {
         xray: conflict.xray,

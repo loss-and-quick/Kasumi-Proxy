@@ -2938,3 +2938,154 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
         "server must record TLS bad certificate rejection from client with wrong pin: {server_log}"
     );
 }
+
+#[test]
+fn shadowsocks_plugin_tls_pins_are_prevented_from_emitting_unpinned_outbound() {
+    use kasumi_core::contract::{CoreConflict, TargetFallback};
+    use kasumi_core::core::{core_conflict, rule_target_fallback};
+    use kasumi_core::enums::CoreEngine;
+    use kasumi_core::mixins::PinKind;
+    use kasumi_core::share::parse_share_link;
+
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let unpinned_ws = parse_share_link(
+        "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#ws-tls",
+        None,
+    )
+    .unwrap();
+    assert_eq!(core_conflict(&unpinned_ws), None);
+    assert_eq!(
+        rule_target_fallback(&unpinned_ws, CoreEngine::SingBox, &[]),
+        None
+    );
+    assert_eq!(
+        rule_target_fallback(&unpinned_ws, CoreEngine::Xray, &[]),
+        Some(TargetFallback::SingBoxOnly)
+    );
+
+    // Verify unpinned Shadowsocks WebSocket+TLS produces a config that passes real sing-box check
+    if let Some(singbox_bin) = find_core("KASUMI_SINGBOX_BIN", "sing-box") {
+        let unpinned_cfg = kasumi_core::singbox_config::build_singbox_config(
+            &unpinned_ws,
+            &kasumi_core::state::AdvancedSettings::default(),
+            &[],
+            std::slice::from_ref(&unpinned_ws),
+            kasumi_core::singbox_config::SingboxBuildOpts::default(),
+        )
+        .expect("unpinned shadowsocks websocket tls config builds cleanly");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("unpinned.json");
+        std::fs::write(&cfg_path, serde_json::to_string(&unpinned_cfg).unwrap()).unwrap();
+
+        let status = Command::new(&singbox_bin)
+            .args(["check", "-c"])
+            .arg(&cfg_path)
+            .status()
+            .expect("run sing-box check");
+        assert!(
+            status.success(),
+            "sing-box check should accept unpinned shadowsocks v2ray-plugin config"
+        );
+
+        // Verify that sing-box would reject a naive outbound with a top-level tls field
+        let mut invalid_cfg = unpinned_cfg.clone();
+        invalid_cfg["outbounds"][0]["tls"] = json!({
+            "enabled": true,
+            "server_name": "cdn.example",
+            "certificate_sha256": ["q83vASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4k="]
+        });
+        let invalid_path = tmp.path().join("invalid.json");
+        std::fs::write(&invalid_path, serde_json::to_string(&invalid_cfg).unwrap()).unwrap();
+
+        let output = Command::new(&singbox_bin)
+            .args(["check", "-c"])
+            .arg(&invalid_path)
+            .output()
+            .expect("run sing-box check on invalid config");
+        assert!(
+            !output.status.success(),
+            "sing-box must reject shadowsocks outbound with top-level tls field"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unknown field \"tls\""),
+            "stderr should mention unknown field tls: {stderr}"
+        );
+    }
+
+    // Pinned Shadowsocks WebSocket+TLS must be rejected across all pin kinds
+    for kind in [PinKind::Cert, PinKind::Spki, PinKind::LeafCert] {
+        let mut pinned_ws = parse_share_link(
+            &format!(
+                "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls&pcs={pin}#ws-tls"
+            ),
+            None,
+        )
+        .unwrap();
+        pinned_ws.tls_mut().unwrap().pcs_kind = kind;
+
+        assert_eq!(
+            core_conflict(&pinned_ws),
+            Some(CoreConflict::ShadowsocksPluginPinUnsupported)
+        );
+
+        for core in [CoreEngine::Xray, CoreEngine::SingBox] {
+            assert_eq!(
+                rule_target_fallback(&pinned_ws, core, &[]),
+                Some(TargetFallback::CantStart {
+                    conflict: CoreConflict::ShadowsocksPluginPinUnsupported,
+                })
+            );
+        }
+
+        let build_err = kasumi_core::singbox_config::build_singbox_config(
+            &pinned_ws,
+            &kasumi_core::state::AdvancedSettings::default(),
+            &[],
+            std::slice::from_ref(&pinned_ws),
+            kasumi_core::singbox_config::SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            build_err,
+            CoreConflict::ShadowsocksPluginPinUnsupported.to_string()
+        );
+
+        // Chained hop
+        let target = parse_share_link("vless://u@exit.ex:443?security=tls#exit", None).unwrap();
+        let mut hop = pinned_ws.clone();
+        hop.meta_mut().id = "hop-ss".into();
+        hop.meta_mut().remarks = "hop-ss".into();
+        let profiles = [target, hop];
+        let hop_err = kasumi_core::singbox_config::build_singbox_config(
+            &profiles[0],
+            &kasumi_core::state::AdvancedSettings::default(),
+            &[],
+            &profiles,
+            kasumi_core::singbox_config::SingboxBuildOpts::default(),
+        );
+        assert!(
+            hop_err.is_ok(),
+            "unattached hop does not block exit node build"
+        );
+        // If target doesn't dial via hop, it builds; when via points to hop, it fails
+        let mut target_chained = profiles[0].clone();
+        target_chained.meta_mut().via = Some("hop-ss".into());
+        let chained_profiles = [target_chained, profiles[1].clone()];
+        let chained_err = kasumi_core::singbox_config::build_singbox_config(
+            &chained_profiles[0],
+            &kasumi_core::state::AdvancedSettings::default(),
+            &[],
+            &chained_profiles,
+            kasumi_core::singbox_config::SingboxBuildOpts::default(),
+        )
+        .unwrap_err();
+        assert!(chained_err.contains("proxy chain hop \"hop-ss\":"));
+        assert!(
+            chained_err.contains(
+                "Shadowsocks plugin TLS does not support certificate or public-key pinning"
+            )
+        );
+    }
+}
