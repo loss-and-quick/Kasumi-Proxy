@@ -6,7 +6,7 @@
 // Transport/Tls carry many fields of which an outbound sets a handful.
 #![allow(clippy::field_reassign_with_default)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use happ_sub::meta::{normalize_untrusted_text, single_line};
 use serde_json::Value;
@@ -43,27 +43,78 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         .filter_map(|k| config.get(k).and_then(Value::as_array))
         .flatten();
     let mut out = SingboxImport::default();
-    let mut by_tag = HashMap::new();
-    let mut detours = Vec::new();
+    let mut pending = Vec::new();
+    let mut rejected = Vec::new();
     for entry in entries {
+        let tag = text(entry, "tag");
         let Some(profile) = server(entry) else {
             if !ROUTING_TYPES.contains(&text(entry, "type").as_str()) {
                 out.skipped += 1;
+                if !tag.is_empty() {
+                    rejected.push(tag);
+                }
             }
             continue;
         };
-        let tag = text(entry, "tag");
-        if !tag.is_empty() {
-            by_tag.entry(tag).or_insert(profile.meta().id.clone());
-        }
-        detours.push(text(entry, "detour"));
-        out.profiles.push(profile);
+        pending.push((profile, tag, text(entry, "detour")));
     }
+
+    let mut remaining_by_tag = HashMap::new();
+    let mut dependents = HashMap::<String, Vec<usize>>::new();
+    for (index, (_, tag, detour)) in pending.iter().enumerate() {
+        if !tag.is_empty() {
+            *remaining_by_tag.entry(tag.clone()).or_insert(0usize) += 1;
+        }
+        if !detour.is_empty() {
+            dependents.entry(detour.clone()).or_default().push(index);
+        }
+    }
+    let mut rejected_tags: HashSet<String> = rejected
+        .into_iter()
+        .filter(|tag| !remaining_by_tag.contains_key(tag))
+        .collect();
+    let mut queue: VecDeque<String> = rejected_tags.iter().cloned().collect();
+    let mut removed = vec![false; pending.len()];
+
+    // Propagate rejection through detours without rescanning the whole config. A tag
+    // stays available while any importable outbound with that tag remains.
+    while let Some(tag) = queue.pop_front() {
+        for index in dependents.get(&tag).into_iter().flatten().copied() {
+            if removed[index] {
+                continue;
+            }
+            removed[index] = true;
+            out.skipped += 1;
+            let own_tag = &pending[index].1;
+            if own_tag.is_empty() {
+                continue;
+            }
+            let remaining = remaining_by_tag.get_mut(own_tag).unwrap();
+            *remaining -= 1;
+            if *remaining == 0 && rejected_tags.insert(own_tag.clone()) {
+                queue.push_back(own_tag.clone());
+            }
+        }
+    }
+
+    let mut by_tag = HashMap::new();
+    for (index, (profile, tag, _)) in pending.iter().enumerate() {
+        if !removed[index] && !tag.is_empty() {
+            by_tag
+                .entry(tag.clone())
+                .or_insert(profile.meta().id.clone());
+        }
+    }
+
     // `detour` dials through another outbound: Kasumi's chain, when that one is a
     // server here too.
-    for (p, detour) in out.profiles.iter_mut().zip(detours) {
+    for (index, (mut p, _, detour)) in pending.into_iter().enumerate() {
+        if removed[index] {
+            continue;
+        }
         let via = by_tag.get(&detour).filter(|id| **id != p.meta().id);
         p.meta_mut().via = via.cloned();
+        out.profiles.push(p);
     }
     out
 }
@@ -696,6 +747,69 @@ mod tests {
         assert!(matches!(exit, Profile::Vless(v) if v.mux_enabled));
         assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
         assert_eq!(entry.meta().via, None);
+    }
+
+    #[test]
+    fn rejected_detour_skips_direct_and_transitive_dependents() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "outer", "server": "outer.example", "server_port": 443,
+              "password": "pw", "detour": "exit" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "entry" },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn rejected_duplicate_tag_does_not_hide_an_importable_detour() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "shared", "server": "bad.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+            { "type": "trojan", "tag": "shared", "server": "good.example", "server_port": 443,
+              "password": "pw" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "shared" },
+        ]}));
+        assert_eq!(imported.skipped, 1);
+        assert_eq!(imported.profiles.len(), 2);
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Trojan(_)))
+            .unwrap();
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Vless(_)))
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "bad", "server": "bad.example", "server_port": 443,
+              "password": "pw", "tls": { "enabled": true, "certificate_sha256": "not-a-hash" } },
+            { "type": "trojan", "tag": "shared", "server": "first.example", "server_port": 443,
+              "password": "pw", "detour": "bad" },
+            { "type": "trojan", "tag": "shared", "server": "second.example", "server_port": 443,
+              "password": "pw" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "shared" },
+        ]}));
+        assert_eq!(imported.skipped, 2);
+        assert_eq!(imported.profiles.len(), 2);
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Trojan(_)))
+            .unwrap();
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| matches!(p, Profile::Vless(_)))
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
     }
 
     #[test]
