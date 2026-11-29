@@ -65,16 +65,40 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         if !tag.is_empty() {
             *remaining_by_tag.entry(tag.clone()).or_insert(0usize) += 1;
         }
-        if !detour.is_empty() {
+        if !detour.is_empty() && detour != "direct" {
             dependents.entry(detour.clone()).or_default().push(index);
         }
     }
-    let mut rejected_tags: HashSet<String> = rejected
-        .into_iter()
-        .filter(|tag| !remaining_by_tag.contains_key(tag))
-        .collect();
-    let mut queue: VecDeque<String> = rejected_tags.iter().cloned().collect();
     let mut removed = vec![false; pending.len()];
+    let mut rejected_tags = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    for (index, (_, tag, detour)) in pending.iter().enumerate() {
+        if !tag.is_empty() && detour == tag {
+            removed[index] = true;
+            out.skipped += 1;
+            let remaining = remaining_by_tag.get_mut(tag).unwrap();
+            *remaining -= 1;
+            if *remaining == 0 && rejected_tags.insert(tag.clone()) {
+                queue.push_back(tag.clone());
+            }
+        }
+    }
+
+    for tag in rejected {
+        if remaining_by_tag.get(&tag).copied().unwrap_or(0) == 0
+            && rejected_tags.insert(tag.clone())
+        {
+            queue.push_back(tag);
+        }
+    }
+    for detour in dependents.keys() {
+        if remaining_by_tag.get(detour).copied().unwrap_or(0) == 0
+            && rejected_tags.insert(detour.clone())
+        {
+            queue.push_back(detour.clone());
+        }
+    }
 
     // Propagate rejection through detours without rescanning the whole config. A tag
     // stays available while any importable outbound with that tag remains.
@@ -112,8 +136,16 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         if removed[index] {
             continue;
         }
-        let via = by_tag.get(&detour).filter(|id| **id != p.meta().id);
-        p.meta_mut().via = via.cloned();
+        let via = if detour.is_empty() || detour == "direct" {
+            None
+        } else {
+            let Some(via) = by_tag.get(&detour).filter(|id| **id != p.meta().id) else {
+                out.skipped += 1;
+                continue;
+            };
+            Some(via.clone())
+        };
+        p.meta_mut().via = via;
         out.profiles.push(p);
     }
     out
@@ -810,6 +842,208 @@ mod tests {
             .find(|p| matches!(p, Profile::Vless(_)))
             .unwrap();
         assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+    }
+
+    #[test]
+    fn selector_and_urltest_detours_are_skipped_without_becoming_direct() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "selector", "tag": "proxy-select", "outbounds": ["ok"] },
+            { "type": "urltest", "tag": "proxy-auto", "outbounds": ["ok"] },
+            { "type": "vless", "tag": "from-selector", "server": "s.example", "server_port": 443,
+              "uuid": UUID, "detour": "proxy-select" },
+            { "type": "trojan", "tag": "from-urltest", "server": "u.example", "server_port": 443,
+              "password": "pw", "detour": "proxy-auto" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 2);
+    }
+
+    #[test]
+    fn unknown_or_missing_detour_tag_is_skipped_without_becoming_direct() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "orphan", "server": "orphan.example", "server_port": 443,
+              "uuid": UUID, "detour": "does-not-exist" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn self_detour_is_skipped_without_becoming_direct() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "loop", "server": "loop.example", "server_port": 443,
+              "password": "pw", "detour": "loop" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 1);
+    }
+
+    #[test]
+    fn non_server_routing_detour_targets_are_skipped() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "block", "tag": "block-out" },
+            { "type": "dns", "tag": "dns-out" },
+            { "type": "vless", "tag": "blocked", "server": "b.example", "server_port": 443,
+              "uuid": UUID, "detour": "block-out" },
+            { "type": "vless", "tag": "dnsed", "server": "d.example", "server_port": 443,
+              "uuid": UUID, "detour": "dns-out" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 2);
+    }
+
+    #[test]
+    fn explicit_direct_detour_imports_without_via() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "vless", "tag": "direct-node", "server": "node.example", "server_port": 443,
+              "uuid": UUID, "detour": "direct" },
+        ]}));
+        assert_eq!(imported.profiles.len(), 1);
+        assert_eq!(imported.skipped, 0);
+        let profile = &imported.profiles[0];
+        assert_eq!(profile.meta().remarks, "direct-node");
+        assert_eq!(profile.meta().via, None);
+    }
+
+    #[test]
+    fn valid_multi_hop_detour_chain_preserves_via_links() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "middle" },
+            { "type": "shadowsocks", "tag": "middle", "server": "mid.example", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "detour": "entry" },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "direct" },
+        ]}));
+        assert_eq!(imported.skipped, 0);
+        assert_eq!(imported.profiles.len(), 3);
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "exit")
+            .unwrap();
+        let mid = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "middle")
+            .unwrap();
+        let entry = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "entry")
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(mid.meta().id.as_str()));
+        assert_eq!(mid.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+        assert_eq!(entry.meta().via, None);
+    }
+
+    #[test]
+    fn unresolved_detour_transitively_skips_dependents_with_exact_count() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "selector", "tag": "group", "outbounds": ["entry"] },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "group" },
+            { "type": "shadowsocks", "tag": "mid", "server": "mid.example", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "detour": "entry" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "mid" },
+        ]}));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 3);
+
+        let imported_self = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "entry" },
+            { "type": "shadowsocks", "tag": "mid", "server": "mid.example", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "detour": "entry" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "mid" },
+        ]}));
+        assert!(imported_self.profiles.is_empty());
+        assert_eq!(imported_self.skipped, 3);
+    }
+
+    #[test]
+    fn duplicate_tag_with_self_detour_allows_surviving_server_resolution() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "shared", "server": "self.example", "server_port": 443,
+              "password": "pw", "detour": "shared" },
+            { "type": "trojan", "tag": "shared", "server": "good.example", "server_port": 443,
+              "password": "pw", "detour": "direct" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "shared" },
+        ]}));
+        assert_eq!(imported.skipped, 1);
+        assert_eq!(imported.profiles.len(), 2);
+        let good = imported
+            .profiles
+            .iter()
+            .find(|p| p.endpoint().map(|e| e.address.as_str()) == Some("good.example"))
+            .unwrap();
+        let exit = imported
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "exit")
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(good.meta().id.as_str()));
+        assert_eq!(good.meta().via, None);
+    }
+
+    #[test]
+    fn detour_resolution_and_rejection_are_independent_of_declaration_order() {
+        let forward = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "entry" },
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "direct" },
+        ]}));
+        assert_eq!(forward.skipped, 0);
+        assert_eq!(forward.profiles.len(), 2);
+        let exit = forward
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "exit")
+            .unwrap();
+        let entry = forward
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "entry")
+            .unwrap();
+        assert_eq!(exit.meta().via.as_deref(), Some(entry.meta().id.as_str()));
+
+        let reverse = import_singbox(&json!({ "outbounds": [
+            { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
+              "password": "pw", "detour": "direct" },
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "entry" },
+        ]}));
+        assert_eq!(reverse.skipped, 0);
+        assert_eq!(reverse.profiles.len(), 2);
+        let exit_rev = reverse
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "exit")
+            .unwrap();
+        let entry_rev = reverse
+            .profiles
+            .iter()
+            .find(|p| p.meta().remarks == "entry")
+            .unwrap();
+        assert_eq!(
+            exit_rev.meta().via.as_deref(),
+            Some(entry_rev.meta().id.as_str())
+        );
+
+        let backward_rejection = import_singbox(&json!({ "outbounds": [
+            { "type": "vless", "tag": "exit", "server": "exit.example", "server_port": 443,
+              "uuid": UUID, "detour": "mid" },
+            { "type": "shadowsocks", "tag": "mid", "server": "mid.example", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "detour": "entry" },
+            { "type": "selector", "tag": "entry", "outbounds": ["nowhere"] },
+        ]}));
+        assert!(backward_rejection.profiles.is_empty());
+        assert_eq!(backward_rejection.skipped, 2);
     }
 
     #[test]
