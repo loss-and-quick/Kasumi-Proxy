@@ -1187,20 +1187,71 @@ fn binaries_dir() -> PathBuf {
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/binaries"))
 }
 
-fn find_core(env_var: &str, prefix: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_var) {
-        let path = PathBuf::from(p);
-        return path.is_file().then_some(path);
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn is_candidate_binary(path: &Path, prefix: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with(prefix) {
+        return false;
     }
-    let dir = binaries_dir();
-    for e in std::fs::read_dir(&dir).ok()?.flatten() {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(prefix) && !name.ends_with(".dll") {
-            return Some(e.path());
+    #[cfg(windows)]
+    {
+        if !name.ends_with(".exe") {
+            return false;
         }
     }
-    None
+    #[cfg(not(windows))]
+    {
+        if name.ends_with(".dll") || name.ends_with(".exe") {
+            return false;
+        }
+    }
+    is_executable(path)
+}
+
+fn find_matching_core(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        if is_candidate_binary(&path, prefix) {
+            candidates.push(path);
+        }
+    }
+    let arch = std::env::consts::ARCH;
+    if let Some(matching) = candidates.iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains(arch))
+            .unwrap_or(false)
+    }) {
+        return Some(matching.clone());
+    }
+    candidates.into_iter().next()
+}
+
+fn find_core(env_var: &str, prefix: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_var) {
+        let path = PathBuf::from(&p);
+        if !is_executable(&path) {
+            panic!("{env_var} is set to '{p}', but binary does not exist or is not executable");
+        }
+        return Some(path);
+    }
+    find_matching_core(&binaries_dir(), prefix)
 }
 
 fn find_asset_dir() -> PathBuf {
