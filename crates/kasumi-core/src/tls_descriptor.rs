@@ -141,6 +141,12 @@ pub fn resolve_tls_probe_descriptor(
         );
     }
 
+    if matches!(profile, Profile::Shadowsocks(_)) && post_pin_engine == CoreEngine::SingBox {
+        return TlsProbeDescriptor::ineligible(
+            "Shadowsocks plugin TLS on sing-box cannot enforce a certificate pin",
+        );
+    }
+
     let server_name = match post_pin_engine {
         CoreEngine::SingBox => singbox_tls_server_name(&post_pin),
         CoreEngine::Xray => xray_tls_server_name(&post_pin),
@@ -341,6 +347,20 @@ mod tests {
             );
             assert_eq!(desc.post_pin_engine, Some(CoreEngine::Xray));
         }
+    }
+
+    #[test]
+    fn shadowsocks_plugin_tls_probe_requires_an_enforceable_pin() {
+        let uri = "ss://YWVzLTI1Ni1nY206cHc=@ss.example:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Btls#ws-tls";
+        let mut p = parse_share_link(uri, None).unwrap();
+        p.meta_mut().core_type = Some(CoreEngine::SingBox);
+        let desc = resolve_tls_probe_descriptor(&p, &AdvancedSettings::default(), &[]);
+        assert!(!desc.eligible);
+        assert!(
+            desc.reason
+                .unwrap()
+                .contains("cannot enforce a certificate pin")
+        );
     }
 
     #[test]
