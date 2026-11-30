@@ -32,7 +32,7 @@ export default function AppFilterPage({ onBack }: { onBack: () => void }) {
   // Desktop: a core behind an external tun helper only sees the helper's
   // connections, so the filter can't apply there (the backend says which).
   const unavailable = useAppStore((s) =>
-    s.activeId ? s.coreResolutions[s.activeId]?.seesProcesses === false : false,
+    s.activeProfileId ? s.coreResolutions[s.activeProfileId]?.seesProcesses === false : false,
   );
 
   // A full page over the settings, so Escape and Back leave it like a sheet.

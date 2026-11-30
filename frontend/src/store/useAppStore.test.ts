@@ -1,16 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppState_Serialize, AssetFile, Profile, RoutingRule } from "../generated/bindings";
+import type { AppState_Serialize, AssetFile, Profile } from "../generated/bindings";
 import type {
   AdvancedSettings,
   AppState,
   AssetsUpdatedEvent,
   Bridge,
   ConnectionProbe,
+  GroupRuntime,
   LogTarget,
+  ProxyGroup,
+  ProxyGroupMember,
+  RoutingRule,
   ServiceStatus,
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
+import { normalizeActiveTarget } from "../lib/bridge";
 import { emptyProfile } from "../lib/profile-utils";
 
 type Vless = Extract<Profile, { protocol: "vless" }>;
@@ -45,6 +50,8 @@ const DEFAULT_SETTINGS: AdvancedSettings = {
 const DEFAULT_STATUS: ServiceStatus = {
   state: "stopped",
   activeId: null,
+  activeTarget: null,
+  groups: [],
   uploadBytes: 0,
   downloadBytes: 0,
   uptimeSec: 0,
@@ -121,7 +128,14 @@ function makeAsset(overrides: Partial<AssetFile> = {}): AssetFile {
   };
 }
 
-function makeState(overrides: Partial<AppState> = {}): AppState {
+function makeState(overrides: Partial<AppState> & { activeId?: string | null } = {}): AppState {
+  const activeTarget =
+    overrides.activeTarget !== undefined
+      ? overrides.activeTarget
+      : overrides.activeId
+        ? { kind: "profile" as const, id: overrides.activeId }
+        : null;
+
   return {
     profiles: overrides.profiles ?? [],
     groups: overrides.groups ?? [
@@ -133,20 +147,25 @@ function makeState(overrides: Partial<AppState> = {}): AppState {
     routes: overrides.routes ?? [newRoute(DEFAULT_ROUTE_ID, "Default")],
     assetFiles: overrides.assetFiles ?? [],
     settings: overrides.settings ?? DEFAULT_SETTINGS,
-    activeId: overrides.activeId ?? null,
+    activeTarget,
+    proxyGroups: overrides.proxyGroups ?? [],
     version: overrides.version,
   };
 }
 
 function createBridgeMock(): BridgeMock {
   return {
-    start: vi.fn(async (profileId: string) => ({
-      ...DEFAULT_STATUS,
-      state: "connected",
-      activeId: profileId,
-    })),
+    start: vi.fn<Bridge["start"]>(async (target) => {
+      const norm = normalizeActiveTarget(target);
+      return {
+        ...DEFAULT_STATUS,
+        state: "connected",
+        activeTarget: norm,
+        activeId: norm?.kind === "profile" ? norm.id : null,
+      };
+    }),
     stop: vi.fn(async () => DEFAULT_STATUS),
-    restart: vi.fn(async () => ({ ...DEFAULT_STATUS, state: "connected" })),
+    restart: vi.fn<Bridge["restart"]>(async () => ({ ...DEFAULT_STATUS, state: "connected" })),
     status: vi.fn(async () => DEFAULT_STATUS),
     onStatus: vi.fn((_cb: (s: ServiceStatus) => void) => () => {}),
     ping: vi.fn(async (_profileId: string) => 0),
@@ -167,15 +186,24 @@ function createBridgeMock(): BridgeMock {
       singboxVersion: "",
       tun: false,
     })),
+    selectGroupMember: vi.fn<Bridge["selectGroupMember"]>(async () => ({ ok: true })),
+    dumpConfig: vi.fn<Bridge["dumpConfig"]>(async () => "{}"),
+    resolvedRoute: vi.fn<Bridge["resolvedRoute"]>(async () => DEFAULT_ROUTE_ID),
+    routeRootEngines: vi.fn<Bridge["routeRootEngines"]>(async () => []),
+    proxyGroupLimits: vi.fn<Bridge["proxyGroupLimits"]>(async () => ({
+      maxGroups: 64,
+      maxNameLen: 128,
+    })),
     listApps: vi.fn(async () => []),
     reloadAppFilter: vi.fn(async () => ({ ok: true })),
     readState: vi.fn(async () => makeState()),
     // Wired in beforeEach to run the real applyMutation against the live store
     // state (so tests validate the canonical mutation logic too).
     mutate: vi.fn(async (_intent) => makeState()),
-    fetchSubscription: vi.fn(
-      async (_url: string, _opts?: { userAgent?: string; allowInsecure?: boolean }) => [],
-    ),
+    fetchSubscription: vi.fn<Bridge["fetchSubscription"]>(async (_url: string) => ({
+      profiles: [],
+      groups: [],
+    })),
     applySubscription: vi.fn(async (_subId: string) => makeState()),
     openUrl: vi.fn(async (_url: string) => {}),
     resolveRequestIdentity: vi.fn(async (): Promise<never> => {
@@ -194,12 +222,16 @@ function createBridgeMock(): BridgeMock {
     ),
     chainCandidates: vi.fn(async (_profile: Profile) => []),
     chainConflicts: vi.fn(async (_profile: Profile) => []),
-    checkReadiness: vi.fn<Bridge["checkReadiness"]>(async (profileId) => ({
-      profileId: profileId ?? null,
-      engine: null,
-      ok: true,
-      issues: [],
-    })),
+    checkReadiness: vi.fn<Bridge["checkReadiness"]>(async (target) => {
+      const norm = normalizeActiveTarget(target);
+      return {
+        profileId: norm?.kind === "profile" ? norm.id : null,
+        target: norm,
+        engine: null,
+        ok: true,
+        issues: [],
+      };
+    }),
     checkLocalPorts: vi.fn(async () => null),
     // Stands in for the backend's rule builder: the tests' only catch-all is a
     // full port range.
@@ -207,6 +239,16 @@ function createBridgeMock(): BridgeMock {
       rules.map((r) => r.enabled && r.port === "1-65535"),
     ),
     validateAssetDraft: vi.fn<Bridge["validateAssetDraft"]>(async () => []),
+    stampImportedGroups: vi.fn<Bridge["stampImportedGroups"]>(async () => []),
+    validateProxyGroupMembers: vi.fn<Bridge["validateProxyGroupMembers"]>(
+      async (_engine, profiles) =>
+        profiles.map((p) => ({ profileId: p.meta.id, compatible: true, reason: null })),
+    ),
+    resolveProxyGroupMembers: vi.fn<Bridge["resolveProxyGroupMembers"]>(async (group) => ({
+      members: group.members,
+      excluded: [],
+      truncated: false,
+    })),
     analyzeRuleBlocks: vi.fn<Bridge["analyzeRuleBlocks"]>(async (blocks) =>
       blocks.map((b) => ({
         blockId: b.id,
@@ -227,6 +269,7 @@ function createBridgeMock(): BridgeMock {
       exportJson: JSON.stringify({ route, blocks }),
       flatJson: "[]",
       namesProfiles: false,
+      namesGroups: false,
     })),
     parseRoutePackage: vi.fn<Bridge["parseRoutePackage"]>(async () => null),
     probeTlsCert: vi.fn<Bridge["probeTlsCert"]>(async (req) => ({
@@ -290,7 +333,9 @@ beforeEach(async () => {
       routes: s.routes,
       assetFiles: s.assetFiles,
       settings: s.settings,
-      activeId: s.activeId,
+      activeTarget:
+        s.activeTarget ?? (s.activeId ? { kind: "profile" as const, id: s.activeId } : null),
+      proxyGroups: s.proxyGroups ?? [],
       version: s.version,
     };
     return applyMutation(prev, intent);
@@ -433,8 +478,48 @@ describe("useAppStore", () => {
     await useAppStore.getState().setActive("p2");
 
     expect(useAppStore.getState().activeId).toBe("p2");
-    expect(bridge.mutate).toHaveBeenCalledWith(expect.objectContaining({ kind: "setActive" }));
-    expect(bridge.start).toHaveBeenCalledWith("p2");
+    expect(bridge.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "setActiveTarget", target: { kind: "profile", id: "p2" } }),
+    );
+    expect(bridge.start).toHaveBeenCalledWith({ kind: "profile", id: "p2" });
+  });
+
+  it("serializes active-target switches so the latest target starts last", async () => {
+    const p1 = makeVless({ meta: { id: "p1", remarks: "One" } });
+    const p2 = makeVless({ meta: { id: "p2", remarks: "Two" } });
+    useAppStore.setState({
+      profiles: [p1, p2],
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: p1.meta.id },
+    });
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected" });
+    let releaseFirst: (() => void) | undefined;
+    bridge.mutate.mockImplementationOnce(
+      () =>
+        new Promise<AppState>((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              applyMutation(makeState({ profiles: [p1, p2] }), {
+                kind: "setActiveTarget",
+                target: { kind: "profile", id: p1.meta.id },
+              }),
+            );
+        }),
+    );
+    const first = useAppStore.getState().setActiveTarget({ kind: "profile", id: p1.meta.id });
+    const second = useAppStore.getState().setActiveTarget({ kind: "profile", id: p2.meta.id });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(bridge.mutate).toHaveBeenCalledTimes(1);
+    releaseFirst?.();
+    await Promise.all([first, second]);
+    expect(bridge.mutate).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        kind: "setActiveTarget",
+        target: { kind: "profile", id: p2.meta.id },
+      }),
+    );
+    expect(bridge.start).toHaveBeenLastCalledWith({ kind: "profile", id: p2.meta.id });
+    expect(useAppStore.getState().activeTarget).toEqual({ kind: "profile", id: p2.meta.id });
   });
 
   it("setActive keeps the restart cue down while its own restart runs", async () => {
@@ -593,6 +678,8 @@ describe("useAppStore", () => {
         subscriptions: [makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: true })],
         settings: DEFAULT_SETTINGS,
         activeId,
+        activeTarget: { kind: "profile", id: activeId },
+        activeProfileId: activeId,
         service: { ...DEFAULT_STATUS, state: "connected", activeId },
       });
     const save = (allowProviderConfigs: boolean) =>
@@ -681,7 +768,7 @@ describe("useAppStore", () => {
   const ruleIds = () => useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id);
 
   it("restoring an older backup without rules keeps the current rules", async () => {
-    const rule = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block" };
+    const rule = { id: "r1", remarks: "Ads", enabled: true, target: { kind: "block" as const } };
     useAppStore.setState({ ...withBlock([rule]) });
     // A backup from before rules were exported: no rules or routes at all.
     // (`profiles: []` is what the real schema defaults it to; the mock doesn't.)
@@ -742,7 +829,13 @@ describe("useAppStore", () => {
   it("keeps the backend's catch-all answer per block", async () => {
     // A commented-out domain list is no condition once built; only the backend
     // knows that, so its answer is what the store keeps.
-    const ads = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block", domain: ["x"] };
+    const ads = {
+      id: "r1",
+      remarks: "Ads",
+      enabled: true,
+      target: { kind: "block" as const },
+      domain: ["x"],
+    };
     const commented = { ...ads, id: "r2", domain: ["# x"], port: "0-65535" };
     bridge.analyzeRuleBlocks.mockResolvedValueOnce([
       { blockId: "b1", catchAllRuleIds: ["r2"], redundant: true },
@@ -756,12 +849,18 @@ describe("useAppStore", () => {
   });
 
   it("a new rule goes above a rule that catches everything", async () => {
-    const ads = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block", domain: ["x"] };
+    const ads = {
+      id: "r1",
+      remarks: "Ads",
+      enabled: true,
+      target: { kind: "block" as const },
+      domain: ["x"],
+    };
     const all = {
       id: "r2",
       remarks: "Rest",
       enabled: true,
-      outboundTag: "direct",
+      target: { kind: "direct" as const },
       port: "1-65535",
     };
     useAppStore.setState({ ...withBlock([ads, all]), catchAllRules: { b1: ["r2"] }, toasts: [] });
@@ -769,7 +868,7 @@ describe("useAppStore", () => {
       id: "r3",
       remarks: "QUIC",
       enabled: true,
-      outboundTag: "block",
+      target: { kind: "block" as const },
       port: "443",
     });
     expect(ruleIds()).toEqual(["r1", "r3", "r2"]);
@@ -779,13 +878,19 @@ describe("useAppStore", () => {
   });
 
   it("a new rule is appended when nothing catches everything, or when it does itself", async () => {
-    const ads = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block", domain: ["x"] };
+    const ads = {
+      id: "r1",
+      remarks: "Ads",
+      enabled: true,
+      target: { kind: "block" as const },
+      domain: ["x"],
+    };
     useAppStore.setState({ ...withBlock([ads]), toasts: [] });
     const all = {
       id: "r2",
       remarks: "Rest",
       enabled: true,
-      outboundTag: "direct",
+      target: { kind: "direct" as const },
       port: "1-65535",
     };
     await useAppStore.getState().addRoutingRule("b1", all);
@@ -796,7 +901,7 @@ describe("useAppStore", () => {
   });
 
   it("a forked block is the route's own; the other routes keep the original", async () => {
-    const rule = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block" };
+    const rule = { id: "r1", remarks: "Ads", enabled: true, target: { kind: "block" as const } };
     useAppStore.setState({ ...withBlock([rule]) });
     const work = await useAppStore.getState().addRoute("Work", {
       blocks: [{ blockId: "b1", enabled: true }],
@@ -824,7 +929,7 @@ describe("useAppStore", () => {
   });
 
   it("an imported route reuses a block that is already here", async () => {
-    const rule = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block" };
+    const rule = { id: "r1", remarks: "Ads", enabled: true, target: { kind: "block" as const } };
     useAppStore.setState({ ...withBlock([rule]) });
     const pkg = parseRoutePackage(
       exportRoutePackage(
@@ -1387,8 +1492,8 @@ describe("useAppStore", () => {
     const made = ruleBlocks.filter((b) => b.name === "Scanned");
     expect(made).toHaveLength(1);
     expect(made[0].rules).toMatchObject([
-      { outboundTag: "block", domain: ["geosite:ads"] },
-      { outboundTag: "direct", domain: ["geosite:ru"] },
+      { target: { kind: "block" }, domain: ["geosite:ads"] },
+      { target: { kind: "direct" }, domain: ["geosite:ru"] },
     ]);
     for (const id of [first, second])
       expect(routes.find((r) => r.id === id)).toMatchObject({
@@ -1397,7 +1502,7 @@ describe("useAppStore", () => {
         groups: [],
         profiles: [],
         blocks: [{ blockId: made[0].id, enabled: true }],
-        finalOutbound: "direct",
+        finalTarget: { kind: "direct" },
       });
   });
 
@@ -1527,6 +1632,146 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().subscriptions[0]).toMatchObject({
       lastError: "socket closed",
       lastErrorKind: null,
+    });
+  });
+
+  describe("proxy groups and activeTarget", () => {
+    const makeGroup = (id: string, name: string): ProxyGroup => ({
+      id,
+      name,
+      engine: "xray",
+      origin: { kind: "user" },
+      mode: "manual",
+      membership: { kind: "explicit" },
+      members: [
+        {
+          key: "m1",
+          identity: { protocol: "vless", address: "1.1.1.1", remarks: "Member 1" },
+        },
+        {
+          key: "m2",
+          identity: { protocol: "vless", address: "2.2.2.2", remarks: "Member 2" },
+        },
+      ],
+      selectedMemberKey: "m1",
+    });
+
+    it("supports proxy group CRUD mutations", async () => {
+      bridge.readState.mockResolvedValue(makeState());
+      await useAppStore.getState().hydrate();
+
+      const g1 = makeGroup("pg1", "Group 1");
+      await useAppStore.getState().addProxyGroup(g1);
+      expect(useAppStore.getState().proxyGroups).toHaveLength(1);
+      expect(useAppStore.getState().proxyGroups[0].name).toBe("Group 1");
+
+      await useAppStore.getState().updateProxyGroup({ ...g1, name: "Group 1 Updated" });
+      expect(useAppStore.getState().proxyGroups[0].name).toBe("Group 1 Updated");
+
+      const newMembers: ProxyGroupMember[] = [
+        { key: "m3", identity: { protocol: "vless", address: "3.3.3.3", remarks: "M3" } },
+      ];
+      await useAppStore.getState().setProxyGroupMembers("pg1", newMembers);
+      expect(useAppStore.getState().proxyGroups[0].members).toHaveLength(1);
+      expect(useAppStore.getState().proxyGroups[0].members[0].key).toBe("m3");
+
+      await useAppStore.getState().cloneProxyGroup("pg1", "pg2", "Group 2 Cloned");
+      expect(useAppStore.getState().proxyGroups).toHaveLength(2);
+      expect(useAppStore.getState().proxyGroups[1].id).toBe("pg2");
+
+      await useAppStore.getState().reorderProxyGroups(1, 0);
+      expect(useAppStore.getState().proxyGroups[0].id).toBe("pg2");
+
+      await useAppStore.getState().removeProxyGroup("pg1");
+      expect(useAppStore.getState().proxyGroups).toHaveLength(1);
+      expect(useAppStore.getState().proxyGroups[0].id).toBe("pg2");
+    });
+
+    it("switching activeTarget flushes and restarts with target", async () => {
+      const p1 = makeVless({ meta: { id: "p1", remarks: "One" } });
+      const g1 = makeGroup("pg1", "Group 1");
+      useAppStore.setState({
+        profiles: [p1],
+        proxyGroups: [g1],
+        groups: [{ id: "g-main", name: "Main" }],
+        subscriptions: [],
+        settings: DEFAULT_SETTINGS,
+        activeTarget: { kind: "profile", id: "p1" },
+        activeId: "p1",
+        activeProfileId: "p1",
+        service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+      });
+
+      // Switch to group target
+      await useAppStore.getState().setActiveTarget({ kind: "proxyGroup", id: "pg1" });
+
+      expect(useAppStore.getState().activeTarget).toEqual({ kind: "proxyGroup", id: "pg1" });
+      expect(useAppStore.getState().activeProfileId).toBeNull();
+      expect(bridge.mutate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "setActiveTarget",
+          target: { kind: "proxyGroup", id: "pg1" },
+        }),
+      );
+      expect(bridge.start).toHaveBeenCalledWith({ kind: "proxyGroup", id: "pg1" });
+    });
+
+    it("selectGroupMember invokes live bridge command, refreshes canonical state and status", async () => {
+      const initialGroup = makeGroup("pg1", "Group 1");
+      bridge.readState.mockResolvedValue(makeState({ proxyGroups: [initialGroup] }));
+      await useAppStore.getState().hydrate();
+
+      const runtimeGroup: GroupRuntime = {
+        groupId: "pg1",
+        desiredMemberKey: "m2",
+        effectiveMemberKey: "m2",
+        members: [{ memberKey: "m2", alive: true, delayMs: 30 }],
+        stale: false,
+      };
+      bridge.status.mockResolvedValueOnce({
+        ...DEFAULT_STATUS,
+        state: "connected",
+        groups: [runtimeGroup],
+      });
+      const updatedGroup = { ...initialGroup, selectedMemberKey: "m2" };
+      bridge.readState.mockResolvedValueOnce(makeState({ proxyGroups: [updatedGroup] }));
+
+      await useAppStore.getState().selectGroupMember("pg1", "m2");
+
+      expect(bridge.selectGroupMember).toHaveBeenCalledWith("pg1", "m2");
+      expect(useAppStore.getState().groupRuntimes.pg1).toEqual(runtimeGroup);
+      expect(
+        useAppStore.getState().proxyGroups.find((g) => g.id === "pg1")?.selectedMemberKey,
+      ).toBe("m2");
+    });
+
+    it("selectGroupMember propagates rejection when bridge fails", async () => {
+      bridge.selectGroupMember.mockRejectedValueOnce(new Error("bridge failed to switch member"));
+      await expect(useAppStore.getState().selectGroupMember("pg1", "invalid")).rejects.toThrow(
+        "bridge failed to switch member",
+      );
+    });
+
+    it("refreshes the persisted member preference even when the live switch fails", async () => {
+      const initialGroup = makeGroup("pg1", "Group 1");
+      bridge.readState.mockResolvedValue(makeState({ proxyGroups: [initialGroup] }));
+      await useAppStore.getState().hydrate();
+      const readsBeforeSwitch = bridge.readState.mock.calls.length;
+
+      // The backend persists the desired member before switching the live
+      // tunnel, so a failed switch still leaves m2 in canonical state.
+      bridge.selectGroupMember.mockRejectedValueOnce(new Error("core not running"));
+      bridge.readState.mockResolvedValueOnce(
+        makeState({ proxyGroups: [{ ...initialGroup, selectedMemberKey: "m2" }] }),
+      );
+
+      await expect(useAppStore.getState().selectGroupMember("pg1", "m2")).rejects.toThrow(
+        "core not running",
+      );
+      expect(bridge.readState.mock.calls.length).toBe(readsBeforeSwitch + 1);
+      expect(
+        useAppStore.getState().proxyGroups.find((g) => g.id === "pg1")?.selectedMemberKey,
+      ).toBe("m2");
     });
   });
 });

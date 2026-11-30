@@ -112,5 +112,11 @@ export function warningKey(w: SubWarning): DictKey {
       return "subs.warnings.unavailableProtocols";
     case "providerSettingsOmitted":
       return "subs.warnings.providerSettingsOmitted";
+    case "groupMembersUnsupported":
+      return "subs.warnings.groupMembersUnsupported";
+    case "duplicateGroupMembers":
+      return "subs.warnings.duplicateGroupMembers";
+    case "nestedGroupsUnsupported":
+      return "subs.warnings.nestedGroupsUnsupported";
   }
 }

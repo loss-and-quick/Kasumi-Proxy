@@ -29,6 +29,7 @@ import {
   routeFinal,
   routeGroups,
   routeProfiles,
+  routeProxyGroups,
 } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useOrderedProfiles } from "../profiles/order";
@@ -53,6 +54,7 @@ export function RouteSheet({
   const formatters = useFormatters();
   const routes = useAppStore((s) => s.routes);
   const groups = useAppStore((s) => s.groups);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
   // Listed as on the Profiles screen, so a profile is where it is expected.
   const profiles = useOrderedProfiles();
   const saveRoute = useAppStore((s) => s.saveRoute);
@@ -68,6 +70,9 @@ export function RouteSheet({
   const [pickedProfiles, setPickedProfiles] = useState(
     () => new Set(route ? routeProfiles(route) : []),
   );
+  const [pickedProxyGroups, setPickedProxyGroups] = useState(
+    () => new Set(route ? routeProxyGroups(route) : []),
+  );
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState("");
 
@@ -75,12 +80,14 @@ export function RouteSheet({
   const owner = useMemo(() => {
     const groupsOf = new Map<string, Route>();
     const profilesOf = new Map<string, Route>();
+    const proxyGroupsOf = new Map<string, Route>();
     for (const r of routes) {
       if (r.id === routeId) continue;
       for (const g of routeGroups(r)) groupsOf.set(g, r);
       for (const p of routeProfiles(r)) profilesOf.set(p, r);
+      for (const pg of routeProxyGroups(r)) proxyGroupsOf.set(pg, r);
     }
-    return { groupsOf, profilesOf };
+    return { groupsOf, profilesOf, proxyGroupsOf };
   }, [routes, routeId]);
 
   const dirty =
@@ -88,7 +95,8 @@ export function RouteSheet({
     name !== route.name ||
     enabled !== routeEnabled(route) ||
     !sameSet(pickedGroups, routeGroups(route)) ||
-    !sameSet(pickedProfiles, routeProfiles(route));
+    !sameSet(pickedProfiles, routeProfiles(route)) ||
+    !sameSet(pickedProxyGroups, routeProxyGroups(route));
 
   const toggle = (set: Set<string>, id: string) => {
     const next = new Set(set);
@@ -98,14 +106,18 @@ export function RouteSheet({
 
   const save = async () => {
     const trimmed = name.trim() || t("routes.newName", { n: routes.length });
-    const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
+    const scope = {
+      groups: [...pickedGroups],
+      profiles: [...pickedProfiles],
+      proxyGroups: [...pickedProxyGroups],
+    };
     if (route) {
       await saveRoute({ ...route, name: trimmed, enabled, ...scope });
     } else {
       const id = await addRoute(trimmed, {
         ...scope,
         ...(start === "copy"
-          ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+          ? { blocks: routeBlocks(copyFrom), finalTarget: routeFinal(copyFrom) }
           : {}),
       });
       onCreated(id);
@@ -227,6 +239,42 @@ export function RouteSheet({
       <div className="hint" style={{ marginBottom: 6 }}>
         {t("routes.scope.hint")}
       </div>
+
+      {proxyGroups.length > 0 && !q && (
+        <div style={{ marginBottom: 12 }}>
+          <div
+            style={{
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: "var(--on-surface-variant)",
+              marginBottom: 6,
+            }}
+          >
+            {t("routes.scope.proxyGroups")}
+          </div>
+          {proxyGroups.map((pg) => {
+            const on = pickedProxyGroups.has(pg.id);
+            const other = owner.proxyGroupsOf.get(pg.id);
+            return (
+              <ListRow
+                key={pg.id}
+                icon={check(on)}
+                title={pg.name}
+                sub={[
+                  pg.mode === "autoLatency"
+                    ? t("proxyGroups.mode.auto")
+                    : t("proxyGroups.mode.manual"),
+                  t("proxyGroups.memberCount", { count: pg.members.length }),
+                  on ? undefined : movesFrom(other),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                onClick={() => setPickedProxyGroups((s) => toggle(s, pg.id))}
+              />
+            );
+          })}
+        </div>
+      )}
       {profiles.length > SEARCH_FROM && (
         <div className="route-search">
           <Icon name="search" />

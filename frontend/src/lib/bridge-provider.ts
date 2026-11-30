@@ -41,14 +41,14 @@ async function loadBridge(): Promise<Bridge> {
 }
 
 export const bridge: Bridge = {
-  async start(profileId) {
-    return (await loadBridge()).start(profileId);
+  async start(target) {
+    return (await loadBridge()).start(target);
   },
   async stop() {
     return (await loadBridge()).stop();
   },
-  async restart() {
-    return (await loadBridge()).restart();
+  async restart(target) {
+    return (await loadBridge()).restart(target);
   },
   async status() {
     return (await loadBridge()).status();
@@ -69,6 +69,21 @@ export const bridge: Bridge = {
   },
   async capabilities() {
     return (await loadBridge()).capabilities();
+  },
+  routeRootEngines(routeIds) {
+    return loadBridge().then((impl) => impl.routeRootEngines(routeIds));
+  },
+  proxyGroupLimits() {
+    return loadBridge().then((impl) => impl.proxyGroupLimits());
+  },
+  async selectGroupMember(groupId, memberKey) {
+    return (await loadBridge()).selectGroupMember(groupId, memberKey);
+  },
+  async dumpConfig(target) {
+    return (await loadBridge()).dumpConfig(target);
+  },
+  async resolvedRoute(target) {
+    return (await loadBridge()).resolvedRoute(target);
   },
   async ping(profileId) {
     return (await loadBridge()).ping(profileId);
@@ -108,6 +123,15 @@ export const bridge: Bridge = {
   },
   async fetchSubscription(url, opts) {
     return (await loadBridge()).fetchSubscription(url, opts);
+  },
+  async stampImportedGroups(groups, profiles, subId) {
+    return (await loadBridge()).stampImportedGroups(groups, profiles, subId);
+  },
+  async validateProxyGroupMembers(engine, profiles) {
+    return (await loadBridge()).validateProxyGroupMembers(engine, profiles);
+  },
+  async resolveProxyGroupMembers(group) {
+    return (await loadBridge()).resolveProxyGroupMembers(group);
   },
   async applySubscription(subId) {
     return (await loadBridge()).applySubscription(subId);
@@ -167,8 +191,8 @@ export const bridge: Bridge = {
   async chainConflicts(profile) {
     return (await loadBridge()).chainConflicts(profile);
   },
-  async checkReadiness(profileId) {
-    return (await loadBridge()).checkReadiness(profileId);
+  async checkReadiness(target) {
+    return (await loadBridge()).checkReadiness(target);
   },
   async checkLocalPorts(settings) {
     return (await loadBridge()).checkLocalPorts(settings);

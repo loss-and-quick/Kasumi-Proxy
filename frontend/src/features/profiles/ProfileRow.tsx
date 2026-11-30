@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import { Card, EngineTag, Icon, Ping, ProtoTag, Speed, Spinner } from "../../components";
+import { EngineTag, Icon, Ping, ProtoTag, Speed, Spinner } from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { coreConflictText } from "../../lib/core-conflict";
@@ -10,6 +10,7 @@ import {
   profileSecurity,
 } from "../../lib/profile-utils";
 import { useAppStore } from "../../store/useAppStore";
+import { ProfileRowShell, RowTrailingActions } from "./RowShell";
 
 export function ProfileRow({
   profile,
@@ -53,163 +54,109 @@ export function ProfileRow({
   const conflictText = conflict ? coreConflictText(t, conflict) : "";
 
   return (
-    <Card
-      className="flat"
-      style={{
-        padding: 0,
-        overflow: "hidden",
-        display: "flex",
-        alignItems: "stretch",
-        border: "1px solid oklch(1 0 0 / 0.04)",
-        background: active
-          ? "var(--primary-container)"
-          : selected
-            ? "var(--sc)"
-            : "var(--sc-lowest)",
-        transition: "background 0.2s",
-      }}
-    >
-      {bulkMode && (
-        <button
-          type="button"
-          className="icon-btn sm"
-          style={{ borderRadius: 0, width: 44, borderRight: "1px solid oklch(1 0 0 / 0.05)" }}
-          onClick={onToggleSelected}
-          title={t("profiles.row.select")}
-        >
-          <Icon
-            name={selected ? "check_box" : "check_box_outline_blank"}
-            style={{ fontSize: 20 }}
-          />
-        </button>
-      )}
-      <button
-        type="button"
-        className="btn-reset"
-        onClick={bulkMode ? onToggleSelected : onUse}
-        style={{
-          display: "flex",
-          alignItems: "center",
-          flex: 1,
-          gap: 12,
-          minWidth: 0,
-          padding: "12px 4px 12px 14px",
-        }}
-      >
-        <div
-          style={{
-            width: 4,
-            alignSelf: "stretch",
-            borderRadius: 3,
-            background: active ? "var(--primary)" : "transparent",
-            flex: "0 0 auto",
-          }}
-        />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span
-              className="truncate"
-              style={{
-                fontSize: 14.5,
-                fontWeight: 600,
-                color: active ? "var(--on-primary-container)" : "var(--on-surface)",
-              }}
-            >
-              {profile.meta.remarks}
-            </span>
-            {active && (
-              <Icon
-                name="check_circle"
-                style={{ fontSize: 16, color: "var(--primary)", flex: "0 0 auto" }}
-              />
-            )}
-          </div>
-          <ProfileMetaLine profile={profile} active={active}>
-            {engine === "sing-box" && <EngineTag engine={engine} />}
-          </ProfileMetaLine>
-          {conflictText && (
-            <div className="hint error" style={{ marginTop: 4 }}>
-              {conflictText}
-            </div>
-          )}
-        </div>
-      </button>
-      {/* The metrics sit outside the "use profile" button so an `err` can be its own
-          button (opening the test-core log) without nesting interactive elements. */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "flex-end",
-          justifyContent: "center",
-          flex: "0 0 auto",
-          textAlign: "right",
-          padding: "0 8px",
-        }}
-      >
-        <div>
-          {isPinging ? (
-            <Spinner />
-          ) : (
-            <ErrTrigger
-              value={test?.ping ?? null}
-              title={t("testlog.open")}
-              onShow={() => onShowTestLog("realPing")}
-            >
-              <Ping value={test?.ping ?? null} animate={pingJustFinished} />
-            </ErrTrigger>
-          )}
-          {(isSpeedTesting || test?.speed != null) && (
-            <div style={{ marginTop: 2 }}>
-              {isSpeedTesting ? (
+    <ProfileRowShell
+      active={active}
+      selected={selected}
+      bodyPadding="12px 4px 12px 14px"
+      onClick={bulkMode ? onToggleSelected : onUse}
+      leading={
+        bulkMode ? (
+          <button
+            type="button"
+            className="icon-btn sm"
+            style={{ borderRadius: 0, width: 44, borderRight: "1px solid oklch(1 0 0 / 0.05)" }}
+            onClick={onToggleSelected}
+            title={t("profiles.row.select")}
+          >
+            <Icon
+              name={selected ? "check_box" : "check_box_outline_blank"}
+              style={{ fontSize: 20 }}
+            />
+          </button>
+        ) : undefined
+      }
+      trailing={
+        <>
+          {/* The metrics sit outside the "use profile" button so an `err` can be its own
+              button (opening the test-core log) without nesting interactive elements. */}
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-end",
+              justifyContent: "center",
+              flex: "0 0 auto",
+              textAlign: "right",
+              padding: "0 8px",
+            }}
+          >
+            <div>
+              {isPinging ? (
                 <Spinner />
               ) : (
                 <ErrTrigger
-                  value={test?.speed ?? null}
+                  value={test?.ping ?? null}
                   title={t("testlog.open")}
-                  onShow={() => onShowTestLog("speed")}
+                  onShow={() => onShowTestLog("realPing")}
                 >
-                  <Speed value={test?.speed ?? null} animate={speedJustFinished} />
+                  <Ping value={test?.ping ?? null} animate={pingJustFinished} />
                 </ErrTrigger>
               )}
+              {(isSpeedTesting || test?.speed != null) && (
+                <div style={{ marginTop: 2 }}>
+                  {isSpeedTesting ? (
+                    <Spinner />
+                  ) : (
+                    <ErrTrigger
+                      value={test?.speed ?? null}
+                      title={t("testlog.open")}
+                      onShow={() => onShowTestLog("speed")}
+                    >
+                      <Speed value={test?.speed ?? null} animate={speedJustFinished} />
+                    </ErrTrigger>
+                  )}
+                </div>
+              )}
             </div>
+          </div>
+          {!bulkMode && (
+            <RowTrailingActions
+              onEdit={onEdit}
+              onMore={onMore}
+              editTitle={t("profiles.row.edit")}
+              moreTitle={t("profiles.row.more")}
+            />
           )}
-        </div>
-      </div>
-      {!bulkMode && (
-        <div
+        </>
+      }
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span
+          className="truncate"
           style={{
-            display: "flex",
-            flexDirection: "column",
-            borderLeft: "1px solid oklch(1 0 0 / 0.05)",
+            fontSize: 14.5,
+            fontWeight: 600,
+            color: active ? "var(--on-primary-container)" : "var(--on-surface)",
           }}
         >
-          <button
-            type="button"
-            className="icon-btn sm"
-            style={{ borderRadius: 0, flex: 1, width: 44 }}
-            onClick={onEdit}
-            title={t("profiles.row.edit")}
-          >
-            <Icon name="edit" style={{ fontSize: 19 }} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn sm"
-            style={{
-              borderRadius: 0,
-              flex: 1,
-              width: 44,
-              borderTop: "1px solid oklch(1 0 0 / 0.05)",
-            }}
-            onClick={onMore}
-            title={t("profiles.row.more")}
-          >
-            <Icon name="more_vert" style={{ fontSize: 19 }} />
-          </button>
+          {profile.meta.remarks}
+        </span>
+        {active && (
+          <Icon
+            name="check_circle"
+            style={{ fontSize: 16, color: "var(--primary)", flex: "0 0 auto" }}
+          />
+        )}
+      </div>
+      <ProfileMetaLine profile={profile} active={active}>
+        {engine === "sing-box" && <EngineTag engine={engine} />}
+      </ProfileMetaLine>
+      {conflictText && (
+        <div className="hint error" style={{ marginTop: 4 }}>
+          {conflictText}
         </div>
       )}
-    </Card>
+    </ProfileRowShell>
   );
 }
 

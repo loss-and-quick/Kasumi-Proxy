@@ -522,6 +522,8 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .tag.engine-xray { background: oklch(0.38 0.04 248); color: oklch(0.90 0.03 248); }
 /* a provider Custom profile: its config came from the subscription as JSON */
 .tag.tag-json { background: transparent; color: var(--on-surface-variant); box-shadow: inset 0 0 0 1px var(--outline-variant); }
+/* proxy-group selection mode: neutral chip, readable on active and inactive rows */
+.tag.mode-manual, .tag.mode-auto { background: var(--sc); color: var(--on-surface-variant); }
 
 .ping-good { color: var(--running); }
 .ping-mid { color: var(--warn); }
@@ -684,8 +686,7 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .sheet.full { height: calc(100% - 16px); max-height: none; }
 .sheet.full .sheet-body { flex: 1 1 auto; min-height: 0; }
 
-/* Profile picker: search pinned over a long grouped list. Off-screen rows skip
-   layout and paint, which keeps hundreds of them cheap on a phone. */
+/* Profile picker: search pinned over a long grouped list. */
 .picker-search {
   position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 8px;
   margin: -4px -20px 0; padding: 4px 20px 8px; background: var(--sc-low); color: var(--on-surface-faint);
@@ -694,7 +695,7 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .picker-row {
   display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box; margin-top: 6px;
   padding: 10px 12px; border-radius: 14px; background: var(--sc-lowest); border: 1px solid oklch(1 0 0 / 0.04);
-  color: var(--on-surface); text-align: start; content-visibility: auto; contain-intrinsic-size: auto 70px;
+  color: var(--on-surface); text-align: start;
 }
 .picker-row:hover { background: var(--sc); }
 .picker-row.selected { background: var(--primary-container); }

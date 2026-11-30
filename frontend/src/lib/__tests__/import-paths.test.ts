@@ -201,14 +201,14 @@ describe("links pasted where JSON is expected", () => {
             // GlobalProxy true keeps the proxy as the final outbound.
             package: {
               name: "RU direct",
-              finalOutbound: "proxy",
+              finalTarget: { kind: "active" },
               blocks: [
                 {
                   name: "RU direct",
                   enabled: true,
                   rules: [
-                    { outboundTag: "block", domain: ["geosite:category-ads"] },
-                    { outboundTag: "direct", domain: ["geosite:category-ru"] },
+                    { target: { kind: "block" }, domain: ["geosite:category-ads"] },
+                    { target: { kind: "direct" }, domain: ["geosite:category-ru"] },
                   ],
                 },
               ],

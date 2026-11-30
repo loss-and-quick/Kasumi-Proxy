@@ -47,6 +47,8 @@ const ar = {
   "tray.show": "إظهار",
   "tray.quit": "خروج",
   "tray.recent": "الملفات الأخيرة",
+  "tray.modeAuto": "تلقائي",
+  "tray.modeManual": "يدوي",
   "overview.profilesCounter": "الملفات التعريفية",
   "overview.groupsCounter": "المجموعات",
   "overview.subsCounter": "الاشتراكات",
@@ -1032,6 +1034,25 @@ const ar = {
     many: "تم تخطي # إعدادًا خاصًا بالعميل من إعدادات المزوّد ولم يُطبَّق",
     other: "تم تخطي # إعداد خاص بالعميل من إعدادات المزوّد ولم يُطبَّق",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    zero: "لا توجد عناصر غير مدعومة",
+    one: "عضو مجموعة واحد يشير إلى خدمة غير مدعومة أو علامة غير معروفة",
+    two: "عضوا مجموعة يشيران إلى خدمة غير مدعومة أو علامة غير معروفة",
+    few: "تم تخطي # أعضاء مجموعة يشيرون إلى خدمة غير مدعومة أو علامة غير معروفة",
+    many: "تم تخطي # عضو مجموعة يشيرون إلى خدمة غير مدعومة أو علامة غير معروفة",
+    other: "تم تخطي # عضو مجموعة يشيرون إلى خدمة غير مدعومة أو علامة غير معروفة",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    other: "عدد أعضاء المجموعة المكررين الذين تم تخطيهم: #",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    zero: "لا توجد مجموعات متداخلة",
+    one: "تم تخطي مجموعة وكلاء متداخلة واحدة",
+    two: "تم تخطي مجموعتي وكلاء متداخلتين",
+    few: "تم تخطي # مجموعات وكلاء متداخلة",
+    many: "تم تخطي # مجموعة وكلاء متداخلة",
+    other: "تم تخطي # مجموعة وكلاء متداخلة",
+  }),
   "subs.menu.more": "المزيد",
   "subs.menu.history": "تغييرات المزوّد",
   "subs.menu.historySub": plural("count", {
@@ -1475,8 +1496,8 @@ const ar = {
   "store.sub.updating": "جارٍ تحديث {name}…",
   "store.sub.noneEnabled": "لا توجد اشتراكات مفعّلة للتحديث",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(
       Number(count),
       {
         zero: "لا ملفات تعريف",
@@ -1487,7 +1508,23 @@ const ar = {
         other: "# ملف تعريف",
       },
       runtime,
-    )}`;
+    );
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        {
+          zero: "لا مجموعات",
+          one: "مجموعة بروكسي واحدة",
+          two: "مجموعتا بروكسي",
+          few: "# مجموعات بروكسي",
+          many: "# مجموعة بروكسي",
+          other: "# مجموعة بروكسي",
+        },
+        runtime,
+      );
+      return `${name}: ${pStr}، ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1689,7 +1726,8 @@ const ar = {
   "routes.share.asList": "قائمة واحدة",
   "routes.share.asRouteHint": "المسار مع كتله، لـ Kasumi Proxy. ما يُطبَّق عليه يبقى هنا.",
   "routes.share.asListHint": "كل قواعده في قائمة واحدة بسيطة، لعملاء آخرين أو لوضع Custom.",
-  "routes.share.profilesNote": "القواعد التي تمر عبر ملف شخصي تُصدَّر كـ «الوكيل».",
+  "routes.share.profilesNote":
+    "تُحفظ أهداف الملفات الشخصية في الملف المشترك، لكنها محلية بالجهاز ويجب إعادة اختيارها بعد الاستيراد.",
   "routes.share.import": "استيراد مسار",
   "routes.share.importLabel": "مسار مُشارك",
   "routes.share.importHint": "الصق JSON لمسار مُشارك أو رابط happ://routing",
@@ -1720,6 +1758,134 @@ const ar = {
   "editor.routeHint": "قواعد التوجيه التي يعمل بها هذا الملف في وضع القواعد.",
   "overview.route": "المسار: {route}",
   "overview.routeOpen": "فتح المسار",
+  "proxyGroups.title": "مجموعات البروكسي",
+  "proxyGroups.emptyTitle": "لا توجد مجموعات بروكسي بعد",
+  "proxyGroups.emptyHint":
+    "تقوم مجموعة البروكسي بتوجيه حركة المرور عبر خوادم متعددة باستخدام الاختيار اليدوي أو التلقائي بناءً على زمن الاستجابة. المجلدات تنظم ملفات التعريف فقط.",
+  "proxyGroups.create": "مجموعة بروكسي جديدة",
+  "proxyGroups.memberCount": plural("count", {
+    zero: "لا يوجد أعضاء",
+    one: "عضو واحد",
+    two: "عضوان",
+    few: "# أعضاء",
+    many: "# عضوًا",
+    other: "# عضو",
+  }),
+  "proxyGroups.mode.manual": "يدوي",
+  "proxyGroups.mode.auto": "تلقائي",
+  "proxyGroups.origin.subscription": "اشتراك",
+  "proxyGroups.sheet.active": "نشط",
+  "proxyGroups.sheet.activate": "تفعيل المجموعة",
+  "proxyGroups.sheet.edit": "تعديل",
+  "proxyGroups.sheet.clone": "نسخ كقابلة للتعديل",
+  "proxyGroups.sheet.cloneToEdit": "نسخ للتعديل",
+  "proxyGroups.sheet.delete": "حذف المجموعة",
+  "proxyGroups.sheet.members": "الأعضاء",
+  "proxyGroups.sheet.subscriptionBanner":
+    "تتم إدارتها بواسطة الاشتراك وهي للقراءة فقط. انسخها لإنشاء نسخة قابلة للتعديل.",
+  "proxyGroups.sheet.probeSummary": "فحص زمن الاستجابة كل {interval} ث. التكوين في الإعدادات.",
+  "proxyGroups.sheet.status.applying": "جارٍ التطبيق…",
+  "proxyGroups.sheet.status.current": "الحالي",
+  "proxyGroups.sheet.status.lastKnown": "آخر معروف",
+
+  "proxyGroups.sheet.status.unhealthy": "غير متاح",
+  "proxyGroups.sheet.memberUnavailable": "الملف مفقود أو تمت إزالته",
+  "proxyGroups.sheet.tcpPing": "بينغ TCP",
+  "proxyGroups.sheet.realPing": "بينغ حقيقي",
+  "proxyGroups.editor.newTitle": "مجموعة بروكسي جديدة",
+  "proxyGroups.editor.editTitle": "تعديل مجموعة البروكسي",
+  "proxyGroups.editor.name": "اسم المجموعة",
+  "proxyGroups.editor.nameRequired": "اسم المجموعة مطلوب",
+  "proxyGroups.editor.nameHint":
+    "عند اختيار مجلد أو اشتراك، يُملأ الاسم الفارغ تلقائيًا من المصدر المحدد.",
+  "proxyGroups.editor.engine": "محرك النواة",
+  "proxyGroups.editor.mode": "وضع الاختيار",
+  "proxyGroups.editor.mode.manualSub": "يختار المستخدم الخادم النشط مباشرة دون إعادة تشغيل النواة",
+  "proxyGroups.editor.mode.autoSub": "تقيس النواة زمن الاستجابة وتنتقل لأسرع خادم سليم",
+  "proxyGroups.editor.membership": "مصدر العضوية",
+  "proxyGroups.editor.membership.explicit": "قائمة يدوية",
+  "proxyGroups.editor.membership.folder": "مجلد",
+  "proxyGroups.editor.membership.subscription": "اشتراك",
+  "proxyGroups.editor.membership.filter": "تصفية الاسم (تعبير نمطي اختياري)",
+  "proxyGroups.editor.membership.filterHint":
+    "ستنضم للمجموعة فقط الملفات التي يتطابق اسمها مع التصفية",
+  "proxyGroups.editor.members": "الأعضاء",
+  "proxyGroups.editor.addMember": "إضافة عضو",
+  "proxyGroups.editor.moveMemberUp": "نقل {name} لأعلى",
+  "proxyGroups.editor.moveMemberDown": "نقل {name} لأسفل",
+  "proxyGroups.editor.removeMember": "إزالة {name}",
+  "proxyGroups.editor.emptyMembers": "يلزم إضافة عضو واحد على الأقل",
+  "proxyGroups.editor.save": "حفظ",
+  "proxyGroups.editor.restartWarning":
+    "التغييرات الهيكلية (المحرك، الوضع، الأعضاء) ستعيد تشغيل النواة النشطة",
+  "proxyGroups.editor.readOnlyNotice":
+    "تم استيراد هذه المجموعة من اشتراك. بنية المجموعة يديرها الموفر ولا يمكن تعديلها مباشرة.",
+  "proxyGroups.editor.incompatible": "غير متوافق مع محرك {engine}",
+  "proxyGroups.editor.validationFailed": "تعذّر التحقق من توافق الأعضاء",
+
+  "proxyGroups.editor.coreConflict": "تعارض متطلبات النواة",
+  "proxyGroups.editor.singBoxUnsupported": "غير مدعوم من sing-box",
+  "proxyGroups.editor.customMultiOutbound":
+    "ملفات التكوين المخصص متعددة المخارج لا يمكنها الانضمام للمجموعات",
+  "proxyGroups.editor.forcedCoreMismatch": "يتطلب نواة {engine}",
+  "proxyGroups.editor.alreadyAdded": "تمت إضافته مسبقًا",
+  "proxyGroups.editor.needSub": "يرجى اختيار اشتراك",
+  "profilePicker.proxyGroups": "مجموعات البروكسي",
+  "profilePicker.engineMismatch": "يتطلب نواة {engine}",
+  "profilePicker.engineMismatchMixed": "غير متوافق مع كل النواة المستخدمة في هذه المسارات",
+  "routes.scope.proxyGroups": "مجموعات البروكسي",
+  "proxyGroups.delete.title": "حذف مجموعة البروكسي؟",
+  "proxyGroups.delete.body": "هل أنت متأكد من حذف «{name}»؟",
+  "proxyGroups.delete.activeWarning":
+    "مجموعة البروكسي هذه هي الوجهة النشطة للاتصال حاليًا. سيؤدي حذفها إلى إيقاف النواة قيد التشغيل.",
+  "proxyGroups.delete.routesWarning": "مرتبطة بالمسارات: {routes}",
+  "proxyGroups.delete.rulesWarning": "مشار إليها في قواعد التوجيه: {rules}",
+  "proxyGroups.delete.finalWarning": "مستخدمة كوجهة نهائية للمسارات: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "ينتمي هذا الملف إلى مجموعات البروكسي: {groups}. ستؤدي إزالته إلى جعله غير متاح في تلك المجموعات.",
+  "settings.proxyGroups": "مجموعات البروكسي",
+  "settings.groupMemberLimit": "الحد الأقصى لأعضاء المجموعة",
+  "settings.groupMemberLimitSub":
+    "الحد الأقصى للملفات لكل مجموعة بروكسي (صريحة وديناميكية). لا يوجد حد أقصى إلزامي؛ حركة فحص الاستجابة تزداد مع عدد الأعضاء.",
+  "settings.groupProbeInterval": "فاصل فحص زمن الاستجابة التلقائي",
+  "settings.groupProbeIntervalSub":
+    "كم مرة تختبر المجموعات التلقائية جميع الأعضاء. الفحص المتكرر يزيد من استهلاك بيانات الخلفية.",
+  "settings.groupProbeInterval.custom": "مخصص ({seconds} ث)",
+  "subs.proxyGroupsCount": plural("count", {
+    zero: "لا توجد مجموعات",
+    one: "مجموعة واحدة",
+    two: "مجموعتان",
+    few: "# مجموعات",
+    many: "# مجموعة",
+    other: "# مجموعة",
+  }),
+  "proxyGroups.sheet.status.fallback": "احتياطي",
+  "proxyGroups.sheet.status.desired": "المرغوب",
+  "proxyGroups.sheet.status.stale": "قديم",
+  "proxyGroups.sheet.status.fallbackActive": "تم التحويل للاحتياطي",
+  "proxyGroups.sheet.excludedHint": "عدد الملفات غير المتوافقة المستبعدة: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "تم بلوغ حد الأعضاء ({limit}). قد تكون هناك ملفات أخرى مخفية.",
+  "readiness.groupNotFound": "مجموعة البروكسي غير موجودة",
+  "readiness.groupEmpty": "مجموعة البروكسي لا تحتوي على أعضاء",
+  "readiness.groupMemberUnavailable": "عضو المجموعة المحدد غير متاح",
+  "readiness.groupEngineMismatch":
+    "مجموعة البروكسي تتطلب {expected}، لكن النواة النشطة هي {actual}",
+  "readiness.groupSourceNotFound": "مصدر مجموعة البروكسي غير موجود",
+  "routes.share.proxyGroupsNote":
+    "القواعد الموجهة لمجموعات البروكسي محلية للجهاز وستحتاج إلى إعادة التحديد عند الاستيراد.",
+  "settings.groupProbeInterval.30s": "30 ث",
+  "settings.groupProbeInterval.1m": "1 د",
+  "settings.groupProbeInterval.3m": "3 د",
+  "settings.groupProbeInterval.5m": "5 د",
+  "settings.groupProbeInterval.10m": "10 د",
+  "proxyGroups.cloneName": "{name} (نسخة)",
+  "proxyGroups.cloned": "تم استنساخ «{name}»",
+  "proxyGroups.cloneLimitReached": "تم بلوغ حد مجموعات الوكيل ({limit})",
+
+  "proxyGroups.cloneNameTooLong": "يتجاوز الاسم {limit} حرفًا",
+
+  "proxyGroups.editor.incompatibleMembersError": "بعض الأعضاء غير متوافقين مع {engine}: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default ar;

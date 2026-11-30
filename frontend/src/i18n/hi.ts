@@ -47,6 +47,8 @@ const hi = {
   "tray.show": "दिखाएँ",
   "tray.quit": "बाहर निकलें",
   "tray.recent": "हाल के प्रोफ़ाइल",
+  "tray.modeAuto": "ऑटो",
+  "tray.modeManual": "मैन्युअल",
   "overview.profilesCounter": "प्रोफ़ाइल",
   "overview.groupsCounter": "समूह",
   "overview.subsCounter": "सदस्यताएँ",
@@ -868,6 +870,18 @@ const hi = {
     one: "प्रोवाइडर कॉन्फ़िग से # क्लाइंट-स्वामित्व वाली सेटिंग छोड़ दी गई और लागू नहीं की गई",
     other: "प्रोवाइडर कॉन्फ़िग से # क्लाइंट-स्वामित्व वाली सेटिंग्स छोड़ दी गईं और लागू नहीं की गईं",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    one: "# समूह सदस्य असमर्थित सर्विस आउटबाउंड या अज्ञात टैग को संदर्भित करता है",
+    other: "# समूह सदस्य असमर्थित सर्विस आउटबाउंड या अज्ञात टैग को संदर्भित करते हैं",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    one: "समूह का # डुप्लिकेट सदस्य छोड़ा गया",
+    other: "समूह के # डुप्लिकेट सदस्य छोड़े गए",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    one: "# नेस्टेड प्रॉक्सी समूह छोड़ दिया गया",
+    other: "# नेस्टेड प्रॉक्सी समूह छोड़ दिए गए",
+  }),
   "subs.menu.more": "और",
   "subs.menu.history": "प्रदाता के बदलाव",
   "subs.menu.historySub": plural("count", {
@@ -1215,8 +1229,17 @@ const hi = {
   "store.sub.updating": "{name} अपडेट किया जा रहा है…",
   "store.sub.noneEnabled": "अपडेट करने के लिए कोई सक्षम सदस्यता नहीं",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(Number(count), { one: "# प्रोफ़ाइल", other: "# प्रोफ़ाइलें" }, runtime)}`;
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(Number(count), { one: "# प्रोफ़ाइल", other: "# प्रोफ़ाइलें" }, runtime);
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        { one: "# प्रॉक्सी समूह", other: "# प्रॉक्सी समूह" },
+        runtime,
+      );
+      return `${name}: ${pStr}, ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1374,7 +1397,8 @@ const hi = {
   "routes.share.asList": "एक सूची",
   "routes.share.asRouteHint": "ब्लॉक सहित रूट, Kasumi Proxy के लिए। यह किस पर लागू है, वह यहीं रहता है।",
   "routes.share.asListHint": "इसके सभी नियम एक सादी सूची में, दूसरे क्लाइंट या Custom मोड के लिए।",
-  "routes.share.profilesNote": "किसी प्रोफ़ाइल से होकर जाने वाले नियम प्रॉक्सी के रूप में साझा होते हैं।",
+  "routes.share.profilesNote":
+    "प्रोफ़ाइल लक्ष्य साझा फ़ाइल में सुरक्षित रहते हैं, लेकिन वे डिवाइस-स्थानीय हैं और आयात के बाद फिर से चुनने होते हैं।",
   "routes.share.import": "रूट आयात करें",
   "routes.share.importLabel": "साझा रूट",
   "routes.share.importHint": "साझा रूट का JSON या happ://routing लिंक चिपकाएँ",
@@ -1394,6 +1418,116 @@ const hi = {
   "editor.routeHint": "नियम मोड में यह प्रोफ़ाइल किन रूटिंग नियमों से चलती है।",
   "overview.route": "रूट: {route}",
   "overview.routeOpen": "रूट खोलें",
+  "proxyGroups.title": "प्रॉक्सी समूह",
+  "proxyGroups.emptyTitle": "अभी कोई प्रॉक्सी समूह नहीं है",
+  "proxyGroups.emptyHint":
+    "प्रॉक्सी समूह मैनुअल या स्वचालित लेटेंसी चयन के ज़रिए कई सर्वरों में ट्रैफ़िक रूट करता है। फ़ोल्डर केवल आपकी प्रोफ़ाइलों को व्यवस्थित करते हैं।",
+  "proxyGroups.create": "नया प्रॉक्सी समूह",
+  "proxyGroups.memberCount": plural("count", { one: "# सदस्य", other: "# सदस्य" }),
+  "proxyGroups.mode.manual": "मैन्युअल",
+  "proxyGroups.mode.auto": "ऑटो",
+  "proxyGroups.origin.subscription": "सदस्यता",
+  "proxyGroups.sheet.active": "सक्रिय",
+  "proxyGroups.sheet.activate": "समूह सक्रिय करें",
+  "proxyGroups.sheet.edit": "संपादित करें",
+  "proxyGroups.sheet.clone": "संपादन योग्य प्रतिलिपि बनाएँ",
+  "proxyGroups.sheet.cloneToEdit": "संपादन के लिए प्रतिलिपि बनाएँ",
+  "proxyGroups.sheet.delete": "समूह हटाएं",
+  "proxyGroups.sheet.members": "सदस",
+  "proxyGroups.sheet.subscriptionBanner":
+    "यह सदस्यता द्वारा प्रबंधित और केवल-पठन है। संपादन योग्य प्रति बनाने के लिए क्लोन करें।",
+  "proxyGroups.sheet.probeSummary": "हर {interval} से. में लेटेंसी की जाँच। सेटिंग्स में बदलें।",
+  "proxyGroups.sheet.status.applying": "लागू हो रहा है…",
+  "proxyGroups.sheet.status.current": "वर्तमान",
+  "proxyGroups.sheet.status.lastKnown": "अंतिम ज्ञात",
+
+  "proxyGroups.sheet.status.unhealthy": "अनुपलब्ध",
+  "proxyGroups.sheet.memberUnavailable": "प्रोफ़ाइल मौजूद नहीं है या हटा दी गई है",
+  "proxyGroups.sheet.tcpPing": "टीसीपी पिंग",
+  "proxyGroups.sheet.realPing": "वास्तविक पिंग",
+  "proxyGroups.editor.newTitle": "नया प्रॉक्सी समूह",
+  "proxyGroups.editor.editTitle": "प्रॉक्सी समूह संपादित करें",
+  "proxyGroups.editor.name": "समूह का नाम",
+  "proxyGroups.editor.nameRequired": "समूह का नाम आवश्यक है",
+  "proxyGroups.editor.nameHint": "फ़ोल्डर या सदस्यता चुनने पर खाली नाम चुने गए स्रोत से अपने-आप भर जाता है।",
+  "proxyGroups.editor.engine": "कोर इंजन",
+  "proxyGroups.editor.mode": "चयन मोड",
+  "proxyGroups.editor.mode.manualSub": "उपयोगकर्ता बिना कोर रीस्टार्ट किए सक्रिय सर्वर चुनता है",
+  "proxyGroups.editor.mode.autoSub": "कोर लेटेंसी मापता है और सबसे तेज़ स्वस्थ नोड पर स्विच करता है",
+  "proxyGroups.editor.membership": "सदस्यता स्रोत",
+  "proxyGroups.editor.membership.explicit": "स्पष्ट सूची",
+  "proxyGroups.editor.membership.folder": "फ़ोल्डर",
+  "proxyGroups.editor.membership.subscription": "सदस्यता",
+  "proxyGroups.editor.membership.filter": "नाम फ़िल्टर (वैकल्पिक रीगेक्स)",
+  "proxyGroups.editor.membership.filterHint":
+    "केवल वही प्रोफ़ाइलें समूह में जुड़ेंगी जिनका नाम फ़िल्टर से मेल खाएगा",
+  "proxyGroups.editor.members": "सदस्य",
+  "proxyGroups.editor.addMember": "सदस्य जोड़ें",
+  "proxyGroups.editor.moveMemberUp": "{name} को ऊपर ले जाएँ",
+  "proxyGroups.editor.moveMemberDown": "{name} को नीचे ले जाएँ",
+  "proxyGroups.editor.removeMember": "{name} हटाएँ",
+  "proxyGroups.editor.emptyMembers": "कम से कम एक सदस्य प्रोफ़ाइल आवश्यक है",
+  "proxyGroups.editor.save": "सहेजें",
+  "proxyGroups.editor.restartWarning": "संरचनात्मक परिवर्तन (इंजन, मोड, सदस्य) सक्रिय कोर को रीस्टार्ट करेंगे",
+  "proxyGroups.editor.readOnlyNotice":
+    "यह समूह किसी सदस्यता से आयात किया गया है। इसकी संरचना प्रदाता द्वारा प्रबंधित है और इसे सीधे संपादित नहीं किया जा सकता।",
+  "proxyGroups.editor.incompatible": "{engine} इंजन के साथ असंगत",
+  "proxyGroups.editor.validationFailed": "सदस्य अनुकूलता की जाँच अनुपलब्ध है",
+
+  "proxyGroups.editor.coreConflict": "कोर आवश्यकताओं में टकराव",
+  "proxyGroups.editor.singBoxUnsupported": "sing-box समर्थित नहीं है",
+  "proxyGroups.editor.customMultiOutbound": "कस्टम मल्टी-आउटबाउंड प्रोफ़ाइलें समूहों में नहीं जुड़ सकतीं",
+  "proxyGroups.editor.forcedCoreMismatch": "{engine} कोर आवश्यक है",
+  "proxyGroups.editor.alreadyAdded": "पहले ही जोड़ा जा चुका है",
+  "proxyGroups.editor.needSub": "कृपया एक सदस्यता चुनें",
+  "profilePicker.proxyGroups": "प्रॉक्सी समूह",
+  "profilePicker.engineMismatch": "{engine} कोर आवश्यक है",
+  "profilePicker.engineMismatchMixed": "इन मार्गों में उपयोग होने वाले सभी कोर के साथ संगत नहीं है",
+  "routes.scope.proxyGroups": "प्रॉक्सी समूह",
+  "proxyGroups.delete.title": "प्रॉक्सी समूह हटाएं?",
+  "proxyGroups.delete.body": "क्या आप वाकई “{name}” को हटाना चाहते हैं?",
+  "proxyGroups.delete.activeWarning":
+    "यह प्रॉक्सी समूह वर्तमान में सक्रिय कनेक्शन लक्ष्य है। इसे हटाने से चालू कोर बंद हो जाएगा।",
+  "proxyGroups.delete.routesWarning": "इन रूटों से जुड़ा है: {routes}",
+  "proxyGroups.delete.rulesWarning": "राउटिंग नियमों में संदर्भित: {rules}",
+  "proxyGroups.delete.finalWarning": "रूटों के अंतिम गंतव्य के रूप में उपयोग किया गया: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "यह प्रोफ़ाइल इन प्रॉक्सी समूहों से संबंधित है: {groups}। इसे हटाने पर यह उन समूहों में अनुपलब्ध हो जाएगी।",
+  "settings.proxyGroups": "प्रॉक्सी समूह",
+  "settings.groupMemberLimit": "समूह सदस्य सीमा",
+  "settings.groupMemberLimitSub":
+    "प्रति प्रॉक्सी समूह अधिकतम प्रोफ़ाइल (स्पष्ट और गतिशील)। कोई ऊपरी सीमा नहीं; सदस्यों के साथ प्रोब ट्रैफ़िक बढ़ता है।",
+  "settings.groupProbeInterval": "ऑटो-लेटेंसी प्रोब अंतराल",
+  "settings.groupProbeIntervalSub":
+    "ऑटो-लेटेंसी समूह सभी सदस्यों को कितनी बार पिंग करते हैं। बार-बार पिंग करने से बैकग्राउंड डेटा बढ़ता है।",
+  "settings.groupProbeInterval.custom": "कस्टम ({seconds} से.)",
+  "subs.proxyGroupsCount": plural("count", { one: "# समूह", other: "# समूह" }),
+  "proxyGroups.sheet.status.fallback": "फ़ॉलबैक",
+  "proxyGroups.sheet.status.desired": "वांछित",
+  "proxyGroups.sheet.status.stale": "पुराना",
+  "proxyGroups.sheet.status.fallbackActive": "फ़ॉलबैक द्वारा बायपास किया गया",
+  "proxyGroups.sheet.excludedHint": "हटाई गई असंगत प्रोफ़ाइलें: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "सदस्य सीमा ({limit}) पूरी हो गई है। अन्य प्रोफ़ाइलें छिपी हो सकती हैं।",
+  "readiness.groupNotFound": "प्रॉक्सी समूह नहीं मिला",
+  "readiness.groupEmpty": "प्रॉक्सी समूह में कोई सदस्य नहीं है",
+  "readiness.groupMemberUnavailable": "चयनित समूह सदस्य अनुपलब्ध है",
+  "readiness.groupEngineMismatch": "प्रॉक्सी समूह के लिए {expected} आवश्यक है, लेकिन सक्रिय कोर {actual} है",
+  "readiness.groupSourceNotFound": "प्रॉक्सी समूह स्रोत नहीं मिला",
+  "routes.share.proxyGroupsNote":
+    "प्रॉक्सी समूहों को लक्षित करने वाले नियम केवल डिवाइस-स्थानीय हैं और आयात पर पुनः चयन की आवश्यकता होगी।",
+  "settings.groupProbeInterval.30s": "30 से.",
+  "settings.groupProbeInterval.1m": "1 मि.",
+  "settings.groupProbeInterval.3m": "3 मि.",
+  "settings.groupProbeInterval.5m": "5 मि.",
+  "settings.groupProbeInterval.10m": "10 मि.",
+  "proxyGroups.cloneName": "{name} (प्रतिलिपि)",
+  "proxyGroups.cloned": "“{name}” की प्रतिलिपि बनाई गई",
+  "proxyGroups.cloneLimitReached": "प्रॉक्सी समूह सीमा ({limit}) पूरी हो गई",
+
+  "proxyGroups.cloneNameTooLong": "नाम {limit} अक्षरों से अधिक है",
+
+  "proxyGroups.editor.incompatibleMembersError": "कुछ सदस्य {engine} के साथ असंगत हैं: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default hi;

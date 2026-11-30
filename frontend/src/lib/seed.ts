@@ -11,12 +11,18 @@ import type {
   Profile,
   Protocol,
   Route,
-  RoutingRule,
   Tls,
   Transport,
 } from "../generated/bindings";
 import { EMPTY_SETTINGS } from "../store/defaults";
-import type { AdvancedSettings, AppState, AuditEntry, PendingChange, Subscription } from "./bridge";
+import type {
+  AdvancedSettings,
+  AppState,
+  AuditEntry,
+  PendingChange,
+  RoutingRule,
+  Subscription,
+} from "./bridge";
 import { emptyProfile, type ProfileOf } from "./profile-utils";
 import { DEFAULT_ROUTE_ID, newRoute, type RuleBlock } from "./routes";
 
@@ -535,7 +541,7 @@ const rule = (id: string, remarks: string, fields: Partial<RoutingRule>): Routin
   id,
   remarks,
   enabled: true,
-  outboundTag: "direct",
+  target: { kind: "direct" },
   ...fields,
 });
 
@@ -545,7 +551,9 @@ export const RULE_BLOCKS_SEED: RuleBlock[] = [
   {
     id: "b-ads",
     name: "Block ads",
-    rules: [rule("r-ads", "Ads", { outboundTag: "block", domain: ["geosite:category-ads-all"] })],
+    rules: [
+      rule("r-ads", "Ads", { target: { kind: "block" }, domain: ["geosite:category-ads-all"] }),
+    ],
   },
   {
     id: "b-lan",
@@ -565,20 +573,26 @@ export const RULE_BLOCKS_SEED: RuleBlock[] = [
     name: "Streaming",
     rules: [
       rule("r-netflix", "Netflix", {
-        outboundTag: "g-gosha2-0-hysteria2",
+        target: { kind: "profile", id: "g-gosha2-0-hysteria2" },
         domain: ["geosite:netflix"],
       }),
       rule("r-youtube", "YouTube", {
-        outboundTag: "g-gosha1-0-vless",
+        target: { kind: "profile", id: "g-gosha1-0-vless" },
         domain: ["geosite:youtube"],
       }),
-      rule("r-twitch", "Twitch", { outboundTag: "g-gosha2-0-vless", domain: ["geosite:twitch"] }),
+      rule("r-twitch", "Twitch", {
+        target: { kind: "profile", id: "g-gosha2-0-vless" },
+        domain: ["geosite:twitch"],
+      }),
       rule("r-spotify", "Spotify", {
-        outboundTag: "g-gosha2-0-vless-b",
+        target: { kind: "profile", id: "g-gosha2-0-vless-b" },
         domain: ["geosite:spotify"],
       }),
       // Its profile was deleted since: the config builders send it to the proxy.
-      rule("r-old", "Old exit", { outboundTag: "deleted-profile", domain: ["example.org"] }),
+      rule("r-old", "Old exit", {
+        target: { kind: "profile", id: "deleted-profile" },
+        domain: ["example.org"],
+      }),
     ],
   },
 ];
@@ -599,7 +613,7 @@ export const ROUTES_SEED: Route[] = [
       { blockId: "b-work", enabled: true },
       { blockId: "b-ads", enabled: true },
     ],
-    finalOutbound: "g-gosha2-0-hysteria2",
+    finalTarget: { kind: "profile", id: "g-gosha2-0-hysteria2" },
   },
 ];
 
@@ -621,7 +635,8 @@ export function seedAppState(): AppState {
     routes: ROUTES_SEED,
     assetFiles: [],
     settings: SETTINGS_SEED,
-    activeId: PROFILES_SEED[0].meta.id,
+    activeTarget: { kind: "profile", id: PROFILES_SEED[0].meta.id },
+    proxyGroups: [],
     version: __MODULE_VERSION__,
   };
 }

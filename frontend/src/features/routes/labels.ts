@@ -7,13 +7,15 @@ import type {
   CoreEngine,
   CoreResolution,
   Group,
+  ProxyGroup,
   Route,
+  RouteTarget,
   TargetFallback,
   XrayOnlySetting,
 } from "../../generated/bindings";
 import { type Translate, useFormatters, useT } from "../../i18n";
 import { coreConflictText } from "../../lib/core-conflict";
-import { isDefaultRoute, routeGroups, routeProfiles } from "../../lib/routes";
+import { isDefaultRoute, routeGroups, routeProfiles, routeTargetToLegacy } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { type ProfileLabels, profileLabelText } from "../profiles/labels";
 
@@ -24,29 +26,49 @@ type Formatters = ReturnType<typeof useFormatters>;
 export const routeName = (route: Route, t: T) =>
   isDefaultRoute(route) ? t("routes.default") : route.name;
 
-/**
- * An outbound as a title and what tells it apart. A profile that no longer
- * exists reads as the proxy, which is where the config builders send its
- * traffic, marked as deleted so the dangling pick doesn't pass unnoticed.
- */
 export function outboundParts(
-  tag: string,
+  target: RouteTarget,
   t: T,
   labels: ProfileLabels,
+  proxyGroups: readonly ProxyGroup[],
 ): { title: string; sub?: string } {
-  if (tag === "direct") return { title: t("routes.out.direct") };
-  if (tag === "block") return { title: t("routes.out.block") };
-  if (tag === "proxy" || !tag) return { title: t("routes.out.proxy") };
-  const label = labels.get(tag);
-  if (!label) return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
-  return { title: label.name, sub: label.detail.join(" · ") || undefined };
+  switch (target.kind) {
+    case "active":
+      return { title: t("routes.out.proxy") };
+    case "direct":
+      return { title: t("routes.out.direct") };
+    case "block":
+      return { title: t("routes.out.block") };
+    case "proxyGroup": {
+      const group = proxyGroups.find((g) => g.id === target.id);
+      if (!group) return { title: t("routes.out.proxy"), sub: t("readiness.groupNotFound") };
+      return {
+        title: group.name,
+        sub: t(group.mode === "autoLatency" ? "proxyGroups.mode.auto" : "proxyGroups.mode.manual"),
+      };
+    }
+    case "profile": {
+      const label = labels.get(target.id);
+      if (!label) return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
+      return { title: label.name, sub: label.detail.join(" · ") || undefined };
+    }
+  }
 }
 
-export function outboundLabel(tag: string, t: T, labels: ProfileLabels): string {
-  const label = labels.get(tag);
-  if (label) return profileLabelText(label);
-  const { title, sub } = outboundParts(tag, t, labels);
-  return sub ? t("routes.out.deleted") : title;
+export function outboundLabel(
+  target: RouteTarget,
+  t: T,
+  labels: ProfileLabels,
+  proxyGroups: readonly ProxyGroup[],
+): string {
+  if (target.kind === "profile") {
+    const label = labels.get(target.id);
+    return label ? profileLabelText(label) : t("routes.out.deleted");
+  }
+  const { title, sub } = outboundParts(target, t, labels, proxyGroups);
+  return target.kind === "proxyGroup" && !proxyGroups.some((g) => g.id === target.id)
+    ? `${title} · ${sub}`
+    : title;
 }
 
 /** "Everyone else" (plus pinned profiles), or the groups and profiles a route lists. */
@@ -56,8 +78,12 @@ export function scopeSummary(
   formatters: Formatters,
   groups: Group[],
   labels: ProfileLabels,
+  proxyGroups: readonly ProxyGroup[] = [],
 ): string {
   const everyoneElse = isDefaultRoute(route) ? t("routes.scope.everyoneElse") : null;
+  const proxyGroupNames = (route.proxyGroups ?? [])
+    .map((id) => proxyGroups.find((g) => g.id === id)?.name)
+    .filter((name): name is string => !!name);
   const groupNames = routeGroups(route)
     .map((id) => groups.find((g) => g.id === id)?.name)
     .filter((name): name is string => !!name);
@@ -66,9 +92,14 @@ export function scopeSummary(
     .map((id) => labels.get(id))
     .filter((label) => !!label)
     .map(profileLabelText);
-  if (!groupNames.length && !profileNames.length) return everyoneElse ?? t("routes.scope.nobody");
+
+  if (!proxyGroupNames.length && !groupNames.length && !profileNames.length) {
+    return everyoneElse ?? t("routes.scope.nobody");
+  }
+
   // The default route covers everyone else, plus the profiles pinned to it.
   const parts: string[] = everyoneElse ? [everyoneElse] : [];
+  if (proxyGroupNames.length) parts.push(formatters.formatList(proxyGroupNames));
   if (groupNames.length) parts.push(formatters.formatList(groupNames));
   if (profileNames.length)
     parts.push(
@@ -86,10 +117,11 @@ export function scopeSummary(
  * profile (named as such already) and the active profile, which is the proxy.
  */
 export function targetFallback(
-  tag: string,
+  targetOrTag: RouteTarget | string,
   activeId: string | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): { core: CoreEngine; fallback: TargetFallback } | null {
+  const tag = typeof targetOrTag === "object" ? routeTargetToLegacy(targetOrTag) : targetOrTag;
   if (!activeId || tag === activeId) return null;
   const core = resolutions[activeId]?.resolved;
   const fallback = core && resolutions[tag]?.ruleTargetFallback?.[core];
@@ -117,10 +149,11 @@ export function targetFallbackText(
  * built by xray or falls back (see {@link targetFallback}).
  */
 export function targetIgnored(
-  tag: string,
+  targetOrTag: RouteTarget | string,
   activeId: string | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): XrayOnlySetting[] {
+  const tag = typeof targetOrTag === "object" ? routeTargetToLegacy(targetOrTag) : targetOrTag;
   if (!activeId || tag === activeId) return [];
   if (resolutions[activeId]?.resolved !== "sing-box") return [];
   return resolutions[tag]?.xrayOnlySettings ?? [];
@@ -154,15 +187,15 @@ export function targetIgnoredText(
 }
 
 /** {@link targetFallbackText}, else {@link targetIgnoredText}, for a rule target under the current active profile. */
-export function useTargetFallbackText(): (tag: string) => string | null {
+export function useTargetFallbackText(): (targetOrTag: RouteTarget | string) => string | null {
   const t = useT();
   const formatters = useFormatters();
-  const activeId = useAppStore((s) => s.activeId);
+  const activeId = useAppStore((s) => s.activeProfileId);
   const resolutions = useAppStore((s) => s.coreResolutions);
-  return (tag) => {
-    const why = targetFallback(tag, activeId, resolutions);
+  return (targetOrTag) => {
+    const why = targetFallback(targetOrTag, activeId, resolutions);
     if (why) return targetFallbackText(t, why);
-    const ignored = targetIgnored(tag, activeId, resolutions);
+    const ignored = targetIgnored(targetOrTag, activeId, resolutions);
     return ignored.length ? targetIgnoredText(t, formatters, ignored) : null;
   };
 }

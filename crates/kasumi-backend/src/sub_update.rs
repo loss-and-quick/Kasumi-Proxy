@@ -5,6 +5,7 @@
 //! a `subApplied` push and reloads.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,19 +15,24 @@ use happ_sub::{MergeMode, MetaMap, RoutingAction};
 use tokio::sync::Mutex;
 
 use kasumi_core::contract::SubAppliedEvent;
-use kasumi_core::core_config::{active_config_changed, build_core_config};
+use kasumi_core::core_config::{CoreBuildInput, active_config_changed};
 use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
 use kasumi_core::profile::Profile;
+use kasumi_core::proxy_group::stamp_imported_groups;
 use kasumi_core::request_identity::{IdentityInput, RequestIdentityDefaults};
-use kasumi_core::route::{repoint_profile_ids, resolve_route};
+use kasumi_core::route::{repoint_profile_ids, resolve_route_for_target};
+use kasumi_core::singbox_import::ImportedGroup;
 use kasumi_core::state::{
-    AppState, AuditEntry, AuditOutcome, SubErrorKind, SubWarning, Subscription,
+    ActiveTarget, AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, SubErrorKind, SubWarning,
+    Subscription,
 };
 use kasumi_core::sub_apply::{
-    ProfileFilter, apply_subscription_profiles, deduplicate_profiles_scoped,
-    map_fetched_subscription_profiles, profile_filter_regex, refreshed_id,
+    apply_subscription_profiles, bound_subscription_group_members,
+    deduplicate_profiles_scoped_with_remap, filter_imported_groups_for_profiles,
+    map_fetched_subscription_profiles, profile_filter_regex,
+    reconcile_subscription_proxy_groups_in_group, refreshed_id_in_group,
 };
 use kasumi_core::sub_changes::{
     consented_keys, host_of, offer_changes, offer_provider_configs, push_audit, routing_off,
@@ -47,11 +53,53 @@ use crate::state::read_app_state;
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::updater::{self, LifecycleControl, now_ms};
-use kasumi_log::{Area, ks_info, ks_warn};
+use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
 /// Used unless the provider sends `subscription-request-timeout`. Longer than
 /// Happ's 7 s: a fetch through the proxy can be slow.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One fetch at a time per subscription, shared by the manual path and the headless
+/// tick: a slow manual fetch must not race a tick's fetch into applying an older
+/// response over a newer one. Values live for the process's life; stale entries
+/// hold one unused mutex each, which is fine at subscription counts.
+type FetchKey = (PathBuf, String);
+
+static FETCH_LOCKS: std::sync::Mutex<Option<HashMap<FetchKey, Arc<Mutex<()>>>>> =
+    std::sync::Mutex::new(None);
+static FETCH_GENERATIONS: std::sync::Mutex<Option<HashMap<FetchKey, u64>>> =
+    std::sync::Mutex::new(None);
+
+async fn subscription_fetch_guard(
+    data_dir: &Path,
+    sub_id: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut guard = FETCH_LOCKS.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.entry((data_dir.to_path_buf(), sub_id.to_owned()))
+            .or_default()
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
+fn next_fetch_generation(data_dir: &Path, sub_id: &str) -> u64 {
+    let mut guard = FETCH_GENERATIONS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let entry = map
+        .entry((data_dir.to_path_buf(), sub_id.to_owned()))
+        .or_insert(0);
+    *entry += 1;
+    *entry
+}
+
+fn is_current_fetch_generation(data_dir: &Path, sub_id: &str, generation: u64) -> bool {
+    FETCH_GENERATIONS.lock().unwrap().as_ref().and_then(|map| {
+        map.get(&(data_dir.to_path_buf(), sub_id.to_owned()))
+            .copied()
+    }) == Some(generation)
+}
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -86,6 +134,7 @@ pub async fn tick(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
+    state_write: &Mutex<()>,
     cookies: &Arc<SubCookies>,
     last_attempt: &mut HashMap<String, i64>,
     on_applied: &(dyn Fn(SubAppliedEvent) + Send + Sync),
@@ -94,15 +143,35 @@ pub async fn tick(
         return;
     };
     let now = now_ms();
-    let due: Vec<Subscription> = state
+    let due_ids: Vec<String> = state
         .subscriptions
         .iter()
         .filter(|s| s.enabled && s.auto_update && !s.url.trim().is_empty())
         .filter(|s| is_due(s, last_attempt.get(&s.id).copied(), now))
-        .cloned()
+        .map(|s| s.id.clone())
         .collect();
 
-    for sub in due {
+    for sub_id in due_ids {
+        let _fetch_guard = subscription_fetch_guard(&platform.paths().data_dir, &sub_id).await;
+        let Some(live_state) = read_app_state(platform).await else {
+            continue;
+        };
+        let Some(sub) = live_state
+            .subscriptions
+            .iter()
+            .find(|s| s.id == sub_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let now = now_ms();
+        if !sub.enabled
+            || !sub.auto_update
+            || sub.url.trim().is_empty()
+            || !is_due(&sub, last_attempt.get(&sub.id).copied(), now)
+        {
+            continue;
+        }
         last_attempt.insert(sub.id.clone(), now);
         let filter = profile_filter_regex(&sub.filter);
         // A non-empty filter that didn't compile would match everything; skip it
@@ -112,48 +181,59 @@ pub async fn tick(
         }
         ks_info!(Area::Sub, "sub-update {}: fetching", sub.remarks);
         // Happ's background update keeps meta keys a response omits.
-        let identity = &state.settings.request_identity;
+        let identity = live_state.settings.request_identity.clone();
+        let generation = next_fetch_generation(&platform.paths().data_dir, &sub.id);
         match fetch_and_map(
             platform,
-            identity,
+            &identity,
             cookies,
             &sub,
-            &filter,
             MergeMode::Partial,
+            Some(generation),
         )
         .await
         {
             Ok(fetched) => {
-                let count = fetched.mapped.len() as u32;
                 let _g = serialize.lock().await;
                 // Headless: a user toggling the subscription off mid-fetch must
                 // abort the apply, so re-check `enabled` against the live state.
-                if let Some(next) = apply(
-                    platform,
-                    lifecycle,
-                    &sub,
-                    fetched.mapped,
-                    Some(fetched.outcome),
-                    true,
-                )
-                .await
-                {
-                    ks_info!(
-                        Area::Sub,
-                        "sub-update {}: applied {count} profiles",
-                        sub.remarks
-                    );
-                    // The provider may have renamed it.
-                    let remarks = next
-                        .subscriptions
-                        .iter()
-                        .find(|x| x.id == sub.id)
-                        .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
-                    on_applied(SubAppliedEvent {
-                        sub_id: sub.id.clone(),
-                        remarks,
-                        count,
-                    });
+                match apply_outcome(platform, lifecycle, state_write, &sub, fetched, true).await {
+                    ApplyOutcome::Applied(next) => {
+                        let count = next
+                            .subscriptions
+                            .iter()
+                            .find(|x| x.id == sub.id)
+                            .map_or(0, |x| x.count as u32);
+                        ks_info!(
+                            Area::Sub,
+                            "sub-update {}: applied {count} profiles",
+                            sub.remarks
+                        );
+                        // The provider may have renamed it.
+                        let remarks = next
+                            .subscriptions
+                            .iter()
+                            .find(|x| x.id == sub.id)
+                            .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
+                        on_applied(SubAppliedEvent {
+                            sub_id: sub.id.clone(),
+                            remarks,
+                            count,
+                        });
+                    }
+                    ApplyOutcome::SoftError(_) => {
+                        ks_warn!(
+                            Area::Sub,
+                            "sub-update {}: no profiles matched after filter",
+                            sub.remarks
+                        );
+                    }
+                    ApplyOutcome::Aborted(reason) => {
+                        ks_warn!(Area::Sub, "sub-update {}: {reason}", sub.remarks);
+                    }
+                    ApplyOutcome::Failed(reason) => {
+                        ks_error!(Area::Sub, "sub-update {}: {reason}", sub.remarks);
+                    }
                 }
             }
             Err(e) => {
@@ -164,7 +244,14 @@ pub async fn tick(
                     e.message
                 );
                 let _g = serialize.lock().await;
-                record_error(platform, &sub.id, &e).await;
+                let _sw = state_write.lock().await;
+                let ctx = FetchContext {
+                    sub: &sub,
+                    identity: &identity,
+                    generation: Some(generation),
+                    require_enabled: true,
+                };
+                let _ = record_error(platform, &ctx, &e).await;
             }
         }
     }
@@ -174,56 +261,76 @@ pub async fn tick(
 /// the parsed profiles through the same path the headless updater uses, returning the
 /// new merged state. Soft failures (empty URL, broken filter, fetch error) are
 /// recorded as the subscription's `last_error` in the returned state rather than
-/// thrown, so the UI surfaces them by reloading; a missing subscription is a hard
-/// error. The fetch runs outside the serializer (it takes seconds); only the apply
-/// holds the lock, exactly like the headless tick.
+/// thrown, so the UI surfaces them by reloading; a missing subscription or an
+/// aborted/failed apply is a hard error.
 pub async fn update_subscription(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
+    state_write: &Mutex<()>,
     cookies: &Arc<SubCookies>,
     sub_id: &str,
 ) -> Result<AppState, String> {
+    let _fetch_guard = subscription_fetch_guard(&platform.paths().data_dir, sub_id).await;
     let Some(state) = read_app_state(platform).await else {
         return Err("no app state".into());
     };
     let Some(sub) = state.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
         return Err(format!("subscription not found: {sub_id}"));
     };
+    let identity = state.settings.request_identity.clone();
+    let generation = next_fetch_generation(&platform.paths().data_dir, &sub.id);
 
     if sub.url.trim().is_empty() {
         let e = SubFetchError::plain("subscription URL is required");
-        return record_and_reload(platform, serialize, sub_id, e).await;
+        let ctx = FetchContext {
+            sub: &sub,
+            identity: &identity,
+            generation: Some(generation),
+            require_enabled: false,
+        };
+        return record_and_reload(platform, serialize, state_write, &ctx, e).await;
     }
     let filter = profile_filter_regex(&sub.filter);
     if !sub.filter.trim().is_empty() && filter.is_unfiltered() {
         let e = SubFetchError::plain("invalid profile filter");
-        return record_and_reload(platform, serialize, sub_id, e).await;
+        let ctx = FetchContext {
+            sub: &sub,
+            identity: &identity,
+            generation: Some(generation),
+            require_enabled: false,
+        };
+        return record_and_reload(platform, serialize, state_write, &ctx, e).await;
     }
 
-    let identity = &state.settings.request_identity;
-    match fetch_and_map(platform, identity, cookies, &sub, &filter, MergeMode::Full).await {
+    match fetch_and_map(
+        platform,
+        &identity,
+        cookies,
+        &sub,
+        MergeMode::Full,
+        Some(generation),
+    )
+    .await
+    {
         Ok(fetched) => {
             let _g = serialize.lock().await;
-            // The user explicitly triggered this, so apply even to a disabled sub.
-            let applied = apply(
-                platform,
-                lifecycle,
-                &sub,
-                fetched.mapped,
-                Some(fetched.outcome),
-                false,
-            )
-            .await;
-            drop(_g);
-            match applied {
-                Some(next) => Ok(next),
-                None => read_app_state(platform)
-                    .await
-                    .ok_or_else(|| "state unavailable after apply".into()),
+            // The user explicitly triggered this, so apply even to a disabled sub
+            // (unless its enabled state changed mid-fetch).
+            match apply_outcome(platform, lifecycle, state_write, &sub, fetched, false).await {
+                ApplyOutcome::Applied(next) | ApplyOutcome::SoftError(next) => Ok(next),
+                ApplyOutcome::Aborted(reason) | ApplyOutcome::Failed(reason) => Err(reason),
             }
         }
-        Err(e) => record_and_reload(platform, serialize, sub_id, e).await,
+        Err(e) => {
+            let ctx = FetchContext {
+                sub: &sub,
+                identity: &identity,
+                generation: Some(generation),
+                require_enabled: false,
+            };
+            record_and_reload(platform, serialize, state_write, &ctx, e).await
+        }
     }
 }
 
@@ -231,12 +338,17 @@ pub async fn update_subscription(
 async fn record_and_reload(
     platform: &dyn Platform,
     serialize: &Mutex<()>,
-    sub_id: &str,
+    state_write: &Mutex<()>,
+    ctx: &FetchContext<'_>,
     e: SubFetchError,
 ) -> Result<AppState, String> {
-    {
+    let recorded = {
         let _g = serialize.lock().await;
-        record_error(platform, sub_id, &e).await;
+        let _sw = state_write.lock().await;
+        record_error(platform, ctx, &e).await?
+    };
+    if !recorded {
+        return Err("subscription update aborted: subscription changed during fetch".into());
     }
     read_app_state(platform).await.ok_or(e.message)
 }
@@ -283,9 +395,85 @@ fn fetch_error_kind(e: &anyhow::Error) -> SubErrorKind {
     }
 }
 
+struct FetchContext<'a> {
+    sub: &'a Subscription,
+    identity: &'a RequestIdentityDefaults,
+    generation: Option<u64>,
+    require_enabled: bool,
+}
+
+enum ApplyOutcome {
+    Applied(AppState),
+    SoftError(AppState),
+    Aborted(String),
+    Failed(String),
+}
+
+impl ApplyOutcome {
+    #[cfg(test)]
+    fn into_applied(self) -> Option<AppState> {
+        match self {
+            Self::Applied(state) => Some(state),
+            Self::SoftError(_) | Self::Aborted(_) | Self::Failed(_) => None,
+        }
+    }
+}
+
+fn redact_urls_completely(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = find_http_scheme(rest) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (token, remainder) = tail.split_at(end);
+        let trimmed = token.trim_end_matches(['.', ',', ';', ':', ')', ']', '\'', '"']);
+        let punctuation = &token[trimmed.len()..];
+        out.push_str("[redacted]");
+        out.push_str(punctuation);
+        rest = remainder;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_http_scheme(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    match (lower.find("http://"), lower.find("https://")) {
+        (Some(http), Some(https)) => Some(http.min(https)),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+fn redact_fetch_text(text: &str, encrypted: bool, secret_urls: &[&str]) -> String {
+    if !encrypted {
+        return kasumi_log::redact::in_text(text);
+    }
+    let mut out = text.to_owned();
+    for secret in secret_urls {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+            let wire = happ_sub::meta::fetch_url(secret);
+            if !wire.is_empty() {
+                out = out.replace(wire, "[redacted]");
+            }
+            let host = host_of(secret);
+            if host.len() >= 4 && (host.contains('.') || host.contains(':')) {
+                out = out.replace(&host, "[redacted]");
+            }
+        }
+    }
+    redact_urls_completely(&out)
+}
+
 struct Fetched {
-    mapped: Vec<Profile>,
+    raw: Vec<Profile>,
+    groups: Vec<ImportedGroup>,
+    used_legacy_parser: bool,
     outcome: Outcome,
+    identity: RequestIdentityDefaults,
+    generation: Option<u64>,
 }
 
 /// What a successful fetch carries besides its profiles.
@@ -307,18 +495,19 @@ async fn fetch_and_map(
     identity: &RequestIdentityDefaults,
     cookies: &Arc<SubCookies>,
     sub: &Subscription,
-    filter: &ProfileFilter,
     merge: MergeMode,
+    generation: Option<u64>,
 ) -> Result<Fetched, SubFetchError> {
+    let encrypted = is_encrypted_url(&sub.url);
     let url = subscription_fetch_url(&sub.url).map_err(|e| {
-        ks_warn!(Area::Sub, "subscription {}: {e}", sub.remarks);
+        let msg = redact_fetch_text(&e.to_string(), encrypted, &[&sub.url]);
+        ks_warn!(Area::Sub, "subscription {}: {msg}", sub.remarks);
         SubFetchError {
-            message: format!("the encrypted link could not be decrypted: {e}"),
+            message: format!("the encrypted link could not be decrypted: {msg}"),
             kind: Some(SubErrorKind::UrlDecrypt),
             needs_consent: false,
         }
     })?;
-    let encrypted = is_encrypted_url(&sub.url);
     let proxy = platform
         .proxy_status()
         .await
@@ -362,27 +551,18 @@ async fn fetch_and_map(
         Ok(res) => res,
         Err(e) => {
             // Full cause chain to the log — the manual "update now" path logs
-            // nowhere else; the UI gets just the cause. A decrypted URL is
-            // already secret-free, a plain one is the credential itself and
-            // arrives inside the chain in whatever form the client normalised
-            // it to, so the chain is redacted by shape.
-            let chain = kasumi_log::redact::in_text(&format!("{e:#}"));
-            if encrypted {
-                let cause = display_fetch_error(&e);
-                ks_warn!(
-                    Area::Sub,
-                    "subscription {}: fetch failed: {cause}",
-                    sub.remarks
-                );
-            } else {
-                ks_warn!(
-                    Area::Sub,
-                    "subscription {}: fetch failed: {chain}",
-                    sub.remarks
-                );
-            }
+            // nowhere else; the UI gets just the cause. Both are redacted so
+            // neither plain credentials nor decrypted URLs leak into logs or
+            // persisted `last_error`.
+            let chain = redact_fetch_text(&format!("{e:#}"), encrypted, &[&url, &sub.url]);
+            let cause = redact_fetch_text(&display_fetch_error(&e), encrypted, &[&url, &sub.url]);
+            ks_warn!(
+                Area::Sub,
+                "subscription {}: fetch failed: {chain}",
+                sub.remarks
+            );
             let failed = SubFetchError {
-                message: display_fetch_error(&e),
+                message: cause,
                 kind: Some(fetch_error_kind(&e)),
                 needs_consent: false,
             };
@@ -408,7 +588,11 @@ async fn fetch_and_map(
                     res
                 }
                 Err(e) => {
-                    let chain = kasumi_log::redact::in_text(&format!("{e:#}"));
+                    let chain = redact_fetch_text(
+                        &format!("{e:#}"),
+                        encrypted,
+                        &[fallback, &url, &sub.url],
+                    );
                     ks_warn!(
                         Area::Sub,
                         "subscription {}: fallback failed: {chain}",
@@ -431,23 +615,38 @@ async fn fetch_and_map(
         title: &sub.remarks,
     })
     .map_err(|e| {
-        ks_warn!(Area::Sub, "subscription {}: {e}", sub.remarks);
+        let msg = redact_fetch_text(&e.to_string(), encrypted, &[&url, &sub.url]);
+        ks_warn!(Area::Sub, "subscription {}: {msg}", sub.remarks);
         SubFetchError {
-            message: e.to_string(),
+            message: msg,
             kind: Some(e.kind()),
             needs_consent: matches!(e, IngestError::UnsupportedPayload(_)),
         }
     })?;
     withhold_unavailable_profiles(&mut ingested, platform.unavailable_protocols());
+    if ingested.profiles.is_empty() {
+        let msg = IngestError::NoProfiles.to_string();
+        ks_warn!(Area::Sub, "subscription {}: {msg}", sub.remarks);
+        return Err(SubFetchError {
+            message: msg,
+            kind: Some(SubErrorKind::NoProfiles),
+            needs_consent: false,
+        });
+    }
     let mut warnings = ingested.warnings.clone();
     if let Some(host) = used_fallback {
         warnings.insert(0, SubWarning::UsedFallback { host });
     }
     log_warnings(sub, &warnings);
+    let record = record_after(&sub.url, &ingested);
     Ok(Fetched {
-        mapped: map_fetched_subscription_profiles(&ingested.profiles, sub, filter),
+        raw: ingested.profiles,
+        groups: ingested.groups,
+        used_legacy_parser: ingested.used_legacy_parser,
+        identity: identity.clone(),
+        generation,
         outcome: Outcome {
-            record: record_after(&sub.url, &ingested),
+            record,
             previous: stored.map(|s| s.meta.clone()),
             routing: ingested.routing,
             warnings,
@@ -504,62 +703,282 @@ fn retry_cause(e: &anyhow::Error) -> Option<RetryCause> {
 
 fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
     for w in warnings {
-        ks_info!(Area::Sub, "subscription {}: {w:?}", sub.remarks);
+        match w {
+            SubWarning::SkippedLines { count, .. } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: skipped {count} line(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::UnsupportedLinks { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: skipped {count} unsupported link(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::InvalidRouting { .. } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: ignored invalid routing directive",
+                    sub.remarks
+                );
+            }
+            SubWarning::InvalidFragment => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: ignored invalid URL fragment",
+                    sub.remarks
+                );
+            }
+            SubWarning::LegacyParser => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: used legacy link parser",
+                    sub.remarks
+                );
+            }
+            SubWarning::UsedFallback { .. } => {
+                ks_info!(Area::Sub, "subscription {}: used fallback URL", sub.remarks);
+            }
+            SubWarning::RejectedConfigs { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: rejected {count} provider config(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::SkippedOutbounds { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: skipped {count} sing-box outbound(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::UnavailableProtocols { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: withheld {count} unavailable protocol(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::ProviderSettingsOmitted { count, .. } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: omitted {count} client-owned provider setting(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::GroupMembersUnsupported { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: {count} unsupported group member(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::DuplicateGroupMembers { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: deduplicated {count} group member(s)",
+                    sub.remarks
+                );
+            }
+            SubWarning::NestedGroupsUnsupported { count } => {
+                ks_info!(
+                    Area::Sub,
+                    "subscription {}: {count} nested group member(s) unsupported",
+                    sub.remarks
+                );
+            }
+        }
     }
 }
 
-/// Apply a fetched-and-mapped body to the current state, persisting it and — when the
-/// active profile is affected and its rebuilt config changed — restarting the
-/// data-path. Returns the new persisted state (`None` if the subscription vanished, or
-/// was disabled mid-fetch while `require_enabled`). Runs inside the serializer: the
-/// fetch took seconds, so re-read the state the UI may have rewritten meanwhile.
-/// `outcome` carries the provider meta to apply and the sub-meta entry to store.
+fn same_fetch_settings(fetched: &Subscription, current: &Subscription) -> bool {
+    fetched.id == current.id
+        && fetched.remarks == current.remarks
+        && fetched.url == current.url
+        && fetched.enabled == current.enabled
+        && fetched.allow_insecure == current.allow_insecure
+        && fetched.user_agent == current.user_agent
+        && fetched.update_mode == current.update_mode
+        && fetched.request == current.request
+        && fetched.client == current.client
+        && fetched.fallback_url == current.fallback_url
+        && fetched.request_timeout_secs == current.request_timeout_secs
+        && fetched.allow_provider_configs == current.allow_provider_configs
+        && fetched.decisions == current.decisions
+        && fetched.last_updated == current.last_updated
+        && fetched.body_encrypted == current.body_encrypted
+        && fetched.count == current.count
+        && fetched.provider == current.provider
+}
+
+#[cfg(test)]
 async fn apply(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
+    state_write: &Mutex<()>,
     sub: &Subscription,
-    mapped: Vec<Profile>,
-    outcome: Option<Outcome>,
+    fetched: Fetched,
     require_enabled: bool,
 ) -> Option<AppState> {
-    let current = read_app_state(platform).await?;
-    let cur_sub = current
+    apply_outcome(
+        platform,
+        lifecycle,
+        state_write,
+        sub,
+        fetched,
+        require_enabled,
+    )
+    .await
+    .into_applied()
+}
+
+async fn apply_outcome(
+    platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
+    state_write: &Mutex<()>,
+    sub: &Subscription,
+    fetched: Fetched,
+    require_enabled: bool,
+) -> ApplyOutcome {
+    let _sw = state_write.lock().await;
+    if let Some(generation) = fetched.generation
+        && !is_current_fetch_generation(&platform.paths().data_dir, &sub.id, generation)
+    {
+        ks_warn!(
+            Area::Sub,
+            "subscription {}: stale fetch generation; update aborted",
+            sub.remarks
+        );
+        return ApplyOutcome::Aborted("subscription update aborted: stale fetch".into());
+    }
+    let Some(current) = read_app_state(platform).await else {
+        return ApplyOutcome::Failed("no app state".into());
+    };
+    let Some(cur_sub) = current
         .subscriptions
         .iter()
         .find(|x| x.id == sub.id)
-        .cloned()?;
+        .cloned()
+    else {
+        return ApplyOutcome::Aborted(format!("subscription not found: {}", sub.id));
+    };
     if require_enabled && !cur_sub.enabled {
-        return None;
+        return ApplyOutcome::Aborted("subscription update aborted: subscription disabled".into());
     }
+    if !same_fetch_settings(sub, &cur_sub) || fetched.identity != current.settings.request_identity
+    {
+        ks_warn!(
+            Area::Sub,
+            "subscription {}: fetch settings changed; update aborted",
+            sub.remarks
+        );
+        return ApplyOutcome::Aborted("subscription update aborted: fetch settings changed".into());
+    }
+    let filter = profile_filter_regex(&cur_sub.filter);
+    if !cur_sub.filter.trim().is_empty() && filter.is_unfiltered() {
+        ks_warn!(
+            Area::Sub,
+            "subscription {}: profile filter became invalid; update aborted",
+            cur_sub.remarks
+        );
+        return ApplyOutcome::Aborted(
+            "subscription update aborted: profile filter became invalid".into(),
+        );
+    }
+    let mapped = map_fetched_subscription_profiles(&fetched.raw, &cur_sub, &filter);
+    if mapped.is_empty() {
+        let mut err_state = current.clone();
+        if let Some(slot) = err_state.subscriptions.iter_mut().find(|x| x.id == sub.id) {
+            slot.last_error = Some(IngestError::NoProfiles.to_string());
+            slot.last_error_kind = Some(SubErrorKind::NoProfiles);
+        }
+        if let Err(e) =
+            crate::commands::persist_with_chain(platform, &current, &mut err_state).await
+        {
+            let _ = rollback_app_state(platform, &current).await;
+            return ApplyOutcome::Failed(format!("failed to persist subscription error: {e}"));
+        }
+        return ApplyOutcome::SoftError(err_state);
+    }
+    let Fetched {
+        groups,
+        used_legacy_parser,
+        outcome,
+        raw: _,
+        identity: _,
+        generation: _,
+    } = fetched;
 
-    let old_active = current
-        .profiles
-        .iter()
-        .find(|p| Some(p.meta().id.as_str()) == current.active_id.as_deref())
-        .cloned();
     let res = apply_subscription_profiles(
         &current.profiles,
         &current.subscriptions,
-        current.active_id.as_deref(),
+        current.active_profile_id(),
         &cur_sub,
         &mapped,
         &now_iso(),
     );
     let mut next = current.clone();
-    // Routes and rules that name one of this subscription's profiles follow it
-    // to its new id, as the active id does.
     repoint_profile_ids(&mut next, &|id| {
-        refreshed_id(&current.profiles, id, &cur_sub.id, &mapped)
+        refreshed_id_in_group(
+            &current.profiles,
+            id,
+            &cur_sub.id,
+            cur_sub.group_id.as_deref(),
+            &mapped,
+        )
     });
     next.profiles = res.profiles;
     next.subscriptions = res.subscriptions;
-    next.active_id = res.active_id.clone();
-    if let Some(o) = &outcome
+
+    let filtered_groups = filter_imported_groups_for_profiles(&groups, &mapped);
+    let stamped_groups = stamp_imported_groups(&filtered_groups, &mapped, &cur_sub.id);
+    next.proxy_groups = reconcile_subscription_proxy_groups_in_group(
+        &current.proxy_groups,
+        &stamped_groups,
+        &cur_sub.id,
+        cur_sub.group_id.as_deref(),
+        !used_legacy_parser,
+        &current.profiles,
+        &mapped,
+    );
+    let truncated = bound_subscription_group_members(
+        &mut next.proxy_groups,
+        &cur_sub.id,
+        current.settings.group_member_limit(),
+    );
+    if truncated > 0 {
+        ks_warn!(
+            Area::Sub,
+            "subscription {}: truncated {truncated} imported group member(s) to limit",
+            cur_sub.remarks
+        );
+    }
+
+    next.active_target = match &current.active_target {
+        Some(ActiveTarget::ProxyGroup { id }) => next
+            .proxy_groups
+            .iter()
+            .any(|g| g.id == *id)
+            .then(|| ActiveTarget::ProxyGroup { id: id.clone() }),
+        Some(ActiveTarget::Profile { id }) => refreshed_id_in_group(
+            &current.profiles,
+            id,
+            &cur_sub.id,
+            cur_sub.group_id.as_deref(),
+            &mapped,
+        )
+        .map(|id| ActiveTarget::Profile { id }),
+        None => None,
+    };
+
+    if let o = &outcome
         && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
     {
         let mut updated = next.subscriptions[i].clone();
-        // Only a subscription's very first fetch may switch auto-update on, not
-        // the first one after an upgrade or a lost sub-meta.json.
         let first_import = o.imported && cur_sub.last_updated.is_empty();
         let disposition = o.record.content_disposition.as_deref();
         apply_auto(&mut updated, &o.record.meta, disposition, first_import);
@@ -578,8 +997,6 @@ async fn apply(
         push_audit(&mut updated, offers.audit);
         rename_owned_group(&mut next, &updated);
         next.subscriptions[i] = updated;
-        // `happ://routing/off` needs no consent: it only switches off what this
-        // subscription's own routing turned on.
         if o.routing.contains(&RoutingAction::Off) && routing_off(&mut next, &sub.id) {
             let entry = AuditEntry {
                 at: now,
@@ -591,87 +1008,206 @@ async fn apply(
         }
     }
     if current.settings.dedup_on_update {
-        let (kept, _) = deduplicate_profiles_scoped(
+        let scope = cur_sub.group_id.as_deref().unwrap_or(BASE_GROUP_ID);
+        let (kept, _, remap) = deduplicate_profiles_scoped_with_remap(
             &next.profiles,
-            next.active_id.as_deref(),
-            cur_sub.group_id.as_deref(),
+            next.active_profile_id(),
+            Some(scope),
         );
         next.profiles = kept;
+        repoint_profile_ids(&mut next, &|id| {
+            remap.get(id).cloned().or_else(|| Some(id.to_string()))
+        });
     }
-    // Same write tail as the intent path: run the write-side chain (invariants) then
-    // persist. Keeps the chain the single enforcement point across save and fetch.
-    let _ = crate::commands::persist_with_chain(platform, &current, &mut next).await;
-    if let Some(Outcome { record, .. }) = outcome {
-        let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
-        if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
-            ks_warn!(
-                Area::Sub,
-                "subscription {}: writing sub-meta failed: {e}",
-                sub.remarks
-            );
+
+    crate::state_mw::default_chain().run(&current, &mut next);
+
+    let host = platform.host_traits();
+    let running = platform.service_state().await;
+    let running = match running {
+        Ok(s) => Some(s.engine.is_some()),
+        Err(_) => None,
+    };
+    // Unknown runtime state: fail fast instead of silently skipping lifecycle control.
+    if running.is_none() {
+        return ApplyOutcome::Failed("service state unavailable".into());
+    }
+    let running = running.unwrap_or(false);
+    if next.active_target.is_some()
+        && (running || build_target_config_for_state(&current, host).is_some_and(|r| r.is_ok()))
+        && let Some(Err(err)) = build_target_config_for_state(&next, host)
+    {
+        let msg = format!("subscription apply preflight failed: {err}");
+        ks_warn!(Area::Sub, "subscription {}: {msg}", cur_sub.remarks);
+        let mut err_state = current.clone();
+        if let Some(slot) = err_state.subscriptions.iter_mut().find(|x| x.id == sub.id) {
+            slot.last_error = Some(msg.clone());
+            slot.last_error_kind = None;
         }
+        let _ = crate::commands::persist_with_chain(platform, &current, &mut err_state).await;
+        return ApplyOutcome::Failed(msg);
+    }
+
+    let prev_sub_meta_existed = platform.paths().sub_meta().exists();
+    let prev_sub_meta = sub_meta::read_all(platform).await;
+
+    if let Err(e) = crate::commands::persist_with_chain(platform, &current, &mut next).await {
+        if let Err(rb) = rollback_app_state(platform, &current).await {
+            ks_error!(Area::Sub, "subscription rollback app state failed: {rb}");
+        }
+        return ApplyOutcome::Failed(format!("failed to persist subscription update: {e}"));
+    }
+    let record = outcome.record;
+    let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
+    if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
+        if let Err(rb) = rollback_app_state(platform, &current).await {
+            ks_error!(Area::Sub, "subscription rollback app state failed: {rb}");
+        }
+        return ApplyOutcome::Failed(format!("failed to persist subscription metadata: {e}"));
     }
 
     let mut restarted = false;
-    if res.active_affected {
-        let running = platform
-            .service_state()
-            .await
-            .map(|s| s.engine.is_some())
-            .unwrap_or(false);
-        if running {
-            let needs_restart = res.active_id.is_none()
-                || config_changed(&current, old_active.as_ref(), &next, platform.host_traits());
-            if needs_restart {
-                restarted = true;
-                let _ = match &res.active_id {
-                    Some(id) => lifecycle.restart(Some(id.clone())).await,
-                    None => lifecycle.stop().await,
-                };
+    if (current.active_target.is_some() || next.active_target.is_some()) && running {
+        let needs_restart = next.active_target.is_none() || config_changed(&current, &next, host);
+        if needs_restart {
+            restarted = true;
+            let res = match &next.active_target {
+                Some(ActiveTarget::Profile { id }) => lifecycle.restart(Some(id.clone())).await,
+                Some(ActiveTarget::ProxyGroup { .. }) => lifecycle.restart(None).await,
+                None => lifecycle.stop().await,
+            };
+            if let Err(e) = res {
+                let msg = format!("failed to apply runtime update: {e}");
+                ks_error!(Area::Sub, "subscription {}: {msg}", cur_sub.remarks);
+                let mut rolled_back = current.clone();
+                if let Some(slot) = rolled_back
+                    .subscriptions
+                    .iter_mut()
+                    .find(|x| x.id == sub.id)
+                {
+                    slot.last_error = Some(msg.clone());
+                    slot.last_error_kind = None;
+                }
+                let rb_state = rollback_app_state(platform, &rolled_back).await;
+                if let Err(ref e) = rb_state {
+                    ks_error!(Area::Sub, "subscription rollback app state failed: {e}");
+                }
+                let rb_meta =
+                    rollback_sub_meta(platform, prev_sub_meta_existed, &prev_sub_meta).await;
+                if let Err(ref e) = rb_meta {
+                    ks_error!(Area::Sub, "subscription rollback sub meta failed: {e}");
+                }
+                // Recover runtime only after a verified rollback.
+                let rolled_back_ok = rb_state.is_ok() && rb_meta.is_ok();
+                let still_running = platform
+                    .service_state()
+                    .await
+                    .map(|s| s.engine.is_some())
+                    .unwrap_or(false);
+                if rolled_back_ok
+                    && !still_running
+                    && let Some(ref target) = rolled_back.active_target
+                {
+                    if let Err(e) = match target {
+                        ActiveTarget::Profile { id } => lifecycle.restart(Some(id.clone())).await,
+                        ActiveTarget::ProxyGroup { .. } => lifecycle.restart(None).await,
+                    } {
+                        ks_error!(Area::Sub, "subscription runtime recovery failed: {e}");
+                    }
+                } else {
+                    lifecycle.note_state_saved(&rolled_back).await;
+                }
+                return ApplyOutcome::Failed(msg);
             }
         }
     }
     if !restarted {
         lifecycle.note_state_saved(&next).await;
     }
-    Some(next)
+    ApplyOutcome::Applied(next)
 }
 
-/// Rebuild the active profile's config before/after the update and report whether
-/// it differs — an unchanged re-fetch must not churn the connection.
-fn config_changed(
-    prev: &AppState,
-    old_active: Option<&Profile>,
-    next: &AppState,
-    host: HostTraits,
-) -> bool {
-    let new_active = next
-        .profiles
-        .iter()
-        .find(|p| Some(p.meta().id.as_str()) == next.active_id.as_deref());
-    let (Some(old), Some(new)) = (old_active, new_active) else {
-        return true; // can't compare → restart to be safe
-    };
-    let prev_rules = resolve_route(prev, old);
-    let next_rules = resolve_route(next, new);
-    let prev_cfg = build_core_config(old, &prev.settings, &prev_rules, &prev.profiles, "", host);
-    let next_cfg = build_core_config(new, &next.settings, &next_rules, &next.profiles, "", host);
-    match (prev_cfg, next_cfg) {
-        (Ok(a), Ok(b)) => active_config_changed(&a, &b),
-        _ => true, // a build failed → don't risk leaving a stale config
+async fn rollback_app_state(platform: &dyn Platform, state: &AppState) -> std::io::Result<()> {
+    let paths = platform.paths();
+    let _ = crate::fsjson::write_json_atomic(&paths.profiles, &state.profiles).await;
+    crate::state::write_app_state(platform, state).await
+}
+
+async fn rollback_sub_meta(
+    platform: &dyn Platform,
+    existed: bool,
+    prev: &std::collections::BTreeMap<String, StoredSubMeta>,
+) -> std::io::Result<()> {
+    let path = platform.paths().sub_meta();
+    if existed {
+        crate::fsjson::write_json_atomic(path, prev).await
+    } else {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
-async fn record_error(platform: &dyn Platform, sub_id: &str, e: &SubFetchError) {
+fn build_target_config_for_state(
+    state: &AppState,
+    host: HostTraits,
+) -> Option<Result<kasumi_core::core_config::CoreConfig, String>> {
+    let target = state.active_target.as_ref()?;
+    let rules = resolve_route_for_target(state, target);
+    Some(kasumi_core::core_config::build_target_config(
+        CoreBuildInput {
+            target: target.clone(),
+            profiles: &state.profiles,
+            proxy_groups: &state.proxy_groups,
+            rules: &rules,
+            settings: &state.settings,
+            srs_dir: "",
+            host,
+        },
+    ))
+}
+
+/// Rebuild the active target's config before/after the update and report whether
+/// it differs — an unchanged re-fetch must not churn the connection. The target
+/// is a profile or a proxy group; a group's config is independent of profile
+/// UUIDs, so a refresh that only re-creates its members' profiles is no change.
+fn config_changed(prev: &AppState, next: &AppState, host: HostTraits) -> bool {
+    match (
+        build_target_config_for_state(prev, host),
+        build_target_config_for_state(next, host),
+    ) {
+        (Some(Ok(a)), Some(Ok(b))) => active_config_changed(&a, &b),
+        _ => true, // can't compare, or a build failed → restart to be safe
+    }
+}
+
+async fn record_error(
+    platform: &dyn Platform,
+    ctx: &FetchContext<'_>,
+    e: &SubFetchError,
+) -> Result<bool, String> {
+    if let Some(generation) = ctx.generation
+        && !is_current_fetch_generation(&platform.paths().data_dir, &ctx.sub.id, generation)
+    {
+        return Ok(false);
+    }
     let Some(prev) = read_app_state(platform).await else {
-        return;
+        return Ok(false);
     };
-    if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return;
+    let Some(cur_sub) = prev.subscriptions.iter().find(|x| x.id == ctx.sub.id) else {
+        return Ok(false);
+    };
+    if ctx.require_enabled && !cur_sub.enabled {
+        return Ok(false);
+    }
+    if !same_fetch_settings(ctx.sub, cur_sub) || ctx.identity != &prev.settings.request_identity {
+        return Ok(false);
     }
     let mut next = prev.clone();
     for x in next.subscriptions.iter_mut() {
-        if x.id == sub_id {
+        if x.id == ctx.sub.id {
             x.last_error = Some(e.message.clone());
             x.last_error_kind.clone_from(&e.kind);
             if e.needs_consent && offer_provider_configs(x, &now_iso()) {
@@ -683,7 +1219,10 @@ async fn record_error(platform: &dyn Platform, sub_id: &str, e: &SubFetchError) 
             }
         }
     }
-    let _ = crate::commands::persist_with_chain(platform, &prev, &mut next).await;
+    crate::commands::persist_with_chain(platform, &prev, &mut next)
+        .await
+        .map_err(|err| format!("failed to persist subscription error: {err}"))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -691,8 +1230,58 @@ mod tests {
     use super::*;
     use crate::state::write_app_state;
     use crate::testutil::{TestPlatform, http_response, sample_vless, serve, serve_tls};
-    use kasumi_core::state::default_app_state;
+    use kasumi_core::state::{RouteTarget, default_app_state};
     use std::sync::Mutex as StdMutex;
+
+    fn fetched(raw: Vec<Profile>) -> Fetched {
+        Fetched {
+            raw,
+            groups: Vec::new(),
+            used_legacy_parser: false,
+            identity: Default::default(),
+            generation: None,
+            outcome: Outcome {
+                record: StoredSubMeta::default(),
+                previous: None,
+                routing: Vec::new(),
+                warnings: Vec::new(),
+                imported: false,
+            },
+        }
+    }
+
+    async fn apply(
+        platform: &dyn Platform,
+        lifecycle: &dyn LifecycleControl,
+        sub: &Subscription,
+        mapped: Vec<Profile>,
+        groups: Vec<ImportedGroup>,
+        outcome: Option<Outcome>,
+        require_enabled: bool,
+    ) -> Option<AppState> {
+        super::apply(
+            platform,
+            lifecycle,
+            &Mutex::new(()),
+            sub,
+            Fetched {
+                raw: mapped,
+                groups,
+                used_legacy_parser: false,
+                outcome: outcome.unwrap_or(Outcome {
+                    record: StoredSubMeta::default(),
+                    previous: None,
+                    routing: Vec::new(),
+                    warnings: Vec::new(),
+                    imported: false,
+                }),
+                identity: Default::default(),
+                generation: None,
+            },
+            require_enabled,
+        )
+        .await
+    }
 
     fn sub(id: &str, url: &str) -> Subscription {
         Subscription {
@@ -739,7 +1328,7 @@ mod tests {
             Ok(())
         }
         async fn note_state_saved(&self, state: &AppState) {
-            let active = state.active_id.as_deref().unwrap_or("-");
+            let active = state.active_profile_id().unwrap_or("-");
             self.calls.lock().unwrap().push(format!("saved:{active}"));
         }
     }
@@ -778,7 +1367,16 @@ mod tests {
         };
         let serialize = Mutex::new(());
         let mut last = HashMap::new();
-        tick(&p, &lc, &serialize, &jar(), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &serialize,
+            &Mutex::new(()),
+            &jar(),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         let after = read_app_state(&p).await.unwrap();
         assert!(after.subscriptions[0].last_error.is_some());
@@ -796,7 +1394,7 @@ mod tests {
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u")];
         state.profiles = vec![old];
-        state.active_id = Some("old".into());
+        state.set_active_profile(Some("old".into()));
         write_app_state(&p, &state).await.unwrap();
 
         // Same remarks (so the active selection follows it) but a different
@@ -807,9 +1405,17 @@ mod tests {
         let lc = RecordingLifecycle {
             calls: StdMutex::new(vec![]),
         };
-        let next = apply(&p, &lc, &state.subscriptions[0], vec![fresh], None, true)
-            .await
-            .expect("apply returns the new state");
+        let next = apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh],
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns the new state");
         assert_eq!(next.subscriptions[0].count, 1);
 
         let after = read_app_state(&p).await.unwrap();
@@ -832,7 +1438,7 @@ mod tests {
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u")];
         state.profiles = vec![old.clone()];
-        state.active_id = Some("old".into());
+        state.set_active_profile(Some("old".into()));
         write_app_state(&p, &state).await.unwrap();
 
         // The same server under a new id: no restart, but the service must hear
@@ -840,9 +1446,17 @@ mod tests {
         let mut fresh = old;
         fresh.meta_mut().id = "fresh".into();
         let lc = lifecycle();
-        apply(&p, &lc, &state.subscriptions[0], vec![fresh], None, true)
-            .await
-            .expect("apply returns the new state");
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh],
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns the new state");
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:fresh"]);
     }
 
@@ -866,9 +1480,17 @@ mod tests {
         let lc = RecordingLifecycle {
             calls: StdMutex::new(vec![]),
         };
-        apply(&p, &lc, &state.subscriptions[0], vec![fresh], None, true)
-            .await
-            .expect("apply returns the new state");
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh],
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns the new state");
         assert!(!stale.exists());
     }
 
@@ -894,9 +1516,17 @@ mod tests {
         let lc = RecordingLifecycle {
             calls: StdMutex::new(vec![]),
         };
-        apply(&p, &lc, &state.subscriptions[0], vec![fresh], None, true)
-            .await
-            .expect("apply returns the new state");
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh],
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns the new state");
 
         let after = read_app_state(&p).await.unwrap();
         assert_eq!(after.routes[1].profiles, ["fresh"]);
@@ -910,7 +1540,7 @@ mod tests {
             calls: StdMutex::new(vec![]),
         };
         let serialize = Mutex::new(());
-        let err = update_subscription(&p, &lc, &serialize, &jar(), "nope")
+        let err = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "nope")
             .await
             .unwrap_err();
         assert!(err.contains("subscription not found"));
@@ -927,7 +1557,7 @@ mod tests {
             calls: StdMutex::new(vec![]),
         };
         let serialize = Mutex::new(());
-        let returned = update_subscription(&p, &lc, &serialize, &jar(), "s1")
+        let returned = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "s1")
             .await
             .unwrap();
         assert!(returned.subscriptions[0].last_error.is_some());
@@ -944,7 +1574,7 @@ mod tests {
             calls: StdMutex::new(vec![]),
         };
         let serialize = Mutex::new(());
-        let returned = update_subscription(&p, &lc, &serialize, &jar(), "s1")
+        let returned = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "s1")
             .await
             .unwrap();
         assert_eq!(
@@ -1224,9 +1854,16 @@ mod tests {
             write_app_state(&p, &state).await.unwrap();
             let cookies = jar();
             for id in ["s1", "s2"] {
-                update_subscription(&p, &lifecycle(), &Mutex::new(()), &cookies, id)
-                    .await
-                    .unwrap();
+                update_subscription(
+                    &p,
+                    &lifecycle(),
+                    &Mutex::new(()),
+                    &Mutex::new(()),
+                    &cookies,
+                    id,
+                )
+                .await
+                .unwrap();
             }
             let expect = enabled.then(|| "cf=1".to_owned());
             assert_eq!(sent_header(&requests, 1, "cookie"), expect);
@@ -1248,9 +1885,16 @@ mod tests {
         write_app_state(&p, &state).await.unwrap();
         let cookies = jar();
         for _ in 0..2 {
-            update_subscription(&p, &lifecycle(), &Mutex::new(()), &cookies, "s1")
-                .await
-                .unwrap();
+            update_subscription(
+                &p,
+                &lifecycle(),
+                &Mutex::new(()),
+                &Mutex::new(()),
+                &cookies,
+                "s1",
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(
             sent_header(&requests, 1, "cookie"),
@@ -1282,9 +1926,16 @@ mod tests {
     }
 
     async fn update(p: &TestPlatform) -> AppState {
-        update_subscription(p, &lifecycle(), &Mutex::new(()), &jar(), "s1")
-            .await
-            .unwrap()
+        update_subscription(
+            p,
+            &lifecycle(),
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &jar(),
+            "s1",
+        )
+        .await
+        .unwrap()
     }
 
     async fn assert_kept(p: &TestPlatform, error: &str) {
@@ -1432,6 +2083,7 @@ mod tests {
         tick(
             &p,
             &lifecycle(),
+            &Mutex::new(()),
             &Mutex::new(()),
             &jar(),
             &mut HashMap::new(),
@@ -1641,11 +2293,11 @@ mod tests {
         }];
         write_app_state(&p, &state).await.unwrap();
         let mut state = update(&p).await;
-        state.active_id = Some(state.profiles[0].meta().id.clone());
+        state.set_active_profile(Some(state.profiles[0].meta().id.clone()));
         write_app_state(&p, &state).await.unwrap();
 
         let lc = lifecycle();
-        update_subscription(&p, &lc, &Mutex::new(()), &jar(), "s1")
+        update_subscription(&p, &lc, &Mutex::new(()), &Mutex::new(()), &jar(), "s1")
             .await
             .unwrap();
         let mut calls = lc.calls.lock().unwrap().clone();
@@ -1866,13 +2518,13 @@ mod tests {
         // A refresh that renames the configs and their tags keeps the selection.
         let mut state = next.clone();
         let picked = state.profiles[1].meta().id.clone();
-        state.active_id = Some(picked);
+        state.set_active_profile(Some(picked));
         write_app_state(&p, &state).await.unwrap();
         let next = update(&p).await;
         let active = next
             .profiles
             .iter()
-            .find(|x| Some(&x.meta().id) == next.active_id.as_ref())
+            .find(|x| Some(x.meta().id.as_str()) == next.active_profile_id())
             .unwrap();
         assert_eq!(active.meta().remarks, "B1");
     }
@@ -2004,6 +2656,1143 @@ mod tests {
                 count: 2,
                 paths: vec!["log".into(), "inbounds".into()],
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn active_group_membership_change_restarts_core() {
+        let (p, _d) = TestPlatform::new();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "old-p1".into();
+        p1.meta_mut().remarks = "Node 1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let mut p2 = crate::testutil::vless_at(8443);
+        p2.meta_mut().id = "old-p2".into();
+        p2.meta_mut().remarks = "Node 2".into();
+        p2.meta_mut().sub_id = Some("s1".into());
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![p1.clone(), p2.clone()];
+
+        let group = kasumi_core::proxy_group::ProxyGroup {
+            id: "pg-s1-sel".into(),
+            name: "Selector".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p1".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-1".into()),
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group];
+        state.active_target = Some(ActiveTarget::ProxyGroup {
+            id: "pg-s1-sel".into(),
+        });
+        write_app_state(&p, &state).await.unwrap();
+
+        // Fresh update adds node-2 to the group (membership changed)
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            members: vec![
+                kasumi_core::singbox_import::ImportedGroupMember {
+                    source_tag: "node-1".into(),
+                    profile_id: Some("old-p1".into()),
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p1),
+                    status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+                },
+                kasumi_core::singbox_import::ImportedGroupMember {
+                    source_tag: "node-2".into(),
+                    profile_id: Some("old-p2".into()),
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p2),
+                    status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+                },
+            ],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![p1, p2],
+            fresh_imported,
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns new state");
+
+        let calls = lc.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c == "restart:None"),
+            "expected restart:None in {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_group_refresh_with_new_uuids_does_not_restart_core() {
+        let (p, _d) = TestPlatform::new();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "old-p1".into();
+        p1.meta_mut().remarks = "Node 1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![p1.clone()];
+
+        let group = kasumi_core::proxy_group::ProxyGroup {
+            id: "pg-s1-sel".into(),
+            name: "Selector".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p1".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-1".into()),
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group];
+        state.active_target = Some(ActiveTarget::ProxyGroup {
+            id: "pg-s1-sel".into(),
+        });
+        write_app_state(&p, &state).await.unwrap();
+
+        // Fresh profile has same endpoint/identity but a fresh UUID
+        let mut fresh_p1 = p1.clone();
+        fresh_p1.meta_mut().id = "fresh-p1".into();
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            members: vec![kasumi_core::singbox_import::ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("fresh-p1".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&fresh_p1),
+                status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh_p1],
+            fresh_imported,
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns new state");
+
+        let calls = lc.calls.lock().unwrap();
+        // Since semantic tags and outbounds are identical, no restart occurs
+        assert!(
+            !calls.iter().any(|c| c.starts_with("restart")),
+            "did not expect restart in {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.starts_with("saved")),
+            "expected saved in {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_route_referenced_group_change_restarts_core() {
+        let (p, _d) = TestPlatform::new();
+        let mut p_active = sample_vless();
+        p_active.meta_mut().id = "p-active".into();
+        p_active.meta_mut().core_type = Some(kasumi_core::enums::CoreEngine::SingBox);
+
+        let mut p_sub = crate::testutil::vless_at(8443);
+        p_sub.meta_mut().id = "old-sub".into();
+        p_sub.meta_mut().sub_id = Some("s1".into());
+
+        let mut state = default_app_state();
+        state.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![p_active.clone(), p_sub.clone()];
+        state.active_target = Some(ActiveTarget::Profile {
+            id: "p-active".into(),
+        });
+
+        let group = kasumi_core::proxy_group::ProxyGroup {
+            id: "pg-s1-route".into(),
+            name: "Route Group".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "route".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                key: "node-sub".into(),
+                profile_id: Some("old-sub".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p_sub).unwrap(),
+                source_tag: Some("node-sub".into()),
+            }],
+            selected_member_key: Some("node-sub".into()),
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group];
+
+        // Active route has a rule pointing to the group
+        state.rule_blocks.push(kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "Block 1".into(),
+            source_sub_id: None,
+            rules: vec![kasumi_core::state::RoutingRule {
+                id: "r1".into(),
+                remarks: "Rule 1".into(),
+                enabled: true,
+                target: RouteTarget::ProxyGroup {
+                    id: "pg-s1-route".into(),
+                },
+                domain: Some(vec!["example.com".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+        });
+        state.routes[0]
+            .blocks
+            .push(kasumi_core::route::RouteBlockRef {
+                block_id: "b1".into(),
+                enabled: true,
+            });
+        write_app_state(&p, &state).await.unwrap();
+
+        // Fresh update changes the group by adding a new member
+        let mut fresh_sub = p_sub.clone();
+        fresh_sub.meta_mut().id = "fresh-sub".into();
+
+        let mut fresh_sub2 = crate::testutil::vless_at(9443);
+        fresh_sub2.meta_mut().id = "fresh-sub2".into();
+        fresh_sub2.meta_mut().sub_id = Some("s1".into());
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "route".into(),
+            name: "Route Group".into(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            members: vec![
+                kasumi_core::singbox_import::ImportedGroupMember {
+                    source_tag: "node-sub".into(),
+                    profile_id: Some("fresh-sub".into()),
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&fresh_sub),
+                    status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+                },
+                kasumi_core::singbox_import::ImportedGroupMember {
+                    source_tag: "node-sub2".into(),
+                    profile_id: Some("fresh-sub2".into()),
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&fresh_sub2),
+                    status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+                },
+            ],
+            selector_default: Some("node-sub".into()),
+            options: None,
+        }];
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        apply(
+            &p,
+            &lc,
+            &state.subscriptions[0],
+            vec![fresh_sub, fresh_sub2],
+            fresh_imported,
+            None,
+            true,
+        )
+        .await
+        .expect("apply returns new state");
+
+        let calls = lc.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c == "restart:Some(\"p-active\")"),
+            "expected restart of p-active in {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_leaves_groups_and_profiles_unchanged() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "p1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+        state.profiles = vec![p1.clone()];
+
+        let group = kasumi_core::proxy_group::ProxyGroup {
+            id: "pg-s1-auto".into(),
+            name: "Auto".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "auto".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::AutoLatency,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group];
+        // Port 1 refuses connection -> fetch fails
+        state.subscriptions = vec![sub("s1", "http://127.0.0.1:1/")];
+        write_app_state(&p, &state).await.unwrap();
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        let serialize = Mutex::new(());
+        let mut last = HashMap::new();
+        tick(
+            &p,
+            &lc,
+            &serialize,
+            &Mutex::new(()),
+            &jar(),
+            &mut last,
+            &|_| {},
+        )
+        .await;
+
+        let after = read_app_state(&p).await.unwrap();
+        // Failed fetch preserved existing profiles and groups completely
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "p1");
+        assert_eq!(after.proxy_groups.len(), 1);
+        assert_eq!(after.proxy_groups[0].id, "pg-s1-auto");
+        assert!(after.subscriptions[0].last_error.is_some());
+        assert!(lc.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_waits_for_concurrent_state_mutation() {
+        use std::sync::Arc;
+
+        let (platform, _d) = TestPlatform::new();
+        let platform = Arc::new(platform);
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![old];
+        write_app_state(&*platform, &state).await.unwrap();
+
+        let mut fresh = crate::testutil::vless_at(8443);
+        fresh.meta_mut().id = "fresh".into();
+        let state_write = Arc::new(Mutex::new(()));
+        let guard = state_write.lock().await;
+        let lifecycle = Arc::new(RecordingLifecycle {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let apply_platform = Arc::clone(&platform);
+        let apply_lock = Arc::clone(&state_write);
+        let apply_lifecycle = Arc::clone(&lifecycle);
+        let handle = tokio::spawn(async move {
+            super::apply(
+                &*apply_platform,
+                &*apply_lifecycle,
+                &apply_lock,
+                &sub("s1", "u"),
+                fetched(vec![fresh]),
+                true,
+            )
+            .await
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!handle.is_finished(), "apply must wait for state_write");
+
+        let mut manual = sample_vless();
+        manual.meta_mut().id = "manual".into();
+        manual.meta_mut().remarks = "Manual edit".into();
+        state.profiles.push(manual);
+        write_app_state(&*platform, &state).await.unwrap();
+        drop(guard);
+
+        handle.await.unwrap().expect("apply succeeds");
+        let after = read_app_state(&*platform).await.unwrap();
+        assert!(after.profiles.iter().any(|p| p.meta().id == "fresh"));
+        assert!(after.profiles.iter().any(|p| p.meta().id == "manual"));
+    }
+
+    #[tokio::test]
+    async fn apply_remaps_raw_profiles_with_filter_and_folder_changed_during_fetch() {
+        let (p, _d) = TestPlatform::new();
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        let mut current = sub("s1", "u");
+        current.filter = "(?i)Keep".into();
+        state.subscriptions = vec![current.clone()];
+        state.profiles = vec![old];
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut keep = sample_vless();
+        keep.meta_mut().id = "keep".into();
+        keep.meta_mut().remarks = "Keep".into();
+        let mut drop = sample_vless();
+        drop.meta_mut().id = "drop".into();
+        drop.meta_mut().remarks = "Drop".into();
+
+        let mut edited = read_app_state(&p).await.unwrap();
+        edited.subscriptions[0].filter = "(?i)Drop".into();
+        edited.subscriptions[0].group_id = Some("g-new".into());
+        edited.profiles[0].meta_mut().group_id = "g-new".into();
+        edited.groups.push(kasumi_core::state::Group {
+            id: "g-new".into(),
+            name: "New".into(),
+            sub_id: None,
+        });
+        write_app_state(&p, &edited).await.unwrap();
+
+        let next = super::apply(
+            &p,
+            &lifecycle(),
+            &Mutex::new(()),
+            &current,
+            fetched(vec![keep, drop]),
+            true,
+        )
+        .await
+        .expect("current filter is reapplied");
+        assert_eq!(next.profiles.len(), 1);
+        assert_eq!(next.profiles[0].meta().id, "drop");
+        assert_eq!(next.profiles[0].meta().group_id, "g-new");
+        assert_eq!(next.subscriptions[0].count, 1);
+    }
+
+    #[tokio::test]
+    async fn apply_aborts_without_writes_when_fetch_identity_changes() {
+        let (p, _d) = TestPlatform::new();
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        let current = sub("s1", "u");
+        state.subscriptions = vec![current.clone()];
+        state.profiles = vec![old];
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut edited = read_app_state(&p).await.unwrap();
+        edited.subscriptions[0].url = "https://new.example/sub".into();
+        write_app_state(&p, &edited).await.unwrap();
+        let before = edited;
+        let mut fresh = crate::testutil::vless_at(8443);
+        fresh.meta_mut().id = "fresh".into();
+        let result = super::apply(
+            &p,
+            &lifecycle(),
+            &Mutex::new(()),
+            &current,
+            fetched(vec![fresh]),
+            true,
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(read_app_state(&p).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn active_profile_restarts_when_its_subscription_via_hop_changes() {
+        let (p, _d) = TestPlatform::new();
+        let mut active = sample_vless();
+        active.meta_mut().id = "active".into();
+        active.meta_mut().via = Some("old-hop".into());
+        let mut hop = sample_vless();
+        hop.meta_mut().id = "old-hop".into();
+        hop.meta_mut().remarks = "Hop".into();
+        hop.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![active, hop.clone()];
+        state.set_active_profile(Some("active".into()));
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh_hop = crate::testutil::vless_at(8443);
+        fresh_hop.meta_mut().id = "new-hop".into();
+        fresh_hop.meta_mut().remarks = "Hop".into();
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(Vec::new()),
+        };
+        let next = super::apply(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &state.subscriptions[0],
+            fetched(vec![fresh_hop]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.profiles[0].meta().via.as_deref(), Some("new-hop"));
+        assert!(
+            lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "restart:Some(\"active\")"),
+            "via-hop config change must restart the active profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_group_restarts_when_an_unavailable_member_recovers() {
+        let (p, _d) = TestPlatform::new();
+        let profile = sample_vless();
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state
+            .proxy_groups
+            .push(kasumi_core::proxy_group::ProxyGroup {
+                id: "pg".into(),
+                name: "Group".into(),
+                engine: kasumi_core::enums::CoreEngine::SingBox,
+                origin: kasumi_core::proxy_group::ProxyGroupOrigin::User,
+                mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+                membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+                members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                    key: "member".into(),
+                    profile_id: None,
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&profile)
+                        .unwrap(),
+                    source_tag: None,
+                }],
+                selected_member_key: Some("member".into()),
+                singbox_options: None,
+            });
+        state.active_target = Some(ActiveTarget::ProxyGroup { id: "pg".into() });
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh = profile;
+        fresh.meta_mut().id = "recovered".into();
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(Vec::new()),
+        };
+        let next = super::apply(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &state.subscriptions[0],
+            fetched(vec![fresh]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("recovered")
+        );
+        assert!(
+            lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "restart:None")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_holds_state_write_across_lifecycle_control() {
+        use std::sync::Arc;
+
+        struct Lifecycle {
+            state_write: Arc<Mutex<()>>,
+            calls: StdMutex<Vec<&'static str>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LifecycleControl for Lifecycle {
+            async fn start(&self, _id: Option<String>) -> Result<(), String> {
+                assert!(self.state_write.try_lock().is_err());
+                Ok(())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                assert!(self.state_write.try_lock().is_err());
+                Ok(())
+            }
+            async fn restart(&self, _id: Option<String>) -> Result<(), String> {
+                assert!(self.state_write.try_lock().is_err());
+                self.calls.lock().unwrap().push("restart");
+                Ok(())
+            }
+            async fn reload_app_filter(&self) -> Result<(), String> {
+                assert!(self.state_write.try_lock().is_err());
+                Ok(())
+            }
+            async fn note_state_saved(&self, _state: &AppState) {
+                assert!(self.state_write.try_lock().is_err());
+                self.calls.lock().unwrap().push("saved");
+            }
+        }
+
+        let (p, _d) = TestPlatform::new();
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![old];
+        state.set_active_profile(Some("old".into()));
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh = crate::testutil::vless_at(8443);
+        fresh.meta_mut().id = "fresh".into();
+        fresh.meta_mut().remarks = "Home".into();
+        let state_write = Arc::new(Mutex::new(()));
+        let lifecycle = Lifecycle {
+            state_write: Arc::clone(&state_write),
+            calls: StdMutex::new(Vec::new()),
+        };
+        super::apply(
+            &p,
+            &lifecycle,
+            &state_write,
+            &state.subscriptions[0],
+            fetched(vec![fresh]),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*lifecycle.calls.lock().unwrap(), ["restart"]);
+    }
+
+    #[tokio::test]
+    async fn preflight_failure_keeps_previous_state_and_runtime_and_returns_error() {
+        let (p, _d) = TestPlatform::new();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "old-p1".into();
+        p1.meta_mut().remarks = "Node 1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![p1.clone()];
+        let group_id = kasumi_core::proxy_group::deterministic_sub_group_id("s1", "sel");
+        state.proxy_groups = vec![kasumi_core::proxy_group::ProxyGroup {
+            id: group_id.clone(),
+            name: "Selector".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p1".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-1".into()),
+            singbox_options: None,
+        }];
+        state.active_target = Some(ActiveTarget::ProxyGroup { id: group_id });
+        write_app_state(&p, &state).await.unwrap();
+
+        let prev_meta = StoredSubMeta {
+            source_url: "u".into(),
+            encrypted: false,
+            meta: MetaMap::default(),
+            content_disposition: Some("prev.txt".into()),
+        };
+        sub_meta::write_entry(&p, "s1", Some(prev_meta), &["s1"])
+            .await
+            .unwrap();
+
+        // Fresh group drops node-1 while node-1 is selected -> preflight fails before persist/restart.
+        let mut p2 = crate::testutil::vless_at(8443);
+        p2.meta_mut().id = "fresh-p2".into();
+        p2.meta_mut().remarks = "Node 2".into();
+        let fresh_groups = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            members: vec![kasumi_core::singbox_import::ImportedGroupMember {
+                source_tag: "node-2".into(),
+                profile_id: Some("fresh-p2".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&p2),
+                status: kasumi_core::singbox_import::ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-2".into()),
+            options: None,
+        }];
+
+        let lc = lifecycle();
+        let outcome = super::apply_outcome(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &state.subscriptions[0],
+            Fetched {
+                raw: vec![p2],
+                groups: fresh_groups,
+                used_legacy_parser: false,
+                identity: Default::default(),
+                generation: None,
+                outcome: Outcome {
+                    record: StoredSubMeta {
+                        source_url: "u".into(),
+                        encrypted: false,
+                        meta: MetaMap::default(),
+                        content_disposition: Some("next.txt".into()),
+                    },
+                    previous: None,
+                    routing: Vec::new(),
+                    warnings: Vec::new(),
+                    imported: false,
+                },
+            },
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, ApplyOutcome::Failed(_)));
+        assert!(lc.calls.lock().unwrap().is_empty());
+
+        let after = read_app_state(&p).await.unwrap();
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "old-p1");
+        assert!(
+            after.subscriptions[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("preflight"))
+        );
+        let meta_after = sub_meta::read_all(&p).await;
+        assert_eq!(
+            meta_after
+                .get("s1")
+                .and_then(|m| m.content_disposition.as_deref()),
+            Some("prev.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_failure_rolls_back_state_and_sub_meta_and_returns_error() {
+        struct FailingLifecycle;
+
+        #[async_trait::async_trait]
+        impl LifecycleControl for FailingLifecycle {
+            async fn start(&self, _id: Option<String>) -> Result<(), String> {
+                Err("start failed".into())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                Err("stop failed".into())
+            }
+            async fn restart(&self, _id: Option<String>) -> Result<(), String> {
+                Err("restart failed".into())
+            }
+            async fn reload_app_filter(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let (p, _d) = TestPlatform::new();
+        let body = b"vless://11111111-1111-1111-1111-111111111111@e.example:8443?type=tcp#Home\n";
+        let (base, _) = serve(vec![http_response(200, &[], body)]).await;
+        let url = format!("{base}/s");
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &url)];
+        state.profiles = vec![old];
+        state.set_active_profile(Some("old".into()));
+        write_app_state(&p, &state).await.unwrap();
+
+        let prev_meta = StoredSubMeta {
+            source_url: url.clone(),
+            encrypted: false,
+            meta: MetaMap::default(),
+            content_disposition: Some("prev.txt".into()),
+        };
+        sub_meta::write_entry(&p, "s1", Some(prev_meta), &["s1"])
+            .await
+            .unwrap();
+
+        let err = update_subscription(
+            &p,
+            &FailingLifecycle,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &jar(),
+            "s1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("restart failed"), "{err}");
+
+        let after = read_app_state(&p).await.unwrap();
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "old");
+        assert_eq!(after.active_profile_id(), Some("old"));
+        assert!(
+            after.subscriptions[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("restart failed"))
+        );
+        let meta_after = sub_meta::read_all(&p).await;
+        assert_eq!(
+            meta_after
+                .get("s1")
+                .and_then(|m| m.content_disposition.as_deref()),
+            Some("prev.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_failure_does_not_report_success_or_restart_core() {
+        let (p, _d) = TestPlatform::new();
+        let (base, _) = serve(vec![http_response(200, &[], LINK)]).await;
+        let url = format!("{base}/s");
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &url)];
+        state.profiles = vec![old];
+        state.set_active_profile(Some("old".into()));
+        write_app_state(&p, &state).await.unwrap();
+
+        // Make sub-meta.json a non-empty directory so atomic rename over it fails.
+        let sub_meta_path = p.paths().sub_meta();
+        std::fs::create_dir_all(&sub_meta_path).unwrap();
+        std::fs::write(sub_meta_path.join("keep"), b"x").unwrap();
+
+        let lc = lifecycle();
+        let err = update_subscription(&p, &lc, &Mutex::new(()), &Mutex::new(()), &jar(), "s1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("metadata"), "{err}");
+        assert!(lc.calls.lock().unwrap().is_empty());
+
+        let after = read_app_state(&p).await.unwrap();
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "old");
+    }
+
+    #[tokio::test]
+    async fn encrypted_fetch_error_redacts_decrypted_url_and_host_in_last_error() {
+        let secret_url = "http://127.0.0.1:1/secret-sub-path?token=supersecret";
+        let encrypted_link = crate::testutil::crypt1_link(secret_url);
+        let (p, _d) = TestPlatform::new();
+        with_old_profile(&p, &encrypted_link).await;
+
+        let after = update(&p).await;
+        let err = after.subscriptions[0].last_error.as_deref().unwrap_or("");
+        assert!(!err.contains("supersecret"), "{err}");
+        assert!(!err.contains("secret-sub-path"), "{err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
+
+        let direct = redact_fetch_text(
+            "error following redirect for url (https://secret.example/feed?k=1)",
+            true,
+            &["https://secret.example/feed?k=1"],
+        );
+        assert!(!direct.contains("secret.example"), "{direct}");
+        assert!(direct.contains("[redacted]"), "{direct}");
+        assert_eq!(
+            redact_urls_completely("failed at http://"),
+            "failed at [redacted]"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_post_withhold_and_post_filter_batches_preserve_old_profiles_as_no_profiles() {
+        // Post-withhold empty batch
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[kasumi_core::profile::Protocol::Vless]);
+        let (base, _) = serve(vec![http_response(200, &[], LINK)]).await;
+        with_old_profile(&p, &format!("{base}/s")).await;
+        let after = update(&p).await;
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "old");
+        assert_eq!(
+            after.subscriptions[0].last_error_kind,
+            Some(SubErrorKind::NoProfiles)
+        );
+
+        // Post-filter empty batch
+        let (p, _d) = TestPlatform::new();
+        let (base, _) = serve(vec![http_response(200, &[], LINK)]).await;
+        with_old_profile(&p, &format!("{base}/s")).await;
+        let mut state = read_app_state(&p).await.unwrap();
+        state.subscriptions[0].filter = "^DoesNotMatchAnything$".into();
+        write_app_state(&p, &state).await.unwrap();
+        let after = update(&p).await;
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().id, "old");
+        assert_eq!(
+            after.subscriptions[0].last_error_kind,
+            Some(SubErrorKind::NoProfiles)
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_and_unavailable_members_do_not_crowd_out_valid_or_selected_members() {
+        let (p, _d) = TestPlatform::new();
+        let body = serde_json::json!({
+            "outbounds": [
+                { "type": "vless", "tag": "drop-1", "server": "d1.example", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111" },
+                { "type": "vless", "tag": "drop-2", "server": "d2.example", "server_port": 443,
+                  "uuid": "22222222-2222-2222-2222-222222222222" },
+                { "type": "vless", "tag": "keep-1", "server": "k1.example", "server_port": 443,
+                  "uuid": "33333333-3333-3333-3333-333333333333" },
+                { "type": "vless", "tag": "keep-2", "server": "k2.example", "server_port": 443,
+                  "uuid": "44444444-4444-4444-4444-444444444444" },
+                {
+                    "type": "selector",
+                    "tag": "sel",
+                    "outbounds": ["drop-1", "unknown-1", "drop-2", "keep-1", "keep-2"],
+                    "default": "keep-2"
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let (base, _) = serve(vec![http_response(200, &[], &body)]).await;
+        let mut state = default_app_state();
+        state.settings.group_member_limit = 2;
+        let mut s = sub("s1", &format!("{base}/s"));
+        s.filter = "keep-".into();
+        state.subscriptions = vec![s];
+        write_app_state(&p, &state).await.unwrap();
+
+        let after = update(&p).await;
+        assert_eq!(after.proxy_groups.len(), 1);
+        let members = &after.proxy_groups[0].members;
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|m| m.profile_id.is_some()));
+        assert_eq!(
+            after.proxy_groups[0].selected_member_key.as_deref(),
+            Some("keep-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_update_aborted_by_url_or_identity_change_returns_error() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let fetched_sub = sub("s1", "https://old.example/sub");
+        state.subscriptions = vec![sub("s1", "https://new.example/sub")];
+        write_app_state(&p, &state).await.unwrap();
+
+        let outcome = super::apply_outcome(
+            &p,
+            &lifecycle(),
+            &Mutex::new(()),
+            &fetched_sub,
+            fetched(vec![sample_vless()]),
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, ApplyOutcome::Aborted(_)));
+
+        // Also verify record_and_reload returns Err when subscription changed mid-fetch.
+        let ctx = FetchContext {
+            sub: &fetched_sub,
+            identity: &Default::default(),
+            generation: None,
+            require_enabled: false,
+        };
+        let err = record_and_reload(
+            &p,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &ctx,
+            SubFetchError::plain("network error"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("aborted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stale_fetch_generation_and_edited_sub_do_not_attach_error_or_consent_offer() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let old_sub = sub("s1", "https://old.example/sub");
+        state.subscriptions = vec![old_sub.clone()];
+        write_app_state(&p, &state).await.unwrap();
+
+        let stale_gen = next_fetch_generation(&p.paths().data_dir, "s1");
+        let _newer_gen = next_fetch_generation(&p.paths().data_dir, "s1");
+
+        let consent_err = SubFetchError {
+            message: "Xray JSON configs are not allowed".into(),
+            kind: Some(SubErrorKind::UnsupportedPayload {
+                payload: kasumi_core::state::PayloadKind::XrayJson,
+            }),
+            needs_consent: true,
+        };
+        let stale_ctx = FetchContext {
+            sub: &old_sub,
+            identity: &Default::default(),
+            generation: Some(stale_gen),
+            require_enabled: false,
+        };
+        assert!(!record_error(&p, &stale_ctx, &consent_err).await.unwrap());
+        let after = read_app_state(&p).await.unwrap();
+        assert_eq!(after.subscriptions[0].last_error, None);
+        assert!(after.subscriptions[0].pending_changes.is_empty());
+
+        // Edited URL also rejects error/consent attachment even with current generation.
+        let current_gen = next_fetch_generation(&p.paths().data_dir, "s1");
+        let mut edited = after.clone();
+        edited.subscriptions[0].url = "https://edited.example/sub".into();
+        write_app_state(&p, &edited).await.unwrap();
+        let edited_ctx = FetchContext {
+            sub: &old_sub,
+            identity: &Default::default(),
+            generation: Some(current_gen),
+            require_enabled: false,
+        };
+        assert!(!record_error(&p, &edited_ctx, &consent_err).await.unwrap());
+        let after_edit = read_app_state(&p).await.unwrap();
+        assert_eq!(after_edit.subscriptions[0].last_error, None);
+        assert!(after_edit.subscriptions[0].pending_changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_for_same_subscription_serialize_and_apply_latest_state() {
+        use std::sync::Arc;
+
+        let (p, _d) = TestPlatform::new();
+        let p = Arc::new(p);
+        let first = b"vless://11111111-1111-1111-1111-111111111111@e1.example:443?type=tcp#First\n";
+        let second =
+            b"vless://22222222-2222-2222-2222-222222222222@e2.example:443?type=tcp#Second\n";
+        let (base, _) = serve(vec![
+            http_response(200, &[], first),
+            http_response(200, &[], second),
+        ])
+        .await;
+        with_old_profile(&p, &format!("{base}/s")).await;
+
+        let serialize = Arc::new(Mutex::new(()));
+        let state_write = Arc::new(Mutex::new(()));
+        let cookies = jar();
+        let lc = Arc::new(lifecycle());
+
+        let (r1, r2) = tokio::join!(
+            update_subscription(&*p, &*lc, &serialize, &state_write, &cookies, "s1"),
+            update_subscription(&*p, &*lc, &serialize, &state_write, &cookies, "s1"),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let after = read_app_state(&*p).await.unwrap();
+        assert_eq!(after.profiles.len(), 1);
+        assert_eq!(after.profiles[0].meta().remarks, "Second");
+    }
+
+    #[tokio::test]
+    async fn legacy_fallback_update_preserves_existing_imported_groups() {
+        let (p, _d) = TestPlatform::new();
+        let mut old = sample_vless();
+        old.meta_mut().id = "old-p1".into();
+        old.meta_mut().remarks = "Node 1".into();
+        old.meta_mut().sub_id = Some("s1".into());
+
+        let prose_body =
+            b"Nodes: vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=tcp#Node%201";
+        let (base, _) = serve(vec![http_response(200, &[], prose_body)]).await;
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &format!("{base}/s"))];
+        state.profiles = vec![old.clone()];
+        state.proxy_groups = vec![kasumi_core::proxy_group::ProxyGroup {
+            id: kasumi_core::proxy_group::deterministic_sub_group_id("s1", "sel"),
+            name: "Selector".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![kasumi_core::proxy_group::ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p1".into()),
+                identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&old).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-1".into()),
+            singbox_options: None,
+        }];
+        state
+            .proxy_groups
+            .push(kasumi_core::proxy_group::ProxyGroup {
+                id: kasumi_core::proxy_group::deterministic_sub_group_id("s1", "absent"),
+                name: "Removed".into(),
+                engine: kasumi_core::enums::CoreEngine::SingBox,
+                origin: kasumi_core::proxy_group::ProxyGroupOrigin::Subscription {
+                    sub_id: "s1".into(),
+                    source_tag: "absent".into(),
+                },
+                mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+                membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+                members: vec![],
+                selected_member_key: None,
+                singbox_options: None,
+            });
+        write_app_state(&p, &state).await.unwrap();
+
+        let after = update(&p).await;
+        assert_eq!(after.proxy_groups.len(), 2);
+        assert_eq!(
+            after.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some(after.profiles[0].meta().id.as_str())
+        );
+        assert!(
+            after.subscriptions[0]
+                .warnings
+                .contains(&SubWarning::LegacyParser)
         );
     }
 }

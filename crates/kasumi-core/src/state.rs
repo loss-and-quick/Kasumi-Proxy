@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::FetchMode;
 use crate::enums::{CoreEngine, TunEngine};
 use crate::profile::{Profile, Protocol};
+pub use crate::proxy_group::{ActiveTarget, ProfileIdentity, ProxyGroup, RouteTarget};
 pub use crate::request_identity::{RequestClient, RequestIdentityDefaults, SubRequestOverrides};
 use crate::route::{Route, RuleBlock};
 pub use crate::sub_meta_types::{
@@ -138,6 +139,33 @@ impl AdvancedSettings {
                 .clamp(MIN_SPEED_TEST_TIMEOUT_MS, MAX_SPEED_TEST_TIMEOUT_MS) as u64,
         )
     }
+
+    /// Maximum members per proxy group (both explicit and dynamic), clamped to
+    /// at least [`MIN_GROUP_MEMBER_LIMIT`].
+    pub fn group_member_limit(&self) -> usize {
+        self.group_member_limit.max(MIN_GROUP_MEMBER_LIMIT) as usize
+    }
+
+    /// How often the core re-probes the members of an auto-latency proxy group
+    /// (a sing-box `urltest` or an Xray observatory), clamped to
+    /// [`MIN_GROUP_PROBE_INTERVAL_SECS`]..[`MAX_GROUP_PROBE_INTERVAL_SECS`].
+    pub fn group_probe_interval(&self) -> Duration {
+        Duration::from_secs(
+            self.group_probe_interval_secs
+                .clamp(MIN_GROUP_PROBE_INTERVAL_SECS, MAX_GROUP_PROBE_INTERVAL_SECS)
+                as u64,
+        )
+    }
+
+    /// The URL an auto-latency group probes its members with: the delay-test URL
+    /// when one is set, else the default.
+    pub fn group_probe_url(&self) -> &str {
+        self.delay_test_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(DEFAULT_DELAY_TEST_URL)
+    }
 }
 
 // Default probe URLs used when delayTestUrl/speedTestUrl are unset.
@@ -168,6 +196,24 @@ pub const MAX_CONNECTIVITY_CHECK_TIMEOUT_MS: i64 = 60_000;
 pub const DEFAULT_SPEED_TEST_TIMEOUT_MS: i64 = 15_000;
 pub const MIN_SPEED_TEST_TIMEOUT_MS: i64 = 5_000;
 pub const MAX_SPEED_TEST_TIMEOUT_MS: i64 = 120_000;
+
+pub const DEFAULT_GROUP_MEMBER_LIMIT: i64 = 256;
+pub const MIN_GROUP_MEMBER_LIMIT: i64 = 2;
+
+// Default (seconds) and clamp bounds for the auto-latency group probe interval.
+// The floor keeps a hand-edited state file from turning the probe into a traffic
+// loop; the ceiling keeps a group's health picture from going stale for days.
+pub const DEFAULT_GROUP_PROBE_INTERVAL_SECS: i64 = 180;
+pub const MIN_GROUP_PROBE_INTERVAL_SECS: i64 = 10;
+pub const MAX_GROUP_PROBE_INTERVAL_SECS: i64 = 86_400;
+
+fn default_group_member_limit() -> i64 {
+    DEFAULT_GROUP_MEMBER_LIMIT
+}
+
+fn default_group_probe_interval_secs() -> i64 {
+    DEFAULT_GROUP_PROBE_INTERVAL_SECS
+}
 
 /// The base group that must always exist (default `groupId`, can't be deleted).
 pub const BASE_GROUP_ID: &str = "g-main";
@@ -277,7 +323,8 @@ pub struct RoutingRule {
     pub id: String,
     pub remarks: String,
     pub enabled: bool,
-    pub outbound_tag: String,
+    #[serde(default)]
+    pub target: RouteTarget,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub domain: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -595,6 +642,13 @@ pub struct AdvancedSettings {
     pub request_identity: RequestIdentityDefaults,
     /// The notice about the Happ-style request identity was dismissed.
     pub identity_notice_dismissed: bool,
+    /// Maximum members per proxy group (explicit and dynamic resolved).
+    #[serde(default = "default_group_member_limit")]
+    pub group_member_limit: i64,
+    /// Probe interval (seconds) of auto-latency proxy groups on both cores.
+    /// See [`group_probe_interval`](Self::group_probe_interval).
+    #[serde(default = "default_group_probe_interval_secs")]
+    pub group_probe_interval_secs: i64,
 }
 
 impl Default for AdvancedSettings {
@@ -662,6 +716,8 @@ impl Default for AdvancedSettings {
             tun_exclude_addresses: None,
             request_identity: RequestIdentityDefaults::default(),
             identity_notice_dismissed: false,
+            group_member_limit: DEFAULT_GROUP_MEMBER_LIMIT,
+            group_probe_interval_secs: DEFAULT_GROUP_PROBE_INTERVAL_SECS,
         }
     }
 }
@@ -687,8 +743,12 @@ pub struct AppState {
     #[serde(default)]
     pub asset_files: Vec<AssetFile>,
     pub settings: AdvancedSettings,
-    /// Active profile id, or `null` (required + nullable).
-    pub active_id: Option<String>,
+    /// Active target (profile or proxy group), or `null` (required + nullable).
+    #[serde(default, rename = "activeTarget")]
+    pub active_target: Option<ActiveTarget>,
+    /// Native proxy groups executed on Xray or sing-box.
+    #[serde(default)]
+    pub proxy_groups: Vec<ProxyGroup>,
     /// Module version that last wrote this state; absent on legacy state.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub version: Option<String>,
@@ -696,6 +756,32 @@ pub struct AppState {
     /// runs [`crate::migrate`] up to the current version before deserializing.
     #[serde(default)]
     pub schema_version: u32,
+}
+
+impl AppState {
+    pub fn active_profile_id(&self) -> Option<&str> {
+        self.active_target
+            .as_ref()
+            .and_then(ActiveTarget::profile_id)
+    }
+
+    pub fn active_group_id(&self) -> Option<&str> {
+        self.active_target.as_ref().and_then(ActiveTarget::group_id)
+    }
+
+    pub fn set_active_profile(&mut self, id: Option<String>) {
+        self.active_target = id.map(ActiveTarget::profile);
+    }
+
+    pub fn set_active_group(&mut self, id: Option<String>) {
+        self.active_target = id.map(ActiveTarget::proxy_group);
+    }
+}
+
+impl RoutingRule {
+    pub fn outbound_tag(&self) -> String {
+        self.target.legacy_tag()
+    }
 }
 
 /// The canonical fresh state: empty everything but the mandatory base group
@@ -715,23 +801,30 @@ pub fn default_app_state() -> AppState {
         routes: vec![crate::route::default_route()],
         asset_files: Vec::new(),
         settings: AdvancedSettings::default(),
-        active_id: None,
+        active_target: None,
+        proxy_groups: Vec::new(),
         version: None,
         schema_version: crate::migrate::SCHEMA_VERSION,
     }
 }
 
-/// Null a dangling `active_id`: a required invariant for [`crate::core_config`],
-/// which looks the active profile up by id and fails when it's missing. After any
-/// edit that may have removed the active profile (a removal, a group/sub deletion,
-/// a backup restore), clear `active_id` when it no longer points at a live profile.
+/// Null a dangling `active_target`: clears `active_target` when it points at a
+/// profile or proxy group that no longer exists in state.
 /// Pure; idempotent.
-pub fn fixup_active_id(state: &mut AppState) {
-    if let Some(id) = &state.active_id
-        && !state.profiles.iter().any(|p| p.meta().id == *id)
-    {
-        state.active_id = None;
+pub fn fixup_active_target(state: &mut AppState) {
+    if let Some(ref target) = state.active_target {
+        let exists = match target {
+            ActiveTarget::Profile { id } => state.profiles.iter().any(|p| p.meta().id == *id),
+            ActiveTarget::ProxyGroup { id } => state.proxy_groups.iter().any(|g| g.id == *id),
+        };
+        if !exists {
+            state.active_target = None;
+        }
     }
+}
+
+pub fn fixup_active_id(state: &mut AppState) {
+    fixup_active_target(state);
 }
 
 /// Point everything that names a missing group back at the base group: profiles
@@ -992,11 +1085,68 @@ mod tests {
         assert_eq!(st.groups.len(), 1);
         assert_eq!(st.groups[0].id, "g-main");
         assert_eq!(st.groups[0].name, "Main");
-        assert_eq!(st.active_id, None);
-        // active_id is required+nullable → serializes as null; version omitted.
+        assert_eq!(st.active_target, None);
+        assert_eq!(st.proxy_groups, Vec::new());
+        // activeTarget is required+nullable → serializes as null; version omitted.
         let v = serde_json::to_value(&st).unwrap();
-        assert!(v["activeId"].is_null());
+        assert!(v["activeTarget"].is_null());
         assert!(v.get("version").is_none());
         assert!(v["profiles"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_member_limit_defaults_to_256_and_clamps_only_floor() {
+        let mut s = AdvancedSettings::default();
+        assert_eq!(s.group_member_limit(), 256);
+
+        s.group_member_limit = 0;
+        assert_eq!(s.group_member_limit(), 2);
+
+        s.group_member_limit = -100;
+        assert_eq!(s.group_member_limit(), 2);
+
+        s.group_member_limit = 1;
+        assert_eq!(s.group_member_limit(), 2);
+
+        s.group_member_limit = 10_000;
+        assert_eq!(s.group_member_limit(), 10_000);
+    }
+
+    #[test]
+    fn group_probe_interval_defaults_to_three_minutes_and_clamps_to_its_bounds() {
+        // An old state file has no field: the default applies.
+        let s: AdvancedSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            s.group_probe_interval(),
+            Duration::from_secs(DEFAULT_GROUP_PROBE_INTERVAL_SECS as u64)
+        );
+        for (raw, expected) in [
+            (0, MIN_GROUP_PROBE_INTERVAL_SECS),
+            (-5, MIN_GROUP_PROBE_INTERVAL_SECS),
+            (5, MIN_GROUP_PROBE_INTERVAL_SECS),
+            (600, 600),
+            (i64::MAX, MAX_GROUP_PROBE_INTERVAL_SECS),
+        ] {
+            let s = AdvancedSettings {
+                group_probe_interval_secs: raw,
+                ..Default::default()
+            };
+            assert_eq!(
+                s.group_probe_interval(),
+                Duration::from_secs(expected as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn group_probe_url_falls_back_to_the_delay_test_default() {
+        let mut s = AdvancedSettings::default();
+        assert_eq!(s.group_probe_url(), DEFAULT_DELAY_TEST_URL);
+        for blank in [Some(String::new()), Some("  ".to_string())] {
+            s.delay_test_url = blank;
+            assert_eq!(s.group_probe_url(), DEFAULT_DELAY_TEST_URL);
+        }
+        s.delay_test_url = Some(" https://probe.example/2048 ".to_string());
+        assert_eq!(s.group_probe_url(), "https://probe.example/2048");
     }
 }

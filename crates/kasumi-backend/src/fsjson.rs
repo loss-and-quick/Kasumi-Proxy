@@ -2,12 +2,16 @@
 //! a crash mid-write never leaves a half-written `app-state.json`/`profiles.json`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kasumi_core::data_path_state::DataPathState;
 use kasumi_log::{Area, ks_debug, ks_warn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Read the persisted [`DataPathState`], or `None` when it is missing, corrupt or of
 /// another version — all of which mean "no data-path known". A file that exists and
@@ -84,12 +88,52 @@ pub async fn write_text_atomic(path: impl AsRef<Path>, data: &str) -> std::io::R
     write_bytes_atomic(path, data.as_bytes()).await
 }
 
-/// Atomic write of raw bytes (downloaded assets aren't text).
+/// Ensure `dir` exists with owner-only (`0700`) permissions on Unix.
+pub async fn ensure_private_dir(dir: impl AsRef<Path>) -> std::io::Result<()> {
+    let dir = dir.as_ref();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !dir.exists() {
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).await?;
+        }
+        fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).await
+    }
+}
+
+/// Atomic write of raw bytes (downloaded assets aren't text), created with
+/// owner-only (`0600`) permissions on Unix so secrets never inherit a permissive umask.
 pub async fn write_bytes_atomic(path: impl AsRef<Path>, data: &[u8]) -> std::io::Result<()> {
     let path = path.as_ref();
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, data).await?;
-    fs::rename(&tmp, path).await
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp).await?;
+    let write_res = async {
+        file.write_all(data).await?;
+        file.flush().await?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        fs::rename(&tmp, path).await
+    }
+    .await;
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    write_res
 }
 
 #[cfg(test)]
@@ -124,5 +168,31 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_dir_and_atomic_writes_enforce_owner_only_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("private-data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_private_dir(&sub).await.unwrap();
+        let dir_mode = std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let secret_file = sub.join("singbox.json");
+        write_text_atomic(&secret_file, r#"{"secret":"tok"}"#)
+            .await
+            .unwrap();
+        let file_mode = std::fs::metadata(&secret_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use crate::import_input::is_encrypted_url;
 use crate::profile::{CustomOrigin, Profile};
+use crate::proxy_group::RouteTarget;
 use crate::route::{PackageBlock, Route, RouteBlockRef, RoutePackage, RuleBlock, upsert_route};
 use crate::state::{
     AdvancedSettings, AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, ChangeAction,
@@ -581,15 +582,19 @@ pub fn withdraw_provider_configs(state: &mut AppState, sub_id: &str) {
     let gone: HashSet<String> = provider_configs_of(&state.profiles, &sub)
         .map(|p| p.meta().id.clone())
         .collect();
-    if let Some(active) = state.active_id.as_deref().filter(|id| gone.contains(*id)) {
+    if let Some(active) = state.active_profile_id().filter(|id| gone.contains(*id)) {
         let left: Vec<Profile> = state
             .profiles
             .iter()
             .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id) && !gone.contains(&p.meta().id))
             .cloned()
             .collect();
-        state.active_id =
-            next_active_id_after_subscription_update(&state.profiles, Some(active), sub_id, &left);
+        state.set_active_profile(next_active_id_after_subscription_update(
+            &state.profiles,
+            Some(active),
+            sub_id,
+            &left,
+        ));
     }
     state.profiles.retain(|p| !gone.contains(&p.meta().id));
 }
@@ -774,7 +779,8 @@ fn import_routing(state: &mut AppState, target: RoutingTarget, r: &RoutingImport
             } else {
                 Vec::new()
             },
-            final_outbound: routing_final(r),
+            proxy_groups: Vec::new(),
+            final_target: RouteTarget::from_legacy_tag(&routing_final(r)),
             source_sub_id,
         },
     );
@@ -785,7 +791,7 @@ fn import_routing(state: &mut AppState, target: RoutingTarget, r: &RoutingImport
 pub fn routing_package(r: &RoutingImport) -> RoutePackage {
     RoutePackage {
         name: r.name.clone(),
-        final_outbound: routing_final(r),
+        final_target: RouteTarget::from_legacy_tag(&routing_final(r)),
         blocks: vec![PackageBlock {
             name: r.name.clone(),
             enabled: true,
@@ -811,7 +817,7 @@ fn routing_rules(id_prefix: &str, r: &RoutingImport) -> Vec<RoutingRule> {
             id: format!("{id_prefix}-{}", name.to_ascii_lowercase()),
             remarks: name.to_owned(),
             enabled: true,
-            outbound_tag: outbound.to_owned(),
+            target: RouteTarget::from_legacy_tag(outbound),
             domain: sites.then(|| entries.to_vec()),
             ip: (!sites).then(|| entries.to_vec()),
             port: None,
@@ -1159,7 +1165,7 @@ mod tests {
             .find(|r| r.source_sub_id.is_some())
             .unwrap();
         assert!(route.blocks.is_empty());
-        assert_eq!(route.final_outbound, "proxy");
+        assert_eq!(route.final_outbound(), "proxy");
     }
 
     #[test]
@@ -1197,11 +1203,7 @@ mod tests {
             .iter()
             .find(|b| b.source_sub_id.is_some())
             .unwrap();
-        let order: Vec<&str> = block
-            .rules
-            .iter()
-            .map(|r| r.outbound_tag.as_str())
-            .collect();
+        let order: Vec<String> = block.rules.iter().map(|r| r.outbound_tag()).collect();
         assert_eq!(order, ["block", "direct", "direct", "proxy"]);
         assert_eq!(
             block.rules[0].domain.as_deref(),
@@ -1217,7 +1219,7 @@ mod tests {
             .find(|r| r.source_sub_id.is_some())
             .unwrap();
         assert_eq!(route.groups, ["g-s1"]);
-        assert_eq!(route.final_outbound, "direct", "GlobalProxy false");
+        assert_eq!(route.final_outbound(), "direct", "GlobalProxy false");
         assert!(route.enabled);
         assert_eq!(route.blocks[0].block_id, block.id);
     }
@@ -1277,7 +1279,7 @@ mod tests {
         let pkg = routing_package(&routing);
 
         assert_eq!(pkg.name, routing.name);
-        assert_eq!(pkg.final_outbound, "direct");
+        assert_eq!(pkg.final_outbound(), "direct");
         assert_eq!(pkg.blocks.len(), 1);
         assert!(pkg.blocks[0].enabled);
         let block = st
@@ -1301,7 +1303,7 @@ mod tests {
             global_proxy: None,
             ..routing
         };
-        assert_eq!(routing_package(&proxied).final_outbound, "proxy");
+        assert_eq!(routing_package(&proxied).final_outbound(), "proxy");
     }
 
     #[test]
@@ -1439,7 +1441,8 @@ mod tests {
                 id: "s1".into(),
                 delete_group: false,
             },
-        );
+        )
+        .unwrap();
         assert!(st.routes.iter().all(|r| r.source_sub_id.is_none()));
         assert!(st.rule_blocks.iter().all(|b| b.source_sub_id.is_none()));
         assert_eq!(st.routes.len(), 1);
@@ -1609,7 +1612,7 @@ mod tests {
         let mut st = state();
         st.subscriptions[0].allow_provider_configs = true;
         st.profiles = profiles;
-        st.active_id = Some(active.into());
+        st.set_active_profile(Some(active.into()));
         withdraw_provider_configs(&mut st, "s1");
         assert!(!st.subscriptions[0].allow_provider_configs);
         st
@@ -1644,14 +1647,14 @@ mod tests {
             "typed",
         );
         assert_eq!(ids(&st), ["moved", "typed", "own", "other"]);
-        assert_eq!(st.active_id.as_deref(), Some("typed"));
+        assert_eq!(st.active_profile_id(), Some("typed"));
     }
 
     #[test]
     fn withdrawing_the_active_config_moves_the_selection_as_a_refresh_would() {
         let gone = withdrawn(vec![provider_config("a", "a.example", "g-s1")], "a");
         assert!(gone.profiles.is_empty());
-        assert_eq!(gone.active_id, None);
+        assert_eq!(gone.active_profile_id(), None);
 
         // The copy the user moved out of the group is the same server.
         let st = withdrawn(
@@ -1662,7 +1665,7 @@ mod tests {
             "a",
         );
         assert_eq!(ids(&st), ["moved"]);
-        assert_eq!(st.active_id.as_deref(), Some("moved"));
+        assert_eq!(st.active_profile_id(), Some("moved"));
     }
 
     #[test]

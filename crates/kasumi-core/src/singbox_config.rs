@@ -9,9 +9,11 @@ use crate::chain::chain_hops;
 use crate::config_shared::{normalize_cert_pin_base64, parse_pem_chain, split_csv, split_list};
 use crate::core::rule_target_fallback;
 use crate::enums::{CoreEngine, Fingerprint, HeaderType, Security, SsMethod};
+use crate::group_compile::{CompiledGroup, CompiledGroups, CoreRoot, probe_interval, probe_url};
 use crate::mixins::{PinKind, Transport};
 use crate::outbound_bind::preserve_loopback_singbox_egress;
 use crate::profile::Profile;
+use crate::proxy_group::{ProxyGroupMode, RouteTarget, native_hop_tag, native_route_target_tag};
 use crate::state::{
     AdvancedSettings, AppFilterMode, DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_SOCKS_PORT,
     DEFAULT_REMOTE_DNS, DomainStrategy, FAKEIP_INET4_RANGE, RoutingMode, RoutingRule,
@@ -877,9 +879,9 @@ fn build_singbox_dns(
             if domain.is_empty() {
                 continue;
             }
-            let server = match r.outbound_tag.as_str() {
-                "direct" => "local",
-                "proxy" => "remote",
+            let server = match r.target {
+                RouteTarget::Direct => "local",
+                RouteTarget::Active => "remote",
                 _ => continue,
             };
             if let Some(mut dr) =
@@ -984,14 +986,11 @@ fn push_source_matchers(rule: &RoutingRule, out: &mut Value) {
 }
 
 fn build_base_singbox_rule(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Value {
-    let mut out = if rule.outbound_tag == "block" {
+    let mut out = if rule.target == RouteTarget::Block {
         json!({ "action": "reject" })
     } else {
-        let tag = if rule.outbound_tag.is_empty() {
-            "proxy"
-        } else {
-            &rule.outbound_tag
-        };
+        let tag = rule.outbound_tag();
+        let tag = if tag.is_empty() { "proxy" } else { &tag };
         json!({ "outbound": resolve(tag) })
     };
     if let Some(port) = rule.port.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -1472,26 +1471,30 @@ struct ProfileTargets {
 }
 
 fn build_singbox_profile_targets(
-    active: &Profile,
+    active: Option<&Profile>,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
+    stable_tags: bool,
 ) -> ProfileTargets {
     let mut resolved = std::collections::HashMap::new();
     let mut outbounds = Vec::new();
     let mut endpoints = Vec::new();
+    let mut emitted = std::collections::HashSet::new();
     if s.routing_mode == RoutingMode::Rules {
         let mut referenced: Vec<String> = Vec::new();
         for r in routing_rules {
+            let tag = r.outbound_tag();
             if r.enabled
-                && !SPECIAL_OUTBOUND_TAGS.contains(&r.outbound_tag.as_str())
-                && !referenced.contains(&r.outbound_tag)
+                && !SPECIAL_OUTBOUND_TAGS.contains(&tag.as_str())
+                && !tag.starts_with("group:")
+                && !referenced.contains(&tag)
             {
-                referenced.push(r.outbound_tag.clone());
+                referenced.push(tag);
             }
         }
         for id in referenced {
-            if id == active.meta().id {
+            if active.is_some_and(|p| p.meta().id == id) {
                 resolved.insert(id, "proxy".to_string());
                 continue;
             }
@@ -1500,15 +1503,39 @@ fn build_singbox_profile_targets(
                     if rule_target_fallback(profile, CoreEngine::SingBox, profiles).is_none() =>
                 {
                     let mut target = build_singbox_outbound(profile, s);
-                    if let Some(o) = target.as_object_mut() {
-                        o.insert("tag".into(), id.clone().into());
+                    let tag = if stable_tags {
+                        let mut chain_outbounds = vec![target.clone()];
+                        let mut current = profile;
+                        let mut visited = std::collections::HashSet::new();
+                        visited.insert(profile.meta().id.clone());
+                        while let Some(via_id) = current.meta().via.clone() {
+                            if !visited.insert(via_id.clone()) {
+                                break;
+                            }
+                            match profiles.iter().find(|p| p.meta().id == via_id) {
+                                Some(hop) => {
+                                    let mut hop_ob = build_singbox_outbound(hop, s);
+                                    hop_ob.as_object_mut().map(|o| o.remove("tag"));
+                                    chain_outbounds.push(hop_ob);
+                                    current = hop;
+                                }
+                                None => break,
+                            }
+                        }
+                        native_route_target_tag(&chain_outbounds)
+                    } else {
+                        id.clone()
+                    };
+                    target["tag"] = tag.clone().into();
+                    resolved.insert(id, tag.clone());
+                    if !emitted.insert(tag) {
+                        continue;
                     }
                     if matches!(profile, Profile::Wireguard(_)) {
                         endpoints.push(target);
                     } else {
                         outbounds.push(target);
                     }
-                    resolved.insert(id.clone(), id);
                 }
                 _ => {
                     resolved.insert(id, "proxy".to_string());
@@ -1541,20 +1568,65 @@ pub fn apply_singbox_cache_file(config: &mut Value, path: &str, s: &AdvancedSett
     });
 }
 
-/// Chain the outbound (or wireguard endpoint) built for `p` to its hops
-/// ([`chain_hops`]) with sing-box `detour`: `ob` dials through the first hop, each
-/// hop through the next. Hops not yet in the config are appended — wireguard ones
-/// to `endpoints`, the rest to `outbounds` — tagged by profile id like the routing
-/// targets (`emitted` holds the tags already present).
-fn attach_chain(
-    p: &Profile,
-    ob: &mut Value,
-    s: &AdvancedSettings,
-    profiles: &[Profile],
-    outbounds: &mut Vec<Value>,
-    endpoints: &mut Vec<Value>,
-    emitted: &mut std::collections::HashSet<String>,
-) -> Result<(), String> {
+/// Make Manual selection authoritative in a launch config. Selector cache
+/// lookup precedes `default`, so a group-bearing launch must not reuse the
+/// persistent cache file. The deterministic semantic config never calls this.
+pub fn apply_singbox_manual_launch_selection(
+    config: &mut Value,
+    groups: &std::collections::BTreeMap<String, crate::group_compile::MaterializedGroup>,
+) {
+    let manual: Vec<_> = groups
+        .values()
+        .filter(|group| group.mode == ProxyGroupMode::Manual)
+        .collect();
+    if manual.is_empty() {
+        return;
+    }
+    if let Some(outbounds) = config.get_mut("outbounds").and_then(Value::as_array_mut) {
+        for group in manual {
+            let Some(selector) = outbounds
+                .iter_mut()
+                .find(|outbound| outbound["tag"] == group.tag.as_str())
+            else {
+                continue;
+            };
+            if let Some(initial) = group.initial_member() {
+                selector["default"] = initial.tag.clone().into();
+            } else {
+                selector
+                    .as_object_mut()
+                    .map(|object| object.remove("default"));
+            }
+        }
+    }
+    if let Some(experimental) = config
+        .get_mut("experimental")
+        .and_then(Value::as_object_mut)
+    {
+        experimental.remove("cache_file");
+    }
+}
+
+/// Mutable sinks the chain builder appends to: the emitted hop outbounds and
+/// endpoints, plus the tags already emitted for dedup.
+struct ChainSinks<'a> {
+    s: &'a AdvancedSettings,
+    profiles: &'a [Profile],
+    outbounds: &'a mut Vec<Value>,
+    endpoints: &'a mut Vec<Value>,
+    emitted: &'a mut std::collections::HashSet<String>,
+    stable_tags: bool,
+}
+
+fn attach_chain(p: &Profile, ob: &mut Value, sinks: ChainSinks<'_>) -> Result<(), String> {
+    let ChainSinks {
+        s,
+        profiles,
+        outbounds,
+        endpoints,
+        emitted,
+        stable_tags,
+    } = sinks;
     let hops = chain_hops(p, profiles)?;
     let Some(first) = hops.first() else {
         return Ok(());
@@ -1562,12 +1634,35 @@ fn attach_chain(
     if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
         return Err(conflict.to_string());
     }
-    ob["detour"] = first.meta().id.as_str().into();
-    for (i, hop) in hops.iter().enumerate() {
-        let tag = &hop.meta().id;
-        if !emitted.insert(tag.clone()) {
-            continue;
+    if !stable_tags {
+        ob["detour"] = first.meta().id.as_str().into();
+        for (i, hop) in hops.iter().enumerate() {
+            let tag = &hop.meta().id;
+            if !emitted.insert(tag.clone()) {
+                continue;
+            }
+            if let Some(conflict) = crate::core::singbox_admission_conflict(hop) {
+                return Err(format!(
+                    "proxy chain hop \"{}\": {}",
+                    hop.meta().remarks,
+                    conflict
+                ));
+            }
+            let mut hop_ob = build_singbox_outbound(hop, s);
+            hop_ob["tag"] = tag.as_str().into();
+            if let Some(next) = hops.get(i + 1) {
+                hop_ob["detour"] = next.meta().id.as_str().into();
+            }
+            if matches!(hop, Profile::Wireguard(_)) {
+                endpoints.push(hop_ob);
+            } else {
+                outbounds.push(hop_ob);
+            }
         }
+        return Ok(());
+    }
+    let mut next: Option<String> = None;
+    for hop in hops.iter().rev() {
         if let Some(conflict) = crate::core::singbox_admission_conflict(hop) {
             return Err(format!(
                 "proxy chain hop \"{}\": {}",
@@ -1576,15 +1671,22 @@ fn attach_chain(
             ));
         }
         let mut hop_ob = build_singbox_outbound(hop, s);
-        hop_ob["tag"] = tag.as_str().into();
-        if let Some(next) = hops.get(i + 1) {
-            hop_ob["detour"] = next.meta().id.as_str().into();
+        if let Some(next) = &next {
+            hop_ob["detour"] = next.clone().into();
         }
-        if matches!(hop, Profile::Wireguard(_)) {
-            endpoints.push(hop_ob);
-        } else {
-            outbounds.push(hop_ob);
+        let tag = native_hop_tag(&hop_ob);
+        hop_ob["tag"] = tag.clone().into();
+        if emitted.insert(tag.clone()) {
+            if matches!(hop, Profile::Wireguard(_)) {
+                endpoints.push(hop_ob);
+            } else {
+                outbounds.push(hop_ob);
+            }
         }
+        next = Some(tag);
+    }
+    if let Some(first) = next {
+        ob["detour"] = first.into();
     }
     Ok(())
 }
@@ -1598,6 +1700,9 @@ pub struct SingboxBuildOpts<'a> {
     pub srs_dir: &'a str,
 }
 
+/// Build the complete sing-box config for an active profile in a state with no
+/// proxy groups. See [`build_singbox_config_from`] for a root group and for
+/// the groups a routing rule names.
 pub fn build_singbox_config(
     p: &Profile,
     s: &AdvancedSettings,
@@ -1605,19 +1710,166 @@ pub fn build_singbox_config(
     profiles: &[Profile],
     opts: SingboxBuildOpts,
 ) -> Result<Value, String> {
-    if matches!(p, Profile::Custom(_)) {
-        return Err("custom profiles run on Xray, not sing-box".to_string());
+    build_singbox_config_from(
+        CoreRoot::Profile(p),
+        &CompiledGroups::default(),
+        s,
+        routing_rules,
+        profiles,
+        opts,
+    )
+}
+
+fn build_singbox_group(group: &CompiledGroup, s: &AdvancedSettings) -> Result<Value, String> {
+    let tag = if group.is_root {
+        "proxy"
+    } else {
+        group.tag.as_str()
+    };
+    let outbounds: Vec<&str> = group.members.iter().map(|m| m.tag.as_str()).collect();
+    let mut ob = match group.mode {
+        ProxyGroupMode::Manual => json!({ "type": "selector", "tag": tag, "outbounds": outbounds }),
+        ProxyGroupMode::AutoLatency => json!({
+            "type": "urltest", "tag": tag, "outbounds": outbounds,
+            "url": probe_url(group, s), "interval": probe_interval(group, s),
+        }),
+    };
+    if let Some(options) = &group.singbox_options {
+        if let Some(tolerance) = options.tolerance {
+            ob["tolerance"] = tolerance.into();
+        }
+        if let Some(idle_timeout) = &options.idle_timeout {
+            ob["idle_timeout"] = idle_timeout.clone().into();
+        }
+        if let Some(flag) = options.interrupt_exist_connections {
+            ob["interrupt_exist_connections"] = flag.into();
+        }
     }
+    if group.mode == ProxyGroupMode::AutoLatency {
+        if !crate::provider_graph::validate_probe_url(probe_url(group, s)) {
+            return Err(crate::group_compile::GroupBuildError::InvalidProbeUrl {
+                group_id: group.id.clone(),
+            }
+            .to_string());
+        }
+        let interval = probe_interval(group, s);
+        let interval_duration = crate::provider_graph::parse_duration_string(&interval)
+            .ok_or_else(|| {
+                crate::group_compile::GroupBuildError::InvalidDuration {
+                    group_id: group.id.clone(),
+                    field: "interval",
+                }
+                .to_string()
+            })?;
+        let idle_timeout = group
+            .singbox_options
+            .as_ref()
+            .and_then(|options| options.idle_timeout.as_deref())
+            .unwrap_or("30m");
+        let idle_duration =
+            crate::provider_graph::parse_duration_string(idle_timeout).ok_or_else(|| {
+                crate::group_compile::GroupBuildError::InvalidDuration {
+                    group_id: group.id.clone(),
+                    field: "idle_timeout",
+                }
+                .to_string()
+            })?;
+        if interval_duration > idle_duration {
+            ob["idle_timeout"] = interval.into();
+        }
+    }
+    Ok(ob)
+}
+
+fn singbox_group_nodes(
+    groups: &CompiledGroups,
+    s: &AdvancedSettings,
+    emitted: &mut std::collections::HashSet<String>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut endpoints: Vec<Value> = Vec::new();
+    let mut nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for group in &groups.groups {
+        for member in &group.members {
+            let mut next: Option<String> = None;
+            for hop in member.chain.iter().rev() {
+                let mut hop_ob = build_singbox_outbound(hop, s);
+                if let Some(next) = &next {
+                    hop_ob["detour"] = next.clone().into();
+                }
+                let tag = native_hop_tag(&hop_ob);
+                hop_ob["tag"] = tag.clone().into();
+                nodes.insert(tag.clone());
+                if emitted.insert(tag.clone()) {
+                    place_singbox_node(hop_ob, &mut endpoints, &mut outbounds);
+                }
+                next = Some(tag);
+            }
+            let mut ob = build_singbox_outbound(&member.profile, s);
+            ob["tag"] = member.tag.clone().into();
+            if let Some(first) = next {
+                ob["detour"] = first.into();
+            }
+            nodes.insert(member.tag.clone());
+            emitted.insert(member.tag.clone());
+            place_singbox_node(ob, &mut endpoints, &mut outbounds);
+        }
+    }
+    if nodes.len() > crate::group_compile::MAX_MATERIALIZED_NODES {
+        return Err(crate::group_compile::GroupBuildError::NodeLimitExceeded {
+            count: nodes.len(),
+        }
+        .to_string());
+    }
+    Ok((outbounds, endpoints))
+}
+
+/// A WireGuard outbound is a sing-box `endpoint`; every other protocol an
+/// outbound, like the active profile's own.
+fn place_singbox_node(ob: Value, endpoints: &mut Vec<Value>, outbounds: &mut Vec<Value>) {
+    if ob["type"] == "wireguard" {
+        endpoints.push(ob);
+    } else {
+        outbounds.push(ob);
+    }
+}
+
+/// Build the complete sing-box config for `root` — the active profile or the
+/// active proxy group — with the groups of `groups` ([`compile_groups`])
+/// materialized into it. A group a routing rule names is an extra selector or
+/// urltest the rule points at; an unavailable member of a group is simply not
+/// in the config, since only members the core can run were compiled.
+pub fn build_singbox_config_from(
+    root: CoreRoot<'_>,
+    groups: &CompiledGroups,
+    s: &AdvancedSettings,
+    routing_rules: &[RoutingRule],
+    profiles: &[Profile],
+    opts: SingboxBuildOpts,
+) -> Result<Value, String> {
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
-    if let Some(conflict) = crate::core::singbox_admission_conflict(p) {
-        return Err(conflict.to_string());
-    }
-    if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
-        return Err(conflict.to_string());
-    }
-    let mut proxy = build_singbox_outbound(p, s);
-    let is_endpoint = matches!(p, Profile::Wireguard(_));
-    let mut targets = build_singbox_profile_targets(p, s, routing_rules, profiles);
+    let (mut proxy, is_endpoint, active) = match root {
+        CoreRoot::Profile(p) => {
+            if matches!(p, Profile::Custom(_)) {
+                return Err("custom profiles run on Xray, not sing-box".to_string());
+            }
+            if let Some(conflict) = crate::core::singbox_admission_conflict(p) {
+                return Err(conflict.to_string());
+            }
+            if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
+                return Err(conflict.to_string());
+            }
+            (
+                build_singbox_outbound(p, s),
+                matches!(p, Profile::Wireguard(_)),
+                Some(p),
+            )
+        }
+        CoreRoot::Group(g) => (build_singbox_group(g, s)?, false, None),
+    };
+    let stable_tags = !groups.groups.is_empty();
+    let mut targets =
+        build_singbox_profile_targets(active, s, routing_rules, profiles, stable_tags);
     let mut hop_outbounds: Vec<Value> = Vec::new();
     let mut hop_endpoints: Vec<Value> = Vec::new();
     let mut emitted: std::collections::HashSet<String> = targets
@@ -1626,46 +1878,74 @@ pub fn build_singbox_config(
         .chain(&targets.endpoints)
         .filter_map(|o| o["tag"].as_str().map(str::to_string))
         .collect();
-    attach_chain(
-        p,
-        &mut proxy,
-        s,
-        profiles,
-        &mut hop_outbounds,
-        &mut hop_endpoints,
-        &mut emitted,
-    )?;
-    for target in targets
-        .outbounds
-        .iter_mut()
-        .chain(targets.endpoints.iter_mut())
-    {
-        let id = target["tag"].as_str().unwrap_or_default().to_string();
-        if let Some(tp) = profiles.iter().find(|x| x.meta().id == id) {
+    if let Some(p) = active {
+        attach_chain(
+            p,
+            &mut proxy,
+            ChainSinks {
+                s,
+                profiles,
+                outbounds: &mut hop_outbounds,
+                endpoints: &mut hop_endpoints,
+                emitted: &mut emitted,
+                stable_tags,
+            },
+        )?;
+    }
+    for (id, tag) in &targets.resolved {
+        if tag == "proxy" {
+            continue;
+        }
+        let Some(target) = targets
+            .outbounds
+            .iter_mut()
+            .find(|target| target["tag"] == tag.as_str())
+            .or_else(|| {
+                targets
+                    .endpoints
+                    .iter_mut()
+                    .find(|target| target["tag"] == tag.as_str())
+            })
+        else {
+            continue;
+        };
+        if let Some(tp) = profiles.iter().find(|x| &x.meta().id == id) {
             attach_chain(
                 tp,
                 target,
-                s,
-                profiles,
-                &mut hop_outbounds,
-                &mut hop_endpoints,
-                &mut emitted,
+                ChainSinks {
+                    s,
+                    profiles,
+                    outbounds: &mut hop_outbounds,
+                    endpoints: &mut hop_endpoints,
+                    emitted: &mut emitted,
+                    stable_tags,
+                },
             )?;
         }
     }
+    let (group_outbounds, group_endpoints) = singbox_group_nodes(groups, s, &mut emitted)?;
+    let group_selectors = groups
+        .groups
+        .iter()
+        .filter(|g| !g.is_root)
+        .map(|g| build_singbox_group(g, s))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut shared_rule_set_tags = Tags::new();
     let dns = build_singbox_dns(s, routing_rules, &mut shared_rule_set_tags);
 
     let resolve = |tag: &str| -> String {
         if SPECIAL_OUTBOUND_TAGS.contains(&tag) {
-            tag.to_string()
-        } else {
-            targets
-                .resolved
-                .get(tag)
-                .cloned()
-                .unwrap_or_else(|| "proxy".into())
+            return tag.to_string();
         }
+        if let Some(tag) = groups.tag_of(tag) {
+            return tag.to_string();
+        }
+        targets
+            .resolved
+            .get(tag)
+            .cloned()
+            .unwrap_or_else(|| "proxy".into())
     };
 
     let listen = if s.allow_non_localhost {
@@ -1705,6 +1985,8 @@ pub fn build_singbox_config(
     if !is_endpoint {
         outbounds.push(proxy.clone());
     }
+    outbounds.extend(group_outbounds);
+    outbounds.extend(group_selectors);
     outbounds.extend(targets.outbounds.iter().cloned());
     outbounds.extend(hop_outbounds);
     outbounds.push(direct);
@@ -1733,6 +2015,7 @@ pub fn build_singbox_config(
     if is_endpoint {
         endpoints.push(proxy);
     }
+    endpoints.extend(group_endpoints);
     endpoints.extend(targets.endpoints);
     endpoints.extend(hop_endpoints);
     if !endpoints.is_empty() {
@@ -1755,7 +2038,7 @@ mod tests {
             id: "r".into(),
             remarks: "r".into(),
             enabled: true,
-            outbound_tag: outbound.into(),
+            target: RouteTarget::from_legacy_tag(outbound),
             domain: None,
             ip: None,
             port: None,
@@ -1989,7 +2272,6 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find("outbounds", "proxy")["detour"], "mid");
-        // A wireguard hop is an endpoint, and still detours onward.
         assert_eq!(find("endpoints", "mid")["detour"], "entry");
         assert!(find("outbounds", "entry").get("detour").is_none());
     }
@@ -2380,6 +2662,49 @@ mod tests {
     }
 
     #[test]
+    fn manual_launch_selection_isolates_the_selector_cache() {
+        use crate::group_compile::{MaterializedGroup, MaterializedMember};
+        use std::collections::BTreeMap;
+
+        let group = MaterializedGroup {
+            id: "g".into(),
+            engine: CoreEngine::SingBox,
+            mode: ProxyGroupMode::Manual,
+            tag: "proxy".into(),
+            is_root: true,
+            members: vec![
+                MaterializedMember {
+                    key: "a".into(),
+                    profile_id: "a".into(),
+                    tag: "member-a".into(),
+                },
+                MaterializedMember {
+                    key: "b".into(),
+                    profile_id: "b".into(),
+                    tag: "member-b".into(),
+                },
+            ],
+            selected_member_key: Some("b".into()),
+        };
+        let mut cfg = json!({
+            "outbounds": [{ "type": "selector", "tag": "proxy", "outbounds": ["member-a", "member-b"] }],
+            "experimental": { "cache_file": { "enabled": true, "path": "cache.db" }, "clash_api": {} },
+        });
+        let mut groups = BTreeMap::from([("g".into(), group.clone())]);
+        apply_singbox_manual_launch_selection(&mut cfg, &groups);
+        assert_eq!(cfg["outbounds"][0]["default"], "member-b");
+        assert!(cfg["experimental"].get("cache_file").is_none());
+        assert!(cfg["experimental"].get("clash_api").is_some());
+
+        let mut auto = group;
+        auto.mode = ProxyGroupMode::AutoLatency;
+        groups.insert("g".into(), auto);
+        apply_singbox_cache_file(&mut cfg, "cache.db", &AdvancedSettings::default());
+        apply_singbox_manual_launch_selection(&mut cfg, &groups);
+        assert!(cfg["experimental"].get("cache_file").is_some());
+    }
+
+    #[test]
     fn dns_via_proxy_detours_remote_server_with_scheme() {
         let s = AdvancedSettings {
             remote_dns: Some("https://1.1.1.1/dns-query".into()),
@@ -2514,7 +2839,7 @@ mod tests {
                     id: "r".into(),
                     remarks: "direct".into(),
                     enabled: true,
-                    outbound_tag: "direct".into(),
+                    target: RouteTarget::Direct,
                     domain: Some(vec!["blocked.test".into()]),
                     ip: None,
                     port: None,

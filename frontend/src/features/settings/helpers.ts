@@ -4,7 +4,7 @@ import type {
   AssetDraftIssueKind,
   CoreEngine,
   Protocol,
-  RoutingRule,
+  RoutingRule_Serialize as RoutingRule,
 } from "../../generated/bindings";
 import {
   DEFAULT_CORE_BY_PROTOCOL,
@@ -14,6 +14,7 @@ import {
 } from "../../generated/defaults";
 import { RoutingRule_DeserializeSchema, RoutingRuleSchema } from "../../generated/schemas";
 import type { DictKey, I18nFormatters, Translate } from "../../i18n";
+import { routeTargetToLegacy } from "../../lib/routes";
 import { uid } from "../../lib/utils";
 
 export { LOCKED_CORE_BY_PROTOCOL, LOCKED_CORE_PROTOCOLS };
@@ -45,20 +46,21 @@ export function protocolLabel(t: Translate, protocol: Protocol): string {
 }
 
 function outboundLabel(
-  tag: string,
+  target: RoutingRule["target"],
   t: Translate,
-  resolveName?: (tag: string) => string | undefined,
+  resolveName?: (target: RoutingRule["target"]) => string | undefined,
 ): string {
+  const tag = routeTargetToLegacy(target);
   const key = OUTBOUND_LABEL_KEYS[tag as keyof typeof OUTBOUND_LABEL_KEYS];
-  if (key) return t(key);
-  return resolveName?.(tag) ?? tag;
+  if (key && target.kind !== "profile") return t(key);
+  return resolveName?.(target) ?? tag;
 }
 
 export function ruleSummary(
   rule: RoutingRule,
   t: Translate,
   formatters: I18nFormatters,
-  resolveOutboundName?: (tag: string) => string | undefined,
+  resolveOutboundName?: (target: RoutingRule["target"]) => string | undefined,
 ): string {
   const parts: string[] = [];
   if (rule.domain?.length)
@@ -79,7 +81,7 @@ export function ruleSummary(
   if (rule.sourceIp?.length)
     parts.push(t("settings.routingRuleSourceIps", { count: rule.sourceIp.length }));
   if (!parts.length) parts.push(t("settings.routingRuleNoMatch"));
-  parts.push(`→ ${outboundLabel(rule.outboundTag, t, resolveOutboundName)}`);
+  parts.push(`→ ${outboundLabel(rule.target, t, resolveOutboundName)}`);
   return parts.join(" · ");
 }
 
@@ -88,13 +90,20 @@ export function ruleSummary(
  * already ends in the proxy fallback — so the rule costs the IP check and buys nothing.
  */
 export function isRedundantCatchAll(rules: RoutingRule[], index: number): boolean {
-  if (index < 0 || rules[index]?.outboundTag !== "proxy") return false;
+  if (
+    index < 0 ||
+    index >= rules.length ||
+    !rules[index] ||
+    routeTargetToLegacy(rules[index].target) !== "proxy"
+  )
+    return false;
   return !rules.slice(index + 1).some((rule) => rule.enabled);
 }
 
 export function ruleIcon(rule: RoutingRule): string {
-  if (rule.outboundTag === "direct") return "near_me";
-  if (rule.outboundTag === "block") return "block";
+  const tag = routeTargetToLegacy(rule.target);
+  if (tag === "direct") return "near_me";
+  if (tag === "block") return "block";
   return "alt_route";
 }
 
@@ -126,7 +135,13 @@ const RulesArraySchema = z.union([
 export function parseRoutingRulesJson(text: string): { ok: boolean; rules: RoutingRule[] } {
   try {
     const result = RulesArraySchema.safeParse(JSON.parse(text));
-    if (result.success) return { ok: result.data.length > 0, rules: result.data };
+    if (result.success) {
+      const rules: RoutingRule[] = result.data.map((r) => ({
+        ...r,
+        target: r.target ?? { kind: "active" as const },
+      }));
+      return { ok: rules.length > 0, rules };
+    }
   } catch {
     // fall through
   }

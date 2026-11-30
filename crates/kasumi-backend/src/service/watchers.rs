@@ -1,6 +1,7 @@
 //! The background loops: boot auto-start, network/resume re-pin, watchdog,
 //! sub-updater and the 1 Hz status push.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -8,15 +9,24 @@ use std::time::{Duration, Instant};
 use kasumi_core::contract::{
     AssetsUpdatedEvent, PushFrame, RunState, ServiceState, SubAppliedEvent,
 };
+use kasumi_core::enums::CoreEngine;
+use kasumi_core::proxy_group::{ActiveTarget, ProxyGroupMode};
 
 use kasumi_log::{Area, ks_warn};
 
+use crate::group_control::{GroupControl, reported_member_health};
+use crate::lifecycle::{launch_doc_has_groups, read_launch_meta};
 use crate::platform::StopDataPath;
 use crate::{asset_update, sub_update, updater};
 
 use super::Service;
 use super::lifecycle::LifecycleCmd;
 use super::status::Connectivity;
+
+const MAX_LOST_SESSION_RECOVERIES: u32 = 3;
+const CONTROL_FAILURE_RECOVERY_THRESHOLD: u32 = 3;
+const GROUP_POLL_CONCURRENCY: usize = 8;
+const GROUP_POLL_BUDGET: Duration = Duration::from_secs(5);
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a healthy connection is re-checked over the network. The local
@@ -78,22 +88,33 @@ impl Service {
     }
 
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
-    /// the lifecycle lock.
+    /// the lifecycle lock. Failed starts leave `auto_started` unset so a later
+    /// network change can retry.
     pub(super) async fn maybe_auto_start(&self) {
-        if self.auto_started.swap(true, Ordering::SeqCst) {
+        if self.auto_started.load(Ordering::SeqCst) {
             return;
         }
         let Some(state) = crate::state::read_state_shell(&self.platform.paths().app_state).await
         else {
             return;
         };
-        if state.active_id.is_none() || !state.settings.auto_start {
+        if state.active_target.is_none() || !state.settings.auto_start {
+            self.auto_started.store(true, Ordering::SeqCst);
+            return;
+        }
+        if self.data_path_up_or_coming().await {
+            self.auto_started.store(true, Ordering::SeqCst);
             return;
         }
         // A boot-time start that fails is invisible otherwise: nothing else runs at
         // this point, and the UI only ever sees "stopped".
-        if let Err(e) = self.run_lifecycle(LifecycleCmd::Start(None)).await {
-            ks_warn!(Area::Service, "auto-start failed: {e}");
+        match self.run_lifecycle(LifecycleCmd::Start(None)).await {
+            Ok(()) => {
+                self.auto_started.store(true, Ordering::SeqCst);
+            }
+            Err(e) => {
+                ks_warn!(Area::Service, "auto-start failed: {e}");
+            }
         }
     }
 
@@ -234,25 +255,13 @@ impl Service {
         tokio::spawn(async move {
             let mut last_probe = None;
             let mut last_offload_bypass = false;
+            let mut last_running_generation = None;
             loop {
                 tokio::time::sleep(WATCHDOG_INTERVAL).await;
-                let state = this.platform.service_state().await.ok();
-                let up = state.as_ref().is_some_and(|s| s.engine.is_some());
-                // The platform raises this on its own schedule; push it when it flips.
-                let offload_bypass = state.as_ref().is_some_and(|s| s.tether_offload_bypass);
-                if offload_bypass != last_offload_bypass {
-                    last_offload_bypass = offload_bypass;
-                    this.emit_status().await;
-                }
-                if let Some(state) = &state
-                    && this.reap_dead_data_path(state).await
+                if !this
+                    .watchdog_tick(&mut last_offload_bypass, &mut last_running_generation)
+                    .await
                 {
-                    continue;
-                }
-                if !up {
-                    if this.reset_connectivity() {
-                        this.emit_status().await;
-                    }
                     continue;
                 }
                 // Process is up: probe end-to-end connectivity (outside the lifecycle
@@ -295,6 +304,400 @@ impl Service {
         });
     }
 
+    /// One watchdog sample: reconcile the running-path record with the platform's
+    /// process truth and re-acquire control of a surviving group-bearing core.
+    /// A probe that fails is not evidence of anything — the data path keeps running
+    /// untouched and is re-checked on the next tick. Returns whether the data path is
+    /// up and unchanged, so the caller decides about the connectivity probe.
+    pub(super) async fn watchdog_tick(
+        &self,
+        last_offload_bypass: &mut bool,
+        last_running_generation: &mut Option<u64>,
+    ) -> bool {
+        let generation = self.data_path_generation.load(Ordering::SeqCst);
+        let Ok(state) = self.platform.service_state().await else {
+            return false;
+        };
+        if state.tether_offload_bypass != *last_offload_bypass {
+            *last_offload_bypass = state.tether_offload_bypass;
+            self.emit_status().await;
+        }
+        if self.reap_dead_data_path(&state).await {
+            *last_running_generation = None;
+            return false;
+        }
+        if !Self::claims_a_data_path(&state) {
+            let had_running_path = self.running_config.lock().unwrap().is_some()
+                || *last_running_generation == Some(generation);
+            if had_running_path {
+                let guard = self.serialize.lock().await;
+                if self.data_path_generation.load(Ordering::SeqCst) == generation
+                    && self
+                        .platform
+                        .service_state()
+                        .await
+                        .is_ok_and(|s| !Self::claims_a_data_path(&s))
+                {
+                    self.note_data_path_stopped();
+                    *last_running_generation = None;
+                    drop(guard);
+                    self.emit_status().await;
+                }
+            }
+            return false;
+        }
+        if state.engine.is_none() {
+            return false;
+        }
+        *last_running_generation = Some(generation);
+        !self.recover_lost_group_session(&state, generation).await
+    }
+
+    /// Inspect whether the running core routes through a materialized group without
+    /// a live control session, returning the target to restart into (`Some(None)`
+    /// falls back to the saved target when no launch metadata exists).
+    async fn inspect_lost_group_session(
+        &self,
+        state: &ServiceState,
+    ) -> Option<Option<ActiveTarget>> {
+        let engine = state.engine?;
+        if let Some(running) = self.running_config.lock().unwrap().as_ref() {
+            return (running.control_session.is_none() && !running.config.groups.is_empty())
+                .then(|| Some(running.target.clone()));
+        }
+        let paths = self.platform.paths();
+        let launch_meta = read_launch_meta(paths).await;
+        let doc_has_groups = launch_doc_has_groups(paths, engine).await;
+        match doc_has_groups {
+            Some(false) => None,
+            Some(true) => {
+                let target = launch_meta.filter(|m| m.engine == engine).map(|m| m.target);
+                Some(target)
+            }
+            None => {
+                if let Some(meta) = launch_meta.filter(|m| m.engine == engine) {
+                    return meta.has_groups.then_some(Some(meta.target));
+                }
+                let target = crate::state::read_state_shell(&paths.app_state)
+                    .await
+                    .and_then(|s| s.active_target)?;
+                crate::commands::build_config_for_target(&*self.platform, &target)
+                    .await
+                    .ok()
+                    .filter(|config| !config.groups.is_empty())
+                    .map(|_| None)
+            }
+        }
+    }
+
+    /// Whether the running core routes through a materialized group but has no live
+    /// control session.
+    #[cfg(test)]
+    pub(super) async fn needs_group_session(&self, state: &ServiceState) -> bool {
+        self.inspect_lost_group_session(state).await.is_some()
+    }
+
+    /// Restart a surviving group-bearing core to re-acquire its control session.
+    /// Re-checked under the lifecycle lock and bounded by `MAX_LOST_SESSION_RECOVERIES`.
+    pub(super) async fn recover_lost_group_session(
+        &self,
+        state: &ServiceState,
+        generation: u64,
+    ) -> bool {
+        if self.lost_session_recoveries.load(Ordering::SeqCst) >= MAX_LOST_SESSION_RECOVERIES {
+            return false;
+        }
+        if self.inspect_lost_group_session(state).await.is_none() {
+            return false;
+        }
+        let guard = self.serialize.lock().await;
+        if self.data_path_generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        if self.lost_session_recoveries.load(Ordering::SeqCst) >= MAX_LOST_SESSION_RECOVERIES {
+            return false;
+        }
+        let Ok(current_state) = self.platform.service_state().await else {
+            return false;
+        };
+        let Some(recovery_target) = self.inspect_lost_group_session(&current_state).await else {
+            return false;
+        };
+        let restart_target = match recovery_target {
+            Some(t) => {
+                let exists = crate::state::read_app_state(&*self.platform)
+                    .await
+                    .is_some_and(|s| match &t {
+                        ActiveTarget::Profile { id } => {
+                            s.profiles.iter().any(|p| p.meta().id == *id)
+                        }
+                        ActiveTarget::ProxyGroup { id } => {
+                            s.proxy_groups.iter().any(|g| g.id == *id)
+                        }
+                    });
+                exists.then_some(t)
+            }
+            None => None,
+        };
+        self.lost_session_recoveries.fetch_add(1, Ordering::SeqCst);
+        ks_warn!(
+            Area::Lifecycle,
+            "surviving group-bearing core found without live control session; restarting deliberately"
+        );
+        let result = self
+            .run_lifecycle(LifecycleCmd::Restart(restart_target))
+            .await;
+        drop(guard);
+        if let Err(e) = result {
+            ks_warn!(
+                Area::Lifecycle,
+                "restart after losing group control failed: {e}"
+            );
+        }
+        self.emit_status().await;
+        true
+    }
+
+    /// One group-watcher poll tick: reads health (when needed), polls the root
+    /// group first and remaining groups with bounded concurrency and a fixed
+    /// budget, propagates health failures while preserving verified effective
+    /// members, and triggers bounded lost-session recovery if the control API
+    /// becomes persistently unreachable.
+    pub(super) async fn group_watcher_tick(&self) {
+        let poll_target = {
+            let r_lock = self.running_config.lock().unwrap();
+            r_lock.as_ref().and_then(|r| {
+                let session = r.control_session.as_ref()?;
+                if session.groups.is_empty() {
+                    None
+                } else {
+                    let needs_health = session.engine == CoreEngine::SingBox
+                        || session
+                            .groups
+                            .values()
+                            .any(|g| g.mode == ProxyGroupMode::AutoLatency);
+                    Some((session.clone(), r.generation, needs_health))
+                }
+            })
+        };
+
+        let Some((session, generation, needs_health)) = poll_target else {
+            return;
+        };
+
+        let client = session.client();
+        let health = if needs_health {
+            Some(client.read_health().await)
+        } else {
+            None
+        };
+
+        // Groups are re-read under the lock: a selection that finished while
+        // the health read ran may have advanced the observed member, and the
+        // answer below is merged back against the same runtime.
+        let groups = {
+            let r_lock = self.running_config.lock().unwrap();
+            match r_lock.as_ref() {
+                Some(r) if r.generation == generation => r
+                    .control_session
+                    .as_ref()
+                    .map(|s| (s.groups.clone(), r.selection_revision)),
+                _ => None,
+            }
+        };
+        let Some((groups, observed_revision)) = groups else {
+            return;
+        };
+
+        let health_ok_ref = health.as_ref().and_then(|h| h.as_ref().ok());
+        let health_for_observe = match &health {
+            Some(res) => res.clone(),
+            None => Ok(std::collections::HashMap::new()),
+        };
+
+        let mut observed = BTreeMap::new();
+        let poll_start = Instant::now();
+
+        // Prioritize the root group so secondary groups never cause head-of-line
+        // latency on root-member invalidation.
+        if let Some((root_gid, root_group)) = groups.iter().find(|(_, g)| g.is_root) {
+            let result = client
+                .observe_effective_member(root_group, &health_for_observe)
+                .await;
+            observed.insert(
+                root_gid.clone(),
+                (result, reported_member_health(root_group, health_ok_ref)),
+            );
+        }
+
+        let remaining_budget = GROUP_POLL_BUDGET.saturating_sub(poll_start.elapsed());
+        let mut secondary: Vec<_> = groups
+            .iter()
+            .filter(|(_, g)| !g.is_root)
+            .map(|(gid, g)| (gid.clone(), g.clone()))
+            .collect();
+        secondary.sort_by_key(|(_, group)| std::cmp::Reverse(group.members.len()));
+
+        if !secondary.is_empty() && !remaining_budget.is_zero() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(GROUP_POLL_CONCURRENCY));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (gid, group) in secondary {
+                let sem = Arc::clone(&sem);
+                let client = session.client();
+                let health_clone = health_for_observe.clone();
+                join_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let result = client.observe_effective_member(&group, &health_clone).await;
+                    (gid, group, result)
+                });
+            }
+
+            let _ = tokio::time::timeout(remaining_budget, async {
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok((gid, group, result)) = joined {
+                        observed
+                            .insert(gid, (result, reported_member_health(&group, health_ok_ref)));
+                    }
+                }
+            })
+            .await;
+            join_set.abort_all();
+        }
+
+        let health_unreachable = health
+            .as_ref()
+            .is_some_and(|h| h.as_ref().is_err_and(|e| e.is_unreachable()));
+        let all_groups_unreachable = !observed.is_empty()
+            && observed
+                .values()
+                .all(|(res, _)| res.as_ref().is_err_and(|e| e.is_unreachable()));
+        let control_unreachable = (all_groups_unreachable
+            && (health.is_none() || health_unreachable))
+            || (observed.is_empty() && health_unreachable);
+
+        let mut root_changed = false;
+        let mut status_changed = false;
+        let mut trigger_recovery = false;
+
+        {
+            let mut r_lock = self.running_config.lock().unwrap();
+            let Some(r) = r_lock.as_mut() else {
+                return;
+            };
+            if r.generation != generation {
+                return;
+            }
+            // A selection that landed while this poll was running already
+            // wrote the newer runtime; this poll's answers describe the core
+            // before it, so the next tick reconciles instead of regressing.
+            if r.selection_revision != observed_revision {
+                return;
+            }
+
+            if control_unreachable {
+                r.consecutive_control_failures = r.consecutive_control_failures.saturating_add(1);
+            } else if observed.values().any(|(res, _)| res.is_ok()) {
+                r.consecutive_control_failures = 0;
+                if health.as_ref().is_none_or(|h| h.is_ok()) {
+                    self.lost_session_recoveries.store(0, Ordering::SeqCst);
+                }
+            }
+
+            for (gid, (result, members)) in observed {
+                let group_meta = groups.get(&gid);
+                let is_root = group_meta.is_some_and(|g| g.is_root);
+                let is_auto = group_meta.is_some_and(|g| g.mode == ProxyGroupMode::AutoLatency);
+                let health_err = if is_auto {
+                    health.as_ref().and_then(|h| h.as_ref().err())
+                } else {
+                    None
+                };
+                let Some(existing) = r.group_runtimes.get_mut(&gid) else {
+                    continue;
+                };
+                let before = existing.clone();
+
+                let selection_unmaterialized = existing.error.is_some()
+                    && existing.desired_member_key.as_ref().is_some_and(|key| {
+                        group_meta.is_some_and(|group| {
+                            !group.members.iter().any(|member| member.key == *key)
+                        })
+                    });
+                match result.as_ref() {
+                    Ok(effective) => {
+                        existing.effective_member_key = Some(effective.clone());
+                        if !selection_unmaterialized {
+                            if let Some(he) = health_err {
+                                let reason = he.to_string();
+                                if existing.error.as_deref() != Some(reason.as_str()) {
+                                    existing.error = Some(reason);
+                                }
+                                existing.stale = true;
+                            } else {
+                                existing.error = None;
+                                existing.stale = false;
+                            }
+                        }
+                    }
+                    // The core could not be asked: the last verified member
+                    // stays for display, marked stale rather than fresh.
+                    Err(e) => {
+                        if !selection_unmaterialized {
+                            let reason = e.to_string();
+                            if existing.error.as_deref() != Some(reason.as_str()) {
+                                existing.error = Some(reason);
+                            }
+                            existing.stale = true;
+                        }
+                    }
+                }
+                existing.members = members;
+
+                if is_root
+                    && existing.effective_member_key != before.effective_member_key
+                    && (before.effective_member_key.is_some()
+                        || existing.effective_member_key.is_none())
+                {
+                    root_changed = true;
+                }
+                if *existing != before {
+                    status_changed = true;
+                }
+            }
+
+            if r.consecutive_control_failures >= CONTROL_FAILURE_RECOVERY_THRESHOLD {
+                r.control_session = None;
+                trigger_recovery = true;
+            }
+        }
+
+        if root_changed {
+            self.invalidate_root_connectivity();
+        }
+
+        if status_changed {
+            self.emit_status().await;
+        }
+
+        if trigger_recovery && let Ok(svc_state) = self.platform.service_state().await {
+            self.recover_lost_group_session(&svc_state, generation)
+                .await;
+        }
+    }
+
+    /// Background watcher task for materialized proxy groups:
+    /// polls status/health without overlapping queries and generation-guards every async return.
+    pub(super) fn spawn_group_watcher(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            const GROUP_POLL_INTERVAL: Duration = Duration::from_secs(3);
+            loop {
+                tokio::time::sleep(GROUP_POLL_INTERVAL).await;
+                this.group_watcher_tick().await;
+            }
+        });
+    }
+
     pub(super) fn spawn_sub_updater(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
@@ -309,6 +712,7 @@ impl Service {
                     &*this.platform,
                     this.as_ref(),
                     &this.serialize,
+                    &this.state_write,
                     &this.sub_cookies,
                     &mut attempts,
                     &on_applied,

@@ -7,6 +7,7 @@
 // impl never touches a screen.
 // ============================================================
 import type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetDraftInput,
   AssetDraftIssue,
@@ -15,23 +16,31 @@ import type {
   BlockCatchAllReport,
   Capabilities,
   ConnectionProbe,
+  CoreEngine,
   CoreResolution,
   FetchMode,
+  FetchSubscriptionResult_Serialize as FetchSubscriptionResult,
+  GroupRuntime_Serialize as GroupRuntime,
   HopConflict,
   IdentityInput_Serialize as IdentityInput,
+  ImportedGroup_Serialize as ImportedGroup,
   ImportMode,
   LogTarget,
   PortCollision,
   Profile,
   ProfileFieldIssue,
   Protocol,
+  ProxyGroup,
+  ProxyGroupLimits,
+  ProxyGroupMemberCompatibility_Serialize as ProxyGroupMemberCompatibility,
   ReadinessReport,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
+  ResolvedProxyGroupMembers_Serialize as ResolvedProxyGroupMembers,
   Route,
   RoutePackage_Serialize as RoutePackage,
   RouteSharePayload,
-  RoutingRule,
+  RoutingRule_Serialize as RoutingRule,
   RuleBlock_Serialize as RuleBlock,
   RunState,
   SubAppliedEvent,
@@ -43,6 +52,7 @@ import type {
 // source of truth shared with the daemon). The `_Serialize` variants are the
 // concrete all-fields-present shapes the UI holds in memory.
 export type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetFile,
   AssetsUpdatedEvent,
@@ -53,9 +63,14 @@ export type {
   ChangeAction_Serialize as ChangeAction,
   ConnectionProbe,
   CoreResolution,
+  FetchSubscriptionResult_Serialize as FetchSubscriptionResult,
   Group,
+  GroupMemberHealth_Serialize as GroupMemberHealth,
+  GroupRuntime_Serialize as GroupRuntime,
   HwidSource,
   IdentityInput_Serialize as IdentityInput,
+  ImportedGroup_Serialize as ImportedGroup,
+  ImportedGroupMember_Serialize as ImportedGroupMember,
   LogTarget,
   MutationIntent_Serialize as MutationIntent,
   PendingChange_Serialize as PendingChange,
@@ -64,17 +79,26 @@ export type {
   ProfileFieldIssue,
   ProfileValidationIssue,
   Protocol,
+  ProxyGroup_Serialize as ProxyGroup,
+  ProxyGroupLimits,
+  ProxyGroupMember_Serialize as ProxyGroupMember,
+  ProxyGroupMemberCompatibility_Serialize as ProxyGroupMemberCompatibility,
+  ProxyGroupMembership_Serialize as ProxyGroupMembership,
+  ProxyGroupMode,
+  ProxyGroupOrigin,
   ReadinessIssue,
   ReadinessReport,
   RequestClient,
   RequestIdentityDefaults_Serialize as RequestIdentityDefaults,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
+  ResolvedProxyGroupMembers_Serialize as ResolvedProxyGroupMembers,
   Route,
   RoutePackage_Serialize as RoutePackage,
   RouteSharePayload,
+  RouteTarget,
   RoutingImport_Serialize as RoutingImport,
-  RoutingRule,
+  RoutingRule_Serialize as RoutingRule,
   RuleBlock_Serialize as RuleBlock,
   SubAppliedEvent,
   SubRequestOverrides_Serialize as SubRequestOverrides,
@@ -120,11 +144,21 @@ export interface AppEntry {
  *  `failed` (couldn't start) and `noInternet` (up but no connectivity).
  *  `pendingRestart`, `latencyMs` and `tetherOffloadBypass` are always concrete here
  *  (the parser defaults them), even though older senders may omit them on the wire. */
-export interface ServiceStatus extends Omit<WireServiceStatus, "state"> {
+export interface ServiceStatus
+  extends Omit<WireServiceStatus, "state" | "groups" | "activeTarget"> {
   state: ServiceState;
   pendingRestart: boolean;
   latencyMs: number | null;
   tetherOffloadBypass: boolean;
+  activeTarget: ActiveTarget | null;
+  groups: GroupRuntime[];
+}
+
+/** Normalize a string profile ID, ActiveTarget, or nullish value into a typed ActiveTarget. */
+export function normalizeActiveTarget(target?: string | ActiveTarget | null): ActiveTarget | null {
+  if (!target) return null;
+  if (typeof target === "string") return { kind: "profile", id: target };
+  return target;
 }
 
 export type ResourceUpdateMode = FetchMode;
@@ -144,12 +178,17 @@ export type BatchProgress = (profileId: string, value: number) => void;
 
 export interface Bridge {
   // service control
-  start(profileId: string): Promise<ServiceStatus>;
+  start(target?: string | ActiveTarget | null): Promise<ServiceStatus>;
   stop(): Promise<ServiceStatus>;
-  restart(): Promise<ServiceStatus>;
+  restart(target?: string | ActiveTarget | null): Promise<ServiceStatus>;
   status(): Promise<ServiceStatus>;
   onStatus(cb: (s: ServiceStatus) => void): () => void; // live stream → unsubscribe
   capabilities(): Promise<Capabilities>;
+  selectGroupMember(groupId: string, memberKey: string | null): Promise<{ ok: boolean }>;
+  dumpConfig(target?: string | ActiveTarget | null): Promise<string>;
+  resolvedRoute(target: ActiveTarget): Promise<string>;
+  routeRootEngines(routeIds?: string[]): Promise<CoreEngine[]>;
+  proxyGroupLimits(): Promise<ProxyGroupLimits>;
 
   // diagnostics. The daemon owns ports AND concurrency: each call just names a
   // profile, the daemon leases its own port and bounds how many probe cores run at
@@ -185,7 +224,21 @@ export interface Bridge {
   fetchSubscription(
     url: string,
     opts?: { userAgent?: string; allowInsecure?: boolean; mode?: ResourceUpdateMode },
-  ): Promise<Profile[]>;
+  ): Promise<FetchSubscriptionResult>;
+
+  // Stamp imported proxy groups with subscription context, member keys, and snapshots via backend.
+  stampImportedGroups(
+    groups: ImportedGroup[],
+    profiles: Profile[],
+    subId: string,
+  ): Promise<ProxyGroup[]>;
+
+  // Validate candidate profiles for membership in a proxy group on the given engine.
+  validateProxyGroupMembers(
+    engine: CoreEngine,
+    profiles: Profile[],
+  ): Promise<ProxyGroupMemberCompatibility[]>;
+  resolveProxyGroupMembers(group: ProxyGroup): Promise<ResolvedProxyGroupMembers>;
 
   // Fetch one subscription and apply it server-side (fetch + map + dedup + apply,
   // restarting the active data-path when affected), returning the new persisted
@@ -229,9 +282,9 @@ export interface Bridge {
   // the config builders enforce, so the UI never re-implements chain validity.
   chainCandidates(profile: Profile): Promise<string[]>;
 
-  // Startup readiness: checks active/target profile, port collision, core resolution,
+  // Startup readiness: checks active/target profile or group, port collision, core resolution,
   // config generation and missing geo assets in unified Rust backend.
-  checkReadiness(profileId?: string): Promise<ReadinessReport>;
+  checkReadiness(target?: string | ActiveTarget | null): Promise<ReadinessReport>;
 
   // Of those candidates, the hops whose core requirement conflicts with the
   // profile's chain (`core::chain_conflicts`), each with the conflict.
@@ -297,10 +350,29 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
   ) {
     throw new Error("Invalid service state");
   }
+  let activeTarget: ActiveTarget | null = null;
+  if (s.activeTarget && typeof s.activeTarget === "object") {
+    const at = s.activeTarget as Record<string, unknown>;
+    if (at.kind === "profile" && typeof at.id === "string") {
+      activeTarget = { kind: "profile", id: at.id };
+    } else if (at.kind === "proxyGroup" && typeof at.id === "string") {
+      activeTarget = { kind: "proxyGroup", id: at.id };
+    }
+  } else if (typeof s.activeId === "string" && s.activeId) {
+    activeTarget = { kind: "profile", id: s.activeId };
+  }
+  const groups: GroupRuntime[] = Array.isArray(s.groups)
+    ? (s.groups as GroupRuntime[]).filter(
+        (g) => !!g && typeof g === "object" && typeof g.groupId === "string",
+      )
+    : [];
+
   return {
     state,
     error: typeof s.error === "string" ? s.error : undefined,
     activeId: typeof s.activeId === "string" ? s.activeId : null,
+    activeTarget,
+    groups,
     uploadBytes: typeof s.uploadBytes === "number" ? s.uploadBytes : 0,
     downloadBytes: typeof s.downloadBytes === "number" ? s.downloadBytes : 0,
     uptimeSec: typeof s.uptimeSec === "number" ? s.uptimeSec : 0,

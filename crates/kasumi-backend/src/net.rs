@@ -408,20 +408,42 @@ impl Drop for PortLease {
     }
 }
 
-/// Atomically reserve `span` consecutive ports that are both free in
-/// `/proc/net/tcp` AND not already leased by a concurrent in-flight test, then
-/// hold them until the returned guard drops. Two guarantees `free_port` alone
-/// can't give once WS commands dispatch concurrently: a port a sibling test is
-/// about to bind is skipped (no TOCTOU collision), and a just-killed core's
-/// TIME_WAIT port — still listed in `/proc` — won't be rebound under it.
+pub(crate) fn is_port_leased(port: u16) -> bool {
+    leased_ports()
+        .lock()
+        .map(|leased| leased.contains(&port))
+        .unwrap_or(false)
+}
+
+/// Atomically reserve `span` consecutive ports that are free in `/proc/net/tcp`,
+/// not already leased by a concurrent in-flight test, AND bindable on loopback,
+/// then hold them until the returned guard drops.
 pub async fn lease_ports(start: u16, span: u16) -> PortLease {
     let used = used_ports().await;
-    let base = reserve(&used, &mut leased_ports().lock().unwrap(), start, span);
+    let base = reserve_bindable(&used, &mut leased_ports().lock().unwrap(), start, span);
     PortLease { base, span }
+}
+
+fn reserve_bindable(used: &HashSet<u16>, leased: &mut HashSet<u16>, start: u16, span: u16) -> u16 {
+    let mut port = start;
+    while port <= 65000 {
+        if (0..span).all(|i| !used.contains(&(port + i)) && !leased.contains(&(port + i)))
+            && (0..span).all(|i| std::net::TcpListener::bind(("127.0.0.1", port + i)).is_ok())
+        {
+            break;
+        }
+        port += 1;
+    }
+    let base = if port <= 65000 { port } else { start };
+    for i in 0..span {
+        leased.insert(base + i);
+    }
+    base
 }
 
 /// Record in `leased` the first `span` consecutive ports from `start` that are in
 /// neither `used` nor `leased`, and return the first. With none free, `start`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn reserve(used: &HashSet<u16>, leased: &mut HashSet<u16>, start: u16, span: u16) -> u16 {
     let mut port = start;
     while port <= 65000 {
@@ -895,5 +917,15 @@ mod tests {
         leased.remove(&41002);
         leased.remove(&41003);
         assert_eq!(reserve(&used, &mut leased, 41000, 2), 41002);
+    }
+
+    #[test]
+    fn reserve_bindable_skips_bound_loopback_port_even_when_not_in_used_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound_port = listener.local_addr().unwrap().port();
+        let used = HashSet::new();
+        let mut leased = HashSet::new();
+        let picked = reserve_bindable(&used, &mut leased, bound_port, 1);
+        assert_ne!(picked, bound_port);
     }
 }

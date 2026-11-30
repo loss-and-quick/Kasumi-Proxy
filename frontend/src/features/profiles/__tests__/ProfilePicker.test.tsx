@@ -1,6 +1,7 @@
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { Profile, Protocol } from "../../../generated/bindings";
+import type { Profile, Protocol, ProxyGroup } from "../../../generated/bindings";
 import { type PickerChoice, ProfilePickerList, pickerSections } from "../ProfilePicker";
 
 const p = (id: string, remarks: string, groupId: string, protocol: Protocol, host: string) =>
@@ -43,6 +44,29 @@ function render(query: string, value: string, choices: PickerChoice[] = []) {
   }));
   return { html, sections, rows };
 }
+
+describe("ProfilePicker layout styles", () => {
+  const css = readFileSync(new URL("../../../styles/globals.css", import.meta.url), "utf8");
+  const declarations = (selector: string) => {
+    const start = css.indexOf(`${selector} {`);
+    if (start < 0) throw new Error(`Missing CSS rule: ${selector}`);
+    return css.slice(start, css.indexOf("}", start));
+  };
+
+  it("keeps picker options in normal layout instead of intrinsic-size placeholders", () => {
+    const row = declarations(".picker-row");
+    expect(row).not.toMatch(/\bcontent-visibility\s*:/);
+    expect(row).not.toMatch(/\bcontain-intrinsic-size\s*:/);
+  });
+
+  it("keeps full-height picker bodies scrollable beneath sticky search", () => {
+    expect(declarations(".sheet.full")).toMatch(/height:\s*calc\(100% - 16px\)/);
+    expect(declarations(".sheet-body")).toMatch(/overflow-y:\s*auto/);
+    expect(declarations(".sheet.full .sheet-body")).toMatch(/flex:\s*1 1 auto/);
+    expect(declarations(".sheet.full .sheet-body")).toMatch(/min-height:\s*0/);
+    expect(declarations(".picker-search")).toMatch(/position:\s*sticky/);
+  });
+});
 
 describe("ProfilePickerList", () => {
   it("lists every profile under its group, with protocol and host:port", () => {
@@ -95,5 +119,85 @@ describe("ProfilePickerList", () => {
     expect(html.match(/<button[^>]*disabled=""/g)).toHaveLength(1);
     expect(html).toContain("needs sing-box");
     expect(html).not.toContain("ignored while picked");
+  });
+
+  it("lists proxy groups above profile folders and disables cross-engine choices", () => {
+    const proxyGroups: ProxyGroup[] = [
+      {
+        id: "pg-xray",
+        name: "Xray Group",
+        engine: "xray",
+        origin: { kind: "user" },
+        mode: "manual",
+        membership: { kind: "explicit" },
+        members: [],
+        selectedMemberKey: null,
+        singboxOptions: null,
+      },
+      {
+        id: "pg-sb",
+        name: "Singbox Group",
+        engine: "sing-box",
+        origin: { kind: "user" },
+        mode: "autoLatency",
+        membership: { kind: "explicit" },
+        members: [],
+        selectedMemberKey: null,
+        singboxOptions: null,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <ProfilePickerList
+        sections={pickerSections(profiles, groups, "")}
+        choices={[]}
+        proxyGroups={proxyGroups}
+        rootEngines={new Set(["xray"])}
+        value="pg-xray"
+        tests={{}}
+        onPick={() => {}}
+      />,
+    );
+
+    expect(html).toContain("profilePicker.proxyGroups");
+    expect(html).toContain("Xray Group");
+    expect(html).toContain("Singbox Group");
+    // Cross-engine group disabled with reason
+    expect(html).toContain("profilePicker.engineMismatch");
+  });
+
+  it("disables every engine-specific group when routes use both cores", () => {
+    const proxyGroups: ProxyGroup[] = [
+      {
+        id: "pg-xray",
+        name: "Xray Group",
+        engine: "xray",
+        origin: { kind: "user" },
+        mode: "manual",
+        membership: { kind: "explicit" },
+        members: [],
+      },
+      {
+        id: "pg-sb",
+        name: "Sing-box Group",
+        engine: "sing-box",
+        origin: { kind: "user" },
+        mode: "autoLatency",
+        membership: { kind: "explicit" },
+        members: [],
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <ProfilePickerList
+        sections={[]}
+        choices={[]}
+        proxyGroups={proxyGroups}
+        rootEngines={new Set(["xray", "sing-box"])}
+        tests={{}}
+        onPick={() => {}}
+      />,
+    );
+    expect(html.match(/<button[^>]*disabled=""/g) ?? [], html).toHaveLength(2);
+    expect(html.match(/profilePicker.engineMismatchMixed/g)).toHaveLength(2);
   });
 });

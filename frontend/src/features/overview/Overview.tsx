@@ -3,7 +3,7 @@
 // Operational dashboard — first screen users see.
 // ============================================================
 
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   AppBar,
   Btn,
@@ -11,6 +11,7 @@ import {
   EngineTag,
   Icon,
   IconBtn,
+  Ping,
   ProtoTag,
   pingLabel,
   SectionLabel,
@@ -21,13 +22,21 @@ import { isServiceUp } from "../../lib/bridge";
 import { coreConflictText } from "../../lib/core-conflict";
 import { formatRate, formatUptime } from "../../lib/format";
 import { profileEndpointLabel } from "../../lib/profile-utils";
-import { routeFor } from "../../lib/routes";
+import {
+  getMemberDisplayName,
+  getMemberLatency,
+  resolveEffectiveMemberKey,
+} from "../../lib/proxy-groups";
 import { useAppStore } from "../../store/useAppStore";
 import { askRemoveUnreachable } from "../profiles/confirmations";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { useProfilesView } from "../profiles/viewState";
 import { routeName } from "../routes/labels";
 import { openRoute } from "../routes/viewState";
+
+const ProxyGroupSheet = lazy(() =>
+  import("../profiles/ProxyGroupSheet").then((m) => ({ default: m.ProxyGroupSheet })),
+);
 
 const PORT_LABEL = {
   socks: "settings.socks",
@@ -51,11 +60,17 @@ export default function Overview({
   const service = useAppStore((s) => s.service);
   const downloadRate = useAppStore((s) => s.downloadRate);
   const uploadRate = useAppStore((s) => s.uploadRate);
-  const activeId = useAppStore((s) => s.activeId);
+  const activeId = useAppStore((s) => s.activeProfileId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
+  const activeGroup =
+    activeTarget?.kind === "proxyGroup"
+      ? proxyGroups.find((g) => g.id === activeTarget.id)
+      : undefined;
+  const testResults = useAppStore((s) => s.testResults);
   const activePing = useAppStore((s) =>
-    activeId ? (s.testResults[activeId]?.ping ?? null) : null,
+    activeId ? (s.testResults[activeId]?.ping ?? null) : service.latencyMs,
   );
-  const settings = useAppStore((s) => s.settings);
   const busy = useAppStore((s) => s.busy);
   const toggleService = useAppStore((s) => s.toggleService);
   const restart = useAppStore((s) => s.restart);
@@ -72,6 +87,7 @@ export default function Overview({
   const recentActivity = useAppStore((s) => s.recentActivity);
   const [, setTick] = useState(0);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [groupSheetOpen, setGroupSheetOpen] = useState(false);
 
   // Re-render every 30 s so relative timestamps stay fresh
   useEffect(() => {
@@ -82,20 +98,20 @@ export default function Overview({
   }, []);
 
   const active = profiles.find((p) => p.meta.id === activeId);
-  const routes = useAppStore((s) => s.routes);
+  const activeRoute = useAppStore((s) =>
+    s.settings.routingMode === "rules" && s.routes.length > 1
+      ? s.routes.find((route) => route.id === s.resolvedRouteId)
+      : undefined,
+  );
   const readinessReport = useAppStore((s) => s.readinessReport);
   const readinessChecking = useAppStore((s) => s.readinessChecking);
   const readinessFailed = useAppStore((s) => s.readinessFailed);
   const refreshReadiness = useAppStore((s) => s.refreshReadiness);
   // Backend-resolved core of the active profile (`resolveCores` cache in the store).
   const resolvedCore = useAppStore((s) =>
-    activeId ? (s.coreResolutions[activeId]?.resolved ?? null) : null,
+    activeId ? (s.coreResolutions[activeId]?.resolved ?? null) : (activeGroup?.engine ?? null),
   );
-  const ready = Boolean(
-    activeId &&
-      readinessReport?.ok &&
-      (readinessReport.profileId == null || readinessReport.profileId === activeId),
-  );
+  const ready = Boolean(activeTarget && readinessReport?.ok);
   const missingAssets =
     readinessReport?.issues.find((i) => i.kind === "missingGeoAssets")?.assets ?? [];
   const needsAssets = missingAssets.length > 0;
@@ -104,10 +120,25 @@ export default function Overview({
   const coreConflict =
     coreConflictIssue?.kind === "coreConflict" ? coreConflictIssue.conflict : null;
   const configError = readinessReport?.issues.find((i) => i.kind === "configError")?.message;
+  const groupReadinessErrors = readinessReport?.issues.flatMap((issue) => {
+    switch (issue.kind) {
+      case "groupNotFound":
+        return [t("readiness.groupNotFound")];
+      case "groupEmpty":
+        return [t("readiness.groupEmpty")];
+      case "groupMemberUnavailable":
+        return [t("readiness.groupMemberUnavailable")];
+      case "groupEngineMismatch":
+        return [
+          t("readiness.groupEngineMismatch", { expected: issue.expected, actual: issue.actual }),
+        ];
+      case "groupSourceNotFound":
+        return [t("readiness.groupSourceNotFound")];
+      default:
+        return [];
+    }
+  });
 
-  // Only worth a line when rules are on and there is more than one route to be on.
-  const activeRoute =
-    settings.routingMode === "rules" && routes.length > 1 ? routeFor(routes, active) : undefined;
   const enabledSubs = subs.filter((s) => s.enabled).length;
   const connected = service.state === "connected";
   const noInternet = service.state === "noInternet";
@@ -149,6 +180,20 @@ export default function Overview({
     const hr = Math.floor(min / 60);
     return t("time.ago", { n: hr, unit: t("time.unit.h") });
   };
+
+  const activeGroupRuntime = useAppStore((s) =>
+    activeGroup ? s.groupRuntimes[activeGroup.id] : undefined,
+  );
+  const effectiveKey = resolveEffectiveMemberKey(activeGroupRuntime);
+  const effectiveMember =
+    activeGroup && effectiveKey ? activeGroup.members.find((m) => m.key === effectiveKey) : null;
+  const effectiveMemberName = effectiveMember
+    ? getMemberDisplayName(effectiveMember, profiles)
+    : null;
+  const groupLatency =
+    activeGroup && effectiveKey
+      ? getMemberLatency(activeGroup, effectiveKey, activeGroupRuntime, testResults)
+      : null;
 
   return (
     <div className="app-region screen-enter">
@@ -206,7 +251,39 @@ export default function Overview({
               </div>
             </div>
 
-            {active ? (
+            {activeGroup ? (
+              <button
+                type="button"
+                className="btn-reset"
+                onClick={() => setGroupSheetOpen(true)}
+                style={{ textAlign: "left" }}
+              >
+                <div style={{ fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>
+                  {activeGroup.name}
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <EngineTag engine={(up && service.engine) || activeGroup.engine} />
+                  <span
+                    className="mono truncate"
+                    style={{ fontSize: 12.5, color: "var(--on-surface-variant)" }}
+                  >
+                    {activeGroup.mode === "autoLatency"
+                      ? t("proxyGroups.mode.auto")
+                      : t("proxyGroups.mode.manual")}
+                    {effectiveMemberName ? ` → ${effectiveMemberName}` : ""}
+                  </span>
+                  {groupLatency != null && <Ping value={groupLatency} />}
+                </div>
+              </button>
+            ) : active ? (
               <button
                 type="button"
                 className="btn-reset"
@@ -232,7 +309,7 @@ export default function Overview({
                 </div>
               </button>
             ) : null}
-            {active && activeRoute && (
+            {activeRoute && (
               <button
                 type="button"
                 className="route-link"
@@ -244,7 +321,7 @@ export default function Overview({
                 <Icon name="chevron_right" />
               </button>
             )}
-            {active ? null : (
+            {!active && !activeGroup && (
               // Start stays disabled without a profile, so this is the way forward.
               <button
                 type="button"
@@ -291,10 +368,21 @@ export default function Overview({
               <Stat
                 icon="bolt"
                 label={t("overview.ping")}
-                value={active ? pingLabel(activePing) : "—"}
-                color={active && activePing != null && activePing < 0 ? "var(--error)" : undefined}
+                value={active ? pingLabel(activePing) : activeGroup ? pingLabel(groupLatency) : "—"}
+                color={
+                  (active && activePing != null && activePing < 0) ||
+                  (activeGroup && groupLatency != null && groupLatency < 0)
+                    ? "var(--error)"
+                    : undefined
+                }
                 // Tap = check the running connection now (through the live core).
-                onClick={up && activeId ? probeActive : undefined}
+                onClick={
+                  up && activeId
+                    ? probeActive
+                    : activeGroup
+                      ? () => setGroupSheetOpen(true)
+                      : undefined
+                }
                 busy={activeId != null && pinging.has(activeId)}
                 actionLabel={t("overview.pingRefresh")}
               />
@@ -367,14 +455,25 @@ export default function Overview({
                 </span>
               </div>
             )}
-            {activeId && readinessChecking && !up && !busy && (
+            {!up &&
+              [...new Set(groupReadinessErrors)].map((message) => (
+                <div
+                  key={message}
+                  style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}
+                >
+                  <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
+                    {message}
+                  </span>
+                </div>
+              ))}
+            {activeTarget && readinessChecking && !up && !busy && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--muted)" }}>
                   {t("settings.updateChecking")}
                 </span>
               </div>
             )}
-            {activeId && readinessFailed && !up && !busy && (
+            {activeTarget && readinessFailed && !up && !busy && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
                   {t("overview.failed")}
@@ -514,6 +613,11 @@ export default function Overview({
         )}
         <div style={{ height: 8 }} />
       </div>
+      {activeGroup && groupSheetOpen && (
+        <Suspense fallback={null}>
+          <ProxyGroupSheet group={activeGroup} onClose={() => setGroupSheetOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

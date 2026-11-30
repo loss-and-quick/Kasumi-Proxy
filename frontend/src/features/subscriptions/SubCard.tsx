@@ -3,6 +3,7 @@ import type { SubWarning } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import type { Subscription } from "../../lib/bridge";
 import { minutesToClock } from "../../lib/utils";
+import { useAppStore } from "../../store/useAppStore";
 import { ProviderBanners } from "./ProviderBanner";
 import { keyLabel, proposalCount, tunnelKeys } from "./proposals";
 import {
@@ -50,6 +51,10 @@ export function SubCard({
 }) {
   const t = useT();
   const { formatDateTime } = useFormatters();
+  const proxyGroups = useAppStore((state) => state.proxyGroups);
+  const groupCount = proxyGroups.filter(
+    (g) => g.origin.kind === "subscription" && g.origin.subId === s.id,
+  ).length;
   const title = displayTitle(s);
   const provider = s.provider ?? null;
   const expire = provider?.traffic?.expire ?? null;
@@ -114,6 +119,14 @@ export function SubCard({
             <span dir="auto" style={{ whiteSpace: "nowrap" }}>
               {t("subs.profilesCount", { n: s.count })}
             </span>
+            {groupCount > 0 && (
+              <>
+                {" · "}
+                <span dir="auto" style={{ whiteSpace: "nowrap" }}>
+                  {t("subs.proxyGroupsCount", { count: groupCount })}
+                </span>
+              </>
+            )}
             {" · "}
             {/* Wraps as a whole, so the date and time stay together; `dir="auto"` keeps the
                 order of numbers in right-to-left text. */}

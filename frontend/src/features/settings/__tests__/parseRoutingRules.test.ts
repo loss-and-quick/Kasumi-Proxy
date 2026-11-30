@@ -5,14 +5,14 @@ const nativeRule = {
   id: "abc-123",
   remarks: "block ads",
   enabled: true,
-  outboundTag: "block",
+  target: { kind: "block" as const },
   domain: ["geosite:category-ads"],
 };
 
 const v2rayngRule = {
   remarks: "direct cn",
   enabled: true,
-  outboundTag: "direct",
+  target: { kind: "direct" as const },
   ip: ["geoip:cn"],
 };
 
@@ -31,13 +31,13 @@ describe("parseRoutingRulesJson", () => {
     expect(rules).toHaveLength(1);
     expect(rules[0].id).toBeTruthy();
     expect(rules[0].remarks).toBe("direct cn");
-    expect(rules[0].outboundTag).toBe("direct");
+    expect(rules[0].target).toEqual({ kind: "direct" });
     expect(rules[0].ip).toEqual(["geoip:cn"]);
   });
 
   it("defaults remarks to empty string when absent in v2rayNG format", () => {
     const { rules } = parseRoutingRulesJson(
-      JSON.stringify([{ enabled: true, outboundTag: "proxy", domain: ["example.com"] }]),
+      JSON.stringify([{ enabled: true, target: { kind: "active" }, domain: ["example.com"] }]),
     );
     expect(rules[0].remarks).toBe("");
   });

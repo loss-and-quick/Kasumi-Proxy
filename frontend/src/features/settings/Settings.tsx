@@ -48,7 +48,7 @@ export default function Settings({
   const subscriptions = useAppStore((s) => s.subscriptions);
   const routes = useAppStore((s) => s.routes);
   const assetFiles = useAppStore((s) => s.assetFiles);
-  const activeId = useAppStore((s) => s.activeId);
+  const activeId = useAppStore((s) => s.activeProfileId);
   const service = useAppStore((s) => s.service);
   const caps = useAppStore((s) => s.caps);
   const notify = useAppStore((s) => s.notify);

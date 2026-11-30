@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Profile, ResolvedIdentity, Response_Serialize } from "../../generated/bindings";
 import { DEFAULT_ADVANCED_SETTINGS } from "../../generated/defaults";
 import type { AppState } from "../bridge";
+import { parseServiceStatus } from "../bridge";
 import { createBridge, type Dispatch, type PushStreams } from "../dispatch-bridge";
 
 const noPush: PushStreams = {
@@ -176,8 +177,14 @@ describe("dispatch-bridge local ports", () => {
 describe("dispatch-bridge catch-all rules", () => {
   it("catchAllRules ships the rules and unwraps one flag per rule", async () => {
     const rules = [
-      { id: "a", remarks: "", enabled: true, outboundTag: "direct", domain: ["x"] },
-      { id: "b", remarks: "", enabled: true, outboundTag: "direct", network: "tcp,udp" as const },
+      { id: "a", remarks: "", enabled: true, target: { kind: "direct" as const }, domain: ["x"] },
+      {
+        id: "b",
+        remarks: "",
+        enabled: true,
+        target: { kind: "direct" as const },
+        network: "tcp,udp" as const,
+      },
     ];
     const dispatch: Dispatch = vi.fn(async (cmd) => {
       if (cmd.cmd === "catchAllRules") {
@@ -363,12 +370,50 @@ describe("dispatch-bridge import input", () => {
   });
 });
 
-describe("dispatch-bridge route sharing and parsing", () => {
+describe("dispatch-bridge route resolution and sharing", () => {
+  it("returns the backend route for an active target", async () => {
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "text", value: "work" }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const target = { kind: "profile" as const, id: "p1" };
+    expect(await bridge.resolvedRoute(target)).toBe("work");
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "resolvedRoute", target });
+  });
+
+  it("returns an empty route id when the backend finds no route", async () => {
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "text", value: "" }) as Response_Serialize,
+    );
+    expect(
+      await createBridge(dispatch, noPush).resolvedRoute({ kind: "proxyGroup", id: "pg" }),
+    ).toBe("");
+  });
+
+  it("consumes backend route engines and proxy group limits", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "routeRootEngines")
+        return { kind: "routeRootEngines", value: ["xray"] } as Response_Serialize;
+      return {
+        kind: "proxyGroupLimits",
+        value: { maxGroups: 64, maxNameLen: 128 },
+      } as Response_Serialize;
+    });
+    const bridge = createBridge(dispatch, noPush);
+    expect(await bridge.routeRootEngines(["work"])).toEqual(["xray"]);
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "routeRootEngines", routeIds: ["work"] });
+    expect(await bridge.routeRootEngines()).toEqual(["xray"]);
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "routeRootEngines", routeIds: null });
+    expect(await bridge.proxyGroupLimits()).toEqual({ maxGroups: 64, maxNameLen: 128 });
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "proxyGroupLimits" });
+  });
+
   it("dispatches buildRouteShare and returns route share payload", async () => {
     const payload = {
       exportJson: '{"kasumiRoute": 1}',
       flatJson: "[]",
       namesProfiles: false,
+      namesGroups: true,
     };
     const dispatch: Dispatch = vi.fn(
       async () => ({ kind: "routeShare", value: payload }) as Response_Serialize,
@@ -382,7 +427,7 @@ describe("dispatch-bridge route sharing and parsing", () => {
   it("dispatches parseRoutePackage and returns parsed package or null", async () => {
     const pkg = {
       name: "Default",
-      finalOutbound: "proxy",
+      finalTarget: { kind: "active" as const },
       blocks: [],
     };
     const dispatch: Dispatch = vi.fn(
@@ -426,15 +471,15 @@ describe("dispatch-bridge route sharing and parsing", () => {
   });
 
   it("dispatches parseRoutingRules and returns parsed rules", async () => {
-    const rules = [{ id: "r1", remarks: "", enabled: true, outboundTag: "direct" }];
+    const rules = [{ id: "r1", remarks: "", enabled: true, target: { kind: "direct" as const } }];
     const dispatch: Dispatch = vi.fn(
       async () => ({ kind: "routingRules", value: rules }) as Response_Serialize,
     );
     const bridge = createBridge(dispatch, noPush);
-    expect(await bridge.parseRoutingRules('[{"outboundTag":"direct"}]')).toEqual(rules);
+    expect(await bridge.parseRoutingRules('[{"target":{"kind":"direct"}}]')).toEqual(rules);
     expect(dispatch).toHaveBeenCalledWith({
       cmd: "parseRoutingRules",
-      text: '[{"outboundTag":"direct"}]',
+      text: '[{"target":{"kind":"direct"}}]',
     });
   });
 });
@@ -466,10 +511,18 @@ describe("dispatch-bridge check readiness", () => {
     );
     const bridge = createBridge(dispatch, noPush);
     expect(await bridge.checkReadiness("p1")).toEqual(report);
-    expect(dispatch).toHaveBeenCalledWith({ cmd: "checkReadiness", profileId: "p1" });
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "checkReadiness",
+      profileId: "p1",
+      target: { kind: "profile", id: "p1" },
+    });
 
     await bridge.checkReadiness();
-    expect(dispatch).toHaveBeenLastCalledWith({ cmd: "checkReadiness", profileId: null });
+    expect(dispatch).toHaveBeenLastCalledWith({
+      cmd: "checkReadiness",
+      profileId: null,
+      target: null,
+    });
   });
 });
 
@@ -584,5 +637,136 @@ describe("dispatch-bridge share link building", () => {
     await expect(bridge.buildShareLink(profile)).rejects.toThrow(
       "tuic share links do not support TLS pinning",
     );
+  });
+});
+
+describe("dispatch-bridge proxy groups and targets", () => {
+  it("fetchSubscription unwraps fetchResult with profiles and groups", async () => {
+    const fetchResult = {
+      profiles: [{ protocol: "vless", meta: { id: "p1" } }] as Profile[],
+      groups: [
+        {
+          sourceTag: "auto",
+          name: "Auto Group",
+          mode: "autoLatency" as const,
+          members: [{ sourceTag: "m1", status: "available" as const }],
+        },
+      ],
+    };
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "fetchResult", value: fetchResult }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const result = await bridge.fetchSubscription("https://sub.example/link");
+    expect(result).toEqual(fetchResult);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "fetchSubscription",
+      url: "https://sub.example/link",
+      mode: "auto",
+      userAgent: null,
+      allowInsecure: false,
+    });
+  });
+
+  it("selectGroupMember dispatches selectProxyGroupMember command", async () => {
+    const dispatch: Dispatch = vi.fn(async () => ({ kind: "ok" }) as Response_Serialize);
+    const bridge = createBridge(dispatch, noPush);
+    const result = await bridge.selectGroupMember("pg-1", "member-a");
+    expect(result).toEqual({ ok: true });
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "selectProxyGroupMember",
+      groupId: "pg-1",
+      memberKey: "member-a",
+    });
+  });
+
+  it("stampImportedGroups dispatches stampImportedGroups command", async () => {
+    const groups = [
+      {
+        id: "pg-sub1-auto",
+        name: "Auto",
+        engine: "sing-box" as const,
+        origin: { kind: "subscription" as const, subId: "sub1", sourceTag: "auto" },
+        mode: "autoLatency" as const,
+        membership: { kind: "explicit" as const },
+        members: [],
+        selectedMemberKey: null,
+        singboxOptions: null,
+      },
+    ];
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "proxyGroups", value: groups }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const result = await bridge.stampImportedGroups([], [], "sub1");
+    expect(result).toEqual(groups);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "stampImportedGroups",
+      groups: [],
+      profiles: [],
+      subId: "sub1",
+    });
+  });
+
+  it("validateProxyGroupMembers dispatches validateProxyGroupMembers command", async () => {
+    const items = [
+      {
+        profileId: "p1",
+        compatible: true,
+        reason: null,
+      },
+      {
+        profileId: "p2",
+        compatible: false,
+        reason: "customMultiOutbound" as const,
+      },
+    ];
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "proxyGroupMemberCompatibility", value: items }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const result = await bridge.validateProxyGroupMembers("xray", []);
+    expect(result).toEqual(items);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "validateProxyGroupMembers",
+      engine: "xray",
+      profiles: [],
+    });
+  });
+
+  it("dumpConfig dispatches with normalized target", async () => {
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "text", value: "{}" }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    const res = await bridge.dumpConfig({ kind: "proxyGroup", id: "g1" });
+    expect(res).toBe("{}");
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "dumpConfig",
+      target: { kind: "proxyGroup", id: "g1" },
+      profileId: undefined,
+    });
+  });
+
+  it("parseServiceStatus parses activeTarget and runtime groups", () => {
+    const status = parseServiceStatus({
+      state: "connected",
+      activeId: "p1",
+      activeTarget: { kind: "proxyGroup", id: "g1" },
+      core: "sing-box 1.10",
+      groups: [
+        {
+          groupId: "g1",
+          desiredMemberKey: "m1",
+          effectiveMemberKey: "m1",
+          members: [{ memberKey: "m1", alive: true, delayMs: 45 }],
+          stale: false,
+        },
+      ],
+    });
+    expect(status.state).toBe("connected");
+    expect(status.activeTarget).toEqual({ kind: "proxyGroup", id: "g1" });
+    expect(status.groups).toHaveLength(1);
+    expect(status.groups[0].effectiveMemberKey).toBe("m1");
   });
 });

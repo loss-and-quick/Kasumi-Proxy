@@ -48,6 +48,8 @@ const pt = {
   "tray.show": "Mostrar",
   "tray.quit": "Sair",
   "tray.recent": "Perfis recentes",
+  "tray.modeAuto": "Automático",
+  "tray.modeManual": "Manual",
   "overview.profilesCounter": "Perfis",
   "overview.groupsCounter": "Grupos",
   "overview.subsCounter": "Assinaturas",
@@ -907,6 +909,18 @@ const pt = {
     other:
       "# configurações do cliente nas configurações do provedor foram ignoradas e não aplicadas",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    one: "# membro do grupo faz referência a uma saída não suportada ou tag desconhecida",
+    other: "# membros do grupo fazem referência a saídas não suportadas ou tags desconhecidas",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    one: "# membro duplicado do grupo ignorado",
+    other: "# membros duplicados do grupo ignorados",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    one: "# grupo de proxy aninhado foi ignorado",
+    other: "# grupos de proxy aninhados foram ignorados",
+  }),
   "subs.menu.more": "Mais",
   "subs.menu.history": "Mudanças do provedor",
   "subs.menu.historySub": plural("count", {
@@ -1266,8 +1280,17 @@ const pt = {
   "store.sub.updating": "Atualizando {name}…",
   "store.sub.noneEnabled": "Nenhuma assinatura ativada para atualizar",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(Number(count), { one: "# perfil", other: "# perfis" }, runtime)}`;
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(Number(count), { one: "# perfil", other: "# perfis" }, runtime);
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        { one: "# grupo de proxy", other: "# grupos de proxy" },
+        runtime,
+      );
+      return `${name}: ${pStr}, ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1435,7 +1458,8 @@ const pt = {
     "A rota com seus blocos, para o Kasumi Proxy. A quem ela se aplica fica aqui.",
   "routes.share.asListHint":
     "Todas as regras numa lista simples, para outros clientes ou o modo Custom.",
-  "routes.share.profilesNote": "Regras que saem por um perfil são compartilhadas como Proxy.",
+  "routes.share.profilesNote":
+    "Os destinos de perfil são preservados no arquivo compartilhado, mas são locais do dispositivo e precisam ser selecionados novamente após a importação.",
   "routes.share.import": "Importar uma rota",
   "routes.share.importLabel": "Rota compartilhada",
   "routes.share.importHint": "Cole o JSON de uma rota compartilhada ou um link happ://routing",
@@ -1455,6 +1479,124 @@ const pt = {
   "editor.routeHint": "Com quais regras de roteamento este perfil funciona no modo de regras.",
   "overview.route": "Rota: {route}",
   "overview.routeOpen": "Abrir a rota",
+  "proxyGroups.title": "Grupos de proxy",
+  "proxyGroups.emptyTitle": "Nenhum grupo de proxy ainda",
+  "proxyGroups.emptyHint":
+    "Um grupo de proxy roteia o tráfego por múltiplos servidores usando seleção Manual ou Automática por latência. Pastas apenas organizam seus perfis.",
+  "proxyGroups.create": "Novo grupo de proxy",
+  "proxyGroups.memberCount": plural("count", { one: "# membro", other: "# membros" }),
+  "proxyGroups.mode.manual": "Manual",
+  "proxyGroups.mode.auto": "Automático",
+  "proxyGroups.origin.subscription": "Assinatura",
+  "proxyGroups.sheet.active": "Ativo",
+  "proxyGroups.sheet.activate": "Ativar grupo",
+  "proxyGroups.sheet.edit": "Editar",
+  "proxyGroups.sheet.clone": "Clonar como editável",
+  "proxyGroups.sheet.cloneToEdit": "Clonar para editar",
+  "proxyGroups.sheet.delete": "Excluir grupo",
+  "proxyGroups.sheet.members": "Membros",
+  "proxyGroups.sheet.subscriptionBanner":
+    "Gerenciado por assinatura e somente leitura. Clone para criar uma cópia editável.",
+  "proxyGroups.sheet.probeSummary":
+    "Testa latência a cada {interval} s. Ajustar nas Configurações.",
+  "proxyGroups.sheet.status.applying": "Aplicando…",
+  "proxyGroups.sheet.status.current": "Atual",
+  "proxyGroups.sheet.status.lastKnown": "Último conhecido",
+
+  "proxyGroups.sheet.status.unhealthy": "Indisponível",
+  "proxyGroups.sheet.memberUnavailable": "Perfil ausente ou removido",
+  "proxyGroups.sheet.tcpPing": "Ping TCP",
+  "proxyGroups.sheet.realPing": "Ping real",
+  "proxyGroups.editor.newTitle": "Novo grupo de proxy",
+  "proxyGroups.editor.editTitle": "Editar grupo de proxy",
+  "proxyGroups.editor.name": "Nome do grupo",
+  "proxyGroups.editor.nameRequired": "O nome do grupo é obrigatório",
+  "proxyGroups.editor.nameHint":
+    "Ao escolher uma pasta ou subscrição, um nome vazio é preenchido automaticamente com a origem selecionada.",
+  "proxyGroups.editor.engine": "Motor do núcleo",
+  "proxyGroups.editor.mode": "Modo de seleção",
+  "proxyGroups.editor.mode.manualSub":
+    "O usuário escolhe o servidor ativo diretamente sem reiniciar",
+  "proxyGroups.editor.mode.autoSub":
+    "O núcleo mede a latência e alterna para o nó funcional mais rápido",
+  "proxyGroups.editor.membership": "Origem dos membros",
+  "proxyGroups.editor.membership.explicit": "Lista explícita",
+  "proxyGroups.editor.membership.folder": "Pasta",
+  "proxyGroups.editor.membership.subscription": "Assinatura",
+  "proxyGroups.editor.membership.filter": "Filtro por nome (regex opcional)",
+  "proxyGroups.editor.membership.filterHint": "Apenas perfis cujo nome coincidir entrarão no grupo",
+  "proxyGroups.editor.members": "Membros",
+  "proxyGroups.editor.addMember": "Adicionar membro",
+  "proxyGroups.editor.moveMemberUp": "Mover {name} para cima",
+  "proxyGroups.editor.moveMemberDown": "Mover {name} para baixo",
+  "proxyGroups.editor.removeMember": "Remover {name}",
+  "proxyGroups.editor.emptyMembers": "Pelo menos um perfil membro é obrigatório",
+  "proxyGroups.editor.save": "Salvar",
+  "proxyGroups.editor.restartWarning":
+    "Mudanças estruturais (motor, modo, membros) reiniciarão o núcleo ativo",
+  "proxyGroups.editor.readOnlyNotice":
+    "Este grupo foi importado de uma assinatura. Sua estrutura é gerenciada pelo provedor e não pode ser editada diretamente.",
+  "proxyGroups.editor.incompatible": "Incompatível com o motor {engine}",
+  "proxyGroups.editor.validationFailed": "Não foi possível verificar a compatibilidade dos membros",
+
+  "proxyGroups.editor.coreConflict": "Requisitos de núcleo em conflito",
+  "proxyGroups.editor.singBoxUnsupported": "Não suportado pelo sing-box",
+  "proxyGroups.editor.customMultiOutbound":
+    "Perfis personalizados com múltiplas saídas não podem entrar em grupos",
+  "proxyGroups.editor.forcedCoreMismatch": "Requer o núcleo {engine}",
+  "proxyGroups.editor.alreadyAdded": "Já adicionado",
+  "proxyGroups.editor.needSub": "Selecione uma assinatura",
+  "profilePicker.proxyGroups": "Grupos de proxy",
+  "profilePicker.engineMismatch": "Requer o núcleo {engine}",
+  "profilePicker.engineMismatchMixed":
+    "Não é compatível com todos os núcleos usados por essas rotas",
+  "routes.scope.proxyGroups": "Grupos de proxy",
+  "proxyGroups.delete.title": "Excluir grupo de proxy?",
+  "proxyGroups.delete.body": "Tem certeza de que deseja excluir “{name}”?",
+  "proxyGroups.delete.activeWarning":
+    "Este grupo de proxy é o destino de conexão ativo no momento. Excluí-lo interromperá o núcleo em execução.",
+  "proxyGroups.delete.routesWarning": "Vinculado às rotas: {routes}",
+  "proxyGroups.delete.rulesWarning": "Referenciado por regras de roteamento: {rules}",
+  "proxyGroups.delete.finalWarning": "Usado como destino final de rotas: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "Este perfil pertence aos grupos de proxy: {groups}. Ao removê-lo, ele ficará indisponível nesses grupos.",
+  "settings.proxyGroups": "Grupos de proxy",
+  "settings.groupMemberLimit": "Limite de membros por grupo",
+  "settings.groupMemberLimitSub":
+    "Máximo de perfis por grupo de proxy (explícitos e dinâmicos). Sem limite superior; o tráfego de sondagem cresce com os membros.",
+  "settings.groupProbeInterval": "Intervalo de sondagem auto-latência",
+  "settings.groupProbeIntervalSub":
+    "Frequência com que os grupos automáticos testam todos os membros. Testes frequentes aumentam o uso de dados em segundo plano.",
+  "settings.groupProbeInterval.custom": "Personalizado ({seconds} s)",
+  "subs.proxyGroupsCount": plural("count", { one: "# grupo", other: "# grupos" }),
+  "proxyGroups.sheet.status.fallback": "Reserva",
+  "proxyGroups.sheet.status.desired": "Desejado",
+  "proxyGroups.sheet.status.stale": "Desatualizado",
+  "proxyGroups.sheet.status.fallbackActive": "Desviado para reserva",
+  "proxyGroups.sheet.excludedHint": "Perfis incompatíveis excluídos: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "Limite de membros atingido ({limit}). Outros perfis podem estar ocultos.",
+  "readiness.groupNotFound": "Grupo de proxy não encontrado",
+  "readiness.groupEmpty": "O grupo de proxy não tem membros",
+  "readiness.groupMemberUnavailable": "O membro de grupo selecionado não está disponível",
+  "readiness.groupEngineMismatch":
+    "O grupo de proxy requer {expected}, mas o núcleo ativo é {actual}",
+  "readiness.groupSourceNotFound": "Origem do grupo de proxy não encontrada",
+  "routes.share.proxyGroupsNote":
+    "Regras direcionadas a grupos de proxy são locais deste dispositivo e precisarão ser selecionadas novamente na importação.",
+  "settings.groupProbeInterval.30s": "30 s",
+  "settings.groupProbeInterval.1m": "1 min",
+  "settings.groupProbeInterval.3m": "3 min",
+  "settings.groupProbeInterval.5m": "5 min",
+  "settings.groupProbeInterval.10m": "10 min",
+  "proxyGroups.cloneName": "{name} (Cópia)",
+  "proxyGroups.cloned": "Clonado “{name}”",
+  "proxyGroups.cloneLimitReached": "Limite de grupos de proxy atingido ({limit})",
+
+  "proxyGroups.cloneNameTooLong": "O nome excede {limit} caracteres",
+
+  "proxyGroups.editor.incompatibleMembersError":
+    "Alguns membros são incompatíveis com {engine}: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default pt;

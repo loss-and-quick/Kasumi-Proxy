@@ -10,7 +10,7 @@ import type { SubDraft } from "../../lib/add-input";
 import type { Subscription } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
 import { BASE_GROUP_ID, type GroupChoice, ownedGroupLeftEmpty } from "../../lib/groups";
-import { wasReported } from "../../store/errors";
+import { errorMessage, wasReported } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import { copyText } from "../profiles/clipboard";
@@ -302,9 +302,17 @@ export default function Subscriptions({
             <Btn
               variant="error"
               onClick={() => {
-                if (confirmDel) void removeSub(confirmDel.id, !!groupLeftEmpty && delGroupToo);
-                setConfirmDel(null);
-                notify(t("subs.deleted"));
+                if (!confirmDel) return;
+                void (async () => {
+                  try {
+                    await removeSub(confirmDel.id, !!groupLeftEmpty && delGroupToo);
+                    setConfirmDel(null);
+                    notify(t("subs.deleted"));
+                  } catch (error) {
+                    if (!wasReported(error))
+                      notify(t("store.write.failed", { error: errorMessage(error) }));
+                  }
+                })();
               }}
             >
               {t("subs.confirmDel.delete")}

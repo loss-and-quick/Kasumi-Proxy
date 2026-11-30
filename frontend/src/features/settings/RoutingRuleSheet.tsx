@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
 import { Btn, confirm, Field, RowToggle, Segmented, Sheet } from "../../components";
-import type { RoutingRule } from "../../generated/bindings";
+import type {
+  Route,
+  RouteTarget,
+  RoutingRule_Serialize as RoutingRule,
+} from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { getRuntimeBridgeMode } from "../../lib/ksu-webui";
+import { useRouteEngines } from "../../lib/route-engines";
 import { normalizeList, toText, uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
@@ -12,7 +17,7 @@ import { useTargetFallbackText } from "../routes/labels";
 type Draft = {
   remarks: string;
   enabled: boolean;
-  outboundTag: string;
+  target: RouteTarget;
   domainText: string;
   ipText: string;
   port: string;
@@ -24,10 +29,11 @@ type Draft = {
 };
 
 function makeDraft(rule?: RoutingRule | null): Draft {
+  const target: RouteTarget = rule?.target ?? { kind: "active" };
   return {
     remarks: rule?.remarks ?? "",
     enabled: rule?.enabled ?? true,
-    outboundTag: rule?.outboundTag ?? "proxy",
+    target,
     domainText: toText(rule?.domain ?? undefined),
     ipText: toText(rule?.ip ?? undefined),
     port: rule?.port ?? "",
@@ -39,31 +45,57 @@ function makeDraft(rule?: RoutingRule | null): Draft {
   };
 }
 
-const BUILTIN_OUTBOUNDS = new Set(["proxy", "direct", "block"]);
-
 export function RoutingRuleSheet({
   open,
   rule,
+  route,
+  routes,
   onClose,
   onSave,
   onDelete,
 }: {
   open: boolean;
   rule: RoutingRule | null;
+  route?: Route;
+  /** Every route sharing the edited block; omitted for a standalone rule. */
+  routes?: Route[];
   onClose: () => void;
   onSave: (rule: RoutingRule) => void;
   onDelete: (id: string) => void;
 }) {
+  const t = useT();
   const [draft, setDraft] = useState<Draft>(makeDraft(rule));
   const [picking, setPicking] = useState(false);
-  const hasProfiles = useAppStore((s) => s.profiles.length > 0);
+  const hasProfiles = useAppStore((s) => s.profiles.length > 0 || s.proxyGroups.length > 0);
   const labels = useProfileLabels();
-  const targetFallback = useTargetFallbackText()(draft.outboundTag);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
+  const rootEngineState = useRouteEngines(
+    routes ? routes.map((item) => item.id) : route ? [route.id] : undefined,
+  );
+  const rootEngines = rootEngineState.engines;
+  const currentTarget = draft.target;
+  const matchedGroup =
+    currentTarget.kind === "proxyGroup"
+      ? proxyGroups.find((g) => g.id === currentTarget.id)
+      : undefined;
+  const groupMismatch =
+    matchedGroup &&
+    rootEngines.size > 0 &&
+    (rootEngines.size !== 1 || !rootEngines.has(matchedGroup.engine))
+      ? rootEngines.size === 1
+        ? t("profilePicker.engineMismatch", { engine: [...rootEngines][0] })
+        : t("profilePicker.engineMismatchMixed")
+      : null;
+  const targetFallback = useTargetFallbackText()(currentTarget);
   // Built-in outbounds are one tap; a specific profile is picked from its own list.
-  const outboundKind = BUILTIN_OUTBOUNDS.has(draft.outboundTag)
-    ? (draft.outboundTag as "proxy" | "direct" | "block")
-    : "profile";
-  const t = useT();
+  const outboundKind =
+    draft.target.kind === "active"
+      ? "proxy"
+      : draft.target.kind === "direct"
+        ? "direct"
+        : draft.target.kind === "block"
+          ? "block"
+          : "profile";
   const isDesktop = getRuntimeBridgeMode() === "tauri";
 
   useEffect(() => {
@@ -95,7 +127,7 @@ export function RoutingRuleSheet({
       id: rule?.id ?? uid(),
       remarks: draft.remarks.trim() || t("routingSheet.defaultName"),
       enabled: draft.enabled,
-      outboundTag: draft.outboundTag.trim() || "proxy",
+      target: draft.target,
       ...(domain ? { domain } : {}),
       ...(ip ? { ip } : {}),
       ...(draft.port.trim() ? { port: draft.port.trim() } : {}),
@@ -115,11 +147,27 @@ export function RoutingRuleSheet({
       title={rule ? t("routingSheet.editTitle") : t("routingSheet.newTitle")}
       onClose={onClose}
       headRight={
-        <Btn variant="filled" sm icon="check" onClick={save} disabled={!hasCondition}>
+        <Btn
+          variant="filled"
+          sm
+          icon="check"
+          onClick={save}
+          disabled={
+            !hasCondition ||
+            groupMismatch != null ||
+            rootEngineState.loading ||
+            rootEngineState.failed
+          }
+        >
           {t("routingSheet.save")}
         </Btn>
       }
     >
+      {rootEngineState.failed && (
+        <div className="hint error" style={{ marginBottom: 10 }}>
+          {t("overview.failed")}
+        </div>
+      )}
       {!hasCondition && (
         <div className="hint" style={{ marginBottom: 10 }}>
           {t("routingSheet.needCondition")}
@@ -140,7 +188,13 @@ export function RoutingRuleSheet({
           if (kind === "profile") {
             setPicking(true);
           } else {
-            setDraft((current) => ({ ...current, outboundTag: kind }));
+            const nextTarget: RouteTarget =
+              kind === "direct"
+                ? { kind: "direct" }
+                : kind === "block"
+                  ? { kind: "block" }
+                  : { kind: "active" };
+            setDraft((current) => ({ ...current, target: nextTarget }));
           }
         }}
         options={[
@@ -157,14 +211,19 @@ export function RoutingRuleSheet({
       {outboundKind === "profile" && (
         <div style={{ marginTop: 10 }}>
           <ProfilePickerTrigger
-            value={draft.outboundTag}
+            target={draft.target}
             deletedLabel={t("routes.out.deleted")}
             expanded={picking}
             onClick={() => setPicking(true)}
           />
-          {!labels.has(draft.outboundTag) ? (
+          {(currentTarget.kind === "profile" && !labels.has(currentTarget.id)) ||
+          (currentTarget.kind === "proxyGroup" && !matchedGroup) ? (
             <div className="hint warn" style={{ marginTop: 6 }}>
               {t("routingSheet.outboundDeletedHint")}
+            </div>
+          ) : groupMismatch ? (
+            <div className="hint error" style={{ marginTop: 6 }}>
+              {groupMismatch}
             </div>
           ) : targetFallback ? (
             <div className="hint warn" style={{ marginTop: 6 }}>
@@ -259,8 +318,11 @@ export function RoutingRuleSheet({
       />
       {picking && (
         <ProfilePickerSheet
-          value={draft.outboundTag}
-          onPick={(id) => setDraft((current) => ({ ...current, outboundTag: id }))}
+          target={draft.target}
+          rootEngines={rootEngines}
+          rootEnginesLoading={rootEngineState.loading}
+          rootEnginesFailed={rootEngineState.failed}
+          onPick={(_, target) => setDraft((current) => ({ ...current, target }))}
           onClose={() => setPicking(false)}
         />
       )}

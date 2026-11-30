@@ -14,10 +14,11 @@ import type {
   AppState,
   Bridge,
   ConnectionProbe,
+  FetchSubscriptionResult,
   ResourceUpdateMode,
   ServiceStatus,
 } from "./bridge";
-import { parseCapabilities, parseServiceStatus } from "./bridge";
+import { normalizeActiveTarget, parseCapabilities, parseServiceStatus } from "./bridge";
 import { profileAddress, profilePort } from "./profile-utils";
 
 // The transport speaks the two concrete serde phases, not the `Serialize |
@@ -58,6 +59,8 @@ const asSpeed = (r: Response_Serialize): number =>
   r.kind === "speed" ? (r.value ?? -1) : wrongKind(r, "speed");
 const asProbe = (r: Response_Serialize): ConnectionProbe =>
   r.kind === "probe" ? r.value : wrongKind(r, "probe");
+const asFetchResult = (r: Response_Serialize): FetchSubscriptionResult =>
+  r.kind === "fetchResult" ? r.value : wrongKind(r, "fetchResult");
 
 /** Build a Bridge over a dispatcher + push streams. The on-disk split (state file
  *  without profiles, profiles file) and the UI's status shaping live here. */
@@ -77,7 +80,11 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     >;
     return parseServiceStatus({
       ...s,
-      activeId: lastStatus?.activeId ?? lastState?.activeId ?? null,
+      activeId:
+        lastStatus?.activeId ??
+        (lastState?.activeTarget?.kind === "profile" ? lastState.activeTarget.id : null),
+      activeTarget: lastStatus?.activeTarget ?? lastState?.activeTarget ?? null,
+      groups: lastStatus?.groups ?? [],
       core: lastStatus?.core ?? "",
       pendingRestart: lastStatus?.pendingRestart ?? false,
       latencyMs: lastStatus?.latencyMs ?? null,
@@ -85,17 +92,56 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
   }
 
   const bridge: Bridge = {
-    async start(profileId) {
-      await dispatch({ cmd: "start", profileId });
+    async start(target) {
+      const norm = normalizeActiveTarget(target);
+      await dispatch({
+        cmd: "start",
+        target: norm,
+        profileId: norm?.kind === "profile" ? norm.id : null,
+      });
       return this.status();
     },
     async stop() {
       await dispatch({ cmd: "stop" });
       return this.status();
     },
-    async restart() {
-      await dispatch({ cmd: "restart" });
+    async restart(target) {
+      const norm = normalizeActiveTarget(target);
+      await dispatch({
+        cmd: "restart",
+        target: norm,
+        profileId: norm?.kind === "profile" ? norm.id : null,
+      });
       return this.status();
+    },
+    async selectGroupMember(groupId, memberKey) {
+      const r = await dispatch({
+        cmd: "selectProxyGroupMember",
+        groupId,
+        memberKey: memberKey ?? null,
+      });
+      return { ok: r.kind === "ok" };
+    },
+    async dumpConfig(target) {
+      const norm = normalizeActiveTarget(target);
+      const r = await dispatch({
+        cmd: "dumpConfig",
+        target: norm,
+        profileId: norm?.kind === "profile" ? norm.id : undefined,
+      });
+      return asText(r);
+    },
+    async resolvedRoute(target) {
+      const r = await dispatch({ cmd: "resolvedRoute", target });
+      return r.kind === "text" ? r.value : wrongKind(r, "text");
+    },
+    async routeRootEngines(routeIds) {
+      const r = await dispatch({ cmd: "routeRootEngines", routeIds: routeIds ?? null });
+      return r.kind === "routeRootEngines" ? r.value : wrongKind(r, "routeRootEngines");
+    },
+    async proxyGroupLimits() {
+      const r = await dispatch({ cmd: "proxyGroupLimits" });
+      return r.kind === "proxyGroupLimits" ? r.value : wrongKind(r, "proxyGroupLimits");
     },
     async status() {
       const r = await dispatch({ cmd: "status" });
@@ -239,14 +285,39 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     },
 
     async fetchSubscription(url, opts) {
-      const profiles = await dispatch({
+      const res = await dispatch({
         cmd: "fetchSubscription",
         url,
         mode: opts?.mode ?? "auto",
         userAgent: opts?.userAgent ?? null,
         allowInsecure: opts?.allowInsecure ?? false,
       });
-      return asProfiles(profiles);
+      return asFetchResult(res);
+    },
+    async stampImportedGroups(groups, profiles, subId) {
+      const res = await dispatch({
+        cmd: "stampImportedGroups",
+        groups,
+        profiles,
+        subId,
+      });
+      return res.kind === "proxyGroups" ? res.value : wrongKind(res, "proxyGroups");
+    },
+    async validateProxyGroupMembers(engine, profiles) {
+      const res = await dispatch({
+        cmd: "validateProxyGroupMembers",
+        engine,
+        profiles,
+      });
+      return res.kind === "proxyGroupMemberCompatibility"
+        ? res.value
+        : wrongKind(res, "proxyGroupMemberCompatibility");
+    },
+    async resolveProxyGroupMembers(group) {
+      const res = await dispatch({ cmd: "resolveProxyGroupMembers", group });
+      return res.kind === "resolvedProxyGroupMembers"
+        ? res.value
+        : wrongKind(res, "resolvedProxyGroupMembers");
     },
     async applySubscription(subId) {
       // Returns the canonical state — refresh the cache like readState/mutate do, so
@@ -329,8 +400,13 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return r.kind === "hopConflicts" ? r.value : wrongKind(r, "hopConflicts");
     },
 
-    async checkReadiness(profileId) {
-      const r = await dispatch({ cmd: "checkReadiness", profileId: profileId ?? null });
+    async checkReadiness(target) {
+      const norm = normalizeActiveTarget(target);
+      const r = await dispatch({
+        cmd: "checkReadiness",
+        target: norm,
+        profileId: norm?.kind === "profile" ? norm.id : null,
+      });
       return r.kind === "readiness" ? r.value : wrongKind(r, "readiness");
     },
 

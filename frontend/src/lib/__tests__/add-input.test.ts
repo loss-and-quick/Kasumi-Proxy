@@ -89,7 +89,7 @@ describe("addInputFrom", () => {
         blockIp: [],
         ignoredFields: [],
       },
-      package: { name: "R", finalOutbound: "proxy", blocks: [] },
+      package: { name: "R", finalTarget: { kind: "active" as const }, blocks: [] },
       activate: true,
     };
     const unsupported = [{ text: "happ://toggle", kind: "control" as const }];

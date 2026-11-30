@@ -7,21 +7,21 @@
 // ============================================================
 
 import dagre from "@dagrejs/dagre";
-import type { Route } from "../../generated/bindings";
+import type { Route, RouteTarget } from "../../generated/bindings";
 import {
   type CatchAllRules,
   catchAllBlockIndex,
-  PROXY_OUTBOUND,
   type RuleBlock,
   refEnabled,
   routeBlocks,
   routeFinal,
+  routeTargetToLegacy,
 } from "../../lib/routes";
 
 export type GraphNode =
   | { id: string; kind: "route"; routeId: string }
   | { id: string; kind: "block"; blockId: string }
-  | { id: string; kind: "out"; tag: string };
+  | { id: string; kind: "out"; target: RouteTarget };
 
 export type GraphEdge = {
   id: string;
@@ -39,7 +39,8 @@ export type GraphEdge = {
 
 export const routeNodeId = (id: string) => `route:${id}`;
 export const blockNodeId = (id: string) => `block:${id}`;
-export const outNodeId = (tag: string) => `out:${tag}`;
+export const outNodeId = (target: RouteTarget) =>
+  target.kind === "profile" ? `out:profile:${target.id}` : `out:${routeTargetToLegacy(target)}`;
 
 export function buildRouteGraph(
   routes: Route[],
@@ -48,9 +49,9 @@ export function buildRouteGraph(
 ): { nodes: GraphNode[]; edges: GraphEdge[] } {
   const nodes = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
-  const addOut = (tag: string) => {
-    const id = outNodeId(tag || PROXY_OUTBOUND);
-    if (!nodes.has(id)) nodes.set(id, { id, kind: "out", tag: tag || PROXY_OUTBOUND });
+  const addOut = (target: RouteTarget) => {
+    const id = outNodeId(target);
+    if (!nodes.has(id)) nodes.set(id, { id, kind: "out", target });
     return id;
   };
 
@@ -86,14 +87,9 @@ export function buildRouteGraph(
   for (const node of [...nodes.values()]) {
     if (node.kind !== "block") continue;
     const block = blocks.find((b) => b.id === node.blockId);
-    const tags = new Set(block?.rules.filter((r) => r.enabled).map((r) => r.outboundTag));
-    for (const tag of tags) {
-      edges.push({
-        id: `${node.id}->${tag}`,
-        source: node.id,
-        target: addOut(tag),
-        ruleOut: true,
-      });
+    const targets = new Set(block?.rules.filter((r) => r.enabled).map((r) => addOut(r.target)));
+    for (const target of targets) {
+      edges.push({ id: `${node.id}->${target}`, source: node.id, target, ruleOut: true });
     }
   }
   return { nodes: [...nodes.values()], edges };

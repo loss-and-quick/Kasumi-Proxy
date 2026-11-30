@@ -1,4 +1,5 @@
-import { Card, Field, RowToggle, SectionLabel } from "../../../components";
+import { useState } from "react";
+import { Card, Field, RowToggle, SectionLabel, Segmented } from "../../../components";
 import {
   DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS,
   DEFAULT_SPEED_TEST_TIMEOUT_MS,
@@ -18,6 +19,9 @@ export function AdvancedSection({
   set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
 }) {
   const t = useT();
+  const probeSecs = Math.min(86_400, Math.max(10, settings.groupProbeIntervalSecs ?? 180));
+  const isPreset = [30, 60, 180, 300, 600].includes(probeSecs);
+  const [customProbe, setCustomProbe] = useState(!isPreset);
 
   return (
     <>
@@ -96,6 +100,68 @@ export function AdvancedSection({
             )
           }
         />
+      </Card>
+
+      <SectionLabel>{t("settings.proxyGroups")}</SectionLabel>
+      <Card style={{ padding: 14, marginTop: 4 }}>
+        <Field
+          commitOnBlur
+          label={t("settings.groupMemberLimit")}
+          hint={t("settings.groupMemberLimitSub")}
+          value={Math.max(2, settings.groupMemberLimit ?? 256)}
+          type="number"
+          onChange={(value) => {
+            const num = Number(value);
+            const parsed = Number.isFinite(num) ? Math.round(num) : 256;
+            set("groupMemberLimit", Math.max(2, parsed));
+          }}
+        />
+        <div style={{ marginTop: 12 }}>
+          <div className="field-label">{t("settings.groupProbeInterval")}</div>
+          <Segmented
+            ariaLabel={t("settings.groupProbeInterval")}
+            value={customProbe ? "custom" : String(probeSecs)}
+            onChange={(v) => {
+              if (v === "custom") {
+                setCustomProbe(true);
+              } else {
+                setCustomProbe(false);
+                set("groupProbeIntervalSecs", Number(v));
+              }
+            }}
+            options={[
+              { value: "30", label: t("settings.groupProbeInterval.30s") },
+              { value: "60", label: t("settings.groupProbeInterval.1m") },
+              { value: "180", label: t("settings.groupProbeInterval.3m") },
+              { value: "300", label: t("settings.groupProbeInterval.5m") },
+              { value: "600", label: t("settings.groupProbeInterval.10m") },
+              {
+                value: "custom",
+                label: t("settings.groupProbeInterval.custom", {
+                  seconds: probeSecs,
+                }),
+              },
+            ]}
+          />
+          {customProbe && (
+            <div style={{ marginTop: 8 }}>
+              <Field
+                commitOnBlur
+                label=""
+                type="number"
+                value={probeSecs}
+                onChange={(value) => {
+                  const num = Number(value);
+                  const parsed = Number.isFinite(num) ? Math.round(num) : 180;
+                  set("groupProbeIntervalSecs", Math.min(86_400, Math.max(10, parsed)));
+                }}
+              />
+            </div>
+          )}
+          <div className="hint" style={{ marginTop: 6 }}>
+            {t("settings.groupProbeIntervalSub")}
+          </div>
+        </div>
       </Card>
     </>
   );

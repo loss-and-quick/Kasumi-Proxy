@@ -29,6 +29,7 @@ const MIGRATIONS: &[MigrationStep] = &[
     migrate_v1_to_v2,
     migrate_v2_to_v3,
     migrate_v3_to_v4,
+    migrate_v4_to_v5,
 ];
 
 /// The schema version the current code writes (the length of the ladder).
@@ -62,6 +63,23 @@ pub fn migrate_backup(v: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+fn has_legacy_v4_routing_fields(v: &Value) -> bool {
+    let has_outbound_tag = |arr: Option<&Vec<Value>>| {
+        arr.is_some_and(|rules| rules.iter().any(|r| r.get("outboundTag").is_some()))
+    };
+    v.get("ruleBlocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| has_outbound_tag(b.get("rules").and_then(Value::as_array)))
+        })
+        || has_outbound_tag(v.get("routingRules").and_then(Value::as_array))
+        || v.get("routes")
+            .and_then(Value::as_array)
+            .is_some_and(|routes| routes.iter().any(|r| r.get("finalOutbound").is_some()))
+}
+
 /// The schema a document was written at. Backups never carried `schemaVersion`
 /// and a wholesale state replace stored 0, so an unstamped document is dated by
 /// the newest field it holds: each marker is a field the step into that version
@@ -69,6 +87,12 @@ pub fn migrate_backup(v: &mut Value) -> Result<(), String> {
 fn stored_version(v: &Value) -> u64 {
     match v.get("schemaVersion").and_then(Value::as_u64) {
         Some(version) if version > 0 => version,
+        _ if v.get("activeId").is_none()
+            && !has_legacy_v4_routing_fields(v)
+            && (v.pointer("/activeTarget/kind").is_some() || v.get("proxyGroups").is_some()) =>
+        {
+            5
+        }
         _ if v.pointer("/settings/requestIdentity").is_some() => 3,
         _ if v
             .get("subscriptions")
@@ -178,6 +202,108 @@ fn migrate_v3_to_v4(v: &mut Value) {
             && tls.get("security").and_then(Value::as_str).unwrap_or("tls") == "tls"
         {
             tls.insert("security".into(), Value::from("none"));
+        }
+    }
+}
+
+/// v4 → v5: lift `activeId` into `activeTarget` object (or null), convert every rule's
+/// `outboundTag` string into a typed `target` object across `ruleBlocks` and legacy flat
+/// `routingRules`, convert route `finalOutbound` into `finalTarget`, and add `proxyGroups: []`
+/// to routes and top-level state.
+fn migrate_v4_to_v5(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+
+    // 1. activeId -> activeTarget
+    if let Some(active_id) = obj.remove("activeId") {
+        let target = match active_id.as_str() {
+            Some(id) if !id.trim().is_empty() => json!({
+                "kind": "profile",
+                "id": id.trim(),
+            }),
+            _ => Value::Null,
+        };
+        obj.insert("activeTarget".into(), target);
+    } else if !obj.contains_key("activeTarget") {
+        obj.insert("activeTarget".into(), Value::Null);
+    }
+
+    // 2. Add top-level proxyGroups: []
+    if !obj.contains_key("proxyGroups") {
+        obj.insert("proxyGroups".into(), Value::Array(Vec::new()));
+    }
+
+    let legacy_outbound_to_target = |outbound: &str| -> Value {
+        match outbound.trim() {
+            "proxy" | "active" | "" => json!({ "kind": "active" }),
+            "direct" => json!({ "kind": "direct" }),
+            "block" => json!({ "kind": "block" }),
+            other => {
+                if let Some(id) = other.strip_prefix("group:") {
+                    json!({ "kind": "proxyGroup", "id": id })
+                } else {
+                    json!({ "kind": "profile", "id": other })
+                }
+            }
+        }
+    };
+
+    // 3. Migrate rule_blocks rules
+    if let Some(blocks) = obj.get_mut("ruleBlocks").and_then(Value::as_array_mut) {
+        for block in blocks {
+            if let Some(rules) = block.get_mut("rules").and_then(Value::as_array_mut) {
+                for rule in rules {
+                    if let Some(rule_obj) = rule.as_object_mut() {
+                        if let Some(outbound) = rule_obj.remove("outboundTag") {
+                            let target = match outbound.as_str() {
+                                Some(s) => legacy_outbound_to_target(s),
+                                None => json!({ "kind": "active" }),
+                            };
+                            rule_obj.insert("target".into(), target);
+                        } else if !rule_obj.contains_key("target") {
+                            rule_obj.insert("target".into(), json!({ "kind": "active" }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Migrate legacy flat routing_rules
+    if let Some(rules) = obj.get_mut("routingRules").and_then(Value::as_array_mut) {
+        for rule in rules {
+            if let Some(rule_obj) = rule.as_object_mut() {
+                if let Some(outbound) = rule_obj.remove("outboundTag") {
+                    let target = match outbound.as_str() {
+                        Some(s) => legacy_outbound_to_target(s),
+                        None => json!({ "kind": "active" }),
+                    };
+                    rule_obj.insert("target".into(), target);
+                } else if !rule_obj.contains_key("target") {
+                    rule_obj.insert("target".into(), json!({ "kind": "active" }));
+                }
+            }
+        }
+    }
+
+    // 5. Migrate routes: finalOutbound -> finalTarget, add proxyGroups: []
+    if let Some(routes) = obj.get_mut("routes").and_then(Value::as_array_mut) {
+        for route in routes {
+            if let Some(route_obj) = route.as_object_mut() {
+                if let Some(outbound) = route_obj.remove("finalOutbound") {
+                    let target = match outbound.as_str() {
+                        Some(s) => legacy_outbound_to_target(s),
+                        None => json!({ "kind": "active" }),
+                    };
+                    route_obj.insert("finalTarget".into(), target);
+                } else if !route_obj.contains_key("finalTarget") {
+                    route_obj.insert("finalTarget".into(), json!({ "kind": "active" }));
+                }
+                if !route_obj.contains_key("proxyGroups") {
+                    route_obj.insert("proxyGroups".into(), Value::Array(Vec::new()));
+                }
+            }
         }
     }
 }
@@ -607,8 +733,8 @@ mod tests {
             }]
         });
         migrate_app_state(&mut doc);
-        assert_eq!(SCHEMA_VERSION, 4);
-        assert_eq!(doc["schemaVersion"], json!(4));
+        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(doc["schemaVersion"], json!(5));
         assert_eq!(doc["profiles"][0]["transport"]["kind"], "ws");
         assert!(doc["profiles"][0]["meta"].is_object());
 
@@ -630,7 +756,7 @@ mod tests {
             { "id": "c", "remarks": "", "url": "https://sub.example.org/s/3" },
         ]));
         migrate_app_state(&mut doc);
-        assert_eq!(doc["schemaVersion"], json!(4));
+        assert_eq!(doc["schemaVersion"], json!(5));
         let manual: Vec<&Value> = doc["subscriptions"]
             .as_array()
             .unwrap()
@@ -859,5 +985,120 @@ mod tests {
             }),
             "trojan://secret@ex.com:8443?type=tcp&security=tls&sni=ex.com&flow=xtls-rprx-vision#ex.com",
         );
+    }
+
+    #[test]
+    fn v4_to_v5_migrates_targets_rules_and_proxy_groups() {
+        let mut doc = json!({
+            "schemaVersion": 4,
+            "activeId": "p-active",
+            "ruleBlocks": [{
+                "id": "b1",
+                "name": "Block 1",
+                "rules": [
+                    { "id": "r1", "remarks": "r1", "enabled": true, "outboundTag": "proxy" },
+                    { "id": "r2", "remarks": "r2", "enabled": true, "outboundTag": "direct" },
+                    { "id": "r3", "remarks": "r3", "enabled": true, "outboundTag": "block" },
+                    { "id": "r4", "remarks": "r4", "enabled": true, "outboundTag": "p-other" },
+                    { "id": "r5", "remarks": "r5", "enabled": true, "outboundTag": "group:g-migrated" },
+                ]
+            }],
+            "routingRules": [
+                { "id": "flat1", "remarks": "flat", "enabled": true, "outboundTag": "direct" }
+            ],
+            "routes": [{
+                "id": "route-default",
+                "name": "Default",
+                "enabled": true,
+                "profiles": [],
+                "groups": [],
+                "blocks": [],
+                "finalOutbound": "p-pinned"
+            }],
+            "profiles": [],
+            "subscriptions": []
+        });
+
+        migrate_app_state(&mut doc);
+
+        assert_eq!(doc["schemaVersion"], 5);
+        assert_eq!(
+            doc["activeTarget"],
+            json!({ "kind": "profile", "id": "p-active" })
+        );
+        assert!(doc.get("activeId").is_none());
+        assert_eq!(doc["proxyGroups"], json!([]));
+
+        let rules = &doc["ruleBlocks"][0]["rules"];
+        assert_eq!(rules[0]["target"], json!({ "kind": "active" }));
+        assert_eq!(rules[1]["target"], json!({ "kind": "direct" }));
+        assert_eq!(rules[2]["target"], json!({ "kind": "block" }));
+        assert_eq!(
+            rules[3]["target"],
+            json!({ "kind": "profile", "id": "p-other" })
+        );
+        assert_eq!(
+            rules[4]["target"],
+            json!({ "kind": "proxyGroup", "id": "g-migrated" })
+        );
+        assert!(rules[0].get("outboundTag").is_none());
+
+        let flat_rules = &doc["routingRules"];
+        assert_eq!(flat_rules[0]["target"], json!({ "kind": "direct" }));
+        assert!(flat_rules[0].get("outboundTag").is_none());
+
+        let route = &doc["routes"][0];
+        assert_eq!(
+            route["finalTarget"],
+            json!({ "kind": "profile", "id": "p-pinned" })
+        );
+        assert_eq!(route["proxyGroups"], json!([]));
+        assert!(route.get("finalOutbound").is_none());
+
+        // Null activeId becomes null activeTarget
+        let mut null_active = json!({
+            "schemaVersion": 4,
+            "activeId": null
+        });
+        migrate_app_state(&mut null_active);
+        assert!(null_active["activeTarget"].is_null());
+
+        // Unstamped document with marker detected as 5
+        let unstamped = json!({
+            "activeTarget": { "kind": "profile", "id": "p1" }
+        });
+        assert_eq!(stored_version(&unstamped), 5);
+
+        // Unstamped document with proxyGroups: [] but legacy outboundTag/finalOutbound still migrates
+        let mut hybrid = json!({
+            "proxyGroups": [],
+            "ruleBlocks": [{
+                "id": "b1",
+                "name": "B",
+                "rules": [{ "id": "r1", "remarks": "r1", "enabled": true, "outboundTag": "block" }]
+            }],
+            "routes": [{
+                "id": "route-default",
+                "name": "Default",
+                "enabled": true,
+                "finalOutbound": "direct"
+            }]
+        });
+        assert!(stored_version(&hybrid) < 5);
+        migrate_app_state(&mut hybrid);
+        assert_eq!(
+            hybrid["ruleBlocks"][0]["rules"][0]["target"],
+            json!({ "kind": "block" })
+        );
+        assert_eq!(
+            hybrid["routes"][0]["finalTarget"],
+            json!({ "kind": "direct" })
+        );
+
+        // Newer backup rejected
+        let mut newer = json!({
+            "schemaVersion": 99
+        });
+        assert!(migrate_backup(&mut newer).is_err());
     }
 }

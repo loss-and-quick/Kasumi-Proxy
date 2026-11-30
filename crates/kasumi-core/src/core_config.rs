@@ -1,19 +1,25 @@
-//! Resolve the core engine for a profile and build its exact launch config.
-//! Shared by the backend (to launch the core) and config-diffing
+//! Resolve the core engine for an active target and build its exact launch
+//! config. Shared by the backend (to launch the core) and config-diffing
 //! (restart-on-change).
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::core::resolve_core;
 use crate::data_path_plan::{DataPathPlan, HostTraits, TunPlan};
 use crate::enums::{CoreEngine, TunEngine};
-use crate::profile::Profile;
-use crate::singbox_config::{SingboxBuildOpts, build_singbox_config};
-use crate::state::{AdvancedSettings, ProxyMode, RoutingRule};
-use crate::xray_config::build_xray_config;
+use crate::group_compile::{
+    CompiledGroups, CoreRoot, GroupBuildError, MaterializedGroup, compile_groups,
+};
+use crate::profile::{CustomOrigin, Profile};
+use crate::proxy_group::ActiveTarget;
+use crate::singbox_config::{SingboxBuildOpts, build_singbox_config_from};
+use crate::state::{AdvancedSettings, ProxyGroup, ProxyMode, RoutingRule};
+use crate::xray_config::build_xray_config_from;
 
-/// The data-path plan and config JSON for a profile, mirroring what the core is
-/// launched with.
+/// The data-path plan and config JSON for an active target, mirroring what the
+/// core is launched with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoreConfig {
     pub plan: DataPathPlan,
@@ -23,6 +29,11 @@ pub struct CoreConfig {
     /// The built config as a JSON value (serialize to a string when writing it
     /// to disk; comparing values is order-independent for restart diffing).
     pub config: Value,
+    /// The proxy groups the config materializes, by group id, with the native
+    /// tags the running core knows them and their members by. Selection state is
+    /// not part of the config: two builds that differ only in the saved Manual
+    /// preference produce the same `config`.
+    pub groups: BTreeMap<String, MaterializedGroup>,
 }
 
 impl CoreConfig {
@@ -31,23 +42,94 @@ impl CoreConfig {
     }
 }
 
-/// Build the launch config for a profile. `srs_dir` is the platform's rule-set
-/// directory (sing-box only); pass `""` when only diffing configs.
-pub fn build_core_config(
-    profile: &Profile,
-    settings: &AdvancedSettings,
-    routing_rules: &[RoutingRule],
-    profiles: &[Profile],
-    srs_dir: &str,
-    host: HostTraits,
-) -> Result<CoreConfig, String> {
-    let engine = resolve_core(profile, settings, profiles).map_err(|e| e.to_string())?;
+/// Everything a build reads: the active target and the state it resolves against.
+#[derive(Debug, Clone)]
+pub struct CoreBuildInput<'a> {
+    /// What the data path runs: the active profile or proxy group.
+    pub target: ActiveTarget,
+    pub profiles: &'a [Profile],
+    pub proxy_groups: &'a [ProxyGroup],
+    /// The flat rules of the target's route
+    /// ([`crate::route::resolve_route_for_target`]).
+    pub rules: &'a [RoutingRule],
+    pub settings: &'a AdvancedSettings,
+    /// The platform's rule-set directory (sing-box only); pass `""` when only
+    /// diffing configs.
+    pub srs_dir: &'a str,
+    pub host: HostTraits,
+}
+
+/// Build the launch config for `input.target`. A profile root runs on the core it
+/// resolves to ([`resolve_core`]); a group root on the group's own engine, and so
+/// does every group a routing rule names — one that runs on the other core is an
+/// error, never a reroute through `proxy`. Only the root group and the groups the
+/// route's rules name are materialized; an unrelated broken group in state
+/// changes nothing here.
+pub fn build_target_config(input: CoreBuildInput<'_>) -> Result<CoreConfig, String> {
+    let CoreBuildInput {
+        target,
+        profiles,
+        proxy_groups,
+        rules,
+        settings,
+        srs_dir,
+        host,
+    } = input;
+    let profile = match &target {
+        ActiveTarget::Profile { id } => Some(
+            profiles
+                .iter()
+                .find(|p| p.meta().id == *id)
+                .ok_or_else(|| format!("profile not found: {id}"))?,
+        ),
+        ActiveTarget::ProxyGroup { .. } => None,
+    };
+    let engine = match profile {
+        Some(p) => resolve_core(p, settings, profiles).map_err(|e| e.to_string())?,
+        None => match &target {
+            ActiveTarget::ProxyGroup { id } => proxy_groups
+                .iter()
+                .find(|g| g.id == *id)
+                .map(|g| g.engine)
+                .ok_or_else(|| GroupBuildError::NotFound { id: id.clone() }.to_string())?,
+            ActiveTarget::Profile { .. } => unreachable!("a profile root has a profile"),
+        },
+    };
+    // A user's own Xray config runs as written: none of our routing reaches it,
+    // so none of its rule targets are materialized either.
+    let own_config = matches!(
+        profile,
+        Some(Profile::Custom(c)) if c.origin == CustomOrigin::User
+    );
+    let mut groups = if own_config {
+        CompiledGroups::default()
+    } else {
+        compile_groups(&target, engine, profiles, proxy_groups, rules, settings)
+            .map_err(|e| e.to_string())?
+    };
+    if engine == CoreEngine::SingBox
+        && let Some(root) = groups.root_mut()
+    {
+        // sing-box has no separate name for the root group's construct: the
+        // selector/urltest itself is `proxy`.
+        root.tag = "proxy".to_string();
+    }
+    let root = match (&target, profile) {
+        (_, Some(p)) => CoreRoot::Profile(p),
+        (ActiveTarget::ProxyGroup { id }, None) => CoreRoot::Group(
+            groups
+                .root()
+                .ok_or_else(|| GroupBuildError::NotFound { id: id.clone() }.to_string())?,
+        ),
+        (ActiveTarget::Profile { .. }, None) => unreachable!("a profile root has a profile"),
+    };
     let plan = DataPathPlan::resolve(engine, settings, host);
     let config = match engine {
-        CoreEngine::SingBox => build_singbox_config(
-            profile,
+        CoreEngine::SingBox => build_singbox_config_from(
+            root,
+            &groups,
             settings,
-            routing_rules,
+            rules,
             profiles,
             SingboxBuildOpts {
                 // Only the native tun lives in the core's config; an external
@@ -57,12 +139,35 @@ pub fn build_core_config(
                 srs_dir,
             },
         )?,
-        CoreEngine::Xray => build_xray_config(profile, settings, routing_rules, profiles)?,
+        CoreEngine::Xray => build_xray_config_from(root, &groups, settings, rules, profiles)?,
     };
     Ok(CoreConfig {
         tun: crate::core::resolve_tun(engine, settings),
         plan,
         config,
+        groups: groups.materialized(),
+    })
+}
+
+/// Build the launch config for an active profile in a state with no proxy
+/// groups. See [`build_target_config`] for a group root and for the groups a
+/// routing rule names.
+pub fn build_core_config(
+    profile: &Profile,
+    settings: &AdvancedSettings,
+    routing_rules: &[RoutingRule],
+    profiles: &[Profile],
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    build_target_config(CoreBuildInput {
+        target: ActiveTarget::profile(profile.meta().id.clone()),
+        profiles,
+        proxy_groups: &[],
+        rules: routing_rules,
+        settings,
+        srs_dir,
+        host,
     })
 }
 
