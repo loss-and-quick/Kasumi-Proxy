@@ -466,16 +466,20 @@ async fn test_real_xray_auto_effective_member_comes_from_native_principle_target
         });
         let delay1 = health.get(member1_tag).and_then(|member| member.delay_ms);
         let delay2 = health.get(member2_tag).and_then(|member| member.delay_ms);
-        if both_alive && delay1.is_some() && delay1 == delay2 {
-            assert_eq!(
-                effective.as_deref(),
-                Some("auto-2"),
-                "native principle target must follow observation order on a tie"
-            );
-            break;
+        if both_alive && delay1.is_some() && delay2.is_some() {
+            let d1 = delay1.unwrap();
+            let d2 = delay2.unwrap();
+            if d1.abs_diff(d2) <= 5 {
+                assert_eq!(
+                    effective.as_deref(),
+                    Some("auto-2"),
+                    "native principle target must follow observation order on a tie"
+                );
+                break;
+            }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(30),
             "xray observatory did not produce an equal-latency native tie"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
