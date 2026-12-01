@@ -326,6 +326,12 @@ fn migrated_backup<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<AppStat
 /// applying or persisting it.
 pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
     match intent {
+        MutationIntent::CloneProfile { new_id, .. } => {
+            if state.profiles.iter().any(|p| p.meta().id == *new_id) {
+                return Err(format!("duplicate profile id: {new_id}"));
+            }
+            Ok(())
+        }
         MutationIntent::AddProfiles { profiles } => {
             let mut seen: std::collections::HashSet<&str> = state
                 .profiles
@@ -333,6 +339,16 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                 .map(|p| p.meta().id.as_str())
                 .collect();
             for p in profiles {
+                let id = p.meta().id.as_str();
+                if !seen.insert(id) {
+                    return Err(format!("duplicate profile id: {id}"));
+                }
+            }
+            Ok(())
+        }
+        MutationIntent::ImportBackup { incoming, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(incoming.profiles.len());
+            for p in &incoming.profiles {
                 let id = p.meta().id.as_str();
                 if !seen.insert(id) {
                     return Err(format!("duplicate profile id: {id}"));
@@ -2504,6 +2520,39 @@ mod tests {
             profiles: vec![with_id("trojan://pw@b.com:443#B", "p2", "g2")],
         };
         assert!(validate_mutation(&s, &unique_add).is_ok());
+
+        let dup_clone = MutationIntent::CloneProfile {
+            id: "p1".into(),
+            new_id: "p1".into(),
+            remarks: "Copy".into(),
+        };
+        assert!(
+            validate_mutation(&s, &dup_clone)
+                .unwrap_err()
+                .contains("p1")
+        );
+
+        let unique_clone = MutationIntent::CloneProfile {
+            id: "p1".into(),
+            new_id: "p1-copy".into(),
+            remarks: "Copy".into(),
+        };
+        assert!(validate_mutation(&s, &unique_clone).is_ok());
+
+        let mut backup = default_app_state();
+        backup.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "b-dup", "g-main"),
+            with_id("trojan://pw@b.com:443#B", "b-dup", "g2"),
+        ];
+        let dup_backup = MutationIntent::ImportBackup {
+            incoming: Box::new(backup),
+            mode: ImportMode::Merge,
+        };
+        assert!(
+            validate_mutation(&s, &dup_backup)
+                .unwrap_err()
+                .contains("b-dup")
+        );
     }
 
     #[test]

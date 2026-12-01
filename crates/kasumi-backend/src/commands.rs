@@ -2625,6 +2625,35 @@ mod tests {
         .unwrap_err();
         assert!(err.0.contains("r-dup"), "{err}");
 
+        let err = run_mutation(
+            &p,
+            &MutationIntent::CloneProfile {
+                id: "dup-id".into(),
+                new_id: "dup-id".into(),
+                remarks: "Copy".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("dup-id"), "{err}");
+
+        let mut backup = default_app_state();
+        let mut b1 = vless();
+        b1.meta_mut().id = "b-dup".into();
+        let mut b2 = vless();
+        b2.meta_mut().id = "b-dup".into();
+        backup.profiles = vec![b1, b2];
+        let err = run_mutation(
+            &p,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(backup),
+                mode: kasumi_core::mutate::ImportMode::Merge,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("b-dup"), "{err}");
+
         let stored = crate::state::read_app_state(&p).await.unwrap();
         assert_eq!(stored.profiles.len(), 1);
         assert_eq!(stored.profiles[0].meta().group_id, "g-main");

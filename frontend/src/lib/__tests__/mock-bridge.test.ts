@@ -268,6 +268,29 @@ describe("mockBridge", () => {
           state: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
         }),
       ).toThrow("duplicate profile id: dup-1");
+      expect(() =>
+        applyMutation(withP1, {
+          kind: "cloneProfile",
+          id: "dup-1",
+          newId: "dup-1",
+          remarks: "Copy",
+        }),
+      ).toThrow("duplicate profile id: dup-1");
+      expect(() =>
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "merge",
+          incoming: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
+        }),
+      ).toThrow("duplicate profile id: dup-1");
+      await expect(
+        mockBridge.mutate({
+          kind: "cloneProfile",
+          id: before.profiles[0].meta.id,
+          newId: before.profiles[0].meta.id,
+          remarks: "Copy",
+        }),
+      ).rejects.toThrow(`duplicate profile id: ${before.profiles[0].meta.id}`);
     } finally {
       await mockBridge.mutate({
         kind: "replaceState",

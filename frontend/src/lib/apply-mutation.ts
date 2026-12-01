@@ -836,6 +836,9 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return { ...state, profiles: state.profiles.filter((p) => !ids.has(p.meta.id)) };
     }
     case "cloneProfile": {
+      if (state.profiles.some((p) => p.meta.id === intent.newId)) {
+        throw new Error(`duplicate profile id: ${intent.newId}`);
+      }
       const i = state.profiles.findIndex((p) => p.meta.id === intent.id);
       if (i < 0) return state;
       const copy: Profile = {
@@ -1105,6 +1108,13 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return { ...state, activeId: intent.id ?? null };
 
     case "importBackup": {
+      const seen = new Set<string>();
+      for (const p of intent.incoming.profiles as Profile[]) {
+        if (seen.has(p.meta.id)) {
+          throw new Error(`duplicate profile id: ${p.meta.id}`);
+        }
+        seen.add(p.meta.id);
+      }
       const { schemaVersion: _sv, ...incoming } = intent.incoming;
       if (intent.mode === "replace") {
         // Current profiles stay; the backup's are added unless one shares an id.
