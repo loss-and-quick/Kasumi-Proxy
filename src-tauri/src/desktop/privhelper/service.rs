@@ -420,7 +420,7 @@ fn grant_user_control() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use kasumi_backend::net::ProxyStatus;
@@ -694,5 +694,121 @@ mod tests {
         };
         run(serve_pipe(platform, shutdown, Some(mine), &name), guis).await;
         assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_disconnect_beyond_grace_with_no_owner_admits_reconnecting_client() {
+        let name = pipe_name("delayed-no-owner");
+        let stub = Arc::new(StubPlatform::default());
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let guis = async {
+            let first = connect(&name).await;
+            assert_eq!(
+                first.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(first);
+            });
+
+            let attempts = AtomicUsize::new(0);
+            let second = super::super::connect_with_overlap_retry(
+                super::super::OVERLAP_RETRY_WINDOW,
+                super::super::OVERLAP_RETRY_INTERVAL,
+                || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    super::super::connect::connect_and_ping(&name)
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            assert_eq!(
+                second.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+            drop(second);
+            shutdown.notify_one();
+        };
+        run(serve_pipe(platform, shutdown.clone(), None, &name), guis).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_disconnect_beyond_grace_with_owner_restarts_and_admits_reconnecting_client() {
+        let name = pipe_name("delayed-owner");
+        let stub1 = Arc::new(StubPlatform::default());
+        let stub2 = Arc::new(StubPlatform::default());
+        let platform1: Arc<dyn Platform> = stub1.clone();
+        let platform2: Arc<dyn Platform> = stub2.clone();
+        let mine = own_session().expect("session of the test process");
+        let shutdown1 = Arc::new(Notify::new());
+        let shutdown2 = Arc::new(Notify::new());
+        let server1_done = Arc::new(AtomicBool::new(false));
+        let start_server2 = Arc::new(Notify::new());
+
+        let servers = async {
+            serve_pipe(platform1, shutdown1, Some(mine), &name).await?;
+            server1_done.store(true, Ordering::Release);
+            start_server2.notified().await;
+            serve_pipe(platform2, shutdown2, Some(mine), &name).await
+        };
+
+        let guis = async {
+            let first = connect(&name).await;
+            assert_eq!(
+                first.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(first);
+            });
+
+            let started2 = AtomicBool::new(false);
+            let attempts = AtomicUsize::new(0);
+            let second = super::super::connect_installed_with(
+                std::time::Instant::now() + Duration::from_secs(10),
+                super::super::OVERLAP_RETRY_WINDOW,
+                super::super::OVERLAP_RETRY_INTERVAL,
+                || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    super::super::connect::connect_and_ping(&name)
+                },
+                || {
+                    if server1_done.load(Ordering::Acquire)
+                        && !started2.swap(true, Ordering::AcqRel)
+                    {
+                        start_server2.notify_one();
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            assert!(started2.load(Ordering::Acquire));
+            assert!(stub1.stops.load(Ordering::SeqCst) >= 1);
+            assert_eq!(
+                second.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            drop(second);
+        };
+
+        run(servers, guis).await;
+        assert!(stub2.stops.load(Ordering::SeqCst) >= 1);
     }
 }
