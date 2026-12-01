@@ -549,7 +549,6 @@ const ru = {
   "settings.routeOnlySub":
     "Использовать определённый домен только для маршрутизации, не для подключения",
   "settings.strictRoute": "Строгая маршрутизация (kill-switch)",
-  "settings.singboxStack": "Стек TUN sing-box",
   "settings.strictRouteSub": "Весь трафик идёт через туннель без утечек.",
   "settings.proxyTethering": "Проксировать трафик точки доступа и USB-модема",
   "settings.proxyTetheringSub":

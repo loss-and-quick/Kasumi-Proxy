@@ -26,7 +26,7 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// A privileged operation the GUI asks the helper to perform. Mirrors the
 /// privilege-needing methods of `Platform`.
@@ -172,7 +172,7 @@ mod tests {
     use kasumi_core::contract::RunState;
     use kasumi_core::data_path_plan::{AppRouting, HostTraits};
     use kasumi_core::enums::TunEngine;
-    use kasumi_core::state::{AdvancedSettings, ProxyMode, SingboxStack};
+    use kasumi_core::state::{AdvancedSettings, ProxyMode};
 
     #[test]
     fn pong_carries_the_protocol_version() {
@@ -252,7 +252,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(SingboxStack::Gvisor),
         };
         DataPathPlan::resolve(engine, &s, host)
     }

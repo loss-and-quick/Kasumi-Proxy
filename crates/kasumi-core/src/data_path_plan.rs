@@ -12,8 +12,7 @@ use crate::data_path_state::{DataPathState, HelperSlot, TunSelection};
 use crate::enums::{CoreEngine, TunEngine};
 use crate::state::{
     AdvancedSettings, AppCaptureMode, AppFilterMode, DEFAULT_LOCAL_HTTP_PORT,
-    DEFAULT_LOCAL_PAC_PORT, DEFAULT_LOCAL_SOCKS_PORT, ProxyMode, SingboxStack, app_filter_uid,
-    force_socks_port,
+    DEFAULT_LOCAL_PAC_PORT, DEFAULT_LOCAL_SOCKS_PORT, ProxyMode, app_filter_uid, force_socks_port,
 };
 use crate::tun::TunOptions;
 
@@ -33,16 +32,13 @@ pub struct HostTraits {
     /// The non-tun proxy modes are honoured; without them every start runs a tun.
     pub proxy_modes: bool,
     pub app_routing: AppRouting,
-    /// A sing-box tun stack the host requires whatever the setting says.
-    pub pinned_singbox_stack: Option<SingboxStack>,
 }
 
-/// A host that honours every mode and pins nothing, for tests that only build configs.
+/// A host that honours every mode, for tests that only build configs.
 #[cfg(test)]
 pub(crate) const TEST_HOST: HostTraits = HostTraits {
     proxy_modes: true,
     app_routing: AppRouting::PerProcess,
-    pinned_singbox_stack: None,
 };
 
 impl HostTraits {
@@ -62,8 +58,6 @@ pub struct ExternalTun {
     /// `SingboxTun` here is a sidecar sing-box, never the core's own tun.
     pub engine: TunEngine,
     pub opts: TunOptions,
-    /// The sidecar sing-box's tun stack; the other engines ignore it.
-    pub stack: SingboxStack,
     /// A second helper bridges the force-proxy tun.
     pub force_tun: bool,
     /// The per-uid app filter the OS routing in front of the helper applies, on a
@@ -147,7 +141,6 @@ impl DataPathPlan {
             TunPlan::External(ExternalTun {
                 engine: tun_engine,
                 opts: s.tun_options(),
-                stack: host.pinned_singbox_stack.unwrap_or(s.singbox_stack),
                 force_tun,
                 uid_filter: (host.app_routing == AppRouting::PerUid).then(|| UidFilter {
                     capture_mode: s.app_capture_mode,
@@ -226,12 +219,10 @@ mod tests {
     const ANDROID: HostTraits = HostTraits {
         proxy_modes: false,
         app_routing: AppRouting::PerUid,
-        pinned_singbox_stack: None,
     };
     const DESKTOP: HostTraits = HostTraits {
         proxy_modes: true,
         app_routing: AppRouting::PerProcess,
-        pinned_singbox_stack: Some(SingboxStack::Gvisor),
     };
 
     fn settings(tun: TunEngine, mode: ProxyMode) -> AdvancedSettings {
@@ -287,16 +278,6 @@ mod tests {
         // Desktop routes programs in the core, never through a second tun.
         let plan = DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP);
         assert!(!plan.external().unwrap().force_tun);
-    }
-
-    #[test]
-    fn a_pinned_stack_wins_over_the_setting() {
-        let mut s = settings(TunEngine::SingboxTun, ProxyMode::Tun);
-        s.singbox_stack = SingboxStack::System;
-        let android = DataPathPlan::resolve(CoreEngine::Xray, &s, ANDROID);
-        assert_eq!(android.external().unwrap().stack, SingboxStack::System);
-        let desktop = DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP);
-        assert_eq!(desktop.external().unwrap().stack, SingboxStack::Gvisor);
     }
 
     #[test]

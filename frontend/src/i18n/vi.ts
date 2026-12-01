@@ -479,7 +479,6 @@ const vi = {
   "settings.routeOnly": "Chỉ định tuyến",
   "settings.routeOnlySub": "Dùng domain nhận diện được chỉ để định tuyến, không dùng cho kết nối",
   "settings.strictRoute": "Định tuyến nghiêm ngặt (kill-switch)",
-  "settings.singboxStack": "Ngăn xếp TUN sing-box",
   "settings.strictRouteSub": "Buộc mọi lưu lượng đi qua đường hầm, không rò rỉ.",
   "settings.proxyTethering": "Proxy lưu lượng điểm phát sóng và chia sẻ kết nối",
   "settings.proxyTetheringSub":

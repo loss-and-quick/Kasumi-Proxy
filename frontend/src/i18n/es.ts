@@ -497,7 +497,6 @@ const es = {
   "settings.routeOnly": "Solo enrutar",
   "settings.routeOnlySub": "Usar el dominio detectado para enrutar, no para la conexión",
   "settings.strictRoute": "Enrutamiento estricto (kill-switch)",
-  "settings.singboxStack": "Pila TUN de sing-box",
   "settings.strictRouteSub": "Fuerza todo el tráfico por el túnel sin fugas.",
   "settings.proxyTethering": "Proxy para el tráfico de zona Wi-Fi y anclaje",
   "settings.proxyTetheringSub":

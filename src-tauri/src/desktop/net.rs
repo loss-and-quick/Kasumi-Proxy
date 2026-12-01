@@ -294,9 +294,13 @@ pub fn bypass_cidrs(
     for host in extra_hosts {
         out.insert(cidr(host));
     }
-    // User-specified TUN exclusions (e.g. docker networks) are already CIDRs, so
-    // insert them verbatim — `cidr()` would append a /32 to an already-routed CIDR.
-    out.extend(tun_exclude.iter().cloned());
+    // User-specified TUN exclusions (e.g. docker networks) are normalized so bare
+    // IPs become /32 or /128 while existing CIDRs pass through verbatim.
+    out.extend(
+        tun_exclude
+            .iter()
+            .filter_map(|s| kasumi_core::tun::normalize_cidr(s)),
+    );
     out.into_iter().collect()
 }
 
@@ -413,13 +417,14 @@ mod tests {
         let cidrs = bypass_cidrs(
             &resolve_servers(&cfg).await,
             &["8.8.8.8".to_string()],
-            &["172.17.0.0/16".to_string()],
+            &["172.17.0.0/16".to_string(), "192.168.1.1".to_string()],
         );
         assert!(cidrs.contains(&"1.2.3.4/32".to_string()));
         assert!(cidrs.contains(&"2001:db8::1/128".to_string()));
         assert!(cidrs.contains(&"8.8.8.8/32".to_string()));
-        // User TUN exclusions pass through verbatim (no /32 re-wrap).
+        // User TUN exclusions keep CIDRs verbatim and normalize bare IPs.
         assert!(cidrs.contains(&"172.17.0.0/16".to_string()));
+        assert!(cidrs.contains(&"192.168.1.1/32".to_string()));
     }
 
     #[tokio::test]

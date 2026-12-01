@@ -99,7 +99,6 @@ export type AdvancedSettings_Deserialize = {
 	 *  directly as they always did. Takes effect live, without a restart.
 	 */
 	proxyTethering?: boolean,
-	singboxStack?: SingboxStack,
 	dnsViaProxy?: boolean,
 	fakeDns?: boolean,
 	preferIpv6?: boolean,
@@ -223,7 +222,6 @@ export type AdvancedSettings_Serialize = {
 	 *  directly as they always did. Takes effect live, without a restart.
 	 */
 	proxyTethering: boolean,
-	singboxStack: SingboxStack,
 	dnsViaProxy: boolean,
 	fakeDns: boolean,
 	preferIpv6: boolean,
@@ -1962,13 +1960,6 @@ export type SingboxDomainStrategy = "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" 
  *  records first; `both` does both.
  */
 export type SingboxFragment = "record" | "segment" | "both";
-
-/**
- *  sing-box tun network stack: `gvisor` terminates everything in userspace,
- *  `system` hands TCP and UDP to the kernel stack, `mixed` takes TCP from the
- *  kernel and UDP from gVisor (see [[singbox-gvisor-stack]]).
- */
-export type SingboxStack = "gvisor" | "system" | "mixed";
 
 export type Socks = {
 	meta: Meta,

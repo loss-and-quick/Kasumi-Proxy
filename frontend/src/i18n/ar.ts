@@ -551,7 +551,6 @@ const ar = {
   "settings.routeOnly": "توجيه فقط",
   "settings.routeOnlySub": "استخدم النطاق المكتشف للتوجيه فقط وليس للاتصال",
   "settings.strictRoute": "توجيه صارم (مفتاح إيقاف)",
-  "settings.singboxStack": "حزمة TUN لـ sing-box",
   "settings.strictRouteSub":
     "إجبار كل التطبيقات على المرور عبر النفق دون تسريب. يبقى اتصال النظام (فحص Wi-Fi وخادم SSH) متاحًا.",
   "settings.proxyTethering": "تمرير حركة نقطة الاتصال والتوصيل عبر الوكيل",

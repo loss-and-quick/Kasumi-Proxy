@@ -38,15 +38,13 @@ fn cfg_path(tun: TunEngine, p: &DesktopPaths) -> &str {
 
 /// Spawn the external helper for `tun`, bridging `iface` to the local SOCKS port.
 /// The desktop external-tun path is IPv4-only, so no IPv6 is handed to a
-/// self-addressing engine. `stack` is the sing-box tun stack (only the sidecar
-/// sing-box reads it).
+/// self-addressing engine.
 pub async fn spawn(
     tun: TunEngine,
     p: &DesktopPaths,
     iface: &str,
     socks_port: u16,
     log: &Path,
-    stack: &str,
     opts: &TunOptions,
 ) -> std::io::Result<Child> {
     let bin = helper_bin(tun, p).ok_or_else(|| {
@@ -63,7 +61,6 @@ pub async fn spawn(
         socks_port,
         log_path: log,
         cfg_path: Path::new(cfg_path(tun, p)),
-        stack,
         opts,
     };
     spawn_tun_engine(tun, &spawn).await

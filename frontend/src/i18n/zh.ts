@@ -461,7 +461,6 @@ const zh = {
   "settings.routeOnly": "仅路由",
   "settings.routeOnlySub": "仅将嗅探到的域名用于路由，不用于连接",
   "settings.strictRoute": "严格路由（断网保护）",
-  "settings.singboxStack": "sing-box TUN 栈",
   "settings.strictRouteSub": "强制所有流量走隧道，无泄漏。",
   "settings.proxyTethering": "代理热点与共享网络流量",
   "settings.proxyTetheringSub":

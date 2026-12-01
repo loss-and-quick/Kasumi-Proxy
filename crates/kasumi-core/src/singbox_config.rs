@@ -1246,19 +1246,15 @@ fn build_singbox_resolve_rule(s: &AdvancedSettings) -> Value {
 
 /// The base sing-box `tun` inbound shared by the native tun ([`build_singbox_tun_inbounds`])
 /// and the sidecar bridge ([`build_singbox_bridge_config`]): the common
-/// `type`/`address`/`mtu`/`stack` shape. `interface_name` is pinned only when the
-/// caller names the device (the bridge; the native auto_route tun lets sing-box name
-/// it). `auto_route` and any per-uid / iproute2 fields are layered by the caller.
-fn singbox_tun_inbound(
-    tag: &str,
-    iface: Option<&str>,
-    address: Value,
-    mtu: i64,
-    stack: &str,
-) -> Value {
+/// `type`/`address`/`mtu` shape. `stack` is omitted so sing-box 1.15+ uses
+/// sing-tun's built-in TCP/IP stack without deprecation warnings.
+/// `interface_name` is pinned only when the caller names the device (the bridge;
+/// the native auto_route tun lets sing-box name it). `auto_route` and any
+/// per-uid / iproute2 fields are layered by the caller.
+fn singbox_tun_inbound(tag: &str, iface: Option<&str>, address: Value, mtu: i64) -> Value {
     let mut ib = json!({
         "type": "tun", "tag": tag,
-        "address": address, "mtu": mtu, "stack": stack,
+        "address": address, "mtu": mtu,
     });
     if let Some(name) = iface {
         ib["interface_name"] = json!(name);
@@ -1280,7 +1276,6 @@ fn build_singbox_tun_inbounds(s: &AdvancedSettings, force_tun: bool) -> Vec<Valu
         .filter_map(|(k, _)| app_filter_uid(k).map(i64::from))
         .collect();
 
-    let stack = wire(&s.singbox_stack);
     let v6 = s.ipv6_enabled.unwrap_or(false);
     let main_addr = if v6 {
         json!([crate::tun::TUN_IPV4_CIDR, crate::tun::TUN_IPV6_CIDR])
@@ -1295,7 +1290,7 @@ fn build_singbox_tun_inbounds(s: &AdvancedSettings, force_tun: bool) -> Vec<Valu
     let mut exclude_uid = bypass_uids;
     exclude_uid.extend(force_uids.iter().copied());
 
-    let mut main_tun = singbox_tun_inbound("tun-in", None, main_addr, s.tun_mtu, &stack);
+    let mut main_tun = singbox_tun_inbound("tun-in", None, main_addr, s.tun_mtu);
     main_tun["auto_route"] = json!(true);
     main_tun["strict_route"] = json!(s.strict_route);
     if !exclude_uid.is_empty() {
@@ -1322,8 +1317,7 @@ fn build_singbox_tun_inbounds(s: &AdvancedSettings, force_tun: bool) -> Vec<Valu
         } else {
             json!([crate::tun::TUN2_IPV4_CIDR])
         };
-        let mut force_inbound =
-            singbox_tun_inbound("tun-force", None, force_addr, s.tun_mtu, &stack);
+        let mut force_inbound = singbox_tun_inbound("tun-force", None, force_addr, s.tun_mtu);
         force_inbound["auto_route"] = json!(true);
         // Both tuns auto_route, so the force tun MUST own a separate iproute2 table +
         // rule range — otherwise it tries to add the default route to tun-in's table
@@ -1360,14 +1354,13 @@ pub fn build_singbox_bridge_config(
     ipv6_cidr: Option<&str>,
     socks_port: u16,
     mtu: i64,
-    stack: &str,
     log_level: &str,
 ) -> String {
     let mut address = vec![Value::String(ipv4_cidr.to_owned())];
     if let Some(v6) = ipv6_cidr {
         address.push(Value::String(v6.to_owned()));
     }
-    let mut tun = singbox_tun_inbound("tun-in", Some(iface), Value::Array(address), mtu, stack);
+    let mut tun = singbox_tun_inbound("tun-in", Some(iface), Value::Array(address), mtu);
     tun["auto_route"] = json!(false);
     let cfg = json!({
         "log": { "level": log_level },
@@ -2028,7 +2021,6 @@ mod tests {
             None,
             10808,
             9000,
-            "gvisor",
             "warn",
         );
         let v: Value = serde_json::from_str(&json).unwrap();
@@ -2037,7 +2029,7 @@ mod tests {
         assert_eq!(tun["interface_name"], "kt0");
         // External helper: we route, so the sidecar must not auto_route.
         assert_eq!(tun["auto_route"], false);
-        assert_eq!(tun["stack"], "gvisor");
+        assert!(tun.get("stack").is_none());
         assert_eq!(tun["mtu"], 9000);
         assert_eq!(tun["address"][0], crate::tun::TUN_IPV4_CIDR);
         assert!(tun["address"].get(1).is_none());
@@ -2057,11 +2049,24 @@ mod tests {
             Some(crate::tun::TUN_IPV6_CIDR),
             10808,
             9000,
-            "system",
             "warn",
         );
         let v: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["inbounds"][0]["address"][1], crate::tun::TUN_IPV6_CIDR);
+        assert!(v["inbounds"][0].get("stack").is_none());
+    }
+
+    #[test]
+    fn native_tun_omits_stack() {
+        let mut s = AdvancedSettings::default();
+        s.app_filter.insert(
+            "org.game:10200".into(),
+            crate::state::AppFilterMode::ForceProxy,
+        );
+        let inbounds = build_singbox_tun_inbounds(&s, true);
+        assert_eq!(inbounds.len(), 2);
+        assert!(inbounds[0].get("stack").is_none());
+        assert!(inbounds[1].get("stack").is_none());
     }
 
     #[test]

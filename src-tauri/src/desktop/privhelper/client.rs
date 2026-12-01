@@ -237,7 +237,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: None,
         };
         let plan = DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host);
         assert_eq!(

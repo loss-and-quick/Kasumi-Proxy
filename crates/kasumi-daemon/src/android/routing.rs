@@ -28,15 +28,15 @@ const PRIO_TUN_FORCE: &str = "1011";
 const STRICT_CARVEOUT_PREF: &str = "8500";
 
 /// Keeps the replies of a tun stack's own kernel listener in the tun. sing-box's
-/// "system" and "mixed" stacks hand each TCP flow to a listener on the tun address
-/// through a NAT inside the tun (`198.18.0.2 -> 198.18.0.1`). The listener answers
-/// as root, and nothing takes root into the tun: the external path marks app uids
+/// "system" stack hands each TCP flow to a listener on the tun address through
+/// a NAT inside the tun (`198.18.0.2 -> 198.18.0.1`). The listener answers as
+/// root, and nothing takes root into the tun: the external path marks app uids
 /// only, and a native tun's uid-0 exemption (9000) skips its own table. Without
 /// this rule the SYN-ACK leaves through the uplink and the flow never connects:
 /// every app's TCP on the external path, tethered clients' TCP on the native one
 /// (local apps there reach a loopback listener through `auto_redirect` instead).
 /// Only the phone's own packets from a tun address into that tun's subnet match,
-/// so the rule is harmless for gvisor and the userspace helpers.
+/// so the rule is harmless for the built-in Go stack and the userspace helpers.
 const PRIO_LISTENER: &str = "1017";
 
 /// The per-app capture configuration the routing rules are built from.

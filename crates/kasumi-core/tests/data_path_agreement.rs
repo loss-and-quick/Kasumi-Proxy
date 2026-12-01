@@ -14,18 +14,16 @@ use kasumi_core::data_path_state::DataPathState;
 use kasumi_core::enums::{CoreEngine, TunEngine};
 use kasumi_core::profile::{Profile, Protocol};
 use kasumi_core::share::parse_share_link;
-use kasumi_core::state::{AdvancedSettings, AppFilterMode, ProxyMode, SingboxStack};
+use kasumi_core::state::{AdvancedSettings, AppFilterMode, ProxyMode};
 
 const HOSTS: [HostTraits; 2] = [
     HostTraits {
         proxy_modes: false,
         app_routing: AppRouting::PerUid,
-        pinned_singbox_stack: None,
     },
     HostTraits {
         proxy_modes: true,
         app_routing: AppRouting::PerProcess,
-        pinned_singbox_stack: Some(SingboxStack::Gvisor),
     },
 ];
 const MODES: [ProxyMode; 4] = [

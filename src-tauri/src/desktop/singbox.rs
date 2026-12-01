@@ -109,28 +109,35 @@ pub async fn prepare_singbox_config(
             excludes.insert(cidr(&ip));
         }
     }
-    if !excludes.is_empty()
-        && let Some(inbounds) = cfg.get_mut("inbounds").and_then(Value::as_array_mut)
-    {
+    if let Some(inbounds) = cfg.get_mut("inbounds").and_then(Value::as_array_mut) {
         for ib in inbounds {
             if ib.get("type").and_then(Value::as_str) == Some("tun") {
                 // Merge the proxy-server bypass into any user CIDRs the builder
                 // already placed on `route_exclude_address` (`tun_exclude_addresses`);
                 // never overwrite them, or the OS-level exclusion is lost when the
-                // config is rewritten on every reconnect.
-                let mut merged: HashSet<String> = ib
-                    .get("route_exclude_address")
-                    .and_then(Value::as_array)
+                // config is rewritten on every reconnect. Normalize existing entries
+                // too so bare IPs from older configs never reach sing-box.
+                let existing = ib.get("route_exclude_address").and_then(Value::as_array);
+                if excludes.is_empty() && existing.is_none() {
+                    continue;
+                }
+                let mut merged: HashSet<String> = existing
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .filter_map(|v| v.as_str().and_then(kasumi_core::tun::normalize_cidr))
                             .collect()
                     })
                     .unwrap_or_default();
                 merged.extend(excludes.iter().cloned());
                 let mut list: Vec<String> = merged.into_iter().collect();
                 list.sort();
-                ib["route_exclude_address"] = serde_json::to_value(&list)?;
+                if list.is_empty() {
+                    if let Some(obj) = ib.as_object_mut() {
+                        obj.remove("route_exclude_address");
+                    }
+                } else {
+                    ib["route_exclude_address"] = serde_json::to_value(&list)?;
+                }
                 changed = true;
             }
         }
@@ -193,7 +200,7 @@ mod tests {
 
         let cfg = serde_json::json!({
             "inbounds": [
-                { "type": "tun", "tag": "tun-in", "route_exclude_address": ["172.17.0.0/16"] },
+                { "type": "tun", "tag": "tun-in", "route_exclude_address": ["172.17.0.0/16", "192.168.1.1"] },
                 { "type": "loopback" },
             ],
             "outbounds": [{ "type": "socks", "server": "1.2.3.4" }],
@@ -217,9 +224,10 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        // Both survive the rewrite: the user CIDR (verbatim) and the literal-IP
-        // server bypass (host-routed as /32).
+        // Both survive the rewrite: the user CIDR (verbatim), bare IP normalized
+        // to /32, and the literal-IP server bypass (host-routed as /32).
         assert!(excluded.contains(&"172.17.0.0/16"));
+        assert!(excluded.contains(&"192.168.1.1/32"));
         assert!(excluded.contains(&"1.2.3.4/32"));
     }
 }

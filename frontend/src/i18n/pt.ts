@@ -497,7 +497,6 @@ const pt = {
   "settings.routeOnly": "Somente rotear",
   "settings.routeOnlySub": "Usar o domínio detectado para roteamento, não para a conexão",
   "settings.strictRoute": "Roteamento estrito (kill-switch)",
-  "settings.singboxStack": "Pilha TUN do sing-box",
   "settings.strictRouteSub": "Força todo o tráfego pelo túnel sem vazamentos.",
   "settings.proxyTethering": "Proxy para tráfego de ponto de acesso e tethering",
   "settings.proxyTetheringSub":

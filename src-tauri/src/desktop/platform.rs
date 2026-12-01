@@ -29,9 +29,9 @@ use kasumi_backend::proc::{kill_if_running, pid_matches_any, pid_matches_bin, re
 use kasumi_core::contract::{LogTarget, RunState, ServiceState};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits, TunPlan};
 use kasumi_core::data_path_state::DataPathState;
-use kasumi_core::enums::{CoreEngine, wire_value};
+use kasumi_core::enums::CoreEngine;
 use kasumi_core::request_identity::DeviceFacts;
-use kasumi_core::state::{DEFAULT_LOCAL_HTTP_PORT, ProxyMode, SingboxStack};
+use kasumi_core::state::{DEFAULT_LOCAL_HTTP_PORT, ProxyMode};
 
 use crate::desktop::paths::DesktopPaths;
 use crate::desktop::singbox::prepare_singbox_config;
@@ -63,10 +63,6 @@ pub(crate) trait DesktopOs: Send + Sync {
     /// always can — sing-box embeds wintun, the external-tun path checks the DLL at
     /// start).
     async fn tun_capable(&self) -> bool;
-
-    /// The sing-box tun stack to pin: gvisor for the Linux root-binary path, system
-    /// for Windows (wintun + kernel stack).
-    fn singbox_stack(&self) -> SingboxStack;
 
     /// The host id: `/etc/machine-id` on Linux, `MachineGuid` on Windows.
     async fn machine_id(&self) -> Option<String>;
@@ -355,7 +351,6 @@ impl DesktopPlatform {
             &iface,
             plan.ports.socks,
             &helper_log,
-            &wire_value(&ext.stack),
             &ext.opts,
         )
         .await?;
@@ -443,7 +438,6 @@ impl Platform for DesktopPlatform {
         HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(self.os.singbox_stack()),
         }
     }
 
@@ -656,14 +650,15 @@ impl Platform for DesktopPlatform {
         if engine != CoreEngine::SingBox {
             return;
         }
-        // Pin the sing-box tun stack so a config built for another platform can't
-        // leave a stack we don't support here (gvisor for the Linux root-binary path
-        // terminating from the tun fd; system/wintun on Windows).
-        let stack = wire_value(&self.os.singbox_stack());
+        // Strip any legacy `stack` field from `tun` inbounds so sing-box 1.15+
+        // always uses sing-tun's built-in TCP/IP stack without deprecation
+        // warnings or missing-gVisor errors.
         if let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) {
             for ib in inbounds {
-                if ib.get("type").and_then(Value::as_str) == Some("tun") {
-                    ib["stack"] = Value::String(stack.clone());
+                if ib.get("type").and_then(Value::as_str) == Some("tun")
+                    && let Some(obj) = ib.as_object_mut()
+                {
+                    obj.remove("stack");
                 }
             }
         }
@@ -891,7 +886,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(SingboxStack::Gvisor),
         };
         let plan = |engine, mode| {
             let s = AdvancedSettings {
@@ -938,7 +932,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(SingboxStack::Gvisor),
         };
         for engine in CoreEngine::iter() {
             for tun in TunEngine::iter() {
@@ -961,6 +954,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tune_config_strips_stack_from_tun_inbounds() {
+        let p = DesktopPaths::from_bases("data".into(), "run".into(), "bin", false, None);
+        let platform = DesktopPlatform::with_paths(p, false).unwrap();
+        for stack in ["gvisor", "mixed", "system"] {
+            let mut cfg = serde_json::json!({
+                "inbounds": [
+                    { "type": "tun", "tag": "tun-in", "stack": stack },
+                    { "type": "mixed", "tag": "socks-in" },
+                ]
+            });
+            platform.tune_config(CoreEngine::SingBox, &mut cfg);
+            assert!(cfg["inbounds"][0].get("stack").is_none(), "{stack}");
+            assert_eq!(cfg["inbounds"][1]["type"], "mixed");
         }
     }
 }

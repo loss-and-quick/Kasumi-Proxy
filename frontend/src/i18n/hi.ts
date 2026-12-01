@@ -469,7 +469,6 @@ const hi = {
   "settings.routeOnly": "केवल रूट करें",
   "settings.routeOnlySub": "रूटिंग के लिए स्निफ किए गए डोमेन का उपयोग करें, कनेक्शन के लिए नहीं",
   "settings.strictRoute": "सख्त रूटिंग (किल-स्विच)",
-  "settings.singboxStack": "sing-box TUN स्टैक",
   "settings.strictRouteSub": "हर ऐप का ट्रैफ़िक टनल से होकर जाए, कोई लीक नहीं।",
   "settings.proxyTethering": "हॉटस्पॉट और टेदरिंग ट्रैफ़िक प्रॉक्सी करें",
   "settings.proxyTetheringSub":

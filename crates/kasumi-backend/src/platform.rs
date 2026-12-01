@@ -560,7 +560,6 @@ mod tests {
             HostTraits {
                 proxy_modes: false,
                 app_routing: kasumi_core::data_path_plan::AppRouting::PerUid,
-                pinned_singbox_stack: None,
             }
         }
         async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {

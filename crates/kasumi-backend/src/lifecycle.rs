@@ -493,8 +493,7 @@ async fn spawn_tun2socks(s: &TunSpawn<'_>) -> std::io::Result<Child> {
 /// engine is a single match arm. `bin` is the engine binary (resolved per-platform);
 /// `cfg_path` is where the engine's rendered config is written; `slot` names the
 /// addresses a self-addressing engine gives the tun it creates, IPv6 too when
-/// `ipv6`; `stack` is the sing-box tun stack (only the sidecar sing-box reads
-/// it); `opts` carries the resolved tuning.
+/// `ipv6`; `opts` carries the resolved tuning.
 pub struct TunSpawn<'a> {
     pub bin: &'a str,
     pub iface: &'a str,
@@ -503,7 +502,6 @@ pub struct TunSpawn<'a> {
     pub socks_port: u16,
     pub log_path: &'a Path,
     pub cfg_path: &'a Path,
-    pub stack: &'a str,
     pub opts: &'a TunOptions,
 }
 
@@ -533,7 +531,7 @@ async fn spawn_hev(s: &TunSpawn<'_>) -> std::io::Result<Child> {
 /// A sidecar sing-box in tun→socks bridge mode (`SingboxTun` on a non-sing-box core):
 /// render its config, write it, then run `<singbox_bin> run -c <cfg>`. Like tun2socks,
 /// it terminates a userspace tun and forwards to the core's SOCKS; the OS routing the
-/// shell installs drives traffic in. Uses sing-box's TUN stack, hence the `stack`.
+/// shell installs drives traffic in.
 async fn spawn_singbox_bridge(s: &TunSpawn<'_>) -> std::io::Result<Child> {
     let cfg = build_singbox_bridge_config(
         s.iface,
@@ -541,7 +539,6 @@ async fn spawn_singbox_bridge(s: &TunSpawn<'_>) -> std::io::Result<Child> {
         s.ipv6.then(|| s.slot.ipv6_cidr()),
         s.socks_port,
         i64::from(s.opts.mtu),
-        s.stack,
         &s.opts.log_level,
     );
     write_text(s.cfg_path, &cfg).await?;

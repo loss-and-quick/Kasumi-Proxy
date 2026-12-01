@@ -1,6 +1,6 @@
 //! The Windows [`DesktopOs`] seam: the parts of the desktop data-path that differ
-//! from Linux — a wintun tun (needing the bundled `wintun.dll` for the external-tun path),
-//! no per-interface byte counters, and the system sing-box stack.
+//! from Linux — a wintun tun (needing the bundled `wintun.dll` for the external-tun path)
+//! and no per-interface byte counters.
 
 use std::ffi::c_void;
 use std::time::Duration;
@@ -9,7 +9,6 @@ use async_trait::async_trait;
 
 use kasumi_backend::fs::exists;
 use kasumi_core::request_identity::DeviceFacts;
-use kasumi_core::state::SingboxStack;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
@@ -62,10 +61,6 @@ impl DesktopOs for WindowsOs {
         // sing-box embeds wintun, so a tun is always possible; the external-tun path
         // additionally needs the bundled wintun.dll (checked at start).
         true
-    }
-
-    fn singbox_stack(&self) -> SingboxStack {
-        SingboxStack::System
     }
 
     async fn machine_id(&self) -> Option<String> {

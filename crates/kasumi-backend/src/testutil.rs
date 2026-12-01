@@ -121,7 +121,6 @@ impl Platform for TestPlatform {
         HostTraits {
             proxy_modes: false,
             app_routing: AppRouting::PerUid,
-            pinned_singbox_stack: None,
         }
     }
     fn unavailable_protocols(&self) -> &'static [Protocol] {

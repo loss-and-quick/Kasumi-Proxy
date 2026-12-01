@@ -577,7 +577,6 @@ export const DEFAULT_ADVANCED_SETTINGS = {
   "routeOnly": false,
   "routingMode": "global",
   "singboxFragment": "record",
-  "singboxStack": "gvisor",
   "speedConcurrency": 1,
   "speedTestTimeoutMs": 15000,
   "strictRoute": false,
@@ -601,7 +600,7 @@ export const MAX_CONNECTIVITY_CHECK_TIMEOUT_MS = 60000;
 export const DEFAULT_SPEED_TEST_TIMEOUT_MS = 15000;
 export const MIN_SPEED_TEST_TIMEOUT_MS = 5000;
 export const MAX_SPEED_TEST_TIMEOUT_MS = 120000;
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 export const WS_HEARTBEAT_MS = 10000;
 export const DEFAULT_DELAY_TEST_URL = "https://www.gstatic.com/generate_204";
 export const DEFAULT_SPEED_TEST_URL = "http://speed.cloudflare.com/__down?bytes=10000000";
@@ -678,17 +677,7 @@ export const TUN_KNOBS_BY_ENGINE = {
       "kind": "number"
     }
   ],
-  "singbox-tun": [
-    {
-      "field": "singboxStack",
-      "kind": "choice",
-      "options": [
-        "gvisor",
-        "system",
-        "mixed"
-      ]
-    }
-  ],
+  "singbox-tun": [],
   "tun2socks": [
     {
       "field": "tunUdpRwTimeoutMs",

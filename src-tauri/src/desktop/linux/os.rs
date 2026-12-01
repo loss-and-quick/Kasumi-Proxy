@@ -1,6 +1,5 @@
 //! The Linux [`DesktopOs`] seam: the parts of the desktop data-path that differ from
-//! Windows — a native tun reachable via `ip`, `/proc/net/dev` byte counters, and the
-//! gvisor sing-box stack for the root-binary tun path.
+//! Windows — a native tun reachable via `ip` and `/proc/net/dev` byte counters.
 
 use std::time::Duration;
 
@@ -8,7 +7,6 @@ use async_trait::async_trait;
 
 use kasumi_backend::fs::{exists, read_text};
 use kasumi_core::request_identity::{DesktopHost, DeviceFacts};
-use kasumi_core::state::SingboxStack;
 
 use crate::desktop::paths::DesktopPaths;
 use crate::desktop::platform::DesktopOs;
@@ -78,10 +76,6 @@ impl DesktopOs for LinuxOs {
 
     async fn tun_capable(&self) -> bool {
         exists("/dev/net/tun").await
-    }
-
-    fn singbox_stack(&self) -> SingboxStack {
-        SingboxStack::Gvisor
     }
 
     async fn machine_id(&self) -> Option<String> {
