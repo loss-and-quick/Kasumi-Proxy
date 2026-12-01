@@ -152,4 +152,127 @@ describe("mockBridge", () => {
       });
     }
   });
+
+  it("handles __proto__ profile IDs, Rust whitespace trimming, empty sourceSubId, immutable legacy routes, and duplicate profile IDs", async () => {
+    const { applyMutation, normalizeRoutes, resolveRouteAssignments } = await import(
+      "../apply-mutation"
+    );
+    const before = await mockBridge.readState();
+    try {
+      const protoProfile = {
+        protocol: "vless",
+        meta: { id: "__proto__", remarks: "Proto", groupId: "g-main" },
+        endpoint: { address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      } as unknown as Profile;
+      const assignments = resolveRouteAssignments({
+        profiles: [protoProfile],
+        routes: before.routes,
+      });
+      expect(Object.keys(assignments)).toEqual(["__proto__"]);
+      expect(Object.entries(assignments)).toEqual([
+        ["__proto__", { routeId: "route-default", reason: "default" }],
+      ]);
+      expect(Object.getOwnPropertyDescriptor(assignments, "__proto__")?.value).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+
+      const inputRoutes = [...before.routes];
+      const initialBlocks = [...(inputRoutes[0].blocks ?? [])];
+      const normalized = normalizeRoutes({
+        ...before,
+        routes: inputRoutes,
+        routingRules: [
+          {
+            id: "r1",
+            remarks: "",
+            enabled: true,
+            outboundTag: "direct",
+            domain: ["example.com"],
+            ip: null,
+            port: null,
+            network: null,
+            protocol: null,
+            process: null,
+            packageName: null,
+            sourceIp: null,
+          },
+        ],
+      });
+      expect(inputRoutes[0].blocks).toEqual(initialBlocks);
+      expect(normalized.routes[0].blocks).toHaveLength(initialBlocks.length + 1);
+
+      let state = applyMutation(before, {
+        kind: "ensureGroup",
+        id: "g-prov",
+        name: "Provider",
+        subId: null,
+      });
+      state = applyMutation(state, {
+        kind: "ensureGroup",
+        id: "g-bom",
+        name: "\uFEFFProvider",
+        subId: null,
+      });
+      expect(state.groups.some((g) => g.id === "g-bom")).toBe(true);
+      const unchanged = applyMutation(state, {
+        kind: "ensureGroup",
+        id: "g-ws",
+        name: " \t\n ",
+        subId: null,
+      });
+      expect(unchanged.groups).toHaveLength(state.groups.length);
+
+      const withEmptyOwner = {
+        ...state,
+        ruleBlocks: [
+          {
+            id: "b-empty-owner",
+            name: "Pkg",
+            rules: [],
+            sourceSubId: "",
+          },
+        ],
+      };
+      const imported = applyMutation(withEmptyOwner, {
+        kind: "importRoutePackage",
+        id: "r-pkg",
+        package: {
+          name: "Pkg Route",
+          finalOutbound: "proxy",
+          blocks: [{ name: "Pkg", rules: [], enabled: true }],
+        },
+      });
+      expect(imported.ruleBlocks).toHaveLength(2);
+      expect(imported.routes.find((r) => r.id === "r-pkg")?.blocks).toEqual([
+        { blockId: "block", enabled: true },
+      ]);
+
+      const p1 = {
+        protocol: "vless",
+        meta: { id: "dup-1", remarks: "One", groupId: "g-main" },
+        endpoint: { address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      } as unknown as Profile;
+      const withP1 = applyMutation(before, { kind: "addProfiles", profiles: [p1] });
+      expect(() =>
+        applyMutation(withP1, {
+          kind: "addProfiles",
+          profiles: [{ ...p1, meta: { ...p1.meta, groupId: "g-other" } }],
+        }),
+      ).toThrow("duplicate profile id: dup-1");
+      expect(() =>
+        applyMutation(before, {
+          kind: "replaceState",
+          state: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
+        }),
+      ).toThrow("duplicate profile id: dup-1");
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 });

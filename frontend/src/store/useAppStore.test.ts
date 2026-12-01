@@ -1577,6 +1577,11 @@ describe("useAppStore", () => {
 
     const fallbackId = await useAppStore.getState().resolveGroup({ newName: "   " }, "");
     expect(fallbackId).toBe("g-main");
+
+    // U+FEFF is not Rust White_Space, so "\uFEFFProvider" creates a distinct group.
+    const bomId = await useAppStore.getState().resolveGroup({ newName: "\uFEFFProvider" }, "");
+    expect(bomId).not.toBe("g-prov");
+    expect(useAppStore.getState().groups.find((g) => g.id === bomId)?.name).toBe("\uFEFFProvider");
   });
 
   it("refreshes routeAssignments and uses them for routingEditTouchesRunningPath", async () => {
@@ -1625,6 +1630,18 @@ describe("useAppStore", () => {
       reason: "profile",
     });
     expect(useAppStore.getState().toasts).toEqual([]);
+
+    // When routeAssignments is unavailable for an active profile, assume edits touch the running path.
+    useAppStore.setState({ routeAssignments: {}, toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Again");
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // When no profile is active, unknown routes do not touch a running path.
+    useAppStore.setState({ activeId: null, routeAssignments: {}, toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Idle");
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+      "The running profile's route is untouched — no restart needed",
+    ]);
   });
 
   it("removeSub deletes empty owned group only when deleteGroup is true", async () => {

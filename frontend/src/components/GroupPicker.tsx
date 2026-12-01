@@ -78,7 +78,7 @@ export function GroupPicker({
             onChange={(e) => onChange({ newName: e.target.value })}
           />
           <div className="hint" style={{ marginTop: 5 }}>
-            {effective ? t("groups.picker.willCreate") : t("groups.picker.needName")}
+            {effective ? t("groups.picker.createOrReuse") : t("groups.picker.needName")}
           </div>
         </div>
       )}

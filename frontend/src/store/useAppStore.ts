@@ -191,6 +191,9 @@ interface Store extends AppState {
   importBackup: (json: string, mode: "merge" | "replace") => Promise<void>;
 }
 
+const trimRustWhitespace = (s: string): string =>
+  s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+
 /** Profiles in the group (all of them for none / "all") whose last ping failed. */
 export function unreachableIds(
   profiles: Profile[],
@@ -286,7 +289,8 @@ export const useAppStore = create<Store>((set, get) => {
     if (prevRouteId && nextRouteId && prevRouteId !== nextRouteId) return true;
     const activeRouteId = nextRouteId ?? prevRouteId;
     const activeRoute = activeRouteId ? routes.find((r) => r.id === activeRouteId) : undefined;
-    if (!activeRoute && !prevActiveRoute) return false;
+    // An active profile with an unknown route: assume the edit reaches the running path.
+    if (!activeRoute && !prevActiveRoute) return activeId !== null;
     const uses = (blockId: string) =>
       (activeRoute ? routeBlocks(activeRoute).some((r) => r.blockId === blockId) : false) ||
       (prevActiveRoute ? routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId) : false);
@@ -996,13 +1000,14 @@ export const useAppStore = create<Store>((set, get) => {
     },
     async resolveGroup(choice, fallbackName, subId) {
       if ("id" in choice) return choice.id;
-      const name = choice.newName.trim() || fallbackName.trim();
+      const name = trimRustWhitespace(choice.newName) || trimRustWhitespace(fallbackName);
       if (!name) return BASE_GROUP_ID;
       const id = uid();
       const next = await mutateState({ kind: "ensureGroup", id, name, subId: subId ?? null });
       const key = name.toLowerCase();
       return (
-        next.groups.find((g) => g.id === id || g.name.trim().toLowerCase() === key)?.id ??
+        next.groups.find((g) => g.id === id)?.id ??
+        next.groups.find((g) => trimRustWhitespace(g.name).toLowerCase() === key)?.id ??
         BASE_GROUP_ID
       );
     },
@@ -1297,7 +1302,7 @@ const refreshRouteAssignments = (): Promise<void> => {
     .resolveRoutes()
     .then((assignments) => {
       if (seq !== routeAssignmentsSeq) return;
-      const routeAssignments: Record<string, RouteAssignment> = {};
+      const routeAssignments: Record<string, RouteAssignment> = Object.create(null);
       for (const [id, a] of Object.entries(assignments)) {
         if (a) routeAssignments[id] = a;
       }

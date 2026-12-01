@@ -1702,6 +1702,104 @@
           }
         ]
       }
+    },
+    {
+      "name": "importBackup merge avoids block-main collision when folding legacy routingRules",
+      "state": {
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "Existing",
+            "rules": [
+              {
+                "id": "r-existing",
+                "remarks": "Existing",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": ["existing.example"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "block-main", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "merge",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [],
+          "routingRules": [
+            {
+              "id": "r-imported",
+              "remarks": "Imported",
+              "enabled": true,
+              "outboundTag": "block",
+              "domain": ["imported.example"]
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null
+        }
+      },
+      "expected": {
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "Existing",
+            "rules": [
+              {
+                "id": "r-existing",
+                "remarks": "Existing",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": ["existing.example"]
+              }
+            ]
+          },
+          {
+            "id": "block-main-2",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-imported",
+                "remarks": "Imported",
+                "enabled": true,
+                "outboundTag": "block",
+                "domain": ["imported.example"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [
+              { "blockId": "block-main", "enabled": true },
+              { "blockId": "block-main-2", "enabled": true }
+            ],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      }
     }
   ]
 }

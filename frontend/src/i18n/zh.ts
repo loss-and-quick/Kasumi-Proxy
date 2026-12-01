@@ -417,7 +417,7 @@ const zh = {
   "groups.picker.newNamed": "新建分组「{name}」",
   "groups.picker.nameLabel": "新分组名称",
   "groups.picker.namePh": "分组名称",
-  "groups.picker.willCreate": "保存时创建分组",
+  "groups.picker.createOrReuse": "保存时将创建此名称的分组，若已存在则直接复用",
   "groups.picker.needName": "请为新分组命名",
   "subs.edit.remarksHint": "可选：默认为链接的主机名",
   "subs.edit.addAndUpdate": "添加并更新",

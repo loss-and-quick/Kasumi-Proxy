@@ -236,7 +236,7 @@ function routeReason(route: Route, profile: Profile): RouteReason {
 export function resolveRouteAssignments(
   state: Pick<AppState, "profiles" | "routes">,
 ): Record<string, RouteAssignment> {
-  const out: Record<string, RouteAssignment> = {};
+  const out: Record<string, RouteAssignment> = Object.create(null);
   for (const p of state.profiles) {
     const route = routeFor(state.routes, p);
     if (route) {
@@ -285,7 +285,11 @@ function uniqueId(taken: Set<string>, base: string): string {
   return `${base}-${n}`;
 }
 
-function ensureDefaultRoute(routes: Route[]): Route[] {
+function trimRustWhitespace(s: string): string {
+  return s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+function ensureDefaultRoute(routes: Route[] = []): Route[] {
   const idx = routes.findIndex(isDefaultRoute);
   if (idx === 0) return routes;
   if (idx > 0) {
@@ -298,22 +302,30 @@ function ensureDefaultRoute(routes: Route[]): Route[] {
 
 function foldLegacyRules<
   S extends {
-    routes: Route[];
-    ruleBlocks: RuleBlock_Serialize[];
+    routes?: Route[];
+    ruleBlocks?: RuleBlock_Serialize[];
     routingRules?: RoutingRule[];
   },
->(state: S): S {
+>(state: S, extraTakenIds?: Iterable<string>): S {
   if (!state.routingRules?.length) return state;
-  const routes = ensureDefaultRoute(state.routes);
-  const id = uniqueId(new Set(state.ruleBlocks.map((b) => b.id)), LEGACY_BLOCK_ID);
+  const normalizedRoutes = ensureDefaultRoute(state.routes ?? []);
+  const existingBlocks = state.ruleBlocks ?? [];
+  const taken = new Set(existingBlocks.map((b) => b.id));
+  if (extraTakenIds) {
+    for (const id of extraTakenIds) taken.add(id);
+  }
+  const id = uniqueId(taken, LEGACY_BLOCK_ID);
   const ruleBlocks = [
-    ...state.ruleBlocks,
+    ...existingBlocks,
     { id, name: LEGACY_BLOCK_NAME, rules: state.routingRules },
   ];
-  routes[0] = {
-    ...routes[0],
-    blocks: [...routeBlocks(routes[0]), { blockId: id, enabled: true }],
-  };
+  const routes = [
+    {
+      ...normalizedRoutes[0],
+      blocks: [...routeBlocks(normalizedRoutes[0]), { blockId: id, enabled: true }],
+    },
+    ...normalizedRoutes.slice(1),
+  ];
   return { ...state, routes, ruleBlocks, routingRules: undefined };
 }
 
@@ -396,14 +408,17 @@ function editBlock(
 
 /** Mirrors `merge_routes`: the backup's blocks and routes join the current ones. */
 function mergeRoutes(state: AppState, raw: AppState): Pick<AppState, "ruleBlocks" | "routes"> {
-  const incoming = foldLegacyRules(raw);
+  const incoming = foldLegacyRules(
+    raw,
+    state.ruleBlocks.map((b) => b.id),
+  );
   const blockIds = new Set(state.ruleBlocks.map((b) => b.id));
   const ruleBlocks = [
     ...state.ruleBlocks,
-    ...incoming.ruleBlocks.filter((b) => !blockIds.has(b.id)),
+    ...(incoming.ruleBlocks ?? []).filter((b) => !blockIds.has(b.id)),
   ];
   let routes = [...state.routes];
-  for (const route of incoming.routes) {
+  for (const route of incoming.routes ?? []) {
     if (route.id === DEFAULT_ROUTE_ID) {
       const idx = routes.findIndex((r) => r.id === DEFAULT_ROUTE_ID);
       if (idx >= 0) {
@@ -438,7 +453,10 @@ function matchedIds<T>(
 }
 
 function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
-  const incoming = foldLegacyRules(rawIncoming);
+  const incoming = foldLegacyRules(
+    rawIncoming,
+    state.ruleBlocks.map((b) => b.id),
+  );
   const groupsMap = matchedIds(
     state.groups,
     incoming.groups,
@@ -484,14 +502,14 @@ function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
       via: followOpt(profilesMap, p.meta.via),
     },
   }));
-  const repointedRoutes = incoming.routes.map((r) => ({
+  const repointedRoutes = (incoming.routes ?? []).map((r) => ({
     ...r,
     groups: (r.groups ?? []).map((g) => follow(groupsMap, g)),
     sourceSubId: followOpt(subsMap, r.sourceSubId),
     profiles: (r.profiles ?? []).map((id) => follow(profilesMap, id)),
     finalOutbound: follow(profilesMap, r.finalOutbound || PROXY_OUTBOUND),
   }));
-  const repointedBlocks = incoming.ruleBlocks.map((b) => ({
+  const repointedBlocks = (incoming.ruleBlocks ?? []).map((b) => ({
     ...b,
     ...(b.sourceSubId != null ? { sourceSubId: follow(subsMap, b.sourceSubId) } : {}),
     rules: b.rules.map((rule) => ({
@@ -842,8 +860,16 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
         ),
       };
     }
-    case "addProfiles":
+    case "addProfiles": {
+      const seen = new Set(state.profiles.map((p) => p.meta.id));
+      for (const p of intent.profiles as Profile[]) {
+        if (seen.has(p.meta.id)) {
+          throw new Error(`duplicate profile id: ${p.meta.id}`);
+        }
+        seen.add(p.meta.id);
+      }
       return { ...state, profiles: [...(intent.profiles as Profile[]), ...state.profiles] };
+    }
     case "deduplicateProfiles":
       return {
         ...state,
@@ -863,10 +889,10 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
         ],
       };
     case "ensureGroup": {
-      const trimmed = intent.name.trim();
+      const trimmed = trimRustWhitespace(intent.name);
       if (!trimmed) return state;
       const key = trimmed.toLowerCase();
-      if (state.groups.some((g) => g.name.trim().toLowerCase() === key)) return state;
+      if (state.groups.some((g) => trimRustWhitespace(g.name).toLowerCase() === key)) return state;
       return {
         ...state,
         groups: [
@@ -1035,7 +1061,7 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       const takenBlocks = new Set(ruleBlocks.map((b) => b.id));
       const blocks: RouteBlockRef[] = [];
       for (const incoming of pkg.blocks) {
-        const same = ruleBlocks.find((b) => !b.sourceSubId && sameRuleBlock(b, incoming));
+        const same = ruleBlocks.find((b) => b.sourceSubId == null && sameRuleBlock(b, incoming));
         if (same) {
           blocks.push({ blockId: same.id, enabled: incoming.enabled });
         } else {
@@ -1092,6 +1118,13 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return mergeBackup(state, incoming);
     }
     case "replaceState": {
+      const seen = new Set<string>();
+      for (const p of intent.state.profiles as Profile[]) {
+        if (seen.has(p.meta.id)) {
+          throw new Error(`duplicate profile id: ${p.meta.id}`);
+        }
+        seen.add(p.meta.id);
+      }
       const { schemaVersion: _sv, ...rest } = intent.state;
       return rest;
     }

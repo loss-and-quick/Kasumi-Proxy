@@ -2,7 +2,7 @@
 // features/subscriptions/Subscriptions.tsx
 // Manage remote profile sources.
 // ============================================================
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { AppBar, Btn, Card, Dialog, Icon, IconBtn, Sheet, SheetAction } from "../../components";
 import type { SubWarning } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -58,10 +58,13 @@ export default function Subscriptions({
   const [ownershipLoading, setOwnershipLoading] = useState(false);
   const [ownershipError, setOwnershipError] = useState<string | null>(null);
   const confirmDelId = confirmDel?.id ?? null;
+  const prevConfirmDelIdRef = useRef<string | null>(null);
+  // Revalidate ownership when profiles, groups, or subs change while the dialog is open,
+  // keeping the previous result visible until the fresh lookup resolves.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query backend ownership when profiles, groups, or subs change while the dialog is open.
   useEffect(() => {
-    void profiles;
-    void groups;
-    void subs;
+    const idChanged = prevConfirmDelIdRef.current !== confirmDelId;
+    prevConfirmDelIdRef.current = confirmDelId;
     if (!confirmDelId) {
       setGroupLeftEmpty(null);
       setOwnershipLoading(false);
@@ -69,9 +72,11 @@ export default function Subscriptions({
       return;
     }
     let alive = true;
-    setGroupLeftEmpty(null);
-    setOwnershipLoading(true);
-    setOwnershipError(null);
+    if (idChanged) {
+      setGroupLeftEmpty(null);
+      setOwnershipLoading(true);
+      setOwnershipError(null);
+    }
     bridge
       .subOwnership(confirmDelId)
       .then((info) => {
