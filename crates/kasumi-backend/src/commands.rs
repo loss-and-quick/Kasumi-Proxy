@@ -1012,8 +1012,9 @@ pub(crate) async fn run_mutation(
     platform: &dyn Platform,
     intent: &MutationIntent,
 ) -> Result<AppState, CommandError> {
-    let prev = crate::state::read_app_state(platform)
+    let prev = crate::state::try_read_app_state(platform)
         .await
+        .map_err(err)?
         .unwrap_or_else(default_app_state);
     kasumi_core::mutate::validate_mutation(&prev, intent).map_err(err)?;
     let mut next = prev.clone();
@@ -2657,5 +2658,69 @@ mod tests {
         let stored = crate::state::read_app_state(&p).await.unwrap();
         assert_eq!(stored.profiles.len(), 1);
         assert_eq!(stored.profiles[0].meta().group_id, "g-main");
+    }
+
+    #[tokio::test]
+    async fn run_mutation_fails_closed_and_preserves_files_when_state_is_corrupt() {
+        let (p, _d) = TestPlatform::new();
+        let mut initial = default_app_state();
+        let mut prof = vless();
+        prof.meta_mut().id = "keep-me".into();
+        initial.profiles = vec![prof];
+        crate::state::write_app_state(&p, &initial).await.unwrap();
+
+        // Corrupt profiles.json: run_mutation must fail and leave both files untouched.
+        let corrupt_profiles = "{ not valid json";
+        crate::fs::write_text(&p.paths().profiles, corrupt_profiles)
+            .await
+            .unwrap();
+        let app_state_before = crate::fs::read_text(&p.paths().app_state).await.unwrap();
+
+        let err = run_mutation(
+            &p,
+            &MutationIntent::SetActive {
+                id: Some("keep-me".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert_eq!(
+            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            corrupt_profiles
+        );
+        assert_eq!(
+            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            app_state_before
+        );
+
+        // Restore valid profiles.json and corrupt app-state.json: run_mutation must fail
+        // and leave both files untouched.
+        write_json_atomic(&p.paths().profiles, &initial.profiles)
+            .await
+            .unwrap();
+        let corrupt_state = "{ not valid json";
+        crate::fs::write_text(&p.paths().app_state, corrupt_state)
+            .await
+            .unwrap();
+        let profiles_before = crate::fs::read_text(&p.paths().profiles).await.unwrap();
+
+        let err = run_mutation(
+            &p,
+            &MutationIntent::SetActive {
+                id: Some("keep-me".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert_eq!(
+            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            corrupt_state
+        );
+        assert_eq!(
+            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            profiles_before
+        );
     }
 }

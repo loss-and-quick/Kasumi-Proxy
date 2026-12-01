@@ -1108,3 +1108,39 @@ async fn watchdog_leaves_a_start_in_progress_alone() {
     assert!(platform.calls.lock().unwrap().is_empty());
     assert!(platform.running.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn state_reads_wait_for_in_flight_state_write_lock() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform as Arc<dyn Platform>).await;
+
+    let write_guard = svc.state_write.lock().await;
+    let read_state = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.dispatch(Command::ReadState).await }
+    });
+    let resolve_routes = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.dispatch(Command::ResolveRoutes).await }
+    });
+    let sub_ownership = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.dispatch(Command::SubOwnership {
+                sub_id: "s1".into(),
+            })
+            .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!read_state.is_finished());
+    assert!(!resolve_routes.is_finished());
+    assert!(!sub_ownership.is_finished());
+
+    drop(write_guard);
+    assert!(read_state.await.unwrap().is_ok());
+    assert!(resolve_routes.await.unwrap().is_ok());
+    assert!(sub_ownership.await.unwrap().is_ok());
+}

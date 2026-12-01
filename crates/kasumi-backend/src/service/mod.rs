@@ -201,6 +201,10 @@ impl Service {
                 }
                 Ok(Response::Probe(verdict.into()))
             }
+            cmd @ (Command::ReadState | Command::ResolveRoutes | Command::SubOwnership { .. }) => {
+                let _g = self.state_write.lock().await;
+                commands::dispatch(&*self.platform, cmd).await
+            }
             other => commands::dispatch(&*self.platform, other).await,
         }
     }
