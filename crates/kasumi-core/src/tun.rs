@@ -77,6 +77,31 @@ fn hev_log_level(level: Option<LogLevel>) -> &'static str {
     }
 }
 
+/// Normalize a single IP or CIDR token into a CIDR string (`a.b.c.d/32` or
+/// `addr/128` for bare IPs; valid `addr/prefix` kept as-is). Returns `None` for
+/// tokens that are neither a valid IP nor a valid CIDR so malformed user input
+/// cannot break sing-box config decoding (`netip.ParsePrefix` requires `/`) or
+/// OS route installation.
+pub fn normalize_cidr(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((addr_str, len_str)) = s.split_once('/') {
+        let addr: std::net::IpAddr = addr_str.trim().parse().ok()?;
+        let max_len = if addr.is_ipv4() { 32 } else { 128 };
+        let len: u8 = len_str.trim().parse().ok()?;
+        if len > max_len {
+            return None;
+        }
+        Some(format!("{addr}/{len}"))
+    } else {
+        let addr: std::net::IpAddr = s.parse().ok()?;
+        let len = if addr.is_ipv4() { 32 } else { 128 };
+        Some(format!("{addr}/{len}"))
+    }
+}
+
 impl AdvancedSettings {
     /// Resolve the external-TUN tuning from the global settings.
     pub fn tun_options(&self) -> TunOptions {
@@ -92,18 +117,17 @@ impl AdvancedSettings {
     }
 
     /// The user's TUN-exclude CIDRs, parsed from the raw
-    /// `tun_exclude_addresses` string. Comma- or newline/whitespace-separated; each
-    /// token is trimmed and empties dropped. De-dup/sort is the caller's job (the
-    /// bypass sets collect into a `HashSet`), so this returns nothing extra when the
-    /// setting is unset — the proxy-server bypass still applies on its own.
+    /// `tun_exclude_addresses` string. Comma- or newline/whitespace-separated; bare
+    /// IPs are normalized to `/32` or `/128` and invalid tokens dropped. De-dup/sort
+    /// is the caller's job (the bypass sets collect into a `HashSet`), so this
+    /// returns nothing extra when the setting is unset — the proxy-server bypass
+    /// still applies on its own.
     pub fn tun_exclude_cidrs(&self) -> Vec<String> {
         self.tun_exclude_addresses
             .as_deref()
             .map(|raw| {
                 raw.split(|c: char| c == ',' || c.is_whitespace())
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_owned)
+                    .filter_map(normalize_cidr)
                     .collect()
             })
             .unwrap_or_default()
@@ -191,6 +215,26 @@ mod tests {
         assert_eq!(
             s.tun_exclude_cidrs(),
             vec!["172.17.0.0/16", "172.18.0.0/12", "10.8.0.0/24"]
+        );
+    }
+
+    #[test]
+    fn exclude_cidrs_normalize_bare_ips_and_drop_invalid() {
+        let s = AdvancedSettings {
+            tun_exclude_addresses: Some(
+                "192.168.1.1\n192.168.2.1, 2001:db8::1, 172.17.0.0/16, not-an-ip, 1.2.3.4/33"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.tun_exclude_cidrs(),
+            vec![
+                "192.168.1.1/32",
+                "192.168.2.1/32",
+                "2001:db8::1/128",
+                "172.17.0.0/16",
+            ]
         );
     }
 }
