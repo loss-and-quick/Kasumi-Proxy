@@ -162,7 +162,8 @@ impl Platform for TestPlatform {
             CoreEngine::Xray => "xray",
             CoreEngine::SingBox => "sing-box",
         };
-        self.bin_dir.join(name)
+        self.bin_dir
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
     async fn convert_asset(&self, filename: &str) -> anyhow::Result<()> {
         if self.convert_fails.load(Ordering::SeqCst) {
