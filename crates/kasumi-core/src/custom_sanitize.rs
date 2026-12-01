@@ -243,6 +243,43 @@ fn push_dropped(dropped: &mut Vec<String>, path: impl Into<String>) {
     }
 }
 
+fn fold_simple_ascii(c: char) -> char {
+    match c {
+        '\u{017F}' => 's',
+        '\u{212A}' => 'k',
+        _ => c.to_ascii_lowercase(),
+    }
+}
+
+/// Match Go `encoding/json`'s `unicode.SimpleFold` against ASCII schema keys:
+/// `ſ` (U+017F) folds to `s` and `K` (U+212A) folds to `k`, the only non-ASCII
+/// code points in Unicode simple case folding that map to ASCII letters.
+pub(crate) fn eq_ignore_simple_case(a: &str, b: &str) -> bool {
+    let mut ac = a.chars();
+    let mut bc = b.chars();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x != y && fold_simple_ascii(x) != fold_simple_ascii(y) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn ends_with_simple_case(haystack: &str, suffix: &str) -> bool {
+    let suffix_len = suffix.chars().count();
+    let hay_len = haystack.chars().count();
+    let Some(skip) = hay_len.checked_sub(suffix_len) else {
+        return false;
+    };
+    let tail: String = haystack.chars().skip(skip).collect();
+    eq_ignore_simple_case(&tail, suffix)
+}
+
 fn reject_non_canonical_keys(
     obj: &Map<String, Value>,
     canonical_keys: &[&str],
@@ -250,7 +287,7 @@ fn reject_non_canonical_keys(
 ) -> Result<(), SanitizeError> {
     for k in obj.keys() {
         if !canonical_keys.contains(&k.as_str())
-            && let Some(&canon) = canonical_keys.iter().find(|c| c.eq_ignore_ascii_case(k))
+            && let Some(&canon) = canonical_keys.iter().find(|c| eq_ignore_simple_case(c, k))
         {
             return Err(SanitizeError::Incompatible {
                 path: format!("{base_path}.{canon}"),
@@ -314,7 +351,7 @@ fn sanitize_routing(
                         .iter()
                         .chain(XRAY_RULE_CONDITIONS.iter())
                         .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
-                        .find(|c| c.eq_ignore_ascii_case(k))
+                        .find(|c| eq_ignore_simple_case(c, k))
                 {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{rule_path}.{canon}"),
@@ -489,7 +526,8 @@ fn sanitize_outbound(
     if let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) {
         for key in keys.keys() {
             let known = ["tag", "transportLayer"];
-            if known.iter().any(|c| c.eq_ignore_ascii_case(key)) && !known.contains(&key.as_str()) {
+            if known.iter().any(|c| eq_ignore_simple_case(c, key)) && !known.contains(&key.as_str())
+            {
                 return Err(SanitizeError::Incompatible {
                     path: format!("{path}.proxySettings.{key}"),
                     reason: "non-canonical schema field alias",
@@ -500,7 +538,7 @@ fn sanitize_outbound(
 
     let mut out = Map::new();
     for (k, val) in obj {
-        let canonical = OUTBOUND_KEYS.iter().find(|c| c.eq_ignore_ascii_case(k));
+        let canonical = OUTBOUND_KEYS.iter().find(|c| eq_ignore_simple_case(c, k));
         if let Some(&canon) = canonical {
             if k != canon {
                 return Err(SanitizeError::Incompatible {
@@ -558,7 +596,7 @@ pub(crate) fn drop_pinned_allow_insecure(v: &mut Value, path: &str, dropped: &mu
     match v {
         Value::Object(m) => {
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 let child_path = if k == "tlsSettings" {
@@ -600,7 +638,7 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             m.retain(|k, _| {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     return true;
                 }
                 let keep = !FILE_KEYS.contains(&k.as_str());
@@ -613,7 +651,7 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
                 keep
             });
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 let child_path = if is_sockopt_key(k) {
@@ -657,5 +695,5 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
 }
 
 fn is_sockopt_key(k: &str) -> bool {
-    k.to_ascii_lowercase().ends_with("sockopt")
+    ends_with_simple_case(k, "sockopt")
 }

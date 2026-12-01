@@ -464,6 +464,8 @@ fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
         ("Domain", json!(["example.com"]), "domain"),
         ("OutboundTag", json!("node-a"), "outboundTag"),
         ("RuleTag", json!("ctx"), "ruleTag"),
+        ("\u{017f}ourceIP", json!(["10.0.0.0/8"]), "sourceIP"),
+        ("networ\u{212a}", json!("tcp"), "network"),
         (
             "Webhook",
             json!({ "url": "https://example.org/hook" }),
@@ -691,6 +693,74 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
             reason: "conflicting probeURL and probeUrl fields",
         }
     );
+
+    // Unicode simple-case-folding aliases (Go encoding/json) are rejected across
+    // observatory, balancers, outbounds, and streamSettings, while unrelated
+    // non-canonical inert metadata still strips cleanly.
+    let unicode_obs = json!({
+        "outbounds": [server("node-a")],
+        "observatory": {
+            "\u{017f}ubjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204"
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_obs).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "observatory.subjectSelector".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let unicode_balancer = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "balancers": [{
+                "tag": "bal",
+                "\u{017f}elector": ["node-"]
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "bal" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_balancer).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.balancers[0].selector".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let unicode_stream = json!({
+        "outbounds": [{
+            "tag": "node-a",
+            "protocol": "vless",
+            "settings": { "vnext": [{ "address": "example.com", "port": 443, "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }] }] },
+            "streamSettings": {
+                "\u{017f}ockopt": { "mark": 255 }
+            }
+        }]
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_stream).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "outbounds[0].streamSettings.sockopt".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let inert_unicode_meta = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{
+                "type": "field",
+                "\u{017f}omeInertNote": "ignored",
+                "domain": ["example.com"],
+                "outboundTag": "node-a"
+            }]
+        }
+    });
+    let inert_ok = sanitize_provider_xray(&inert_unicode_meta).expect("inert non-alias key strips");
+    assert!(inert_ok.dropped.contains(&"routing.rules[0]".to_string()));
 }
 
 #[test]

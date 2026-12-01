@@ -292,18 +292,19 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
     match v {
         Value::Object(m) => {
             for (k, child) in m {
-                if k.eq_ignore_ascii_case("headers") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 for canonical in ["dialerProxy", "sockopt", "tlsSettings"] {
-                    if k.eq_ignore_ascii_case(canonical) && k != canonical {
+                    if crate::custom_sanitize::eq_ignore_simple_case(k, canonical) && k != canonical
+                    {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.{canonical}"),
                             reason: "non-canonical schema field alias",
                         });
                     }
                 }
-                if k.eq_ignore_ascii_case("certificateFile") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "certificateFile") {
                     if k != "certificateFile" {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.certificateFile"),
@@ -315,7 +316,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                         reason: "local certificate files are unsupported",
                     });
                 }
-                if k.eq_ignore_ascii_case("keyFile") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "keyFile") {
                     if k != "keyFile" {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.keyFile"),
@@ -327,19 +328,25 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                         reason: "local certificate files are unsupported",
                     });
                 }
-                if k.eq_ignore_ascii_case("masterKeyLog") && k != "masterKeyLog" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "masterKeyLog")
+                    && k != "masterKeyLog"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.masterKeyLog"),
                         reason: "non-canonical schema field alias",
                     });
                 }
-                if k.eq_ignore_ascii_case("allowInsecure") && k != "allowInsecure" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "allowInsecure")
+                    && k != "allowInsecure"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.allowInsecure"),
                         reason: "non-canonical schema field alias",
                     });
                 }
-                if k.eq_ignore_ascii_case("pinnedPeerCertSha256") && k != "pinnedPeerCertSha256" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "pinnedPeerCertSha256")
+                    && k != "pinnedPeerCertSha256"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.pinnedPeerCertSha256"),
                         reason: "non-canonical schema field alias",
@@ -1933,7 +1940,7 @@ fn retarget_dialers(v: &mut Value, renames: &BTreeMap<String, String>) {
     match v {
         Value::Object(m) => {
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 if k == "dialerProxy" {
