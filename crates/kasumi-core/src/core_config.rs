@@ -54,6 +54,7 @@ pub fn build_core_config(
                 // engine or a non-tun mode leaves sing-box socks-only.
                 no_tun: !matches!(plan.tun, TunPlan::Native { .. }),
                 force_tun: matches!(plan.tun, TunPlan::Native { force_tun: true }),
+                loopback_only: false,
                 srs_dir,
             },
         )?,
