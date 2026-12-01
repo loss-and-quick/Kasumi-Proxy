@@ -556,6 +556,12 @@ mod imp {
         pub suppress_signal: bool,
         #[cfg(test)]
         pub force_pidfd_enosys: bool,
+        #[cfg(test)]
+        pub force_pidfd_not_ready: bool,
+        #[cfg(test)]
+        pub force_exe_gone: bool,
+        #[cfg(test)]
+        pub force_zombie_on_recheck: bool,
     }
 
     impl Default for KillOpts {
@@ -569,6 +575,12 @@ mod imp {
                 suppress_signal: false,
                 #[cfg(test)]
                 force_pidfd_enosys: false,
+                #[cfg(test)]
+                force_pidfd_not_ready: false,
+                #[cfg(test)]
+                force_exe_gone: false,
+                #[cfg(test)]
+                force_zombie_on_recheck: false,
             }
         }
     }
@@ -693,16 +705,44 @@ mod imp {
         Ok(ExeCheck::Mismatch)
     }
 
-    enum VerifyResult {
+    pub(super) enum VerifyResult {
         Same,
         GoneOrMismatch,
     }
 
-    async fn verify_after_pidfd_open(
+    /// [`check_proc_exe`], with the executable-inspection result overridden when a
+    /// test asks for it (a live pid's exe link is only unreachable in a race).
+    async fn exe_check(pid: i32, bins: &[String], opts: &KillOpts) -> anyhow::Result<ExeCheck> {
+        #[cfg(test)]
+        if opts.force_exe_gone {
+            return Ok(ExeCheck::Gone);
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+        check_proc_exe(pid, bins).await
+    }
+
+    /// [`read_proc_stat`] as the post-inspection re-check, with a test-only override
+    /// that reports a zombie leader for a process that still answers as alive — the
+    /// alive-to-zombie transition that races the executable inspection.
+    async fn recheck_proc_stat(pid: i32, opts: &KillOpts) -> anyhow::Result<ProcStat> {
+        #[cfg(not(test))]
+        let _ = opts;
+        match read_proc_stat(pid).await? {
+            #[cfg(test)]
+            ProcStat::Alive { starttime } if opts.force_zombie_on_recheck => {
+                Ok(ProcStat::ZombieLeader { starttime })
+            }
+            stat => Ok(stat),
+        }
+    }
+
+    pub(super) async fn verify_after_pidfd_open(
         pid: i32,
         pidfd: RawFd,
         bins: &[String],
         expected_start: u64,
+        opts: &KillOpts,
     ) -> anyhow::Result<VerifyResult> {
         match read_proc_stat(pid).await? {
             ProcStat::Gone => return Ok(VerifyResult::GoneOrMismatch),
@@ -712,24 +752,36 @@ mod imp {
                 return Ok(VerifyResult::GoneOrMismatch);
             }
             ProcStat::ZombieLeader { .. } => {
-                return if pidfd_exited(pidfd)? {
+                // A zombie leader has already dropped its mm, so its executable can
+                // no longer be read; only pidfd readiness can confirm that the whole
+                // process (worker threads included) is gone.
+                return if pidfd_ready(pidfd, opts)? {
                     Ok(VerifyResult::GoneOrMismatch)
                 } else {
-                    Ok(VerifyResult::Same)
+                    anyhow::bail!(
+                        "process {pid} leader is a zombie and its executable cannot be verified; exit cannot be confirmed"
+                    );
                 };
             }
             ProcStat::Alive { .. } => {}
         }
-        match check_proc_exe(pid, bins).await? {
+        match exe_check(pid, bins, opts).await? {
             ExeCheck::Matches => Ok(VerifyResult::Same),
             ExeCheck::Mismatch => Ok(VerifyResult::GoneOrMismatch),
             ExeCheck::Gone => {
-                if pidfd_exited(pidfd)? {
+                if pidfd_ready(pidfd, opts)? {
                     return Ok(VerifyResult::GoneOrMismatch);
                 }
-                match read_proc_stat(pid).await? {
-                    ProcStat::ZombieLeader { starttime } if starttime == expected_start => {
-                        Ok(VerifyResult::Same)
+                // Without an inspected executable only a ready pidfd confirms the
+                // exit: a process still there — a live one or a zombie leader — is
+                // unconfirmed, so never report it as verified.
+                match recheck_proc_stat(pid, opts).await? {
+                    ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                        if starttime == expected_start =>
+                    {
+                        anyhow::bail!(
+                            "process {pid} is alive but its executable cannot be verified; exit cannot be confirmed"
+                        );
                     }
                     _ => Ok(VerifyResult::GoneOrMismatch),
                 }
@@ -737,16 +789,17 @@ mod imp {
         }
     }
 
-    enum NoPidfdVerify {
+    pub(super) enum NoPidfdVerify {
         Same,
         GoneOrMismatch,
         ZombieLeader,
     }
 
-    async fn verify_same_process_no_pidfd(
+    pub(super) async fn verify_same_process_no_pidfd(
         pid: i32,
         bins: &[String],
         expected_start: u64,
+        opts: &KillOpts,
     ) -> anyhow::Result<NoPidfdVerify> {
         match read_proc_stat(pid).await? {
             ProcStat::Gone => return Ok(NoPidfdVerify::GoneOrMismatch),
@@ -758,11 +811,15 @@ mod imp {
             ProcStat::ZombieLeader { .. } => return Ok(NoPidfdVerify::ZombieLeader),
             ProcStat::Alive { .. } => {}
         }
-        match check_proc_exe(pid, bins).await? {
+        match exe_check(pid, bins, opts).await? {
             ExeCheck::Matches => Ok(NoPidfdVerify::Same),
             ExeCheck::Mismatch => Ok(NoPidfdVerify::GoneOrMismatch),
-            ExeCheck::Gone => match read_proc_stat(pid).await? {
-                ProcStat::ZombieLeader { starttime } if starttime == expected_start => {
+            // Nothing can confirm the exit without a pidfd, so keep the pidfile and
+            // make the caller report it rather than signal an unverified process.
+            ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
+                ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                    if starttime == expected_start =>
+                {
                     Ok(NoPidfdVerify::ZombieLeader)
                 }
                 _ => Ok(NoPidfdVerify::GoneOrMismatch),
@@ -780,23 +837,24 @@ mod imp {
         pidfd: RawFd,
         bins: &[String],
         expected_start: u64,
+        opts: &KillOpts,
     ) -> anyhow::Result<PreKillCheck> {
-        if pidfd_exited(pidfd)? {
+        if pidfd_ready(pidfd, opts)? {
             return Ok(PreKillCheck::ExitedOrMismatch);
         }
-        match verify_after_pidfd_open(pid, pidfd, bins, expected_start).await? {
+        match verify_after_pidfd_open(pid, pidfd, bins, expected_start, opts).await? {
             VerifyResult::Same => Ok(PreKillCheck::Proceed),
             VerifyResult::GoneOrMismatch => Ok(PreKillCheck::ExitedOrMismatch),
         }
     }
 
-    enum PidfdOpen {
+    pub(super) enum PidfdOpen {
         Opened(OwnedFd),
         Gone,
         Unsupported,
     }
 
-    fn open_pidfd(pid: i32, opts: &KillOpts) -> anyhow::Result<PidfdOpen> {
+    pub(super) fn open_pidfd(pid: i32, opts: &KillOpts) -> anyhow::Result<PidfdOpen> {
         #[cfg(test)]
         if opts.force_pidfd_enosys {
             return Ok(PidfdOpen::Unsupported);
@@ -913,6 +971,19 @@ mod imp {
             return Ok(SignalOutcome::AlreadyExited);
         }
         Err(anyhow::Error::new(err).context(format!("kill({pid}, {sig}) failed")))
+    }
+
+    /// [`pidfd_exited`], with the answer overridden when a test asks for it: a
+    /// zombie leader whose workers still run reports its pidfd as not ready, which
+    /// needs a real multithreaded process to reproduce otherwise.
+    fn pidfd_ready(pidfd: RawFd, opts: &KillOpts) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if opts.force_pidfd_not_ready {
+            return Ok(false);
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+        pidfd_exited(pidfd)
     }
 
     fn pidfd_exited(pidfd: RawFd) -> std::io::Result<bool> {
@@ -1069,7 +1140,7 @@ mod imp {
             // during the SIGTERM grace window replaces the image in place). Revalidate
             // before escalating to SIGKILL; note this is still not an atomic
             // check-and-signal guarantee.
-            match verify_before_sigkill(pid, raw_fd, bins, expected_start).await? {
+            match verify_before_sigkill(pid, raw_fd, bins, expected_start, opts).await? {
                 PreKillCheck::Proceed => {}
                 PreKillCheck::ExitedOrMismatch => return Ok(()),
             }
@@ -1098,7 +1169,7 @@ mod imp {
         opts: &KillOpts,
     ) -> anyhow::Result<()> {
         if graceful {
-            match verify_same_process_no_pidfd(pid, bins, expected_start).await? {
+            match verify_same_process_no_pidfd(pid, bins, expected_start, opts).await? {
                 NoPidfdVerify::Same => {}
                 NoPidfdVerify::GoneOrMismatch => return Ok(()),
                 NoPidfdVerify::ZombieLeader => {
@@ -1121,7 +1192,7 @@ mod imp {
             }
         }
 
-        match verify_same_process_no_pidfd(pid, bins, expected_start).await? {
+        match verify_same_process_no_pidfd(pid, bins, expected_start, opts).await? {
             NoPidfdVerify::Same => {}
             NoPidfdVerify::GoneOrMismatch => return Ok(()),
             NoPidfdVerify::ZombieLeader => {
@@ -1187,14 +1258,23 @@ mod imp {
         };
 
         if !zombie_leader {
-            match check_proc_exe(pid, bins).await? {
+            match exe_check(pid, bins, opts).await? {
                 ExeCheck::Matches => {}
                 ExeCheck::Mismatch => {
                     remove_pidfile(pidfile).await?;
                     return Ok(());
                 }
                 ExeCheck::Gone => match read_proc_stat(pid).await? {
+                    // A zombie leader's executable cannot be checked either; only the
+                    // pidfd below decides whether the whole process is gone.
                     ProcStat::ZombieLeader { starttime } if starttime == expected_launch_id => {}
+                    // The exe link can vanish before the leader turns into a zombie;
+                    // that does not confirm exit, so keep the pidfile and report it.
+                    ProcStat::Alive { starttime } if starttime == expected_launch_id => {
+                        anyhow::bail!(
+                            "process {pid} is alive but its executable cannot be verified; exit cannot be confirmed"
+                        );
+                    }
                     _ => {
                         remove_pidfile(pidfile).await?;
                         return Ok(());
@@ -1213,11 +1293,13 @@ mod imp {
         };
 
         if let Some(fd) = pidfd {
-            if pidfd_exited(fd.as_raw_fd())? {
+            if pidfd_ready(fd.as_raw_fd(), opts)? {
                 remove_pidfile(pidfile).await?;
                 return Ok(());
             }
-            match verify_after_pidfd_open(pid, fd.as_raw_fd(), bins, expected_launch_id).await? {
+            match verify_after_pidfd_open(pid, fd.as_raw_fd(), bins, expected_launch_id, opts)
+                .await?
+            {
                 VerifyResult::Same => {}
                 VerifyResult::GoneOrMismatch => {
                     drop(fd);
@@ -1227,7 +1309,7 @@ mod imp {
             }
             kill_via_pidfd(pid, fd, bins, expected_launch_id, graceful, opts).await?;
         } else {
-            match verify_same_process_no_pidfd(pid, bins, expected_launch_id).await? {
+            match verify_same_process_no_pidfd(pid, bins, expected_launch_id, opts).await? {
                 NoPidfdVerify::Same => {}
                 NoPidfdVerify::GoneOrMismatch => {
                     remove_pidfile(pidfile).await?;
@@ -2263,12 +2345,166 @@ mod tests {
         assert!(crate::fs::exists(&pidfile).await);
 
         // With pidfd, readiness confirms the whole process exited and removes pidfile.
-        kill_if_running(&pidfile, &["/no/such/binary".into()], false)
-            .await
-            .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        // Without pidfd support that state cannot be confirmed, so only assert it there.
+        if matches!(
+            imp::open_pidfd(pid, &imp::KillOpts::default()),
+            Ok(imp::PidfdOpen::Opened(_))
+        ) {
+            kill_if_running(&pidfile, &["/no/such/binary".into()], false)
+                .await
+                .unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
 
         child.wait().await.unwrap();
+    }
+
+    /// A zombie leader whose workers still run cannot have its executable checked
+    /// and its pidfd is not ready, so exit is unconfirmed: the stop must report that
+    /// and keep the pidfile instead of signalling it. Real such processes need a
+    /// multithreaded leader, so the not-ready answer is forced here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_errors_when_zombie_leader_exit_is_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        for _ in 0..100 {
+            let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+            if matches!(imp::parse_proc_stat(&raw), Some((b'Z', _))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pidfile = dir.path().join("zombie_leader.pid");
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            force_pidfd_not_ready: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(
+            pid,
+            launch_id,
+            &["/no/such/binary".into()],
+            &pidfile,
+            false,
+            &opts,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "an unconfirmed zombie-leader exit must be an error"
+        );
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved"
+        );
+
+        child.wait().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_keeps_pidfile_when_a_live_process_has_no_exe_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("no_exe.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            force_exe_gone: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(
+            pid,
+            launch_id,
+            std::slice::from_ref(&exe),
+            &pidfile,
+            false,
+            &opts,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "a live process whose exe link is gone has not exited"
+        );
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "an unverified process must never be signalled"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    /// A process that answers as alive, then fails the executable inspection and
+    /// turns into a zombie leader before the re-check, is never a confirmed exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifying_a_process_that_turns_into_a_zombie_is_unconfirmed() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let (_, starttime) = imp::parse_proc_stat(&stat).unwrap();
+
+        // An empty pipe read end stands in for a pidfd that is not ready.
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe(2) fills both descriptors on success.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+        let opts = imp::KillOpts {
+            force_exe_gone: true,
+            force_zombie_on_recheck: true,
+            ..Default::default()
+        };
+        let res =
+            imp::verify_after_pidfd_open(pid, fds[0], std::slice::from_ref(&exe), starttime, &opts)
+                .await;
+        assert!(
+            res.is_err(),
+            "a process that became a zombie is not a confirmed exit"
+        );
+
+        let no_pidfd =
+            imp::verify_same_process_no_pidfd(pid, std::slice::from_ref(&exe), starttime, &opts)
+                .await;
+        assert!(
+            matches!(no_pidfd, Ok(imp::NoPidfdVerify::ZombieLeader)),
+            "the pidfd-less check must not accept the process as verified"
+        );
+
+        // SAFETY: closing the two descriptors opened above.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     #[cfg(unix)]
@@ -2279,6 +2515,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
 
+        // Reap each child from another task: without pidfd the exit check polls
+        // /proc, where an unreaped zombie looks like an unconfirmed exit.
         for graceful in [false, true] {
             let pidfile = dir.path().join(format!("kill_{graceful}.pid"));
             let mut child = Command::new("sleep")
@@ -2293,10 +2531,10 @@ mod tests {
                 .into_owned();
             write_pidfile(&pidfile, pid).await.unwrap();
 
+            let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
             kill_if_running(&pidfile, &[exe], graceful).await.unwrap();
             assert!(!crate::fs::exists(&pidfile).await);
-            let status = child.wait().await.unwrap();
-            assert!(!status.success());
+            assert!(!reaped.await.unwrap().success());
         }
 
         // Graceful kill falls back to SIGKILL when SIGTERM is ignored.
@@ -2310,6 +2548,9 @@ mod tests {
             .unwrap();
         let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        // Hold the stdin pipe open, or the reaping task below closes it and the
+        // shell exits on EOF instead of ignoring SIGTERM.
+        let _stdin = child.stdin.take().unwrap();
         let pid = child.id().unwrap() as i32;
         let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .unwrap()
@@ -2321,40 +2562,29 @@ mod tests {
             grace_timeout: std::time::Duration::from_millis(50),
             ..Default::default()
         };
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
         imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, true, &opts)
             .await
             .unwrap();
         assert!(!crate::fs::exists(&pidfile).await);
-        let status = child.wait().await.unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
 
-        // ENOSYS fallback kills via kill(2) and removes pidfile once reaped.
-        struct KillGuard(i32);
-        impl Drop for KillGuard {
-            fn drop(&mut self) {
-                // SAFETY: best-effort cleanup of test child on panic.
-                unsafe {
-                    libc::kill(self.0, libc::SIGKILL);
-                }
-            }
-        }
+        // ENOSYS fallback kills via kill(2), and a concurrent reap is what lets the
+        // /proc poll observe the exit.
         let pidfile = dir.path().join("enosys.pid");
-        let child = Command::new("sleep")
+        let mut child = Command::new("sleep")
             .arg("30")
-            .kill_on_drop(false)
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let pid = child.id().unwrap() as i32;
-        let _guard = KillGuard(pid);
         let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .unwrap()
             .to_string_lossy()
             .into_owned();
         write_pidfile(&pidfile, pid).await.unwrap();
         let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
-        // Drop the Child handle so tokio's orphan reaper reaps it on exit,
-        // matching production `spawn_logged(..., false)` behavior.
-        drop(child);
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
         let opts = imp::KillOpts {
             force_pidfd_enosys: true,
             ..Default::default()
@@ -2363,12 +2593,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!crate::fs::exists(&pidfile).await);
-        // SAFETY: kill(pid, 0) checks whether the PID is still present.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[cfg(unix)]
