@@ -54,6 +54,8 @@ export const GROUPS_SEED = [
 // Expiry dates relative to now, so the dev seed shows each expiry state.
 const inDays = (days: number) => Math.floor(Date.now() / 1000) + days * 86_400;
 const GB = 1024 ** 3;
+// Traffic counters are whole bytes on the wire (Rust `u64`).
+const gb = (n: number) => Math.round(n * GB);
 
 // What a provider proposes in the dev seed: one change of each kind the review shows.
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -196,7 +198,7 @@ export const SUBS_SEED: Subscription[] = [
         "🎉 New Frankfurt and Amsterdam nodes are live.\nIf a node is slow, refresh the subscription: addresses rotate every night.\nSupport answers within an hour, 09:00–23:00 UTC.\nPayments by card and crypto are accepted on the website.\nThank you for staying with us!",
       supportUrl: "https://t.me/aurora_support_bot",
       webPageUrl: "https://aurora.example.net/account",
-      traffic: { upload: 3.1 * GB, download: 39.6 * GB, total: 200 * GB, expire: inDays(25) },
+      traffic: { upload: gb(3.1), download: gb(39.6), total: gb(200), expire: inDays(25) },
       expired: false,
     },
   },
@@ -226,7 +228,7 @@ export const SUBS_SEED: Subscription[] = [
       announce: "If it does not work, refresh the subscription.\nUser: gosha",
       supportUrl: "https://t.me/meridian_support",
       webPageUrl: "https://meridian.example.com/account",
-      traffic: { upload: 2.4 * GB, download: 60.54 * GB, total: 0 },
+      traffic: { upload: gb(2.4), download: gb(60.54), total: 0 },
       expired: false,
     },
   },
@@ -261,7 +263,7 @@ export const SUBS_SEED: Subscription[] = [
         buttonText: "Status page",
         buttonUrl: "https://status.nodehub.example.io",
       },
-      traffic: { upload: 0.4 * GB, download: 12.3 * GB, total: 0, expire: inDays(2) },
+      traffic: { upload: gb(0.4), download: gb(12.3), total: 0, expire: inDays(2) },
       expired: false,
     },
   },
@@ -287,7 +289,7 @@ export const SUBS_SEED: Subscription[] = [
     lastError: "subscription body could not be decrypted with key02",
     lastErrorKind: { kind: "decrypt", keyId: "key02" },
     provider: {
-      traffic: { upload: 9 * GB, download: 87 * GB, total: 100 * GB, expire: inDays(-3) },
+      traffic: { upload: gb(9), download: gb(87), total: gb(100), expire: inDays(-3) },
       expired: true,
       renewUrl: "https://relay.example.org/renew",
     },

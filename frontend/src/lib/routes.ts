@@ -1,9 +1,8 @@
 // ============================================================
 // src/lib/routes.ts
 // Rule blocks and routes as the UI reads them. Rust (`kasumi_core::route`) owns
-// the model and resolves what a profile runs with; these helpers answer display
-// questions (where a route's rules stop being reachable, sharing packages) and
-// back the mock bridge's copy of the reducer.
+// the model, mutations, sharing packages, and route resolution; these helpers
+// answer display questions for the UI.
 // ============================================================
 
 import type {
@@ -19,6 +18,8 @@ export { DEFAULT_ROUTE_ID };
 
 /** A block as the UI holds it (every field present). */
 export type RuleBlock = RuleBlock_Serialize;
+
+export type RoutePackage = RoutePackage_Serialize;
 
 /** Unmatched traffic goes here unless a route names another outbound. */
 export const PROXY_OUTBOUND = "proxy";
@@ -69,137 +70,8 @@ export function catchAllBlockIndex(route: Route, catchAll: CatchAllRules): numbe
   );
 }
 
-/** Mirrors `upsert_route`: the route's profiles and groups leave every other route. */
-export function upsertRoute(routes: Route[], route: Route): Route[] {
-  const profiles = new Set(routeProfiles(route));
-  const groups = new Set(routeGroups(route));
-  const next = routes.map((r) =>
-    r.id === route.id
-      ? route
-      : {
-          ...r,
-          profiles: routeProfiles(r).filter((id) => !profiles.has(id)),
-          groups: routeGroups(r).filter((id) => !groups.has(id)),
-        },
-  );
-  return next.some((r) => r.id === route.id) ? next : [...next, route];
-}
-
-/** Mirrors `set_profile_route`. */
-export function setProfileRoute(
-  routes: Route[],
-  profileId: string,
-  routeId: string | null,
-): Route[] {
-  return routes.map((r) => {
-    const profiles = routeProfiles(r).filter((id) => id !== profileId);
-    if (r.id === routeId) profiles.push(profileId);
-    return { ...r, profiles };
-  });
-}
-
 /** Same name and the same rules (ids aside): importing it again reuses the block. */
 export function sameBlock(a: RuleBlock, b: { name: string; rules: RoutingRule[] }): boolean {
   const strip = (rules: RoutingRule[]) => JSON.stringify(rules.map(({ id: _, ...r }) => r));
   return a.name === b.name && strip(a.rules) === strip(b.rules);
-}
-
-// ---- sharing a route ----
-// A route travels without the profiles and groups it applies to: their ids
-// mean nothing on another device. A rule or final outbound that names a
-// profile turns into the proxy for the same reason.
-
-const PACKAGE_KEY = "kasumiRoute";
-const PACKAGE_VERSION = 1;
-
-export type RoutePackage = RoutePackage_Serialize;
-
-const SPECIAL_OUTBOUNDS = new Set(["proxy", "direct", "block"]);
-const portable = (tag: string) => (SPECIAL_OUTBOUNDS.has(tag) ? tag : PROXY_OUTBOUND);
-
-/** Whether sharing the route turns some profile outbound into the proxy. */
-export function routeNamesProfiles(route: Route, blocks: RuleBlock[]): boolean {
-  if (!SPECIAL_OUTBOUNDS.has(routeFinal(route))) return true;
-  return routeBlocks(route).some((ref) =>
-    blocks
-      .find((b) => b.id === ref.blockId)
-      ?.rules.some((r) => !SPECIAL_OUTBOUNDS.has(r.outboundTag || PROXY_OUTBOUND)),
-  );
-}
-
-export function exportRoutePackage(route: Route, blocks: RuleBlock[]): string {
-  const pkg = {
-    [PACKAGE_KEY]: PACKAGE_VERSION,
-    name: route.name,
-    finalOutbound: portable(routeFinal(route)),
-    blocks: routeBlocks(route).flatMap((ref) => {
-      const block = blocks.find((b) => b.id === ref.blockId);
-      if (!block) return [];
-      return [
-        {
-          name: block.name,
-          enabled: refEnabled(ref),
-          rules: block.rules.map((r) => ({ ...r, outboundTag: portable(r.outboundTag) })),
-        },
-      ];
-    }),
-  };
-  return JSON.stringify(pkg, null, 2);
-}
-
-/**
- * The route's rules as one flat list, the way the core sees them, for clients
- * (or the Custom mode) that take a plain rule array. The final outbound
- * becomes a last rule matching every connection.
- */
-export function flattenRoute(route: Route, blocks: RuleBlock[]): string {
-  const rules = routeBlocks(route)
-    .filter(refEnabled)
-    .flatMap((ref) => blocks.find((b) => b.id === ref.blockId)?.rules ?? [])
-    .map((r) => ({ ...r, outboundTag: portable(r.outboundTag) }));
-  const last = portable(routeFinal(route));
-  if (last !== PROXY_OUTBOUND)
-    rules.push({
-      id: "route-final",
-      remarks: "",
-      enabled: true,
-      outboundTag: last,
-      network: "tcp,udp",
-    });
-  return JSON.stringify(rules, null, 2);
-}
-
-/** A shared route package, or `null` when the text isn't one. */
-export function parseRoutePackage(text: string): RoutePackage | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!value || typeof value !== "object" || !(PACKAGE_KEY in value)) return null;
-  const raw = value as Record<string, unknown>;
-  if (raw[PACKAGE_KEY] !== PACKAGE_VERSION) return null;
-  if (!Array.isArray(raw.blocks)) return null;
-  const blocks: RoutePackage["blocks"] = [];
-  for (const item of raw.blocks) {
-    if (!item || typeof item !== "object") return null;
-    const b = item as Record<string, unknown>;
-    if (typeof b.name !== "string" || !Array.isArray(b.rules)) return null;
-    const rules = b.rules
-      .filter(isRule)
-      .map((r) => ({ ...r, outboundTag: portable(r.outboundTag) }));
-    blocks.push({ name: b.name, enabled: b.enabled !== false, rules });
-  }
-  return {
-    name: typeof raw.name === "string" && raw.name.trim() ? raw.name : "Route",
-    finalOutbound: portable(typeof raw.finalOutbound === "string" ? raw.finalOutbound : ""),
-    blocks,
-  };
-}
-
-function isRule(value: unknown): value is RoutingRule {
-  if (!value || typeof value !== "object") return false;
-  const r = value as Record<string, unknown>;
-  return typeof r.outboundTag === "string" && typeof r.remarks === "string";
 }

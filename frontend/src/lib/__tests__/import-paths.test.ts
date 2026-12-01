@@ -16,7 +16,8 @@ import {
   withClipboard,
 } from "../add-input";
 import type { ResolvedImport } from "../bridge";
-import { isShareLink, mockBridge } from "../mock-bridge";
+import { extractShareUris } from "../kasumi-wasm";
+import { mockBridge } from "../mock-bridge";
 
 const crypt5 = (
   JSON.parse(
@@ -301,12 +302,13 @@ describe("name a typed subscription URL suggests", () => {
 
 describe("mock bridge share-link sorting", () => {
   it("counts only links in the backend's share-link schemes", async () => {
-    for (const scheme of SHARE_LINK_SCHEMES)
-      expect(isShareLink(`${scheme}://u@h.example:443#n`)).toBe(true);
-    expect(isShareLink("https://u:p@proxy.example:8080")).toBe(true);
-    expect(isShareLink("https://sub.example/s")).toBe(false);
-    expect(isShareLink("not a backup")).toBe(false);
-    expect(isShareLink("ftp://u@h.example")).toBe(false);
+    for (const scheme of SHARE_LINK_SCHEMES) {
+      expect(await extractShareUris(`${scheme}://u@h.example:443#n`)).toHaveLength(1);
+    }
+    expect(await extractShareUris("https://u:p@proxy.example:8080")).toHaveLength(1);
+    expect(await extractShareUris("https://sub.example/s")).toEqual([]);
+    expect(await extractShareUris("not a backup")).toEqual([]);
+    expect(await extractShareUris("ftp://u@h.example")).toEqual([]);
     const parsed = await mockBridge.parseShareLinks(`${SAMPLES.vless}\nhello\n{"a":1}`);
     expect(parsed).toHaveLength(1);
   });

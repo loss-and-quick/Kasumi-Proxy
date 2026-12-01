@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ZodError } from "zod";
 import type { AppState_Serialize, Profile } from "../../generated/bindings";
+import { SCHEMA_VERSION } from "../../generated/defaults";
 import { AppStateSchema } from "../../generated/schemas";
+import { applyMutation, normalizeRoutes, resolveRouteAssignments } from "../kasumi-wasm";
 import { mockBridge } from "../mock-bridge";
+import { emptyProfile, type ProfileOf } from "../profile-utils";
 
 const flat = { protocol: "trojan", id: "t1", remarks: "Home", address: "ex.com", port: 443 };
 
@@ -28,39 +30,68 @@ describe("mockBridge", () => {
     expect(restored.state.profiles).toEqual(before.profiles);
   });
 
-  it("refuses an import intent it would have to migrate", async () => {
+  it("applies an import intent the way the backend does, dropping a stale profile", async () => {
     const before = await mockBridge.readState();
     const incoming = await backupWith([flat]);
+    const next = await mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" });
+    expect(next.profiles).toEqual(before.profiles);
+  });
+
+  it("refuses a backup written by a newer schema", async () => {
+    const before = await mockBridge.readState();
+    const incoming = { ...(await backupWith([])), schemaVersion: SCHEMA_VERSION + 1 };
     await expect(
       mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" }),
-    ).rejects.toBeInstanceOf(ZodError);
+    ).rejects.toThrow("newer app version");
     expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
   });
 
+  it("lets two overlapping mutations both land", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const [first, second] = await Promise.all([
+        mockBridge.mutate({ kind: "ensureGroup", id: "g-one", name: "One", subId: null }),
+        mockBridge.mutate({ kind: "ensureGroup", id: "g-two", name: "Two", subId: null }),
+      ]);
+      // The first intent's reply cannot know about the second; the second runs on top
+      // of it, and the state keeps both.
+      expect(first.groups.some((g) => g.id === "g-one")).toBe(true);
+      expect(second.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
+      const after = await mockBridge.readState();
+      expect(after.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
   it("exports unpinned profile and refuses pinned tuic or spki profile", async () => {
-    const unpinnedTuic = {
-      protocol: "tuic",
-      meta: { id: "t1", remarks: "TuicNode" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-    } as Profile;
+    const tuicBase = emptyProfile("tuic") as ProfileOf<"tuic">;
+    const unpinnedTuic: ProfileOf<"tuic"> = {
+      ...tuicBase,
+      meta: { ...tuicBase.meta, id: "t1", remarks: "TuicNode" },
+      endpoint: { ...tuicBase.endpoint, address: "1.2.3.4", port: 443 },
+    };
     expect(await mockBridge.buildShareLink(unpinnedTuic)).toContain("tuic://");
 
-    const pinnedTuic = {
-      protocol: "tuic",
-      meta: { id: "t2", remarks: "PinnedTuic" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { pcs: "abcdef" },
-    } as unknown as Profile;
+    const pinnedTuic: ProfileOf<"tuic"> = {
+      ...unpinnedTuic,
+      meta: { ...unpinnedTuic.meta, id: "t2", remarks: "PinnedTuic" },
+      tls: { ...unpinnedTuic.tls, pcs: "abcdef" },
+    };
     await expect(mockBridge.buildShareLink(pinnedTuic)).rejects.toThrow(
       "tuic share links do not support TLS pinning",
     );
 
-    const spkiVless = {
-      protocol: "vless",
-      meta: { id: "v1", remarks: "SpkiVless" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "tls", pcs: "abcdef", pcsKind: "spki" },
-    } as unknown as Profile;
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const spkiVless: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: { ...vlessBase.meta, id: "v1", remarks: "SpkiVless" },
+      endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...vlessBase.tls, security: "tls", pcs: "abcdef", pcsKind: "spki" },
+    };
     await expect(mockBridge.buildShareLink(spkiVless)).rejects.toThrow(
       "vless share links do not support public key (SPKI) pinning",
     );
@@ -68,52 +99,60 @@ describe("mockBridge", () => {
 
   it("uses the same effective pin and validation as share export", async () => {
     const validPin = "0123456789abcdef".repeat(4);
-    const malformedVless = {
-      protocol: "vless",
-      meta: { id: "v2", remarks: "Malformed" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "tls", pcs: "bad", pcsKind: "cert" },
-    } as unknown as Profile;
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const malformedVless: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: { ...vlessBase.meta, id: "v2", remarks: "Malformed" },
+      endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...vlessBase.tls, security: "tls", pcs: "bad", pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(malformedVless)).rejects.toThrow(
       "vless share link has an unreadable TLS pin",
     );
 
-    const noncanonicalVless = {
+    const noncanonicalVless: ProfileOf<"vless"> = {
       ...malformedVless,
-      tls: { security: "tls", pcs: `${"A".repeat(42)}B=`, pcsKind: "cert" },
-    } as unknown as Profile;
+      tls: { ...malformedVless.tls, security: "tls", pcs: `${"A".repeat(42)}B=`, pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(noncanonicalVless)).rejects.toThrow(
       "vless share link has an unreadable TLS pin",
     );
 
-    const prefixedBase64 = {
+    const prefixedBase64: ProfileOf<"vless"> = {
       ...malformedVless,
-      tls: { security: "tls", pcs: `sha256- ${"A".repeat(43)}=`, pcsKind: "cert" },
-    } as unknown as Profile;
+      tls: {
+        ...malformedVless.tls,
+        security: "tls",
+        pcs: `sha256- ${"A".repeat(43)}=`,
+        pcsKind: "cert",
+      },
+    };
     await expect(mockBridge.buildShareLink(prefixedBase64)).resolves.toContain("vless://");
 
-    const dormantLeaf = {
+    const dormantLeaf: ProfileOf<"vless"> = {
       ...malformedVless,
-      meta: { id: "v3", remarks: "Dormant" },
-      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
-    } as unknown as Profile;
+      meta: { ...malformedVless.meta, id: "v3", remarks: "Dormant" },
+      tls: { ...malformedVless.tls, security: "none", pcs: validPin, pcsKind: "leafcert" },
+    };
     await expect(mockBridge.buildShareLink(dormantLeaf)).resolves.toContain("vless://");
 
-    const hysteria = {
-      protocol: "hysteria2",
-      meta: { id: "h1", remarks: "Hysteria" },
-      endpoint: { address: "1.2.3.4", port: 443 },
+    const hysteriaBase = emptyProfile("hysteria2") as ProfileOf<"hysteria2">;
+    const hysteria: ProfileOf<"hysteria2"> = {
+      ...hysteriaBase,
+      meta: { ...hysteriaBase.meta, id: "h1", remarks: "Hysteria" },
+      endpoint: { ...hysteriaBase.endpoint, address: "1.2.3.4", port: 443 },
       pinSha256: validPin,
-      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
-    } as unknown as Profile;
+      tls: { ...hysteriaBase.tls, security: "none", pcs: validPin, pcsKind: "leafcert" },
+    };
     await expect(mockBridge.buildShareLink(hysteria)).resolves.toContain("hysteria2://");
 
-    const shadowtls = {
-      protocol: "shadowtls",
-      meta: { id: "s1", remarks: "ShadowTLS" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "none", pcs: validPin, pcsKind: "cert" },
-    } as unknown as Profile;
+    const shadowtlsBase = emptyProfile("shadowtls") as ProfileOf<"shadowtls">;
+    const shadowtls: ProfileOf<"shadowtls"> = {
+      ...shadowtlsBase,
+      meta: { ...shadowtlsBase.meta, id: "s1", remarks: "ShadowTLS" },
+      endpoint: { ...shadowtlsBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...shadowtlsBase.tls, security: "none", pcs: validPin, pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(shadowtls)).rejects.toThrow(
       "shadowtls share links do not support TLS pinning",
     );
@@ -154,21 +193,16 @@ describe("mockBridge", () => {
   });
 
   it("handles __proto__ profile IDs, Rust whitespace trimming, empty sourceSubId, immutable legacy routes, and duplicate profile IDs", async () => {
-    const { applyMutation, normalizeRoutes, resolveRouteAssignments } = await import(
-      "../apply-mutation"
-    );
     const before = await mockBridge.readState();
     try {
-      const protoProfile = {
-        protocol: "vless",
-        meta: { id: "__proto__", remarks: "Proto", groupId: "g-main" },
-        endpoint: { address: "1.2.3.4", port: 443 },
+      const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+      const protoProfile: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "__proto__", remarks: "Proto", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
         uuid: "u1",
-      } as unknown as Profile;
-      const assignments = resolveRouteAssignments({
-        profiles: [protoProfile],
-        routes: before.routes,
-      });
+      };
+      const assignments = await resolveRouteAssignments([protoProfile], before.routes);
       expect(Object.keys(assignments)).toEqual(["__proto__"]);
       expect(Object.entries(assignments)).toEqual([
         ["__proto__", { routeId: "route-default", reason: "default" }],
@@ -180,7 +214,7 @@ describe("mockBridge", () => {
 
       const inputRoutes = [...before.routes];
       const initialBlocks = [...(inputRoutes[0].blocks ?? [])];
-      const normalized = normalizeRoutes({
+      const normalized = await normalizeRoutes({
         ...before,
         routes: inputRoutes,
         routingRules: [
@@ -203,20 +237,20 @@ describe("mockBridge", () => {
       expect(inputRoutes[0].blocks).toEqual(initialBlocks);
       expect(normalized.routes[0].blocks).toHaveLength(initialBlocks.length + 1);
 
-      let state = applyMutation(before, {
+      let state = await applyMutation(before, {
         kind: "ensureGroup",
         id: "g-prov",
         name: "Provider",
         subId: null,
       });
-      state = applyMutation(state, {
+      state = await applyMutation(state, {
         kind: "ensureGroup",
         id: "g-bom",
         name: "\uFEFFProvider",
         subId: null,
       });
       expect(state.groups.some((g) => g.id === "g-bom")).toBe(true);
-      const unchanged = applyMutation(state, {
+      const unchanged = await applyMutation(state, {
         kind: "ensureGroup",
         id: "g-ws",
         name: " \t\n ",
@@ -235,7 +269,7 @@ describe("mockBridge", () => {
           },
         ],
       };
-      const imported = applyMutation(withEmptyOwner, {
+      const imported = await applyMutation(withEmptyOwner, {
         kind: "importRoutePackage",
         id: "r-pkg",
         package: {
@@ -249,40 +283,40 @@ describe("mockBridge", () => {
         { blockId: "block", enabled: true },
       ]);
 
-      const p1 = {
-        protocol: "vless",
-        meta: { id: "dup-1", remarks: "One", groupId: "g-main" },
-        endpoint: { address: "1.2.3.4", port: 443 },
+      const p1: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "dup-1", remarks: "One", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
         uuid: "u1",
-      } as unknown as Profile;
-      const withP1 = applyMutation(before, { kind: "addProfiles", profiles: [p1] });
-      expect(() =>
+      };
+      const withP1 = await applyMutation(before, { kind: "addProfiles", profiles: [p1] });
+      await expect(
         applyMutation(withP1, {
           kind: "addProfiles",
           profiles: [{ ...p1, meta: { ...p1.meta, groupId: "g-other" } }],
         }),
-      ).toThrow("duplicate profile id: dup-1");
-      expect(() =>
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
         applyMutation(before, {
           kind: "replaceState",
           state: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
         }),
-      ).toThrow("duplicate profile id: dup-1");
-      expect(() =>
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
         applyMutation(withP1, {
           kind: "cloneProfile",
           id: "dup-1",
           newId: "dup-1",
           remarks: "Copy",
         }),
-      ).toThrow("duplicate profile id: dup-1");
-      expect(() =>
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
         applyMutation(before, {
           kind: "importBackup",
           mode: "merge",
           incoming: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
         }),
-      ).toThrow("duplicate profile id: dup-1");
+      ).rejects.toThrow("duplicate profile id: dup-1");
       await expect(
         mockBridge.mutate({
           kind: "cloneProfile",

@@ -12,13 +12,13 @@ import type {
 } from "../../generated/bindings";
 import { DEFAULT_ROUTE_ID, NEW_SUB_DEFAULTS } from "../../generated/defaults";
 import { mergeSettings } from "../../store/defaults";
+import type { AppState, MutationIntent, Subscription } from "../bridge";
 import {
   applyMutation,
   normalizeProfile,
   resolveRouteAssignments,
   subOwnership,
-} from "../apply-mutation";
-import type { AppState, MutationIntent, Subscription } from "../bridge";
+} from "../kasumi-wasm";
 
 interface ParityCase {
   name: string;
@@ -161,9 +161,9 @@ function normalizeRoute(r: Route): Route {
   };
 }
 
-function canonicalState(state: AppState): AppState {
+async function canonicalState(state: AppState): Promise<AppState> {
   return {
-    profiles: state.profiles.map((p: Profile) => normalizeProfile(p)),
+    profiles: await Promise.all(state.profiles.map((p: Profile) => normalizeProfile(p))),
     groups: state.groups.map(normalizeGroup),
     subscriptions: state.subscriptions.map(normalizeSub),
     ruleBlocks: state.ruleBlocks.map(normalizeBlock),
@@ -182,10 +182,15 @@ function canonicalState(state: AppState): AppState {
 }
 
 describe("mutation parity corpus", () => {
-  it.each(corpus.cases)("$name", (c) => {
+  it.each(corpus.cases)("$name", async (c) => {
     const initial = buildState(c.state);
     if (c.expectedSubOwnership) {
-      const actualOwnership = subOwnership(initial, c.expectedSubOwnership.subId);
+      const actualOwnership = await subOwnership(
+        initial.groups,
+        initial.profiles,
+        initial.subscriptions,
+        c.expectedSubOwnership.subId,
+      );
       expect({
         emptyOwnedGroup: actualOwnership.emptyOwnedGroup
           ? normalizeGroup(actualOwnership.emptyOwnedGroup)
@@ -195,16 +200,18 @@ describe("mutation parity corpus", () => {
     }
 
     if (c.expectedError) {
-      expect(() => applyMutation(initial, c.intent)).toThrow(c.expectedError);
+      await expect(applyMutation(initial, c.intent)).rejects.toThrow(c.expectedError);
       return;
     }
 
-    const actual = applyMutation(initial, c.intent);
+    const actual = await applyMutation(initial, c.intent);
     const expected = buildState(c.expected ?? {});
-    expect(canonicalState(actual)).toEqual(canonicalState(expected));
+    expect(await canonicalState(actual)).toEqual(await canonicalState(expected));
 
     if (c.expectedRouteAssignments) {
-      expect(resolveRouteAssignments(actual)).toEqual(c.expectedRouteAssignments);
+      expect(await resolveRouteAssignments(actual.profiles, actual.routes)).toEqual(
+        c.expectedRouteAssignments,
+      );
     }
   });
 });

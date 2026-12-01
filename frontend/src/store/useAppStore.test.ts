@@ -22,11 +22,13 @@ type BridgeMock = {
 import { SCHEMA_VERSION } from "../generated/defaults";
 import {
   applyMutation,
+  buildRouteShare,
+  parseRoutePackage,
   resolveRouteAssignments,
   routingPackage,
   subOwnership,
-} from "../lib/apply-mutation";
-import { DEFAULT_ROUTE_ID, exportRoutePackage, newRoute, parseRoutePackage } from "../lib/routes";
+} from "../lib/kasumi-wasm";
+import { DEFAULT_ROUTE_ID, newRoute } from "../lib/routes";
 import { uid } from "../lib/utils";
 import { EMPTY_SETTINGS } from "./defaults";
 
@@ -308,14 +310,11 @@ beforeEach(async () => {
   bridge.mutate.mockImplementation(emulate);
   bridge.resolveRoutes.mockImplementation(async () => {
     const s = useAppStore.getState();
-    return resolveRouteAssignments({ profiles: s.profiles, routes: s.routes });
+    return resolveRouteAssignments(s.profiles, s.routes);
   });
   bridge.subOwnership.mockImplementation(async (subId) => {
     const s = useAppStore.getState();
-    return subOwnership(
-      { groups: s.groups, profiles: s.profiles, subscriptions: s.subscriptions },
-      subId,
-    );
+    return subOwnership(s.groups, s.profiles, s.subscriptions, subId);
   });
   // The restore command applies the same intent and reports nothing left out.
   bridge.importBackup.mockImplementation(async (incoming, mode) => ({
@@ -899,12 +898,11 @@ describe("useAppStore", () => {
   it("an imported route reuses a block that is already here", async () => {
     const rule = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block" };
     useAppStore.setState({ ...withBlock([rule]) });
-    const pkg = parseRoutePackage(
-      exportRoutePackage(
-        { ...newRoute("x", "Shared"), blocks: [{ blockId: "b1", enabled: true }] },
-        useAppStore.getState().ruleBlocks,
-      ),
+    const share = await buildRouteShare(
+      { ...newRoute("x", "Shared"), blocks: [{ blockId: "b1", enabled: true }] },
+      useAppStore.getState().ruleBlocks,
     );
+    const pkg = await parseRoutePackage(share.exportJson);
     expect(pkg).not.toBeNull();
     if (!pkg) return;
     const id = await useAppStore.getState().importRoutePackage(pkg);
@@ -1418,7 +1416,7 @@ describe("useAppStore", () => {
     );
     const s = useAppStore.getState();
     expect(s.settings.mux).toBe(true);
-    expect(s.subscriptions[0].pendingChanges).toEqual([]);
+    expect(s.subscriptions[0].pendingChanges ?? []).toEqual([]);
     expect(s.subscriptions[0].decisions?.[0]).toMatchObject({ digest: "d1", accepted: true });
   });
 
@@ -1451,7 +1449,7 @@ describe("useAppStore", () => {
   it("a Happ routing profile comes in as a route package and reuses an identical block", async () => {
     bridge.readState.mockResolvedValue(makeState());
     await useAppStore.getState().hydrate();
-    const pkg = routingPackage(SCANNED);
+    const pkg = await routingPackage(SCANNED);
 
     const first = await useAppStore.getState().importRoutePackage(pkg);
     const second = await useAppStore.getState().importRoutePackage(pkg);
@@ -1475,7 +1473,7 @@ describe("useAppStore", () => {
   });
 
   it("a route package never shares a provider's block", async () => {
-    const pkg = routingPackage(SCANNED);
+    const pkg = await routingPackage(SCANNED);
     const provider = {
       id: "sub-block-s1",
       name: "Scanned",
@@ -1597,10 +1595,8 @@ describe("useAppStore", () => {
       id: "s1",
       message: "socket closed",
     });
-    expect(useAppStore.getState().subscriptions[0]).toMatchObject({
-      lastError: "socket closed",
-      lastErrorKind: null,
-    });
+    expect(useAppStore.getState().subscriptions[0].lastError).toBe("socket closed");
+    expect(useAppStore.getState().subscriptions[0].lastErrorKind ?? null).toBeNull();
   });
 
   it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {

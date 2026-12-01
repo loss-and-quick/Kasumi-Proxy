@@ -1,16 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { buildRouteGraph } from "../../features/routes/graph";
 import type { Route, RoutingRule } from "../../generated/bindings";
-import {
-  catchAllBlockIndex,
-  DEFAULT_ROUTE_ID,
-  exportRoutePackage,
-  flattenRoute,
-  newRoute,
-  parseRoutePackage,
-  type RuleBlock,
-  setProfileRoute,
-} from "../routes";
+import { mergeSettings } from "../../store/defaults";
+import type { AppState } from "../bridge";
+import { applyMutation, buildRouteShare, parseRoutePackage } from "../kasumi-wasm";
+import { emptyProfile, type ProfileOf } from "../profile-utils";
+import { catchAllBlockIndex, DEFAULT_ROUTE_ID, newRoute, type RuleBlock } from "../routes";
 
 const rule = (id: string, fields: Partial<RoutingRule> = {}): RoutingRule => ({
   id,
@@ -27,6 +22,23 @@ const route = (id: string, blocks: string[], fields: Partial<Route> = {}): Route
   ...fields,
 });
 
+const baseState = (routes: Route[], profileIds: string[] = []): AppState => {
+  const template = emptyProfile("vless") as ProfileOf<"vless">;
+  return {
+    profiles: profileIds.map((id) => ({
+      ...template,
+      meta: { ...template.meta, id, remarks: id },
+    })),
+    groups: [{ id: "g-main", name: "Main" }],
+    subscriptions: [],
+    ruleBlocks: [],
+    routes,
+    assetFiles: [],
+    settings: mergeSettings({}),
+    activeId: null,
+  };
+};
+
 describe("routes", () => {
   it("finds the block after which nothing is reached", () => {
     // The backend's answer: "rest" in block "all" matches everything.
@@ -40,36 +52,51 @@ describe("routes", () => {
     expect(catchAllBlockIndex(off, catchAll)).toBe(-1);
   });
 
-  it("a profile pinned to the default route leaves its group's route", () => {
-    const routes = setProfileRoute(
+  it("a profile pinned to the default route leaves its group's route", async () => {
+    const initial = baseState(
       [route(DEFAULT_ROUTE_ID, []), route("team", [], { groups: ["g2"], profiles: ["b"] })],
-      "b",
-      DEFAULT_ROUTE_ID,
+      ["b"],
     );
-    expect(routes.map((r) => r.profiles)).toEqual([["b"], []]);
-    expect(setProfileRoute(routes, "b", null)[0].profiles).toEqual([]);
+    const pinned = await applyMutation(initial, {
+      kind: "setProfileRoute",
+      profileId: "b",
+      routeId: DEFAULT_ROUTE_ID,
+    });
+    expect(pinned.routes.map((r) => r.profiles)).toEqual([["b"], []]);
+    const cleared = await applyMutation(pinned, {
+      kind: "setProfileRoute",
+      profileId: "b",
+      routeId: null,
+    });
+    expect(cleared.routes[0].profiles).toEqual([]);
   });
 
-  it("a shared route keeps its blocks and loses its profiles", () => {
+  it("a shared route keeps its blocks and loses its profiles", async () => {
     const blocks: RuleBlock[] = [{ id: "b", name: "B", rules: [rule("x", { outboundTag: "p1" })] }];
-    const text = exportRoutePackage(
+    const share = await buildRouteShare(
       route("work", ["b"], { profiles: ["p1"], finalOutbound: "direct" }),
       blocks,
     );
-    expect(text).not.toContain("p1");
-    const pkg = parseRoutePackage(text);
+    expect(share.exportJson).not.toContain("p1");
+    expect(share.namesProfiles).toBe(true);
+    const pkg = await parseRoutePackage(share.exportJson);
     expect(pkg?.finalOutbound).toBe("direct");
     expect(pkg?.blocks[0].rules[0].outboundTag).toBe("proxy");
-    expect(parseRoutePackage('[{"remarks":"x","outboundTag":"direct"}]')).toBeNull();
-    expect(parseRoutePackage("not json")).toBeNull();
+    expect(await parseRoutePackage('[{"remarks":"x","outboundTag":"direct"}]')).toBeNull();
+    expect(await parseRoutePackage("not json")).toBeNull();
   });
 
-  it("one list ends with the route's final outbound", () => {
+  it("one list ends with the route's final outbound", async () => {
     const blocks: RuleBlock[] = [{ id: "b", name: "B", rules: [rule("x")] }];
-    const flat = JSON.parse(flattenRoute(route("r", ["b"], { finalOutbound: "direct" }), blocks));
+    const directShare = await buildRouteShare(
+      route("r", ["b"], { finalOutbound: "direct" }),
+      blocks,
+    );
+    const flat = JSON.parse(directShare.flatJson);
     expect(flat.map((r: RoutingRule) => r.outboundTag)).toEqual(["direct", "direct"]);
     expect(flat[1].network).toBe("tcp,udp");
-    const proxied = JSON.parse(flattenRoute(route("r", ["b"]), blocks));
+    const proxiedShare = await buildRouteShare(route("r", ["b"]), blocks);
+    const proxied = JSON.parse(proxiedShare.flatJson);
     expect(proxied).toHaveLength(1);
   });
 

@@ -2,9 +2,9 @@
 // src/lib/mock-bridge.ts
 // Mock implementation of the Bridge interface for dev.
 // Swaps in at import time when VITE_BRIDGE_MODE=mock (default).
-// Dev-only: share parse/build and sub-apply are light stand-ins for the Rust
-// backend (deleted with this file in Phase 6); they only need to emit nested
-// profiles so the UI renders.
+// Domain logic (mutations, share links, route resolution, core resolution,
+// validation, request identity, backup migration) runs in kasumi-core via
+// kasumi-wasm; only simulated network/process/service state lives here.
 // ============================================================
 
 import type {
@@ -22,20 +22,6 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
-import {
-  DEFAULT_CORE_BY_PROTOCOL,
-  HAPP_VERSION,
-  INCY_VERSION,
-  SCHEMA_VERSION,
-  SHARE_LINK_SCHEMES,
-} from "../generated/defaults";
-import { ProfileSchema } from "../generated/schemas";
-import {
-  applyMutation,
-  resolveRouteAssignments,
-  routingPackage,
-  subOwnership,
-} from "./apply-mutation";
 import type {
   AppState,
   Bridge,
@@ -50,8 +36,8 @@ import type {
   ServiceStatus,
   TlsCertInfo,
 } from "./bridge";
-import { emptyProfile, type ProfileOf, profileAddress, profilePort } from "./profile-utils";
-import { exportRoutePackage, flattenRoute, parseRoutePackage, routeNamesProfiles } from "./routes";
+import * as wasm from "./kasumi-wasm";
+import { emptyProfile, type ProfileOf } from "./profile-utils";
 import { seedAppState } from "./seed";
 import { uid } from "./utils";
 
@@ -75,14 +61,6 @@ function mk<P extends Protocol>(
   return base;
 }
 
-const safeRegex = (source: string): RegExp | null => {
-  try {
-    return new RegExp(source);
-  } catch {
-    return null;
-  }
-};
-
 /** Simulated state (in-memory, lost on reload) */
 let state: AppState = seedAppState();
 let serviceState: ServiceStatus = {
@@ -98,6 +76,33 @@ let serviceState: ServiceStatus = {
   tetherOffloadBypass: false,
 };
 
+/** Tail of the queue of state transitions waiting to run. */
+let pending: Promise<unknown> = Promise.resolve();
+
+/**
+ * Run one read-modify-write of `state` after every earlier one. A transition reads
+ * `state` before awaiting the domain logic, so two overlapping calls would otherwise
+ * both start from the same snapshot and the later one would drop the earlier one.
+ */
+function serialized<T>(transition: () => Promise<T>): Promise<T> {
+  const next = pending.then(transition, transition);
+  pending = next.catch(() => undefined);
+  return next;
+}
+
+/** The state as a caller gets it: copies of the collections it may edit. */
+function snapshot(): AppState {
+  return {
+    ...state,
+    profiles: [...state.profiles],
+    groups: [...state.groups],
+    subscriptions: [...state.subscriptions],
+    ruleBlocks: [...state.ruleBlocks],
+    routes: [...state.routes],
+    assetFiles: [...state.assetFiles],
+  };
+}
+
 function cloneServiceStatus(): ServiceStatus {
   return { ...serviceState };
 }
@@ -105,6 +110,47 @@ function cloneServiceStatus(): ServiceStatus {
 /** Simulated ping latencies by profile ID (randomized each call) */
 function simPing(): number {
   return Math.floor(Math.random() * 200) + 10 + Math.floor(Math.random() * 150);
+}
+
+/** Start the simulated service for `profileId`. Runs inside the transition queue. */
+async function simStart(profileId: string): Promise<ServiceStatus> {
+  state.activeId = profileId;
+  serviceState = {
+    ...serviceState,
+    state: "connecting",
+    activeId: profileId,
+  };
+  await new Promise((r) => setTimeout(r, 600));
+  serviceState = {
+    ...serviceState,
+    state: "connected",
+    pendingRestart: false,
+    uploadBytes: Math.floor(Math.random() * 500000),
+    downloadBytes: Math.floor(Math.random() * 2000000),
+    uptimeSec: 0,
+    latencyMs: simPing(),
+  };
+  setInterval(() => {
+    serviceState.uptimeSec++;
+    serviceState.uploadBytes += Math.floor(Math.random() * 100);
+    serviceState.downloadBytes += Math.floor(Math.random() * 500);
+  }, 1000);
+  return cloneServiceStatus();
+}
+
+/** Stop the simulated service. Runs inside the transition queue. */
+async function simStop(): Promise<ServiceStatus> {
+  state.activeId = null;
+  serviceState = {
+    ...serviceState,
+    state: "stopped",
+    activeId: null,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    uptimeSec: 0,
+    latencyMs: null,
+  };
+  return cloneServiceStatus();
 }
 
 /** Simulate a subscription fetch: return a few nested profiles */
@@ -133,148 +179,21 @@ function simFetchSub(url: string): Profile[] {
   ];
 }
 
-const isEncryptedLink = (s: string) => /^(happ:\/\/crypt[2-5]?|incy:\/\/crypt1)\//i.test(s);
-
-/** Dev stand-in for the backend's `import_input`: the same sorting, roughly, without
- *  decrypting (any `happ://crypt` or `incy://crypt1` link passes) and with a lenient routing decode. */
-function simResolveToken(token: string): MockInput {
-  const lower = token.toLowerCase();
-  const plainUrl = (s: string) => /^https?:\/\/[^@/]+(\/|$)/i.test(s);
-  if (isEncryptedLink(token)) return { sub: token, encrypted: true };
-  if (!lower.startsWith("happ://"))
-    return plainUrl(token) ? { sub: token, encrypted: false } : null;
-  const rest = token.slice("happ://".length);
-  if (/^add\//i.test(rest)) {
-    const inner = decodeURIComponent(rest.slice(4));
-    if (isEncryptedLink(inner)) return { sub: inner, encrypted: true };
-    return plainUrl(inner) ? { sub: inner, encrypted: false } : { unsupported: "invalid" };
-  }
-  if (/^routing\/off\/?$/i.test(rest)) return { unsupported: "routingOff" };
-  const routing = /^routing\/(on)?add\/(.+)$/i.exec(rest);
-  if (routing) {
-    try {
-      const p = JSON.parse(atob(routing[2])) as Record<string, unknown>;
-      const list = (k: string) => (Array.isArray(p[k]) ? (p[k] as string[]) : []);
-      return {
-        routing: {
-          name: typeof p.Name === "string" && p.Name ? p.Name : "Routing",
-          directSites: list("DirectSites"),
-          directIp: list("DirectIp"),
-          proxySites: list("ProxySites"),
-          proxyIp: list("ProxyIp"),
-          blockSites: list("BlockSites"),
-          blockIp: list("BlockIp"),
-          globalProxy: typeof p.GlobalProxy === "boolean" ? p.GlobalProxy : null,
-          ignoredFields: Object.keys(p).filter((k) => /Dns|geo|DomainStrategy/i.test(k)),
-        },
-        activate: !!routing[1],
-      };
-    } catch {
-      return { unsupported: "invalid" };
-    }
-  }
-  if (/^send_to_device\//i.test(rest)) return { unsupported: "sendToDevice" };
-  if (/^(toggle|connect|disconnect|open|close)(_without_ui)?\/?$/i.test(rest))
-    return { unsupported: "control" };
-  return { unsupported: "invalid" };
-}
-
-/** Dev stand-in for the backend's `extract_uris`: a link in one of its share-link
- *  schemes, or `http`/`https` with userinfo (an HTTP proxy, not a subscription). */
-export function isShareLink(line: string): boolean {
-  const m = /^([a-z0-9+]+):\/\/(\S*)/i.exec(line.trim());
-  if (!m) return false;
-  const scheme = m[1].toLowerCase();
-  if (scheme === "http" || scheme === "https") return /^[^/@]*@/.test(m[2]);
-  return SHARE_LINK_SCHEMES.includes(scheme);
-}
-
-type MockInput =
-  | { sub: string; encrypted: boolean }
-  | { routing: ResolvedImport["routing"][number]["routing"]; activate: boolean }
-  | { unsupported: ResolvedImport["unsupported"][number]["kind"] }
-  | null;
-
-function simResolveImport(text: string): ResolvedImport {
-  const out: ResolvedImport = { subscriptions: [], routing: [], unsupported: [], shareText: "" };
-  const rest: string[] = [];
-  for (const line of text.trim().split(/\r?\n/)) {
-    const tokens = line.trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) continue;
-    const inputs = tokens.map(simResolveToken);
-    if (inputs.some((x) => x === null)) {
-      rest.push(line);
-      continue;
-    }
-    inputs.forEach((x, i) => {
-      if (!x) return;
-      if ("sub" in x)
-        out.subscriptions.push({
-          url: x.sub,
-          encrypted: x.encrypted,
-          name: null,
-          client: /^incy:/i.test(x.sub) ? "incy" : "happ",
-        });
-      else if ("routing" in x)
-        out.routing.push({
-          routing: x.routing,
-          package: routingPackage(x.routing),
-          activate: x.activate,
-        });
-      else out.unsupported.push({ text: tokens[i], kind: x.unsupported });
-    });
-  }
-  out.shareText = rest.join("\n");
-  return out;
-}
-
 export const mockBridge: Bridge = {
-  async start(profileId: string) {
-    state.activeId = profileId;
-    serviceState = {
-      ...serviceState,
-      state: "connecting",
-      activeId: profileId,
-    };
-    // Simulate async service start
-    await new Promise((r) => setTimeout(r, 600));
-    serviceState = {
-      ...serviceState,
-      state: "connected",
-      pendingRestart: false,
-      uploadBytes: Math.floor(Math.random() * 500000),
-      downloadBytes: Math.floor(Math.random() * 2000000),
-      uptimeSec: 0,
-      latencyMs: simPing(),
-    };
-    // Start uptime counter
-    setInterval(() => {
-      serviceState.uptimeSec++;
-      serviceState.uploadBytes += Math.floor(Math.random() * 100);
-      serviceState.downloadBytes += Math.floor(Math.random() * 500);
-    }, 1000);
-    return cloneServiceStatus();
+  start(profileId: string) {
+    return serialized(() => simStart(profileId));
   },
 
-  async stop() {
-    serviceState = {
-      ...serviceState,
-      state: "stopped",
-      activeId: null,
-      uploadBytes: 0,
-      downloadBytes: 0,
-      uptimeSec: 0,
-      latencyMs: null,
-    };
-    return cloneServiceStatus();
+  stop() {
+    return serialized(simStop);
   },
 
-  async restart() {
-    await this.stop();
-    if (state.activeId) {
-      return this.start(state.activeId);
-    }
-    return cloneServiceStatus();
+  restart() {
+    return serialized(async () => {
+      const activeId = state.activeId;
+      await simStop();
+      return activeId ? simStart(activeId) : cloneServiceStatus();
+    });
   },
 
   async status(): Promise<ServiceStatus> {
@@ -299,8 +218,7 @@ export const mockBridge: Bridge = {
 
   async ping(_profileId: string): Promise<number> {
     await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
-    const ms = simPing();
-    return ms;
+    return simPing();
   },
 
   async pingAll(
@@ -327,8 +245,7 @@ export const mockBridge: Bridge = {
 
   async realPing(_profileId: string): Promise<number> {
     await new Promise((r) => setTimeout(r, 800 + Math.random() * 1200));
-    const ms = Math.random() < 0.15 ? -1 : simPing();
-    return ms;
+    return Math.random() < 0.15 ? -1 : simPing();
   },
 
   async probeConnection(): Promise<ConnectionProbe> {
@@ -346,7 +263,7 @@ export const mockBridge: Bridge = {
     const results: Record<string, number> = {};
     const CONCURRENCY = 3;
     const want = new Set(ids);
-    const profiles = state.profiles.filter((p) => want.has(p.meta.id));
+    const profiles = state.profiles.filter((x) => want.has(x.meta.id));
     let i = 0;
     const worker = async () => {
       while (i < profiles.length) {
@@ -363,8 +280,7 @@ export const mockBridge: Bridge = {
 
   async speedTest(_profileId: string): Promise<number> {
     await new Promise((r) => setTimeout(r, 3000 + Math.random() * 5000));
-    const bps = Math.random() < 0.15 ? -1 : Math.floor(500_000 + Math.random() * 9_500_000);
-    return bps;
+    return Math.random() < 0.15 ? -1 : Math.floor(500_000 + Math.random() * 9_500_000);
   },
 
   async speedTestAll(
@@ -393,7 +309,6 @@ export const mockBridge: Bridge = {
   },
 
   testLog(_profileId, kind): Promise<string> {
-    // The UI only opens this from a failed (`err`) check, so emit a sample core log.
     const stamp = new Date().toISOString();
     return Promise.resolve(`${stamp} [MOCK:${kind}] starting test core on 127.0.0.1:24600
 ${stamp} [MOCK:${kind}] [Warning] failed to dial to upstream: dial tcp: i/o timeout
@@ -405,154 +320,72 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   },
 
   readState(): Promise<AppState> {
-    return Promise.resolve({
-      ...state,
-      profiles: [...state.profiles],
-      groups: [...state.groups],
-      subscriptions: [...state.subscriptions],
-      ruleBlocks: [...state.ruleBlocks],
-      routes: [...state.routes],
-      assetFiles: [...state.assetFiles],
+    return Promise.resolve(snapshot());
+  },
+
+  mutate(intent) {
+    return serialized(async () => {
+      state = await wasm.applyMutation(state, intent);
+      if (intent.kind === "setSettings" && serviceState.state === "connected") {
+        serviceState = { ...serviceState, pendingRestart: true };
+      }
+      return snapshot();
     });
   },
 
-  async mutate(intent) {
-    // The schema migrations live only in Rust, so the mock restores just a
-    // backup that already has the current shape.
-    if (intent.kind === "importBackup") ProfileSchema.array().parse(intent.incoming.profiles ?? []);
-    // No backend in dev: apply the intent locally with the same logic the Rust
-    // backend runs, then return the canonical state.
-    state = applyMutation(state, intent);
-    // Like the backend: a settings change while running waits for a restart.
-    if (intent.kind === "setSettings" && serviceState.state === "connected")
-      serviceState = { ...serviceState, pendingRestart: true };
-    return this.readState();
-  },
-
   async fetchSubscription(url: string): Promise<Profile[]> {
-    // Simulate network delay
     await new Promise((r) => setTimeout(r, 800));
     return simFetchSub(url);
   },
 
-  // Dev stand-in for the backend's server-side apply: fetch + filter + stamp +
-  // replace this subscription's profiles in the in-memory state.
-  async applySubscription(subId: string): Promise<AppState> {
-    const sub = state.subscriptions.find((x) => x.id === subId);
-    if (!sub) throw new Error(`subscription not found: ${subId}`);
-    await new Promise((r) => setTimeout(r, 800));
-    const re = sub.filter ? safeRegex(sub.filter) : null;
-    const mapped = simFetchSub(sub.url)
-      .filter((p) => !re || re.test(p.meta.remarks))
-      .map((p) => ({
-        ...p,
-        meta: { ...p.meta, subId: sub.id, groupId: sub.groupId ?? p.meta.groupId },
-      }));
-    const others = state.profiles.filter((p) => p.meta.subId !== sub.id);
-    state = { ...state, profiles: [...others, ...mapped] };
-    return this.readState();
+  applySubscription(subId: string): Promise<AppState> {
+    return serialized(async () => {
+      const sub = state.subscriptions.find((x) => x.id === subId);
+      if (!sub) throw new Error(`subscription not found: ${subId}`);
+      await new Promise((r) => setTimeout(r, 800));
+      state = await wasm.applySubscriptionProfiles(
+        state,
+        subId,
+        simFetchSub(sub.url),
+        new Date().toISOString(),
+      );
+      return snapshot();
+    });
   },
 
   async openUrl(url: string): Promise<void> {
     window.open(url, "_blank", "noopener,noreferrer");
   },
 
-  // A rough stand-in for happ-sub's request builder, enough for the identity UI.
   async resolveRequestIdentity({ subId, input }) {
     const sub = subId ? state.subscriptions.find((x) => x.id === subId) : undefined;
-    const defaults = input?.defaults ?? state.settings.requestIdentity;
-    const request = input?.request ?? sub?.request ?? {};
-    const ownUa = input ? input.userAgent : (sub?.userAgent ?? "");
-    const facts = { os: "Android", osVersion: "16", model: "Pixel 9", locale: "ru-RU" };
-    const pick = (...v: (string | null | undefined)[]) => v.find((x) => x?.trim()) ?? "";
-    if ((input?.client ?? sub?.client) === "incy") {
-      const auto = "6B1F0C2E-94D3-4A7B-8C15-2E9F0A7D4B31";
-      const own = request.hwid?.trim();
-      const hwid = own || auto;
-      const tag = pick(request.locale, defaults.locale, facts.locale).replace(/_/g, "-");
-      const headers = [
-        { name: "User-Agent", value: ownUa.trim() || `INCY/${INCY_VERSION}/android Dalvik/2.1.0` },
-        { name: "Accept", value: "*/*" },
-        { name: "Accept-Language", value: tag },
-      ];
-      if (request.sendHwid ?? defaults.sendHwid)
-        headers.push(
-          { name: "x-hwid", value: hwid },
-          { name: "x-device-os", value: "Android" },
-          { name: "x-ver-os", value: pick(request.osVersion, defaults.osVersion, facts.osVersion) },
-          {
-            name: "x-device-model",
-            value: `Google ${pick(request.deviceModel, defaults.deviceModel, facts.model)}`,
-          },
-        );
-      headers.push(
-        { name: "x-app-version", value: INCY_VERSION },
-        { name: "x-device-locale", value: tag.replace(/-/g, "_") },
-        { name: "x-client", value: "INCY" },
-      );
-      return {
-        hwid,
-        hwidSource: own ? "subscription" : "incyDerived",
-        autoHwid: auto,
-        autoHwidSource: "incyDerived",
-        facts,
-        headers,
-        cookieJar: false,
-        locks: { userAgent: false, sendHwid: false, hwidInCookie: false },
-        providerHidesDevice: false,
-        providerHwidCookie: false,
-      };
-    }
-    const autoHwid = "3f9c2a7be1d04c58";
-    const hwid = pick(request.hwid, defaults.hwid, autoHwid);
-    const hwidSource = request.hwid?.trim()
-      ? "subscription"
-      : defaults.hwid?.trim()
-        ? "settings"
-        : "happComputed";
-    // NodeHub pretends its provider sent `subscription-always-hwid-enable`.
-    const always = sub?.id === "s-nodes";
-    const send = always || (request.sendHwid ?? defaults.sendHwid);
-    const cookie = request.hwidInCookie ?? defaults.hwidInCookie;
-    const os = pick(request.deviceOs, defaults.deviceOs, facts.os);
-    const ua = pick(ownUa, defaults.userAgent) || `Happ/${HAPP_VERSION}/${os}/mock`;
-    const headers = [
-      { name: "Connection", value: "close" },
-      { name: "User-agent", value: ua },
-      {
-        name: "X-Device-Locale",
-        value: pick(request.locale, defaults.locale, facts.locale)
-          .split(/[-_.@]/)[0]
-          .toLowerCase(),
-      },
-    ];
-    if (send) {
-      if (!cookie) headers.push({ name: "X-HWID", value: hwid });
-      headers.push(
-        { name: "X-Device-OS", value: os },
-        { name: "X-Ver-OS", value: pick(request.osVersion, defaults.osVersion, facts.osVersion) },
-        {
-          name: "X-Device-model",
-          value: pick(request.deviceModel, defaults.deviceModel, facts.model),
+    const client = input?.client ?? sub?.client ?? "happ";
+    const isIncy = client === "incy";
+    return wasm.resolveRequestIdentity({
+      state,
+      subId: subId ?? null,
+      input: input ?? null,
+      facts: {
+        os: "Android",
+        osVersion: "16",
+        model: "Pixel 9",
+        locale: "ru-RU",
+        build: {
+          manufacturer: "",
+          brand: "",
+          device: "",
+          product: "",
+          board: "",
+          hardware: "",
         },
-      );
-      if (cookie) headers.push({ name: "Cookie", value: hwid });
-    }
-    return {
-      hwid,
-      hwidSource,
-      autoHwid,
-      autoHwidSource: "happComputed",
-      facts,
-      headers,
-      cookieJar: defaults.cookieJar,
-      locks: { userAgent: false, sendHwid: always, hwidInCookie: false },
-      providerHidesDevice: false,
-      providerHwidCookie: false,
-    };
+        desktop: null,
+      },
+      autoHwid: isIncy ? "6B1F0C2E-94D3-4A7B-8C15-2E9F0A7D4B31" : "3f9c2a7be1d04c58",
+      autoHwidSource: isIncy ? "incyDerived" : "happComputed",
+      metaEntries: sub?.id === "s-nodes" ? [["subscription-always-hwid-enable", "1"]] : [],
+    });
   },
 
-  // No backend daemon in dev, so headless sub-applies / asset refreshes never happen.
   onSubApplied() {
     return () => {};
   },
@@ -591,197 +424,64 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return { ok: true };
   },
 
-  // Dev stub: the generated per-protocol default table (no capability matrix — the
-  // real answer lives behind the backend's `resolveCores`).
-  async resolveCores(profiles: Profile[]) {
-    return profiles.map((p) => ({
-      resolved: p.meta.coreType ?? DEFAULT_CORE_BY_PROTOCOL[p.protocol],
-      forced: null,
-    }));
+  resolveCores(profiles: Profile[]) {
+    return wasm.resolveCores(profiles, state.profiles, state.settings);
   },
 
-  // Dev stub: every other stored profile (no loop check — the real answer lives
-  // behind the backend's `chainCandidates`).
-  async chainCandidates(profile: Profile) {
-    return state.profiles.filter((p) => p.meta.id !== profile.meta.id).map((p) => p.meta.id);
+  chainCandidates(profile: Profile) {
+    return wasm.chainCandidates(profile, state.profiles);
   },
 
-  // Dev stub: no core matrix (the real answer lives behind the backend's
-  // `chainConflicts`).
-  async chainConflicts(_profile: Profile) {
-    return [];
+  chainConflicts(profile: Profile) {
+    return wasm.chainConflicts(profile, state.profiles);
   },
 
-  async checkReadiness(_profileId?: string): Promise<ReadinessReport> {
-    return { profileId: _profileId ?? null, engine: null, ok: true, issues: [] };
+  checkReadiness(profileId?: string): Promise<ReadinessReport> {
+    return wasm.checkReadiness(state, profileId ?? null, false);
   },
 
-  // Dev stub: no clash check (the real answer lives behind the backend's
-  // `checkLocalPorts`).
-  async checkLocalPorts() {
-    return null;
+  checkLocalPorts(settings) {
+    return wasm.checkLocalPorts(settings, false);
   },
 
-  // Dev stub: flags nothing (the real answer lives behind the backend's
-  // `catchAllRules`).
-  async catchAllRules(rules) {
-    return rules.map(() => false);
+  catchAllRules(rules) {
+    return wasm.catchAllRules(rules);
   },
 
-  async resolveRoutes() {
-    return resolveRouteAssignments(state);
+  resolveRoutes() {
+    return wasm.resolveRouteAssignments(state.profiles, state.routes);
   },
 
-  async subOwnership(subId: string) {
-    return subOwnership(state, subId);
+  subOwnership(subId: string) {
+    return wasm.subOwnership(state.groups, state.profiles, state.subscriptions, subId);
   },
 
-  async validateProfile(profile: Profile): Promise<ProfileFieldIssue[]> {
-    const issues: ProfileFieldIssue[] = [];
-    if (!profile.meta.remarks.trim()) issues.push({ field: "remarks", issue: "remarksRequired" });
-    if ("endpoint" in profile && profile.endpoint) {
-      if (!profile.endpoint.address.trim())
-        issues.push({ field: "address", issue: "addressRequired" });
-      if (profile.endpoint.port < 1 || profile.endpoint.port > 65535)
-        issues.push({ field: "port", issue: "portOutOfRange" });
-    }
-    if ("uuid" in profile && typeof profile.uuid === "string" && !profile.uuid.trim()) {
-      issues.push({ field: "uuid", issue: "uuidRequired" });
-    }
-    const passwordNeeded =
-      ["trojan", "shadowsocks", "hysteria2", "tuic", "anytls"].includes(profile.protocol) ||
-      (profile.protocol === "shadowtls" && "version" in profile && profile.version !== 1);
-    if (
-      passwordNeeded &&
-      "password" in profile &&
-      typeof profile.password === "string" &&
-      !profile.password.trim()
-    ) {
-      issues.push({ field: "password", issue: "passwordRequired" });
-    }
-    if (profile.protocol === "wireguard") {
-      if (!profile.secretKey.trim())
-        issues.push({ field: "secretKey", issue: "secretKeyRequired" });
-      if (!profile.peerPublicKey.trim())
-        issues.push({ field: "peerPublicKey", issue: "peerPublicKeyRequired" });
-    }
-    if (
-      "transport" in profile &&
-      profile.transport &&
-      ["ws", "httpupgrade", "xhttp"].includes(profile.transport.kind)
-    ) {
-      const path = "path" in profile.transport ? profile.transport.path : "";
-      if (!path?.trim()) issues.push({ field: "path", issue: "pathRequired" });
-    }
-    if ("tls" in profile && profile.tls && profile.tls.security === "reality") {
-      if (!profile.tls.sni?.trim()) issues.push({ field: "sni", issue: "realitySniRequired" });
-      if (!profile.tls.publicKey?.trim())
-        issues.push({ field: "publicKey", issue: "publicKeyRequired" });
-    }
-    if (profile.protocol === "custom" && !profile.raw?.trim()) {
-      issues.push({ field: "raw", issue: "rawConfigRequired" });
-    }
-    return issues;
+  validateProfile(profile: Profile): Promise<ProfileFieldIssue[]> {
+    return wasm.validateProfile(profile);
   },
 
-  async switchProfileProtocol(cur: Profile, proto: Protocol): Promise<Profile> {
-    const next = emptyProfile(proto, cur.meta.groupId);
-    next.meta = {
-      ...next.meta,
-      id: cur.meta.id,
-      remarks: cur.meta.remarks,
-      subId: cur.meta.subId,
-      coreType: cur.meta.coreType,
-      via: cur.meta.via,
-    };
-    if ("endpoint" in next && "endpoint" in cur) next.endpoint = { ...cur.endpoint };
-    if ("tls" in next && next.tls && "tls" in cur && cur.tls) {
-      const security =
-        proto === "shadowsocks"
-          ? "none"
-          : cur.tls.security === "none"
-            ? next.tls.security
-            : cur.tls.security;
-      next.tls = { ...cur.tls, security };
-    }
-    if ("transport" in next && "transport" in cur && cur.transport) next.transport = cur.transport;
-    if ("uuid" in cur && "uuid" in next) next.uuid = cur.uuid;
-    if ("password" in cur && "password" in next) next.password = cur.password;
-    if ("username" in cur && "username" in next) next.username = cur.username;
-    if ("muxEnabled" in cur && "muxEnabled" in next) next.muxEnabled = cur.muxEnabled;
-    if ("flow" in cur && "flow" in next) next.flow = cur.flow;
-    if ("packetEncoding" in cur && "packetEncoding" in next)
-      next.packetEncoding = cur.packetEncoding;
-    if ("congestionControl" in cur && "congestionControl" in next)
-      next.congestionControl = cur.congestionControl;
-    return next;
+  switchProfileProtocol(cur: Profile, proto: Protocol): Promise<Profile> {
+    return wasm.switchProfileProtocol(cur, proto);
   },
 
-  async buildRouteShare(route: Route, blocks: RuleBlock[]): Promise<RouteSharePayload> {
-    return {
-      exportJson: exportRoutePackage(route, blocks),
-      flatJson: flattenRoute(route, blocks),
-      namesProfiles: routeNamesProfiles(route, blocks),
-    };
+  buildRouteShare(route: Route, blocks: RuleBlock[]): Promise<RouteSharePayload> {
+    return wasm.buildRouteShare(route, blocks);
   },
 
-  async parseRoutePackage(text: string): Promise<RoutePackage | null> {
-    return parseRoutePackage(text);
+  parseRoutePackage(text: string): Promise<RoutePackage | null> {
+    return wasm.parseRoutePackage(text);
   },
 
-  async validateAssetDraft(
-    draft: AssetDraftInput,
-    takenNames: string[],
-  ): Promise<AssetDraftIssue[]> {
-    const issues: AssetDraftIssue[] = [];
-    const name = draft.remarks.trim();
-    if (!name) {
-      issues.push({ field: "remarks", issue: "filenameEmpty" });
-    } else if (/[/\\"]/.test(name) || name.includes("..")) {
-      issues.push({ field: "remarks", issue: "filenameUnsafe" });
-    } else if (takenNames.includes(name)) {
-      issues.push({ field: "remarks", issue: "filenameTaken" });
-    }
-    if (!/^https?:\/\/\S+$/i.test(draft.url.trim())) {
-      issues.push({ field: "url", issue: "urlInvalid" });
-    }
-    return issues;
+  validateAssetDraft(draft: AssetDraftInput, takenNames: string[]): Promise<AssetDraftIssue[]> {
+    return wasm.validateAssetDraft(draft, takenNames);
   },
 
-  async analyzeRuleBlocks(blocks: RuleBlock[]): Promise<BlockCatchAllReport[]> {
-    return blocks.map((b) => ({
-      blockId: b.id,
-      catchAllRuleIds: [],
-      redundant: false,
-    }));
+  analyzeRuleBlocks(blocks: RuleBlock[]): Promise<BlockCatchAllReport[]> {
+    return wasm.analyzeRuleBlocks(blocks);
   },
 
-  async parseRoutingRules(text: string): Promise<RoutingRule[]> {
-    try {
-      const val = JSON.parse(text);
-      if (!Array.isArray(val) || val.length === 0) return [];
-      const rules: RoutingRule[] = [];
-      for (const item of val) {
-        if (!item || typeof item !== "object" || typeof item.outboundTag !== "string") return [];
-        rules.push({
-          id: typeof item.id === "string" && item.id.trim() ? item.id : uid(),
-          remarks: typeof item.remarks === "string" ? item.remarks : "",
-          enabled: item.enabled !== false,
-          outboundTag: item.outboundTag,
-          domain: Array.isArray(item.domain) ? item.domain : undefined,
-          ip: Array.isArray(item.ip) ? item.ip : undefined,
-          port: typeof item.port === "string" ? item.port : undefined,
-          network: item.network,
-          protocol: Array.isArray(item.protocol) ? item.protocol : undefined,
-          process: Array.isArray(item.process) ? item.process : undefined,
-          packageName: Array.isArray(item.packageName) ? item.packageName : undefined,
-          sourceIp: Array.isArray(item.sourceIp) ? item.sourceIp : undefined,
-        });
-      }
-      return rules;
-    } catch {
-      return [];
-    }
+  parseRoutingRules(text: string): Promise<RoutingRule[]> {
+    return wasm.parseRoutingRules(text);
   },
 
   async probeTlsCert(req: ProbeTlsCertRequest): Promise<TlsCertInfo> {
@@ -795,129 +495,28 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     };
   },
 
-  async validateFilterRegex(pattern: string): Promise<boolean> {
-    const trimmed = pattern.trim();
-    if (!trimmed) return true;
-    try {
-      const source = trimmed.startsWith("(?i)") ? trimmed.slice(4) : trimmed;
-      const flags = trimmed.startsWith("(?i)") ? "i" : "";
-      new RegExp(source, flags);
-      return true;
-    } catch {
-      return false;
-    }
+  validateFilterRegex(pattern: string): Promise<boolean> {
+    return wasm.validateFilterRegex(pattern);
   },
 
-  async checkSubscriptionUrlSecurity(urlString: string): Promise<SubscriptionUrlSecurity> {
-    try {
-      const parsed = new URL(urlString.trim());
-      const isInsecureHttp = parsed.protocol === "http:";
-      const host = parsed.hostname.toLowerCase();
-      let isLocalOrPrivate =
-        host === "localhost" ||
-        host.endsWith(".localhost") ||
-        host === "local" ||
-        host.endsWith(".local");
-      const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-      if (
-        unbracketed === "::1" ||
-        (unbracketed.includes(":") &&
-          /^(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]{0,2}):/i.test(unbracketed))
-      ) {
-        isLocalOrPrivate = true;
-      }
-      if (!isLocalOrPrivate) {
-        const parts = unbracketed.split(".").map(Number);
-        if (parts.length === 4 && !parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
-          if (
-            parts[0] === 10 ||
-            (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-            (parts[0] === 192 && parts[1] === 168) ||
-            parts[0] === 127 ||
-            (parts[0] === 169 && parts[1] === 254)
-          ) {
-            isLocalOrPrivate = true;
-          }
-        }
-      }
-      return {
-        isInsecureHttp,
-        isLocalOrPrivate,
-        suggestAllowInsecure: isLocalOrPrivate,
-      };
-    } catch {
-      return {
-        isInsecureHttp: false,
-        isLocalOrPrivate: false,
-        suggestAllowInsecure: false,
-      };
-    }
+  checkSubscriptionUrlSecurity(urlString: string): Promise<SubscriptionUrlSecurity> {
+    return wasm.checkSubscriptionUrlSecurity(urlString);
   },
 
-  // Dev stub: one nested placeholder profile per line that holds a share link.
-  async parseShareLinks(text: string): Promise<Profile[]> {
-    await new Promise((r) => setTimeout(r, 150));
-    return text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(isShareLink)
-      .map((_line, i) =>
-        mk("vless", {
-          meta: { remarks: `Imported #${i + 1}` },
-          endpoint: { address: "imported.example.com", port: 443 },
-          root: { uuid: uid() },
-        }),
-      );
+  parseShareLinks(text: string): Promise<Profile[]> {
+    return wasm.parseShareLinks(text);
   },
 
-  async resolveImportInput(text: string): Promise<ResolvedImport> {
-    await new Promise((r) => setTimeout(r, 120));
-    return simResolveImport(text);
+  resolveImportInput(text: string): Promise<ResolvedImport> {
+    return wasm.resolveImportInput(text);
   },
 
-  // Dev stub: a fixed address stands in for the decrypted one.
-  async revealSubscriptionUrl(url: string): Promise<string> {
-    if (!isEncryptedLink(url)) throw new Error("not an encrypted link");
-    return "https://sub.provider.example/api/v1/sub/9f2c7e41?token=a8d3";
+  revealSubscriptionUrl(url: string): Promise<string> {
+    return wasm.revealSubscriptionUrl(url);
   },
 
-  // Dev stub: best-effort share string from the nested profile.
-  async buildShareLink(p: Profile): Promise<string> {
-    const tls = "tls" in p ? p.tls : undefined;
-    const hysteriaPin = p.protocol === "hysteria2" ? p.pinSha256 : undefined;
-    const pin = hysteriaPin || tls?.pcs;
-    const kind = hysteriaPin ? "cert" : (tls?.pcsKind ?? "cert");
-    const active =
-      pin &&
-      (["hysteria2", "tuic", "naive", "anytls", "shadowtls"].includes(p.protocol) ||
-        tls?.security === "tls");
-    if (active) {
-      if (!["vless", "trojan", "anytls", "hysteria2"].includes(p.protocol)) {
-        throw new Error(`${p.protocol} share links do not support TLS pinning`);
-      }
-      if (kind === "spki") {
-        throw new Error(`${p.protocol} share links do not support public key (SPKI) pinning`);
-      }
-      if (kind === "leafcert") {
-        throw new Error(`${p.protocol} share links do not support leaf-only certificate pinning`);
-      }
-      const bare = pin.trim().replace(/^sha256[-/]/, "");
-      const hex = bare.replace(/[:-]/g, "");
-      let valid = /^[0-9a-fA-F]{64}$/.test(hex);
-      const base64 = bare.trim();
-      if (!valid && /^(?:[A-Za-z0-9+/]{43}=?|[A-Za-z0-9_-]{43}=?)$/.test(base64)) {
-        try {
-          const standard = base64.replace(/-/g, "+").replace(/_/g, "/").replace(/=$/, "");
-          const decoded = atob(standard);
-          valid = decoded.length === 32 && btoa(decoded).replace(/=+$/, "") === standard;
-        } catch {
-          valid = false;
-        }
-      }
-      if (!valid) throw new Error(`${p.protocol} share link has an unreadable TLS pin`);
-    }
-    const at = profileAddress(p) ? `${profileAddress(p)}:${profilePort(p) ?? ""}` : p.protocol;
-    return `${p.protocol}://${at}#${encodeURIComponent(p.meta.remarks)}`;
+  buildShareLink(p: Profile): Promise<string> {
+    return wasm.buildShareLink(p);
   },
 
   async exportBackup(): Promise<Blob> {
@@ -925,15 +524,11 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return new Blob([json], { type: "application/json" });
   },
 
-  async importBackup(backup, mode) {
-    // The migrations live only in Rust, so a profile without the current shape is
-    // left out and counted, as the backend does with one that still doesn't fit.
-    const profiles = backup.profiles.filter((p) => ProfileSchema.safeParse(p).success);
-    const incoming = { ...backup, profiles };
-    state = applyMutation(state, { kind: "importBackup", incoming, mode });
-    return {
-      state: { ...(await this.readState()), schemaVersion: SCHEMA_VERSION },
-      skippedProfiles: backup.profiles.length - profiles.length,
-    };
+  importBackup(backup, mode) {
+    return serialized(async () => {
+      const restored = await wasm.importBackup(state, backup, mode);
+      state = restored.state;
+      return restored;
+    });
   },
 };
