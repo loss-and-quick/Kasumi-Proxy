@@ -953,7 +953,7 @@ fn build_config(
     let http_port = s.local_http_port.unwrap_or(DEFAULT_LOCAL_HTTP_PORT);
     let force_port = force_socks_port(socks_port, http_port);
     let dns_outbound_tag = if s.dns_via_proxy { "proxy" } else { "direct" };
-    let listen = if s.allow_non_localhost {
+    let listen = if kind != BuildKind::Probe && s.allow_non_localhost {
         "0.0.0.0"
     } else {
         "127.0.0.1"
@@ -966,11 +966,14 @@ fn build_config(
     // Optional auth on the user-facing socks/http inbound (Settings →
     // socksUsername/socksPassword, both required). xray gates socks behind
     // `auth: "password"` + `accounts`; http just takes `accounts`.
-    let socks_auth = s
-        .socks_username
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .zip(s.socks_password.as_deref().filter(|p| !p.is_empty()));
+    let socks_auth = if kind == BuildKind::Probe {
+        None
+    } else {
+        s.socks_username
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .zip(s.socks_password.as_deref().filter(|p| !p.is_empty()))
+    };
     let socks_settings = match socks_auth {
         Some((u, p)) => {
             json!({ "auth": "password", "accounts": [{ "user": u, "pass": p }], "udp": true })
@@ -2493,5 +2496,41 @@ mod tests {
         ws.tls_mut().unwrap().sni = "   ".into();
         let tls = build_tls_security(&ws);
         assert_eq!(tls["serverName"], "ws.example");
+    }
+
+    #[test]
+    fn probe_config_forces_loopback_and_noauth_even_when_lan_and_creds_set() {
+        let s = AdvancedSettings {
+            allow_non_localhost: true,
+            socks_username: Some("alice".into()),
+            socks_password: Some("s3cret".into()),
+            ..Default::default()
+        };
+        let typed = sample();
+        let runtime = build_xray_config(&typed, &s, &[], &[]).unwrap();
+        for tag in ["socks-in", "http-in"] {
+            let inbound = runtime["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["tag"] == tag)
+                .unwrap();
+            assert_eq!(inbound["listen"], "0.0.0.0", "{tag}");
+            assert_eq!(inbound["settings"]["accounts"][0]["user"], "alice", "{tag}");
+        }
+        assert_eq!(runtime["inbounds"][0]["settings"]["auth"], "password");
+
+        for profile in [typed, custom("user", &provider_raw())] {
+            let probe = build_xray_probe_config(&profile, &s, &[]).unwrap();
+            let inbounds = probe.config["inbounds"].as_array().unwrap();
+            assert_eq!(inbounds.len(), 3);
+            for inbound in inbounds {
+                assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
+                assert!(inbound["settings"].get("accounts").is_none(), "{inbound}");
+                if inbound["protocol"] == "socks" {
+                    assert_eq!(inbound["settings"]["auth"], "noauth", "{inbound}");
+                }
+            }
+        }
     }
 }

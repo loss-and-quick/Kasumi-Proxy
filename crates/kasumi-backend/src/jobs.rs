@@ -313,6 +313,9 @@ fn build_test_config(
     let mut settings = loaded.state.settings.clone();
     settings.local_socks_port = Some(port);
     settings.local_http_port = Some(port + 1);
+    settings.allow_non_localhost = false;
+    settings.socks_username = None;
+    settings.socks_password = None;
     // A probe answers "can this profile's default path carry traffic", where that
     // path is chosen by the profile itself and never by the user's routing or a
     // provider's conditional rules, so its core runs none of them: Global mode (with
@@ -335,6 +338,7 @@ fn build_test_config(
                 SingboxBuildOpts {
                     no_tun: true,
                     force_tun: false,
+                    loopback_only: true,
                     srs_dir,
                 },
             )?;
@@ -1046,5 +1050,50 @@ mod tests {
             p.read_test_log("fatal", TestKind::RealPing).await,
             "FATAL create service: no such file\n"
         );
+    }
+
+    #[tokio::test]
+    async fn test_config_forces_loopback_and_noauth_for_both_engines() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.allow_non_localhost = true;
+        state.settings.socks_username = Some("alice".into());
+        state.settings.socks_password = Some("s3cret".into());
+        let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
+
+        let xray_prof = sample_vless();
+        let xray_loaded = loaded_with(&xray_prof, state.clone());
+        let xray_cfg =
+            build_test_config(&p, CoreEngine::Xray, &xray_loaded, TEST_PORT_BASE, &srs_dir)
+                .unwrap();
+        let xray_val: serde_json::Value = serde_json::from_str(&xray_cfg.text).unwrap();
+        let xray_inbounds = xray_val["inbounds"].as_array().unwrap();
+        assert_eq!(xray_inbounds.len(), 3);
+        for inbound in xray_inbounds {
+            assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
+            assert!(inbound["settings"].get("accounts").is_none(), "{inbound}");
+            if inbound["protocol"] == "socks" {
+                assert_eq!(inbound["settings"]["auth"], "noauth", "{inbound}");
+            }
+        }
+
+        let sb_prof =
+            kasumi_core::share::parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        let sb_loaded = loaded_with(&sb_prof, state);
+        let sb_cfg = build_test_config(
+            &p,
+            CoreEngine::SingBox,
+            &sb_loaded,
+            TEST_PORT_BASE,
+            &srs_dir,
+        )
+        .unwrap();
+        let sb_val: serde_json::Value = serde_json::from_str(&sb_cfg.text).unwrap();
+        let sb_inbounds = sb_val["inbounds"].as_array().unwrap();
+        assert_eq!(sb_inbounds.len(), 2);
+        for inbound in sb_inbounds {
+            assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
+            assert!(inbound.get("users").is_none(), "{inbound}");
+        }
     }
 }

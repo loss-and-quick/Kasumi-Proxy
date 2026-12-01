@@ -544,6 +544,7 @@ mod tests {
         let opts = SingboxBuildOpts {
             no_tun: true,
             force_tun: false,
+            loopback_only: false,
             srs_dir: "",
         };
         build_singbox_config(p, s, rules, all, opts).unwrap()

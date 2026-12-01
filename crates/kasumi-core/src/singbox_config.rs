@@ -1588,6 +1588,8 @@ pub struct SingboxBuildOpts<'a> {
     pub no_tun: bool,
     /// Add the force-proxy apps' tun beside the native one.
     pub force_tun: bool,
+    /// Bind local inbounds to 127.0.0.1 without auth (for diagnostic probes).
+    pub loopback_only: bool,
     pub srs_dir: &'a str,
 }
 
@@ -1661,18 +1663,21 @@ pub fn build_singbox_config(
         }
     };
 
-    let listen = if s.allow_non_localhost {
+    let listen = if !opts.loopback_only && s.allow_non_localhost {
         "0.0.0.0"
     } else {
         "127.0.0.1"
     };
     // Optional auth on the user-facing mixed inbound (Settings →
     // socksUsername/socksPassword, both required). sing-box takes a `users` list.
-    let socks_auth = s
-        .socks_username
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .zip(s.socks_password.as_deref().filter(|p| !p.is_empty()));
+    let socks_auth = if opts.loopback_only {
+        None
+    } else {
+        s.socks_username
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .zip(s.socks_password.as_deref().filter(|p| !p.is_empty()))
+    };
     let mut socks_in = json!({
         "type": "mixed", "tag": "socks-in", "listen": listen, "listen_port": socks_port,
     });
@@ -3048,5 +3053,53 @@ mod tests {
         }
         let tls = build_singbox_tls(&p, false, &AdvancedSettings::default()).unwrap();
         assert_eq!(tls["server_name"], "server.example");
+    }
+
+    #[test]
+    fn loopback_only_forces_loopback_and_omits_users_even_when_lan_and_creds_set() {
+        let p = crate::share::parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        let s = AdvancedSettings {
+            allow_non_localhost: true,
+            socks_username: Some("alice".into()),
+            socks_password: Some("s3cret".into()),
+            ..Default::default()
+        };
+
+        let runtime = build_singbox_config(
+            &p,
+            &s,
+            &[],
+            std::slice::from_ref(&p),
+            SingboxBuildOpts::default(),
+        )
+        .unwrap();
+        let runtime_socks = runtime["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "socks-in")
+            .unwrap();
+        assert_eq!(runtime_socks["listen"], "0.0.0.0");
+        assert_eq!(runtime_socks["users"][0]["username"], "alice");
+        assert_eq!(runtime_socks["users"][0]["password"], "s3cret");
+
+        let probe = build_singbox_config(
+            &p,
+            &s,
+            &[],
+            std::slice::from_ref(&p),
+            SingboxBuildOpts {
+                no_tun: true,
+                loopback_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inbounds = probe["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        for inbound in inbounds {
+            assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
+            assert!(inbound.get("users").is_none(), "{inbound}");
+        }
     }
 }
