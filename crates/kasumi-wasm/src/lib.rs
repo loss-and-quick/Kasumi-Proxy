@@ -1,0 +1,841 @@
+use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
+use std::ptr::NonNull;
+
+use serde::{Deserialize, Serialize};
+
+use kasumi_core::asset::{AssetDraftInput, validate_asset_draft};
+use kasumi_core::chain::{chain_candidates, fixup_dangling_via};
+use kasumi_core::contract::{
+    BackupRestored, CoreResolution, HopConflict, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
+};
+use kasumi_core::core::{
+    chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core, resolve_core,
+    rule_target_fallbacks, xray_only_settings,
+};
+use kasumi_core::core_config::build_core_config;
+use kasumi_core::data_path_plan::{AppRouting, HostTraits};
+use kasumi_core::import_input::{
+    is_encrypted_url, resolve_import_text, subscription_fetch_url, withhold_unavailable,
+};
+use kasumi_core::mutate::{
+    Backup, ImportMode, MutationIntent, apply_mutation, owned_group_left_empty,
+    provider_configs_count, validate_mutation,
+};
+use kasumi_core::profile::{Profile, Protocol, switch_protocol, validate_profile};
+use kasumi_core::request_identity::{AutoHwid, DeviceFacts, HwidSource, IdentityInput};
+use kasumi_core::route::{
+    Route, RuleBlock, analyze_rule_block, build_route_share, normalize_routes, parse_route_package,
+    parse_routing_rules_json, repoint_profile_ids, resolve_route, resolve_route_assignments,
+};
+use kasumi_core::share::{export_share_link, extract_uris, parse_share_links};
+use kasumi_core::singbox_config::matches_every_connection;
+use kasumi_core::state::{
+    AdvancedSettings, AppState, Group, RoutingRule, Subscription, default_app_state,
+    fixup_active_id,
+};
+use kasumi_core::sub_apply::{
+    apply_subscription_profiles, map_fetched_subscription_profiles, profile_filter_regex,
+    refreshed_id,
+};
+use kasumi_core::sub_changes::{consented_keys, routing_package};
+use kasumi_core::sub_meta_types::RoutingImport;
+use kasumi_core::sub_policy::check_subscription_url_security;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_random {
+    use core::num::NonZeroU32;
+
+    unsafe extern "C" {
+        fn kasumi_wasm_random(ptr: *mut u8, len: usize) -> i32;
+    }
+
+    fn fill_random(dest: &mut [u8]) -> Result<(), i32> {
+        if dest.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `dest` is valid for `dest.len()` writable bytes.
+        let rc = unsafe { kasumi_wasm_random(dest.as_mut_ptr(), dest.len()) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    fn getrandom_02_custom(dest: &mut [u8]) -> Result<(), getrandom_02::Error> {
+        fill_random(dest).map_err(|_| {
+            let code = NonZeroU32::new(getrandom_02::Error::CUSTOM_START + 1)
+                .expect("CUSTOM_START + 1 is non-zero");
+            getrandom_02::Error::from(code)
+        })
+    }
+
+    getrandom_02::register_custom_getrandom!(getrandom_02_custom);
+
+    #[unsafe(no_mangle)]
+    unsafe extern "Rust" fn __getrandom_v03_custom(
+        dest: *mut u8,
+        len: usize,
+    ) -> Result<(), getrandom_04::Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: caller guarantees `dest` is valid for `len` writable bytes.
+        let slice = unsafe { core::slice::from_raw_parts_mut(dest, len) };
+        fill_random(slice).map_err(|_| getrandom_04::Error::new_custom(1))
+    }
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum WasmRequest {
+    ApplyMutation {
+        state: Box<AppState>,
+        intent: Box<MutationIntent>,
+        #[serde(default, rename = "supportsProxyModes")]
+        supports_proxy_modes: Option<bool>,
+    },
+    ImportBackup {
+        state: Box<AppState>,
+        #[specta(type = Box<AppState>)]
+        backup: serde_json::Value,
+        mode: ImportMode,
+        #[serde(default, rename = "supportsProxyModes")]
+        supports_proxy_modes: Option<bool>,
+    },
+    NormalizeRoutes {
+        state: Box<AppState>,
+    },
+    NormalizeProfile {
+        #[specta(type = Box<Profile>)]
+        profile: serde_json::Value,
+    },
+    ResolveRouteAssignments {
+        profiles: Vec<Profile>,
+        routes: Vec<Route>,
+    },
+    SubOwnership {
+        groups: Vec<Group>,
+        profiles: Vec<Profile>,
+        subscriptions: Vec<Subscription>,
+        #[serde(rename = "subId")]
+        sub_id: String,
+    },
+    ValidateProfile {
+        profile: Box<Profile>,
+    },
+    SwitchProfileProtocol {
+        profile: Box<Profile>,
+        protocol: Protocol,
+    },
+    BuildRouteShare {
+        route: Box<Route>,
+        blocks: Vec<RuleBlock>,
+    },
+    ParseRoutePackage {
+        text: String,
+    },
+    RoutingPackage {
+        routing: Box<RoutingImport>,
+    },
+    ValidateAssetDraft {
+        draft: AssetDraftInput,
+        #[serde(rename = "takenNames")]
+        taken_names: Vec<String>,
+    },
+    AnalyzeRuleBlocks {
+        blocks: Vec<RuleBlock>,
+    },
+    CatchAllRules {
+        rules: Vec<RoutingRule>,
+    },
+    ParseRoutingRules {
+        text: String,
+    },
+    ValidateFilterRegex {
+        pattern: String,
+    },
+    CheckSubscriptionUrlSecurity {
+        url: String,
+    },
+    ExtractShareUris {
+        text: String,
+    },
+    ParseShareLinks {
+        text: String,
+        #[serde(default, rename = "groupId")]
+        group_id: Option<String>,
+    },
+    BuildShareLink {
+        profile: Box<Profile>,
+    },
+    ResolveImportInput {
+        text: String,
+        #[serde(default)]
+        unavailable: Vec<Protocol>,
+    },
+    RevealSubscriptionUrl {
+        url: String,
+    },
+    ResolveCores {
+        profiles: Vec<Profile>,
+        #[serde(rename = "storedProfiles")]
+        stored_profiles: Vec<Profile>,
+        settings: Box<AdvancedSettings>,
+    },
+    ChainCandidates {
+        profile: Box<Profile>,
+        #[serde(rename = "storedProfiles")]
+        stored_profiles: Vec<Profile>,
+    },
+    ChainConflicts {
+        profile: Box<Profile>,
+        #[serde(rename = "storedProfiles")]
+        stored_profiles: Vec<Profile>,
+    },
+    CheckLocalPorts {
+        settings: Box<AdvancedSettings>,
+        #[serde(default, rename = "supportsProxyModes")]
+        supports_proxy_modes: bool,
+    },
+    ResolveRequestIdentity {
+        state: Box<AppState>,
+        #[serde(default, rename = "subId")]
+        sub_id: Option<String>,
+        #[serde(default)]
+        input: Option<Box<IdentityInput>>,
+        facts: Box<DeviceFacts>,
+        #[serde(rename = "autoHwid")]
+        auto_hwid: String,
+        #[serde(rename = "autoHwidSource")]
+        auto_hwid_source: HwidSource,
+        #[serde(default, rename = "metaEntries")]
+        meta_entries: Vec<(String, String)>,
+        #[serde(default, rename = "unixSecs")]
+        unix_secs: u64,
+    },
+    ApplySubscriptionProfiles {
+        state: Box<AppState>,
+        #[serde(rename = "subId")]
+        sub_id: String,
+        #[serde(rename = "freshRaw")]
+        fresh_raw: Vec<Profile>,
+        #[serde(rename = "fetchedAt")]
+        fetched_at: String,
+    },
+    CheckReadiness {
+        state: Box<AppState>,
+        #[serde(default, rename = "profileId")]
+        profile_id: Option<String>,
+        #[serde(default, rename = "supportsProxyModes")]
+        supports_proxy_modes: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct WasmOk {
+    ok: bool,
+    value: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct WasmErr {
+    ok: bool,
+    error: String,
+}
+
+fn run_mutation_in_memory(
+    prev: &AppState,
+    intent: &MutationIntent,
+    supports_proxy_modes: Option<bool>,
+) -> Result<AppState, String> {
+    validate_mutation(prev, intent)?;
+    let mut next = prev.clone();
+    apply_mutation(&mut next, intent);
+    if let Some(pac) = supports_proxy_modes
+        && let Some(clash) = next.settings.port_collision(pac)
+        && prev.settings.port_collision(pac) != Some(clash)
+    {
+        return Err(clash.to_string());
+    }
+    fixup_active_id(&mut next);
+    fixup_dangling_via(&mut next);
+    normalize_routes(&mut next);
+    Ok(next)
+}
+
+pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
+    match req {
+        WasmRequest::ApplyMutation {
+            state,
+            intent,
+            supports_proxy_modes,
+        } => {
+            let next = run_mutation_in_memory(&state, &intent, supports_proxy_modes)?;
+            serde_json::to_value(next).map_err(|e| e.to_string())
+        }
+        WasmRequest::ImportBackup {
+            state,
+            backup,
+            mode,
+            supports_proxy_modes,
+        } => {
+            let read = Backup::read(backup)?;
+            let intent = MutationIntent::ImportBackup {
+                incoming: Box::new(read.state),
+                mode,
+            };
+            let mut next = run_mutation_in_memory(&state, &intent, supports_proxy_modes)?;
+            next.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
+            serde_json::to_value(BackupRestored {
+                state: next,
+                skipped_profiles: read.skipped_profiles,
+            })
+            .map_err(|e| e.to_string())
+        }
+        WasmRequest::NormalizeRoutes { mut state } => {
+            normalize_routes(&mut state);
+            serde_json::to_value(*state).map_err(|e| e.to_string())
+        }
+        WasmRequest::NormalizeProfile { profile } => {
+            let parsed: Profile = serde_json::from_value(profile).map_err(|e| e.to_string())?;
+            serde_json::to_value(parsed).map_err(|e| e.to_string())
+        }
+        WasmRequest::ResolveRouteAssignments { profiles, routes } => {
+            let state = AppState {
+                profiles,
+                routes,
+                ..default_app_state()
+            };
+            serde_json::to_value(resolve_route_assignments(&state)).map_err(|e| e.to_string())
+        }
+        WasmRequest::SubOwnership {
+            groups,
+            profiles,
+            subscriptions,
+            sub_id,
+        } => {
+            let state = AppState {
+                groups,
+                profiles,
+                subscriptions,
+                ..default_app_state()
+            };
+            serde_json::to_value(SubOwnershipInfo {
+                empty_owned_group: owned_group_left_empty(&state, &sub_id),
+                provider_config_count: provider_configs_count(&state, &sub_id),
+            })
+            .map_err(|e| e.to_string())
+        }
+        WasmRequest::ValidateProfile { profile } => {
+            serde_json::to_value(validate_profile(&profile)).map_err(|e| e.to_string())
+        }
+        WasmRequest::SwitchProfileProtocol { profile, protocol } => {
+            serde_json::to_value(switch_protocol(&profile, protocol)).map_err(|e| e.to_string())
+        }
+        WasmRequest::BuildRouteShare { route, blocks } => {
+            serde_json::to_value(build_route_share(&route, &blocks)).map_err(|e| e.to_string())
+        }
+        WasmRequest::ParseRoutePackage { text } => {
+            serde_json::to_value(parse_route_package(&text)).map_err(|e| e.to_string())
+        }
+        WasmRequest::RoutingPackage { routing } => {
+            serde_json::to_value(routing_package(&routing)).map_err(|e| e.to_string())
+        }
+        WasmRequest::ValidateAssetDraft { draft, taken_names } => {
+            serde_json::to_value(validate_asset_draft(&draft, &taken_names))
+                .map_err(|e| e.to_string())
+        }
+        WasmRequest::AnalyzeRuleBlocks { blocks } => {
+            let reports: Vec<_> = blocks
+                .iter()
+                .map(|b| analyze_rule_block(&b.id, &b.rules))
+                .collect();
+            serde_json::to_value(reports).map_err(|e| e.to_string())
+        }
+        WasmRequest::CatchAllRules { rules } => {
+            let flags: Vec<bool> = rules.iter().map(matches_every_connection).collect();
+            serde_json::to_value(flags).map_err(|e| e.to_string())
+        }
+        WasmRequest::ParseRoutingRules { text } => {
+            serde_json::to_value(parse_routing_rules_json(&text)).map_err(|e| e.to_string())
+        }
+        WasmRequest::ValidateFilterRegex { pattern } => {
+            serde_json::to_value(kasumi_core::sub_apply::validate_filter_regex(&pattern))
+                .map_err(|e| e.to_string())
+        }
+        WasmRequest::CheckSubscriptionUrlSecurity { url } => {
+            serde_json::to_value(check_subscription_url_security(&url)).map_err(|e| e.to_string())
+        }
+        WasmRequest::ExtractShareUris { text } => {
+            serde_json::to_value(extract_uris(&text)).map_err(|e| e.to_string())
+        }
+        WasmRequest::ParseShareLinks { text, group_id } => {
+            serde_json::to_value(parse_share_links(&text, group_id.as_deref()))
+                .map_err(|e| e.to_string())
+        }
+        WasmRequest::BuildShareLink { profile } => {
+            let link = export_share_link(&profile).map_err(|e| e.to_string())?;
+            serde_json::to_value(link).map_err(|e| e.to_string())
+        }
+        WasmRequest::ResolveImportInput { text, unavailable } => {
+            let mut resolved = resolve_import_text(&text);
+            withhold_unavailable(&mut resolved, &unavailable);
+            serde_json::to_value(resolved).map_err(|e| e.to_string())
+        }
+        WasmRequest::RevealSubscriptionUrl { url } => {
+            if !is_encrypted_url(&url) {
+                return Err("not an encrypted link".into());
+            }
+            let plain = subscription_fetch_url(&url).map_err(|e| e.to_string())?;
+            serde_json::to_value(plain.into_owned()).map_err(|e| e.to_string())
+        }
+        WasmRequest::ResolveCores {
+            profiles,
+            stored_profiles,
+            settings,
+        } => {
+            let mut all = stored_profiles;
+            all.retain(|s| !profiles.iter().any(|p| p.meta().id == s.meta().id));
+            all.extend(profiles.iter().cloned());
+            let resolutions: Vec<CoreResolution> = profiles
+                .iter()
+                .map(|p| {
+                    let (resolved, forced, forced_by_hop, conflict) =
+                        match chain_forced_core(p, &all) {
+                            Ok(Some((engine, by))) => (
+                                engine,
+                                Some(engine),
+                                (by.meta().id != p.meta().id).then(|| by.meta().remarks.clone()),
+                                core_conflict(p),
+                            ),
+                            Ok(None) => {
+                                (preferred_core(p, &settings), None, None, core_conflict(p))
+                            }
+                            Err(c) => {
+                                let own = forced_core(p);
+                                let resolved = own.unwrap_or_else(|| preferred_core(p, &settings));
+                                (resolved, own, None, Some(c))
+                            }
+                        };
+                    let tls_descriptor = p.tls().map(|_| {
+                        kasumi_core::contract::resolve_tls_probe_descriptor(p, &settings, &all)
+                    });
+                    CoreResolution {
+                        resolved,
+                        forced,
+                        forced_by_hop,
+                        conflict,
+                        sees_processes: kasumi_core::app_process::sees_processes(
+                            resolved, &settings,
+                        ),
+                        rule_target_fallback: rule_target_fallbacks(p, &all),
+                        xray_only_settings: xray_only_settings(p),
+                        tls_descriptor,
+                    }
+                })
+                .collect();
+            serde_json::to_value(resolutions).map_err(|e| e.to_string())
+        }
+        WasmRequest::ChainCandidates {
+            profile,
+            stored_profiles,
+        } => serde_json::to_value(chain_candidates(&profile, &stored_profiles))
+            .map_err(|e| e.to_string()),
+        WasmRequest::ChainConflicts {
+            profile,
+            stored_profiles,
+        } => {
+            let conflicts: Vec<HopConflict> = chain_conflicts(&profile, &stored_profiles);
+            serde_json::to_value(conflicts).map_err(|e| e.to_string())
+        }
+        WasmRequest::CheckLocalPorts {
+            settings,
+            supports_proxy_modes,
+        } => serde_json::to_value(settings.port_collision(supports_proxy_modes))
+            .map_err(|e| e.to_string()),
+        WasmRequest::ResolveRequestIdentity {
+            state,
+            sub_id,
+            input,
+            facts,
+            auto_hwid,
+            auto_hwid_source,
+            meta_entries,
+            unix_secs,
+        } => {
+            let sub = sub_id
+                .as_deref()
+                .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
+            let input = input
+                .map(|i| *i)
+                .unwrap_or_else(|| IdentityInput::stored(&state.settings.request_identity, sub));
+            let meta = if meta_entries.is_empty() {
+                None
+            } else {
+                let mut m = happ_sub::MetaMap::new();
+                for (k, v) in meta_entries {
+                    m.insert(&k, &v);
+                }
+                Some(m)
+            };
+            let consented = sub.map_or_else(Vec::new, |s| consented_keys(s, meta.as_ref()));
+            let auto = AutoHwid {
+                value: auto_hwid,
+                source: auto_hwid_source,
+            };
+            let resolved = kasumi_core::request_identity::resolve(
+                &input,
+                &facts,
+                &auto,
+                meta.as_ref(),
+                &consented,
+                unix_secs,
+            );
+            serde_json::to_value(resolved.view).map_err(|e| e.to_string())
+        }
+        WasmRequest::ApplySubscriptionProfiles {
+            mut state,
+            sub_id,
+            fresh_raw,
+            fetched_at,
+        } => {
+            let sub = state
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .cloned()
+                .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
+            let filter = profile_filter_regex(&sub.filter);
+            let mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
+            let res = apply_subscription_profiles(
+                &state.profiles,
+                &state.subscriptions,
+                state.active_id.as_deref(),
+                &sub,
+                &mapped,
+                &fetched_at,
+            );
+            let old_profiles = std::mem::replace(&mut state.profiles, res.profiles);
+            state.subscriptions = res.subscriptions;
+            state.active_id = res.active_id;
+            repoint_profile_ids(&mut state, &|id| {
+                refreshed_id(&old_profiles, id, &sub.id, &mapped)
+            });
+            fixup_active_id(&mut state);
+            fixup_dangling_via(&mut state);
+            normalize_routes(&mut state);
+            serde_json::to_value(*state).map_err(|e| e.to_string())
+        }
+        WasmRequest::CheckReadiness {
+            state,
+            profile_id,
+            supports_proxy_modes,
+        } => {
+            let id = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(state.active_id.as_deref());
+            let Some(id) = id else {
+                return serde_json::to_value(ReadinessReport {
+                    profile_id: None,
+                    engine: None,
+                    ok: false,
+                    issues: vec![ReadinessIssue::NoActiveProfile],
+                })
+                .map_err(|e| e.to_string());
+            };
+            let Some(profile) = state.profiles.iter().find(|p| p.meta().id == id) else {
+                return serde_json::to_value(ReadinessReport {
+                    profile_id: Some(id.to_string()),
+                    engine: None,
+                    ok: false,
+                    issues: vec![ReadinessIssue::NoActiveProfile],
+                })
+                .map_err(|e| e.to_string());
+            };
+            let mut issues = Vec::new();
+            if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
+                issues.push(ReadinessIssue::PortCollision(c));
+            }
+            let engine = match resolve_core(profile, &state.settings, &state.profiles) {
+                Ok(engine) => Some(engine),
+                Err(conflict) => {
+                    issues.push(ReadinessIssue::CoreConflict { conflict });
+                    None
+                }
+            };
+            if engine.is_some() {
+                let rules = resolve_route(&state, profile);
+                let host = HostTraits {
+                    proxy_modes: supports_proxy_modes,
+                    app_routing: AppRouting::PerProcess,
+                };
+                if let Err(message) =
+                    build_core_config(profile, &state.settings, &rules, &state.profiles, "", host)
+                {
+                    issues.push(ReadinessIssue::ConfigError { message });
+                }
+            }
+            let ok = issues.is_empty();
+            serde_json::to_value(ReadinessReport {
+                profile_id: Some(id.to_string()),
+                engine,
+                ok,
+                issues,
+            })
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+pub fn dispatch_json_str(req_json: &str) -> String {
+    let result = serde_json::from_str::<WasmRequest>(req_json)
+        .map_err(|e| e.to_string())
+        .and_then(dispatch_request);
+    match result {
+        Ok(value) => serde_json::to_string(&WasmOk { ok: true, value }).unwrap_or_else(|e| {
+            serde_json::to_string(&WasmErr {
+                ok: false,
+                error: e.to_string(),
+            })
+            .expect("error serializes")
+        }),
+        Err(error) => {
+            serde_json::to_string(&WasmErr { ok: false, error }).expect("error response serializes")
+        }
+    }
+}
+
+fn dispatch_bytes(input: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(input) {
+        Ok(s) => dispatch_json_str(s).into_bytes(),
+        Err(e) => serde_json::to_vec(&WasmErr {
+            ok: false,
+            error: e.to_string(),
+        })
+        .expect("error response serializes"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return NonNull::<u8>::dangling().as_ptr();
+    }
+    let Ok(layout) = Layout::from_size_align(len, 1) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `len > 0` and `align == 1`.
+    unsafe { std_alloc(layout) }
+}
+
+/// # Safety
+/// `ptr` must have been returned by `alloc(len)` and not yet deallocated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
+    if len == 0 || ptr.is_null() {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, 1) {
+        // SAFETY: caller guarantees `ptr` was allocated with `alloc(len)`.
+        unsafe { std_dealloc(ptr, layout) };
+    }
+}
+
+/// A response the JS side must not read: the allocation for it failed, or it is
+/// empty. `0` cannot be a valid packed response (`(len << 32) | ptr` needs
+/// `ptr != null` for a non-empty body), so the loader can tell a failed call from
+/// a short one instead of reading address 0 as if it held JSON.
+const NO_RESPONSE: u64 = 0;
+
+/// Pack a response for the JS side: the length in the high half, the address in the
+/// low half, or [`NO_RESPONSE`] when there is nothing to hand over. The layout holds
+/// a 32-bit address because `call` only ever runs as wasm32, where that is the whole
+/// pointer; the mask keeps that contract from silently borrowing a host pointer's
+/// high bits.
+fn pack(ptr: *mut u8, len: usize) -> u64 {
+    if len == 0 || ptr.is_null() {
+        return NO_RESPONSE;
+    }
+    ((len as u64) << 32) | (ptr as usize as u64 & 0xffff_ffff)
+}
+
+/// Allocate a buffer for `response` and pack it; [`NO_RESPONSE`] when the
+/// allocation fails.
+fn pack_response(response: &[u8]) -> u64 {
+    let len = response.len();
+    if len == 0 {
+        return NO_RESPONSE;
+    }
+    let ptr = alloc(len);
+    if ptr.is_null() {
+        return NO_RESPONSE;
+    }
+    // SAFETY: `ptr` was just allocated for `len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(response.as_ptr(), ptr, len);
+    }
+    pack(ptr, len)
+}
+
+/// Dispatch one JSON request. Returns the packed response (see [`pack`]), or
+/// [`NO_RESPONSE`] when its allocation failed — the JS side must treat that as an
+/// error rather than read address 0.
+///
+/// # Safety
+/// `ptr` must point to `len` readable UTF-8 bytes (or `len == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn call(ptr: *const u8, len: usize) -> u64 {
+    let input = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` points to `len` readable bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    pack_response(&dispatch_bytes(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call_json(req: serde_json::Value) -> serde_json::Value {
+        let raw = dispatch_json_str(&req.to_string());
+        serde_json::from_str(&raw).expect("valid JSON response")
+    }
+
+    #[test]
+    fn apply_mutation_and_route_resolution_round_trip() {
+        let state = serde_json::to_value(default_app_state()).unwrap();
+        let res = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": {
+                "kind": "ensureGroup",
+                "id": "g-prov",
+                "name": "  Provider  ",
+                "subId": null
+            }
+        }));
+        assert_eq!(res["ok"], true);
+        let groups = res["value"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1]["name"], "Provider");
+    }
+
+    #[test]
+    fn duplicate_profile_id_returns_error_envelope() {
+        let mut state = default_app_state();
+        let p = kasumi_core::share::parse_share_link("trojan://pw@a.example:443#A", None).unwrap();
+        let id = p.meta().id.clone();
+        state.profiles.push(p.clone());
+        let res = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": {
+                "kind": "addProfiles",
+                "profiles": [p]
+            }
+        }));
+        assert_eq!(res["ok"], false);
+        assert!(res["error"].as_str().unwrap().contains(&id));
+    }
+
+    #[test]
+    fn import_backup_migrates_v0_and_counts_skipped_profiles() {
+        let state = default_app_state();
+        let v0 = json!({
+            "profiles": [
+                {
+                    "protocol": "trojan",
+                    "id": "t1",
+                    "remarks": "Home",
+                    "groupId": "g-main",
+                    "address": "ex.com",
+                    "port": 443,
+                    "network": "tcp",
+                    "security": "tls",
+                    "sni": "ex.com",
+                    "password": "pw"
+                },
+                {
+                    "protocol": "vless",
+                    "meta": { "id": "bad" }
+                }
+            ],
+            "groups": [{ "id": "g-main", "name": "Main" }],
+            "subscriptions": [],
+            "settings": {},
+            "activeId": null
+        });
+        let res = call_json(json!({
+            "op": "importBackup",
+            "state": state,
+            "backup": v0,
+            "mode": "merge"
+        }));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["value"]["skippedProfiles"], 1);
+        assert_eq!(
+            res["value"]["state"]["profiles"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn share_links_and_import_input_dispatch() {
+        let parsed = call_json(json!({
+            "op": "parseShareLinks",
+            "text": "vless://11111111-1111-1111-1111-111111111111@e.example:443?security=tls#Node"
+        }));
+        assert_eq!(parsed["ok"], true);
+        let profiles = parsed["value"].as_array().unwrap();
+        assert_eq!(profiles.len(), 1);
+
+        let exported = call_json(json!({
+            "op": "buildShareLink",
+            "profile": profiles[0]
+        }));
+        assert_eq!(exported["ok"], true);
+        assert!(exported["value"].as_str().unwrap().starts_with("vless://"));
+
+        let resolved = call_json(json!({
+            "op": "resolveImportInput",
+            "text": "happ://add/https://sub.example/s\nhapp://connect"
+        }));
+        assert_eq!(resolved["ok"], true);
+        assert_eq!(
+            resolved["value"]["subscriptions"][0]["url"],
+            "https://sub.example/s"
+        );
+        assert_eq!(resolved["value"]["unsupported"][0]["kind"], "control");
+    }
+
+    #[test]
+    fn invalid_json_returns_error_envelope() {
+        let raw = dispatch_json_str("{not json");
+        let res: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["ok"], false);
+        assert!(!res["error"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_packed_response_carries_its_length() {
+        let body = b"{\"ok\":true}";
+        let packed = pack_response(body);
+        assert_ne!(packed, NO_RESPONSE);
+        // The length is what the loader slices the response with. The address half only
+        // means anything on wasm32 (where `call` runs), so a host test cannot follow it
+        // back to the allocation: a 64-bit pointer would not fit the low 32 bits.
+        assert_eq!((packed >> 32) as usize, body.len());
+    }
+
+    #[test]
+    fn packing_reports_an_unallocated_response_as_none() {
+        // A failed or empty response is the only value the loader must reject: the
+        // length and address of a real body never pack to zero.
+        assert_eq!(pack(std::ptr::null_mut(), 11), NO_RESPONSE);
+        assert_eq!(pack(NonNull::<u8>::dangling().as_ptr(), 0), NO_RESPONSE);
+        assert_eq!(NO_RESPONSE, 0);
+        assert_eq!(pack(0x1234 as *mut u8, 11), (11u64 << 32) | 0x1234);
+        assert_eq!(pack_response(&[]), NO_RESPONSE);
+    }
+}

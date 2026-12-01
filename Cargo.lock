@@ -2595,6 +2595,7 @@ dependencies = [
  "kasumi-backend",
  "kasumi-core",
  "kasumi-log",
+ "kasumi-wasm",
  "libc",
  "log",
  "open",
@@ -2632,6 +2633,19 @@ dependencies = [
  "fern",
  "log",
  "tempfile",
+]
+
+[[package]]
+name = "kasumi-wasm"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+ "happ-sub",
+ "kasumi-core",
+ "serde",
+ "serde_json",
+ "specta",
 ]
 
 [[package]]
@@ -5940,7 +5954,17 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "891a3375e8b02e4d8c6f211681910001fdca919f8ab73a3484d2342741cd9c45"
+dependencies = [
+ "getrandom 0.4.3",
 ]
 
 [[package]]

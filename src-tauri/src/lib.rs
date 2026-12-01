@@ -580,6 +580,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             AssetsUpdated,
             TrayAction
         ])
+        .typ::<kasumi_wasm::WasmRequest>()
         // Wire numbers are JSON numbers; the UI wants `number`, not `bigint`.
         .dangerously_cast_bigints_to_number()
 }

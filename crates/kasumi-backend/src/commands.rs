@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use kasumi_core::asset::{AssetDraftInput, AssetDraftIssue, validate_asset_draft};
 use kasumi_core::chain::chain_candidates;
 use kasumi_core::contract::{
-    Capabilities, ConnectionProbe, CoreConflict, CoreResolution, FetchMode, HopConflict, LogTarget,
-    ServiceState, TestKind, WsInfo,
+    Capabilities, ConnectionProbe, CoreResolution, FetchMode, HopConflict, LogTarget, ServiceState,
+    TestKind, WsInfo,
 };
 use kasumi_core::core::{
     chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core,
@@ -44,7 +44,7 @@ use kasumi_core::route::{
 use kasumi_core::share::{export_share_link, parse_share_links};
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
 use kasumi_core::state::{
-    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, Group, PortCollision, RoutingRule,
+    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule,
     default_app_state,
 };
 use kasumi_core::sub_changes::consented_keys;
@@ -375,43 +375,9 @@ pub enum Response {
     SubOwnership(SubOwnershipInfo),
 }
 
-/// Ownership details for a subscription: whether deleting it would leave its
-/// owned group empty, and how many provider-imported custom configs it owns.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct SubOwnershipInfo {
-    pub empty_owned_group: Option<Group>,
-    pub provider_config_count: u32,
-}
-
-/// A restored backup: the new state and how many of its profiles were left out.
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupRestored {
-    pub state: AppState,
-    pub skipped_profiles: u32,
-}
-
-/// A condition preventing or impeding proxy startup.
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ReadinessIssue {
-    NoActiveProfile,
-    CoreConflict { conflict: CoreConflict },
-    PortCollision(PortCollision),
-    MissingGeoAssets { assets: Vec<String> },
-    ConfigError { message: String },
-}
-
-/// Unified startup readiness report for a profile under current settings and routes.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadinessReport {
-    pub profile_id: Option<String>,
-    pub engine: Option<CoreEngine>,
-    pub ok: bool,
-    pub issues: Vec<ReadinessIssue>,
-}
+pub use kasumi_core::contract::{
+    BackupRestored, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
+};
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
 pub(crate) use kasumi_core::asset::safe_filename;
@@ -2462,7 +2428,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_routes_and_sub_ownership_commands_dispatch() {
         use kasumi_core::route::{DEFAULT_ROUTE_ID, RouteReason};
-        use kasumi_core::state::Subscription;
+        use kasumi_core::state::{Group, Subscription};
 
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();

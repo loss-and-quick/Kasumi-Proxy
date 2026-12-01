@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
+use crate::state::{AppState, Group, PortCollision};
 pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
 /// Canonical log-file identifiers (backend log paths ↔ UI log picker).
@@ -345,6 +346,44 @@ pub const TEST_PORT_BASE: u16 = 19000;
 /// Consecutive free ports each test core reserves, so concurrent runs hand out
 /// non-colliding blocks.
 pub const TEST_PORT_SPAN: u16 = 3;
+
+/// Ownership details for a subscription: whether deleting it would leave its
+/// owned group empty, and how many provider-imported custom configs it owns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SubOwnershipInfo {
+    pub empty_owned_group: Option<Group>,
+    pub provider_config_count: u32,
+}
+
+/// A restored backup: the new state and how many of its profiles were left out.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestored {
+    pub state: AppState,
+    pub skipped_profiles: u32,
+}
+
+/// A condition preventing or impeding proxy startup.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReadinessIssue {
+    NoActiveProfile,
+    CoreConflict { conflict: CoreConflict },
+    PortCollision(PortCollision),
+    MissingGeoAssets { assets: Vec<String> },
+    ConfigError { message: String },
+}
+
+/// Unified startup readiness report for a profile under current settings and routes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadinessReport {
+    pub profile_id: Option<String>,
+    pub engine: Option<CoreEngine>,
+    pub ok: bool,
+    pub issues: Vec<ReadinessIssue>,
+}
 
 #[cfg(test)]
 mod tests {
