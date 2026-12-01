@@ -813,4 +813,121 @@ mod tests {
         run(serve_pipe(platform, shutdown, Some(mine), &name), guis).await;
         assert!(stub.stops.load(Ordering::SeqCst) >= 1);
     }
+
+    #[tokio::test]
+    async fn delayed_eof_on_named_pipe_admits_via_peek_named_pipe() {
+        use std::os::windows::io::AsRawHandle;
+
+        let name = pipe_name("delayed-eof-peek");
+        let stub = Arc::new(StubPlatform::default());
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let security = PipeSecurity::new().unwrap();
+        let eof_blocked = Arc::new(Notify::new());
+        let eof_release = Arc::new(Notify::new());
+        let probe_checked = Arc::new(Notify::new());
+        let first_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let mut first_bind = true;
+        let mut conn_idx = 0usize;
+        let service = super::super::serve_pipe_with(
+            platform,
+            shutdown.clone(),
+            None,
+            DISCONNECT_FINISH_TIMEOUT,
+            || {
+                let bound = bind_pipe(&name, &security, first_bind);
+                first_bind = false;
+                let idx = conn_idx;
+                conn_idx += 1;
+                let eof_blocked = eof_blocked.clone();
+                let eof_release = eof_release.clone();
+                let probe_checked = probe_checked.clone();
+                let first_handle = first_handle.clone();
+                async move {
+                    let server = bound?;
+                    server.connect().await.context("await pipe client")?;
+                    let client = client_session(&server);
+                    let handle =
+                        Arc::new(std::sync::Mutex::new(Some(server.as_raw_handle() as isize)));
+                    if idx == 0 {
+                        *first_handle.lock().unwrap() = Some(handle.clone());
+                    }
+                    let probe_handle = handle.clone();
+                    let peer_closed: super::super::server::PeerClosedProbe = Arc::new(move || {
+                        let closed = pipe_peer_closed(&probe_handle);
+                        if idx == 0 {
+                            probe_checked.notify_one();
+                        }
+                        closed
+                    });
+                    let (read, write) = tokio::io::split(server);
+                    let guarded_read = GuardedRead {
+                        inner: read,
+                        handle: handle.clone(),
+                    };
+                    let boxed_read: super::super::transport::BoxRead = if idx == 0 {
+                        Box::new(super::super::DelayedEofRead::new(
+                            guarded_read,
+                            eof_blocked,
+                            eof_release,
+                        ))
+                    } else {
+                        Box::new(guarded_read)
+                    };
+                    let stream = tokio::io::join(
+                        boxed_read,
+                        GuardedWrite {
+                            inner: write,
+                            handle,
+                        },
+                    );
+                    Ok(super::super::AcceptedClient {
+                        stream,
+                        session: client,
+                        peer_closed,
+                    })
+                }
+            },
+        );
+
+        let guis = async {
+            let c1 = connect(&name).await;
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            let h1 = first_handle.lock().unwrap().clone().unwrap();
+            assert!(!pipe_peer_closed(&h1));
+
+            drop(c1);
+            eof_blocked.notified().await;
+            assert!(pipe_peer_closed(&h1));
+
+            let c2 = connect(&name).await;
+            let ping2 = tokio::spawn(async move {
+                let res = c2.call_raw(PrivRequest::Ping).await;
+                (c2, res)
+            });
+
+            probe_checked.notified().await;
+            assert_eq!(stub.stops.load(Ordering::SeqCst), 0);
+            eof_release.notify_one();
+
+            let (c2, res) = ping2.await.unwrap();
+            assert_eq!(
+                res.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+            drop(c2);
+            shutdown.notify_one();
+        };
+
+        run(service, guis).await;
+    }
 }

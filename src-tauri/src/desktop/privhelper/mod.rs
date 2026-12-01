@@ -285,6 +285,82 @@ where
 }
 
 #[cfg(test)]
+pub(super) struct DelayedEofRead<R> {
+    inner: R,
+    eof_blocked: std::sync::Arc<tokio::sync::Notify>,
+    eof_release: std::sync::Arc<tokio::sync::Notify>,
+    waiting: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    deferred: Option<std::io::Result<()>>,
+    released: bool,
+}
+
+#[cfg(test)]
+impl<R> DelayedEofRead<R> {
+    pub(super) fn new(
+        inner: R,
+        eof_blocked: std::sync::Arc<tokio::sync::Notify>,
+        eof_release: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            eof_blocked,
+            eof_release,
+            waiting: None,
+            deferred: None,
+            released: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DelayedEofRead<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+
+        if self.released {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(fut) = self.waiting.as_mut() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    self.waiting = None;
+                    self.released = true;
+                    Poll::Ready(self.deferred.take().unwrap_or(Ok(())))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(res)
+                if matches!(&res, Ok(()) if buf.filled().len() == before)
+                    || matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) =>
+            {
+                self.deferred = Some(res);
+                let mut fut = Box::pin(self.eof_release.clone().notified_owned());
+                self.eof_blocked.notify_one();
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.released = true;
+                        Poll::Ready(self.deferred.take().unwrap_or(Ok(())))
+                    }
+                    Poll::Pending => {
+                        self.waiting = Some(fut);
+                        Poll::Pending
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
@@ -307,7 +383,7 @@ mod tests {
 
     use super::client::PersistentClient;
     use super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest, WireRequest};
-    use super::{AcceptedClient, acquire_runtime_lock, serve_pipe_with};
+    use super::{AcceptedClient, DelayedEofRead, acquire_runtime_lock, serve_pipe_with};
 
     #[derive(Default)]
     struct StubPlatform {
@@ -400,54 +476,6 @@ mod tests {
             cx: &mut Context<'_>,
         ) -> Poll<std::io::Result<()>> {
             Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
-
-    struct DelayedEofRead {
-        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        eof_blocked: Arc<Notify>,
-        eof_release: Arc<Notify>,
-        waiting: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-        released: bool,
-    }
-
-    impl AsyncRead for DelayedEofRead {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            if self.released {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(fut) = self.waiting.as_mut() {
-                return match fut.as_mut().poll(cx) {
-                    Poll::Ready(()) => {
-                        self.waiting = None;
-                        self.released = true;
-                        Poll::Ready(Ok(()))
-                    }
-                    Poll::Pending => Poll::Pending,
-                };
-            }
-            let before = buf.filled().len();
-            match Pin::new(&mut self.inner).poll_read(cx, buf) {
-                Poll::Ready(Ok(())) if buf.filled().len() == before => {
-                    let mut fut = Box::pin(self.eof_release.clone().notified_owned());
-                    self.eof_blocked.notify_one();
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(()) => {
-                            self.released = true;
-                            Poll::Ready(Ok(()))
-                        }
-                        Poll::Pending => {
-                            self.waiting = Some(fut);
-                            Poll::Pending
-                        }
-                    }
-                }
-                other => other,
-            }
         }
     }
 
@@ -881,13 +909,11 @@ mod tests {
             let probe_flag = peer_closed.clone();
             let probe_notify = probe_checked.clone();
             let delayed_s1 = tokio::io::join(
-                Box::new(DelayedEofRead {
-                    inner: s1_read,
-                    eof_blocked: eof_blocked.clone(),
-                    eof_release: eof_release.clone(),
-                    waiting: None,
-                    released: false,
-                }) as Box<dyn AsyncRead + Unpin + Send>,
+                Box::new(DelayedEofRead::new(
+                    s1_read,
+                    eof_blocked.clone(),
+                    eof_release.clone(),
+                )) as Box<dyn AsyncRead + Unpin + Send>,
                 s1_write,
             );
             let (c1_read, c1_write) = tokio::io::split(c1_stream);
