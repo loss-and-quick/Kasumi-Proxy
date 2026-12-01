@@ -27,12 +27,14 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Wire envelope for a request sent from the GUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireRequest {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<u64>,
     #[serde(flatten)]
     pub req: PrivRequest,
 }
@@ -395,13 +397,16 @@ mod tests {
     #[test]
     fn wire_requests_round_trip() {
         for (idx, req) in all_requests().into_iter().enumerate() {
-            let wire = WireRequest {
-                id: (idx as u64) + 1,
-                req,
-            };
-            let line = serde_json::to_string(&wire).unwrap();
-            assert!(!line.contains('\n'), "framing assumes single-line JSON");
-            assert_eq!(serde_json::from_str::<WireRequest>(&line).unwrap(), wire);
+            for client_id in [Some(99), None] {
+                let wire = WireRequest {
+                    id: (idx as u64) + 1,
+                    client_id,
+                    req: req.clone(),
+                };
+                let line = serde_json::to_string(&wire).unwrap();
+                assert!(!line.contains('\n'), "framing assumes single-line JSON");
+                assert_eq!(serde_json::from_str::<WireRequest>(&line).unwrap(), wire);
+            }
         }
     }
 

@@ -19,15 +19,26 @@ use super::proto::{
 };
 use super::transport::{self, BoxRead, BoxWrite};
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_client_id() -> u64 {
+    let seq = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = ((std::process::id() as u64) << 32) ^ seq;
+    if id == 0 { 1 } else { id }
+}
+
 /// A held-open connection to the privilege helper.
+#[cfg(unix)]
 pub struct Client {
-    #[cfg(unix)]
     inner: Mutex<Option<Conn>>,
-    #[cfg(not(unix))]
-    inner: PersistentConn,
     addr: String,
+    client_id: u64,
     next_id: AtomicU64,
 }
+
+/// A held-open connection to the privilege helper.
+#[cfg(not(unix))]
+pub struct Client(PersistentClient);
 
 struct Conn {
     reader: tokio::io::Lines<BufReader<BoxRead>>,
@@ -39,18 +50,23 @@ impl Client {
     /// named-pipe name on Windows).
     pub async fn connect(addr: &str) -> anyhow::Result<Self> {
         let (read, writer) = transport::connect(addr).await?;
-        let conn = Conn {
-            reader: BufReader::new(read).lines(),
-            writer,
-        };
-        Ok(Self {
-            #[cfg(unix)]
-            inner: Mutex::new(Some(conn)),
-            #[cfg(not(unix))]
-            inner: PersistentConn::new(conn),
-            addr: addr.to_owned(),
-            next_id: AtomicU64::new(1),
-        })
+        #[cfg(unix)]
+        {
+            let conn = Conn {
+                reader: BufReader::new(read).lines(),
+                writer,
+            };
+            Ok(Self {
+                inner: Mutex::new(Some(conn)),
+                addr: addr.to_owned(),
+                client_id: next_client_id(),
+                next_id: AtomicU64::new(1),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self(PersistentClient::new(read, writer, addr.to_owned())))
+        }
     }
 
     /// Send one request on a connection of its own, for a slow request (a probe
@@ -66,17 +82,31 @@ impl Client {
     /// [`HelperOutdated`](super::proto::HelperOutdated) error, which retrying
     /// won't fix.
     pub async fn handshake(&self) -> anyhow::Result<()> {
-        check_handshake(&self.call_raw(PrivRequest::Ping).await?)
+        #[cfg(unix)]
+        {
+            check_handshake(&self.call_raw(PrivRequest::Ping).await?)
+        }
+        #[cfg(not(unix))]
+        {
+            self.0.handshake().await
+        }
     }
 
     /// Send one request and await its reply. A `PrivReply::Err` from the helper is
     /// surfaced as an `Err` so callers see failures as failures.
     pub async fn call(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
-        let reply = self.call_raw(req).await?;
-        if let PrivReply::Err { message } = reply {
-            anyhow::bail!("{message}");
+        #[cfg(unix)]
+        {
+            let reply = self.call_raw(req).await?;
+            if let PrivReply::Err { message } = reply {
+                anyhow::bail!("{message}");
+            }
+            Ok(reply)
         }
-        Ok(reply)
+        #[cfg(not(unix))]
+        {
+            self.0.call(req).await
+        }
     }
 
     /// Send one request and return the raw reply, including `PrivReply::Err`.
@@ -93,7 +123,8 @@ impl Client {
                 };
                 if !matches!(req, PrivRequest::Ping) {
                     let ping_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                    let (res, next_conn) = exchange_once(fresh, ping_id, PrivRequest::Ping).await;
+                    let (res, next_conn) =
+                        exchange_once(fresh, ping_id, self.client_id, PrivRequest::Ping).await;
                     let reply = res?;
                     check_handshake(&reply)?;
                     fresh = next_conn
@@ -104,7 +135,7 @@ impl Client {
         };
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (res, next_conn) = exchange_once(conn, id, req).await;
+        let (res, next_conn) = exchange_once(conn, id, self.client_id, req).await;
         *guard = next_conn;
         res
     }
@@ -112,6 +143,65 @@ impl Client {
     /// Send one request and return the raw reply, including `PrivReply::Err`.
     #[cfg(not(unix))]
     pub async fn call_raw(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
+        self.0.call_raw(req).await
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn into_persistent(self) -> PersistentClient {
+        self.0
+    }
+}
+
+/// Returned only when a persistent connection was already closed before sending
+/// the current request, so callers can reconnect without replaying a failed call.
+#[cfg(any(not(unix), test))]
+#[derive(Debug)]
+pub(super) struct PersistentConnClosed(pub(super) String);
+
+#[cfg(any(not(unix), test))]
+impl std::fmt::Display for PersistentConnClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "privilege helper connection to {} closed", self.0)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+impl std::error::Error for PersistentConnClosed {}
+
+#[cfg(any(not(unix), test))]
+pub(super) struct PersistentClient {
+    inner: PersistentConn,
+    addr: String,
+    next_id: AtomicU64,
+}
+
+#[cfg(any(not(unix), test))]
+impl PersistentClient {
+    pub(super) fn new(read: BoxRead, write: BoxWrite, addr: String) -> Self {
+        let conn = Conn {
+            reader: BufReader::new(read).lines(),
+            writer: write,
+        };
+        Self {
+            inner: PersistentConn::new(conn, next_client_id()),
+            addr,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(super) async fn handshake(&self) -> anyhow::Result<()> {
+        check_handshake(&self.call_raw(PrivRequest::Ping).await?)
+    }
+
+    pub(super) async fn call(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
+        let reply = self.call_raw(req).await?;
+        if let PrivReply::Err { message } = reply {
+            anyhow::bail!("{message}");
+        }
+        Ok(reply)
+    }
+
+    pub(super) async fn call_raw(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
         self.inner.call_raw(&self.next_id, req, &self.addr).await
     }
 }
@@ -119,6 +209,7 @@ impl Client {
 #[cfg(any(not(unix), test))]
 struct PersistentConn {
     inner: Mutex<PipeState>,
+    client_id: u64,
 }
 
 #[cfg(any(not(unix), test))]
@@ -139,9 +230,10 @@ impl Drop for PersistentConn {
 
 #[cfg(any(not(unix), test))]
 impl PersistentConn {
-    fn new(conn: Conn) -> Self {
+    fn new(conn: Conn, client_id: u64) -> Self {
         Self {
             inner: Mutex::new(PipeState::Idle(conn)),
+            client_id,
         }
     }
 
@@ -167,19 +259,20 @@ impl PersistentConn {
                     }
                     Ok(None) | Err(_) => {
                         *guard = PipeState::Closed;
-                        anyhow::bail!("privilege helper connection to {addr} closed");
+                        return Err(PersistentConnClosed(addr.to_owned()).into());
                     }
                 },
                 PipeState::Closed => {
-                    anyhow::bail!("privilege helper connection to {addr} closed");
+                    return Err(PersistentConnClosed(addr.to_owned()).into());
                 }
             }
         };
 
         let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let client_id = self.client_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            let (res, next_conn) = exchange_once(conn, id, req).await;
+            let (res, next_conn) = exchange_once(conn, id, client_id, req).await;
             let _ = tx.send(res);
             next_conn
         });
@@ -194,10 +287,15 @@ impl PersistentConn {
 async fn exchange_once(
     mut conn: Conn,
     id: u64,
+    client_id: u64,
     req: PrivRequest,
 ) -> (anyhow::Result<PrivReply>, Option<Conn>) {
     let is_ping = matches!(req, PrivRequest::Ping);
-    let wire_req = WireRequest { id, req };
+    let wire_req = WireRequest {
+        id,
+        client_id: Some(client_id),
+        req,
+    };
     let mut line = match serde_json::to_vec(&wire_req) {
         Ok(v) => v,
         Err(e) => return (Err(e.into()), None),
@@ -852,14 +950,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_rejects_protocol_v5_and_bare_pong() {
+    async fn handshake_rejects_older_protocols_and_bare_pong() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         for (line, expected_helper) in [
-            (r#"{"reply":"pong"}"#, Some(None)),
-            (r#"{"reply":"pong","protocol":5}"#, Some(Some(5))),
-            (r#"{"id":1,"reply":"pong","protocol":5}"#, Some(Some(5))),
-            (r#"{"reply":"pong","protocol":6}"#, None),
+            (r#"{"reply":"pong"}"#.to_owned(), Some(None)),
+            (r#"{"reply":"pong","protocol":5}"#.to_owned(), Some(Some(5))),
+            (
+                r#"{"id":1,"reply":"pong","protocol":5}"#.to_owned(),
+                Some(Some(5)),
+            ),
+            (r#"{"reply":"pong","protocol":6}"#.to_owned(), Some(Some(6))),
+            (
+                r#"{"id":1,"reply":"pong","protocol":6}"#.to_owned(),
+                Some(Some(6)),
+            ),
+            (
+                format!(r#"{{"reply":"pong","protocol":{PROTOCOL_VERSION}}}"#),
+                None,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("helper.sock");
@@ -1009,6 +1118,259 @@ mod tests {
         ));
         assert_eq!(stub.stops.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn cancelled_start_followed_by_stop_waits_for_start_and_leaves_no_core_running() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct OrderedLifecycleStub {
+            core_running: AtomicBool,
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+            start_entered: Arc<Notify>,
+            release_start: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl Platform for OrderedLifecycleStub {
+            fn paths(&self) -> &BackendPaths {
+                unimplemented!()
+            }
+            fn host_traits(&self) -> HostTraits {
+                unimplemented!()
+            }
+            async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                self.start_entered.notify_one();
+                self.release_start.notified().await;
+                self.core_running.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                self.core_running.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn service_state(&self) -> anyhow::Result<ServiceState> {
+                unimplemented!()
+            }
+            async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+                unimplemented!()
+            }
+            fn core_path(&self, _engine: Engine) -> std::path::PathBuf {
+                unimplemented!()
+            }
+            async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+                unimplemented!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("helper.sock");
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(OrderedLifecycleStub {
+            core_running: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            start_entered: start_entered.clone(),
+            release_start: release_start.clone(),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let serve_path = sock_str.clone();
+        tokio::spawn(async move {
+            let _ = server::serve(platform, &serve_path, None).await;
+        });
+
+        let client = Arc::new(loop {
+            if let Ok(c) = Client::connect(&sock_str).await {
+                break c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        });
+        client.handshake().await.unwrap();
+
+        let host = HostTraits {
+            proxy_modes: true,
+            app_routing: AppRouting::PerProcess,
+        };
+        let plan = DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host);
+
+        {
+            let start_fut = client.call(PrivRequest::StartDataPath { plan });
+            tokio::pin!(start_fut);
+            tokio::select! {
+                res = &mut start_fut => panic!("StartDataPath should wait on barrier: {res:?}"),
+                _ = start_entered.notified() => {}
+            }
+        }
+
+        let stop_task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .call(PrivRequest::StopDataPath {
+                        keep_service_state: false,
+                    })
+                    .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !stop_task.is_finished(),
+            "StopDataPath must wait for in-flight StartDataPath"
+        );
+        assert_eq!(stub.stops.load(Ordering::SeqCst), 0);
+
+        release_start.notify_one();
+        assert_eq!(stop_task.await.unwrap().unwrap(), PrivReply::Ok);
+        assert!(!stub.core_running.load(Ordering::SeqCst));
+        assert_eq!(stub.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stub.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_cancelled_start_arriving_after_stop_is_rejected_without_starting_core() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::Notify;
+
+        struct TrackingStub {
+            core_running: AtomicBool,
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Platform for TrackingStub {
+            fn paths(&self) -> &BackendPaths {
+                unimplemented!()
+            }
+            fn host_traits(&self) -> HostTraits {
+                unimplemented!()
+            }
+            async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                self.core_running.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                self.core_running.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn service_state(&self) -> anyhow::Result<ServiceState> {
+                unimplemented!()
+            }
+            async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+                unimplemented!()
+            }
+            fn core_path(&self, _engine: Engine) -> std::path::PathBuf {
+                unimplemented!()
+            }
+            async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+                unimplemented!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("helper.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+        let stub = Arc::new(TrackingStub {
+            core_running: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        });
+        let server = server::Server::new(stub.clone(), None);
+
+        let start_bytes_arrived = Arc::new(Notify::new());
+        let release_delayed_start = Arc::new(Notify::new());
+
+        let (conn1_done_tx, conn1_done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn({
+            let server = server.clone();
+            let start_bytes_arrived = start_bytes_arrived.clone();
+            let release_delayed_start = release_delayed_start.clone();
+            async move {
+                // Connection 1: pass Ping through, then hold StartDataPath until released.
+                let (stream1, _) = listener.accept().await.unwrap();
+                let (sock_read, sock_write) = tokio::io::split(stream1);
+                let (relay_read, mut relay_write) = tokio::io::duplex(4096);
+                let conn1_task = tokio::spawn(server::serve_conn(
+                    server.clone(),
+                    Box::new(relay_read),
+                    Box::new(sock_write),
+                ));
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(sock_read).lines();
+                    if let Ok(Some(ping_line)) = lines.next_line().await {
+                        relay_write.write_all(ping_line.as_bytes()).await.unwrap();
+                        relay_write.write_all(b"\n").await.unwrap();
+                        relay_write.flush().await.unwrap();
+                    }
+                    if let Ok(Some(start_line)) = lines.next_line().await {
+                        start_bytes_arrived.notify_one();
+                        release_delayed_start.notified().await;
+                        let _ = relay_write.write_all(start_line.as_bytes()).await;
+                        let _ = relay_write.write_all(b"\n").await;
+                        let _ = relay_write.flush().await;
+                    }
+                    let _ = relay_write.shutdown().await;
+                });
+                let _ = conn1_done_tx.send(conn1_task);
+
+                // Connection 2+: serve normally.
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (read, write) = tokio::io::split(stream);
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let _ = server::serve_conn(server, Box::new(read), Box::new(write)).await;
+                    });
+                }
+            }
+        });
+
+        let client = Client::connect(&sock.to_string_lossy()).await.unwrap();
+        client.handshake().await.unwrap();
+
+        let host = HostTraits {
+            proxy_modes: true,
+            app_routing: AppRouting::PerProcess,
+        };
+        let plan = DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host);
+
+        {
+            let start_fut = client.call(PrivRequest::StartDataPath { plan });
+            tokio::pin!(start_fut);
+            tokio::select! {
+                res = &mut start_fut => panic!("StartDataPath should be held by relay: {res:?}"),
+                _ = start_bytes_arrived.notified() => {}
+            }
+        }
+
+        assert_eq!(
+            client
+                .call(PrivRequest::StopDataPath {
+                    keep_service_state: false,
+                })
+                .await
+                .unwrap(),
+            PrivReply::Ok
+        );
+
+        release_delayed_start.notify_one();
+        let conn1_task = conn1_done_rx.await.unwrap();
+        let _ = conn1_task.await.unwrap();
+
+        assert_eq!(stub.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(stub.stops.load(Ordering::SeqCst), 1);
+        assert!(!stub.core_running.load(Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]
@@ -1029,7 +1391,7 @@ mod persistent_conn_tests {
             reader: BufReader::new(Box::new(read) as super::BoxRead).lines(),
             writer: Box::new(write) as super::BoxWrite,
         };
-        (PersistentConn::new(conn), server_stream)
+        (PersistentConn::new(conn, 1), server_stream)
     }
 
     #[tokio::test]
@@ -1145,12 +1507,13 @@ mod persistent_conn_tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("mismatch"), "got: {err}");
+            assert!(!err.is::<super::PersistentConnClosed>());
 
             let err2 = persistent
                 .call_raw(&next_id, PrivRequest::Ping, "pipe")
                 .await
                 .unwrap_err();
-            assert!(err2.to_string().contains("closed"), "got: {err2}");
+            assert!(err2.is::<super::PersistentConnClosed>(), "got: {err2}");
         }
 
         // Duplicate id poisons the persistent connection.
@@ -1195,12 +1558,13 @@ mod persistent_conn_tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("mismatch"), "got: {err}");
+            assert!(!err.is::<super::PersistentConnClosed>());
 
             let err2 = persistent
                 .call_raw(&next_id, PrivRequest::BootInit, "pipe")
                 .await
                 .unwrap_err();
-            assert!(err2.to_string().contains("closed"), "got: {err2}");
+            assert!(err2.is::<super::PersistentConnClosed>(), "got: {err2}");
         }
     }
 
@@ -1235,6 +1599,6 @@ mod persistent_conn_tests {
             .call_raw(&next_id, PrivRequest::BootInit, "pipe")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("closed"), "got: {err}");
+        assert!(err.is::<super::PersistentConnClosed>(), "got: {err}");
     }
 }

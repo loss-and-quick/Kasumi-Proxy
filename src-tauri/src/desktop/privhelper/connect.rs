@@ -11,6 +11,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -106,11 +107,15 @@ async fn connect_installed(paths: &DesktopPaths) -> anyhow::Result<Client> {
     }
 }
 
+static TRANSIENT_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Portable path: spawn the helper elevated (one UAC) to serve a single session over
 /// a per-GUI pipe, then connect. The unique pipe name keeps a portable run from
-/// colliding with an installed service's fixed pipe; the helper exits with this GUI.
+/// colliding with an installed service's fixed pipe or a closing instance from the
+/// same GUI PID; the helper exits with this GUI.
 async fn connect_transient(paths: &DesktopPaths) -> anyhow::Result<Client> {
-    let pipe = format!(r"\\.\pipe\kasumi-proxy-helper-{}", std::process::id());
+    let seq = TRANSIENT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe = format!(r"\\.\pipe\kasumi-proxy-helper-{}-{seq}", std::process::id());
     let helper = helper_bin()?;
     ks_info!(
         Area::Helper,

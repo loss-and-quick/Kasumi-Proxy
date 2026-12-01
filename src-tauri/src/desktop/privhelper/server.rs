@@ -35,6 +35,14 @@ const TEST_CORE_MAX_LIFETIME: Duration = Duration::from_secs(60);
 /// function of its inputs — each test builds its own `Server`.
 pub struct Server {
     platform: Arc<dyn Platform>,
+    /// Serializes lifecycle mutations (`BootInit`, `StartDataPath`, `StopDataPath`)
+    /// across connections so a cancelled start followed by a stop on a fresh
+    /// socket cannot overtake the in-flight start.
+    lifecycle_lock: AsyncMutex<()>,
+    /// Highest lifecycle request ID seen per `client_id`, checked under
+    /// `lifecycle_lock` so a delayed cancelled request on an old socket cannot
+    /// execute after a newer lifecycle request from the same client.
+    last_lifecycle: AsyncMutex<HashMap<u64, u64>>,
     /// Test cores spawned via `SpawnTestCore`, keyed by handle. The GUI releases each
     /// with `KillTestCore`; the orphan sweep backstops a GUI that vanishes mid-test.
     test_cores: AsyncMutex<HashMap<u64, Box<dyn TestCore>>>,
@@ -54,6 +62,8 @@ impl Server {
     pub fn new(platform: Arc<dyn Platform>, owner_uid: Option<u32>) -> Arc<Self> {
         Arc::new(Self {
             platform,
+            lifecycle_lock: AsyncMutex::new(()),
+            last_lifecycle: AsyncMutex::new(HashMap::new()),
             test_cores: AsyncMutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
             owner_uid,
@@ -63,6 +73,42 @@ impl Server {
     /// Map one request to its reply by calling into the platform. Errors are folded
     /// into `PrivReply::Err` so a failing operation never drops the connection.
     pub async fn dispatch(self: &Arc<Self>, req: PrivRequest) -> PrivReply {
+        self.dispatch_request(None, None, req).await
+    }
+
+    pub(crate) async fn dispatch_request(
+        self: &Arc<Self>,
+        client_id: Option<u64>,
+        req_id: Option<u64>,
+        req: PrivRequest,
+    ) -> PrivReply {
+        let is_lifecycle = matches!(
+            req,
+            PrivRequest::BootInit
+                | PrivRequest::StartDataPath { .. }
+                | PrivRequest::StopDataPath { .. }
+        );
+        let lifecycle_guard = if is_lifecycle {
+            let guard = self.lifecycle_lock.lock().await;
+            if let (Some(cid), Some(rid)) = (client_id, req_id) {
+                let mut last = self.last_lifecycle.lock().await;
+                if let Some(&prev) = last.get(&cid)
+                    && rid <= prev
+                {
+                    ks_warn!(
+                        Area::Helper,
+                        "rejecting stale lifecycle request {rid} for client {cid} (superseded by {prev})"
+                    );
+                    return PrivReply::Err {
+                        message: format!("stale lifecycle request {rid} superseded by {prev}"),
+                    };
+                }
+                last.insert(cid, rid);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         // Which helper-created files this request leaves behind, resolved before `req`
         // is consumed so they can be handed to the GUI owner once it is handled.
         #[cfg(target_os = "linux")]
@@ -164,6 +210,7 @@ impl Server {
         };
         #[cfg(target_os = "linux")]
         self.hand_files_to_owner(handoff).await;
+        drop(lifecycle_guard);
         reply
     }
 }
@@ -321,7 +368,9 @@ pub(crate) async fn serve_conn(
         let wire_reply = match serde_json::from_str::<WireRequest>(&line) {
             Ok(wire) => {
                 ks_debug!(Area::Helper, "request {}: {:?}", wire.id, wire.req);
-                let reply = server.dispatch(wire.req).await;
+                let reply = server
+                    .dispatch_request(wire.client_id, Some(wire.id), wire.req)
+                    .await;
                 WireReply {
                     id: Some(wire.id),
                     reply,
