@@ -46,6 +46,22 @@ pub async fn write_data_path_state(
     write_text_atomic(path, &state.to_json()).await
 }
 
+/// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from an I/O
+/// or JSON parse failure (`Err`).
+pub async fn try_read_json<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+) -> Result<Option<T>, String> {
+    let path = path.as_ref();
+    let bytes = match fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
+}
+
 /// Parse `path` into `T`, or `None` if it's missing or not valid JSON for `T`. A
 /// corrupt document is reported: every caller reads `None` as "nothing stored yet",
 /// which for app-state means the app behaves like a fresh install.

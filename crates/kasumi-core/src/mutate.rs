@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::{CustomOrigin, Profile};
 use crate::route::{
-    DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules, same_block,
-    set_profile_route, unique_block_id, unique_route_id, upsert_route,
+    DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
+    same_block, set_profile_route, unique_block_id, unique_route_id, upsert_route,
 };
 use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
@@ -320,6 +320,38 @@ impl Serialize for Backup {
 /// it, since typing would default the fields the migrations read.
 fn migrated_backup<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<AppState>, D::Error> {
     Backup::deserialize(d).map(|b| Box::new(b.state))
+}
+
+/// Validate invariants that must reject an invalid [`MutationIntent`] before
+/// applying or persisting it.
+pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
+    match intent {
+        MutationIntent::AddProfiles { profiles } => {
+            let mut seen: std::collections::HashSet<&str> = state
+                .profiles
+                .iter()
+                .map(|p| p.meta().id.as_str())
+                .collect();
+            for p in profiles {
+                let id = p.meta().id.as_str();
+                if !seen.insert(id) {
+                    return Err(format!("duplicate profile id: {id}"));
+                }
+            }
+            Ok(())
+        }
+        MutationIntent::ReplaceState { state: replacement } => {
+            let mut seen = std::collections::HashSet::with_capacity(replacement.profiles.len());
+            for p in &replacement.profiles {
+                let id = p.meta().id.as_str();
+                if !seen.insert(id) {
+                    return Err(format!("duplicate profile id: {id}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Apply one [`MutationIntent`] to `state` in place. Pure: no I/O. Invariants that
@@ -686,7 +718,7 @@ fn block_mut<'a>(state: &'a mut AppState, id: &str) -> Option<&'a mut RuleBlock>
 fn merge_backup(state: &mut AppState, incoming: &AppState) {
     let mut incoming = incoming.clone();
     // Legacy rules can name profiles, so they are folded before the re-pointing.
-    fold_legacy_rules(&mut incoming);
+    fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks);
 
     let groups = matched_ids(
         &state.groups,
@@ -804,7 +836,7 @@ fn matched_ids<T>(
 /// list, which becomes a block first.
 fn merge_routes(state: &mut AppState, incoming: &AppState) {
     let mut incoming = incoming.clone();
-    fold_legacy_rules(&mut incoming);
+    fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks);
     for block in incoming.rule_blocks {
         if !state.rule_blocks.iter().any(|b| b.id == block.id) {
             state.rule_blocks.push(block);
@@ -2426,5 +2458,88 @@ mod tests {
         s.profiles.push(custom("c3", "gs", "user"));
         assert_eq!(provider_configs_count(&s, "s1"), 1);
         assert_eq!(provider_configs_count(&s, "missing"), 0);
+    }
+
+    #[test]
+    fn validate_mutation_rejects_duplicate_profile_ids() {
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p1", "g-main")];
+
+        let dup_existing = MutationIntent::AddProfiles {
+            profiles: vec![with_id("trojan://pw@b.com:443#B", "p1", "g2")],
+        };
+        assert!(
+            validate_mutation(&s, &dup_existing)
+                .unwrap_err()
+                .contains("p1")
+        );
+
+        let dup_batch = MutationIntent::AddProfiles {
+            profiles: vec![
+                with_id("trojan://pw@b.com:443#B", "p2", "g-main"),
+                with_id("trojan://pw@c.com:443#C", "p2", "g2"),
+            ],
+        };
+        assert!(
+            validate_mutation(&s, &dup_batch)
+                .unwrap_err()
+                .contains("p2")
+        );
+
+        let mut replacement = default_app_state();
+        replacement.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "p3", "g-main"),
+            with_id("trojan://pw@b.com:443#B", "p3", "g-main"),
+        ];
+        let dup_replace = MutationIntent::ReplaceState {
+            state: Box::new(replacement),
+        };
+        assert!(
+            validate_mutation(&s, &dup_replace)
+                .unwrap_err()
+                .contains("p3")
+        );
+
+        let unique_add = MutationIntent::AddProfiles {
+            profiles: vec![with_id("trojan://pw@b.com:443#B", "p2", "g2")],
+        };
+        assert!(validate_mutation(&s, &unique_add).is_ok());
+    }
+
+    #[test]
+    fn merge_backup_avoids_block_main_collision_for_legacy_rules() {
+        let mut s = base();
+        s.rule_blocks.push(RuleBlock {
+            id: "block-main".into(),
+            name: "Existing".into(),
+            rules: vec![rule("r-existing")],
+            source_sub_id: None,
+        });
+        s.routes[0].blocks.push(RouteBlockRef {
+            block_id: "block-main".into(),
+            enabled: true,
+        });
+
+        let mut incoming = v1_backup();
+        incoming["routingRules"] = json!([{
+            "id": "r-imported",
+            "remarks": "Imported",
+            "enabled": true,
+            "outboundTag": "block",
+            "domain": ["example.org"]
+        }]);
+        import(&mut s, &incoming, "merge");
+
+        assert_eq!(s.rule_blocks.len(), 2);
+        assert_eq!(s.rule_blocks[0].id, "block-main");
+        assert_eq!(s.rule_blocks[0].rules[0].id, "r-existing");
+        assert_eq!(s.rule_blocks[1].id, "block-main-2");
+        assert_eq!(s.rule_blocks[1].rules[0].id, "r-imported");
+        let block_ids: Vec<&str> = s.routes[0]
+            .blocks
+            .iter()
+            .map(|b| b.block_id.as_str())
+            .collect();
+        assert_eq!(block_ids, vec!["block-main", "block-main-2"]);
     }
 }

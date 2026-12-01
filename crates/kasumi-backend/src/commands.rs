@@ -883,8 +883,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         )),
 
         Command::ResolveRoutes => {
-            let state = crate::state::read_app_state(platform)
+            let state = crate::state::try_read_app_state(platform)
                 .await
+                .map_err(err)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::RouteAssignments(resolve_route_assignments(
                 &state,
@@ -892,8 +893,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::SubOwnership { sub_id } => {
-            let state = crate::state::read_app_state(platform)
+            let state = crate::state::try_read_app_state(platform)
                 .await
+                .map_err(err)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::SubOwnership(SubOwnershipInfo {
                 empty_owned_group: kasumi_core::mutate::owned_group_left_empty(&state, &sub_id),
@@ -1013,6 +1015,7 @@ pub(crate) async fn run_mutation(
     let prev = crate::state::read_app_state(platform)
         .await
         .unwrap_or_else(default_app_state);
+    kasumi_core::mutate::validate_mutation(&prev, intent).map_err(err)?;
     let mut next = prev.clone();
     apply_mutation(&mut next, intent);
     // A write may not introduce a port clash: the core (or the PAC server) would
@@ -2518,5 +2521,112 @@ mod tests {
         };
         assert_eq!(info.empty_owned_group.map(|g| g.id), Some("gs".into()));
         assert_eq!(info.provider_config_count, 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_routes_and_sub_ownership_propagate_state_read_errors() {
+        let (p, _d) = TestPlatform::new();
+
+        // Verified empty state (no files on disk) succeeds with empty assignments.
+        let Response::RouteAssignments(empty) = dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert!(empty.is_empty());
+
+        // Corrupt app-state.json fails both ResolveRoutes and SubOwnership.
+        crate::fs::write_text(&p.paths().app_state, "{ not json")
+            .await
+            .unwrap();
+        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
+        assert!(
+            dispatch(
+                &p,
+                Command::SubOwnership {
+                    sub_id: "s1".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid app-state.json with corrupt profiles.json also fails both commands.
+        write_json_atomic(&p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        crate::fs::write_text(&p.paths().profiles, "{ not json")
+            .await
+            .unwrap();
+        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
+        assert!(
+            dispatch(
+                &p,
+                Command::SubOwnership {
+                    sub_id: "s1".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid empty profiles.json succeeds with empty assignments.
+        write_json_atomic(&p.paths().profiles, &Vec::<Profile>::new())
+            .await
+            .unwrap();
+        let Response::RouteAssignments(verified_empty) =
+            dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert!(verified_empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_mutation_rejects_duplicate_profile_ids() {
+        let (p, _d) = TestPlatform::new();
+        let mut first = vless();
+        first.meta_mut().id = "dup-id".into();
+        first.meta_mut().group_id = "g-main".into();
+        run_mutation(
+            &p,
+            &MutationIntent::AddProfiles {
+                profiles: vec![first],
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut second = vless();
+        second.meta_mut().id = "dup-id".into();
+        second.meta_mut().group_id = "g-other".into();
+        let err = run_mutation(
+            &p,
+            &MutationIntent::AddProfiles {
+                profiles: vec![second],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("dup-id"), "{err}");
+
+        let mut replacement = default_app_state();
+        let mut r1 = vless();
+        r1.meta_mut().id = "r-dup".into();
+        let mut r2 = vless();
+        r2.meta_mut().id = "r-dup".into();
+        replacement.profiles = vec![r1, r2];
+        let err = run_mutation(
+            &p,
+            &MutationIntent::ReplaceState {
+                state: Box::new(replacement),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("r-dup"), "{err}");
+
+        let stored = crate::state::read_app_state(&p).await.unwrap();
+        assert_eq!(stored.profiles.len(), 1);
+        assert_eq!(stored.profiles[0].meta().group_id, "g-main");
     }
 }

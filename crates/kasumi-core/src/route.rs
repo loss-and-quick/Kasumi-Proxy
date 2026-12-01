@@ -407,11 +407,17 @@ fn ensure_default_route(state: &mut AppState) {
 /// Move a flat `routing_rules` list (pre-routes state or backup) into a block
 /// at the end of the default route.
 pub fn fold_legacy_rules(state: &mut AppState) {
+    fold_legacy_rules_avoiding(state, &[]);
+}
+
+/// Like [`fold_legacy_rules`], while also avoiding block IDs already present in
+/// `extra_blocks` (used when merging a legacy backup into an existing state).
+pub fn fold_legacy_rules_avoiding(state: &mut AppState, extra_blocks: &[RuleBlock]) {
     if state.routing_rules.is_empty() {
         return;
     }
     ensure_default_route(state);
-    let id = unique_block_id(state, LEGACY_BLOCK_ID);
+    let id = unique_block_id_avoiding(state, extra_blocks, LEGACY_BLOCK_ID);
     state.rule_blocks.push(RuleBlock {
         id: id.clone(),
         name: LEGACY_BLOCK_NAME.into(),
@@ -425,7 +431,17 @@ pub fn fold_legacy_rules(state: &mut AppState) {
 }
 
 pub fn unique_block_id(state: &AppState, base: &str) -> String {
-    let taken = |id: &str| state.rule_blocks.iter().any(|b| b.id == id);
+    unique_block_id_avoiding(state, &[], base)
+}
+
+pub fn unique_block_id_avoiding(
+    state: &AppState,
+    extra_blocks: &[RuleBlock],
+    base: &str,
+) -> String {
+    let taken = |id: &str| {
+        state.rule_blocks.iter().any(|b| b.id == id) || extra_blocks.iter().any(|b| b.id == id)
+    };
     if !taken(base) {
         return base.to_string();
     }
