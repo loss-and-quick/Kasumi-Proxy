@@ -285,20 +285,21 @@ export const useAppStore = create<Store>((set, get) => {
     prevActiveRoute: Route | undefined,
   ): boolean => {
     const { routes, activeId, routeAssignments } = get();
-    const nextRouteId = activeId ? routeAssignments[activeId]?.routeId : undefined;
-    if (prevRouteId && nextRouteId && prevRouteId !== nextRouteId) return true;
-    const activeRouteId = nextRouteId ?? prevRouteId;
-    const activeRoute = activeRouteId ? routes.find((r) => r.id === activeRouteId) : undefined;
-    // An active profile with an unknown route: assume the edit reaches the running path.
-    if (!activeRoute && !prevActiveRoute) return activeId !== null;
+    if (activeId === null) return false;
+    const nextRouteId = routeAssignments[activeId]?.routeId;
+    // If route resolution failed or omitted the active profile, assume the edit reaches it.
+    if (!nextRouteId) return true;
+    if (prevRouteId && prevRouteId !== nextRouteId) return true;
+    const activeRoute = routes.find((r) => r.id === nextRouteId);
+    if (!activeRoute) return true;
     const uses = (blockId: string) =>
-      (activeRoute ? routeBlocks(activeRoute).some((r) => r.blockId === blockId) : false) ||
+      routeBlocks(activeRoute).some((r) => r.blockId === blockId) ||
       (prevActiveRoute ? routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId) : false);
     switch (intent.kind) {
       case "upsertRoute":
-        return intent.route.id === activeRouteId || intent.route.id === prevRouteId;
+        return intent.route.id === nextRouteId || intent.route.id === prevRouteId;
       case "removeRoute":
-        return intent.id === activeRouteId || intent.id === prevRouteId;
+        return intent.id === nextRouteId || intent.id === prevRouteId;
       case "setProfileRoute":
         return intent.profileId === activeId;
       case "upsertRuleBlock":

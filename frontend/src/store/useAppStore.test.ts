@@ -1631,8 +1631,36 @@ describe("useAppStore", () => {
     });
     expect(useAppStore.getState().toasts).toEqual([]);
 
-    // When routeAssignments is unavailable for an active profile, assume edits touch the running path.
+    // Even when prevActiveRoute exists (default route), if resolveRoutes fails or omits activeId
+    // after saving an unrelated route edit, do not fall back to prevActiveRoute and emit a false
+    // "no restart needed" toast.
+    await useAppStore.getState().setProfileRoute("p1", null);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    useAppStore.setState({ toasts: [] });
+    bridge.resolveRoutes.mockRejectedValueOnce(new Error("read failed"));
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    await useAppStore.getState().setProfileRoute("p1", null);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    useAppStore.setState({ toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({});
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated 2" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // When routeAssignments is unavailable for an active profile, assume rule-block edits touch the running path.
     useAppStore.setState({ routeAssignments: {}, toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({});
     await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Again");
     expect(useAppStore.getState().toasts).toEqual([]);
 
