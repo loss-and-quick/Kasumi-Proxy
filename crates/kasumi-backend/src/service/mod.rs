@@ -78,6 +78,9 @@ pub struct Service {
     /// Geo data the running core loaded at start changed on disk since; reported
     /// as a pending restart until the next start or stop.
     assets_stale: AtomicBool,
+    /// Serializes OS-proxy updates and blocks live `set_os_proxy` re-enables while
+    /// a stop/teardown is in flight or failed after clearing the OS proxy.
+    os_proxy_blocked: Mutex<bool>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
 }
@@ -108,6 +111,7 @@ impl Service {
             running_config: StdMutex::new(None),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
+            os_proxy_blocked: Mutex::new(false),
             sub_cookies: Arc::default(),
         })
     }
