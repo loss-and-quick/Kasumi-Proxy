@@ -4,9 +4,8 @@
 
 use std::sync::Arc;
 
-use kasumi_backend::fs::write_text;
 use kasumi_backend::platform::{Platform, StopDataPath};
-use kasumi_backend::proc::{kill_if_running, read_pidfile};
+use kasumi_backend::proc::{kill_if_running, write_pidfile};
 use kasumi_backend::{Command, Response, Service, dispatch};
 use kasumi_log::{Area, LogConfig};
 
@@ -43,8 +42,9 @@ async fn run_daemon(platform: Arc<dyn Platform>) {
 
     // Record our own pid so `kasumi-proxy stop` (uninstall.sh) can find and
     // terminate this process, which runs the graceful teardown below.
-    if let Err(e) = write_text(DAEMON_PIDFILE, &std::process::id().to_string()).await {
+    if let Err(e) = write_pidfile(DAEMON_PIDFILE, std::process::id() as i32).await {
         kasumi_log::ks_error!(Area::State, "could not write {DAEMON_PIDFILE}: {e}");
+        std::process::exit(1);
     }
 
     let service = Service::new(platform.clone()).await;
@@ -77,27 +77,21 @@ const COOKIE_STORE: &str = "cookie_store";
 /// routes left behind even if the daemon was already gone.
 async fn run_stop(platform: Arc<dyn Platform>) {
     kasumi_log::init(&LogConfig::default());
-    let pid = read_pidfile(DAEMON_PIDFILE).await;
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/data/adb/kasumi-proxy/bin/kasumi-proxy".to_owned());
-    let mut err = None;
-    if let Err(e) = kill_if_running(pid, &[exe], DAEMON_PIDFILE, true).await {
-        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop daemon pid {pid}: {e}");
-        err = Some(e.to_string());
+    if let Err(e) = kill_if_running(DAEMON_PIDFILE, &[exe], true).await {
+        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop daemon: {e}");
+        print_error(&e.to_string());
+        std::process::exit(1);
     }
     if let Err(e) = platform.stop_data_path(StopDataPath::default()).await {
         kasumi_log::ks_error!(Area::Lifecycle, "failed to stop data path: {e}");
-        err.get_or_insert_with(|| e.to_string());
+        print_error(&e.to_string());
+        std::process::exit(1);
     }
-    match err {
-        Some(msg) => {
-            print_error(&msg);
-            std::process::exit(1);
-        }
-        None => print_response(Response::Ok),
-    }
+    print_response(Response::Ok);
 }
 
 async fn wait_for_signal() {

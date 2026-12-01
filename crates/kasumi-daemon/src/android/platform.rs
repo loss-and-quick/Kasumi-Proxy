@@ -21,7 +21,9 @@ use kasumi_backend::platform::{
     AppFilterCapability, AppInfo, BackendPaths, Engine, InstalledCores, Platform,
     PlatformCapabilities, StopDataPath,
 };
-use kasumi_backend::proc::{kill_if_running, pid_matches_any, pid_matches_bin, read_pidfile};
+use kasumi_backend::proc::{
+    kill_if_running, pid_record_matches_any, pid_record_matches_bin, read_pid_record, write_pidfile,
+};
 use kasumi_core::contract::{RunState, ServiceState};
 use kasumi_core::data_path_plan::{
     AppRouting, DataPathPlan, ExternalTun, HostTraits, LocalPorts, TunPlan,
@@ -316,11 +318,15 @@ async fn bring_up_tun_helper(
         cfg_path: Path::new(spec.cfg),
         opts,
     };
-    let child = spawn_tun_engine(helper.engine, &spawn)
+    let mut child = spawn_tun_engine(helper.engine, &spawn)
         .await
         .map_err(|e| anyhow::anyhow!("spawn tun helper: {e} — see {log}"))?;
-    let pid = child.id().unwrap_or(0);
-    let _ = write_text(spec.pidfile, &pid.to_string()).await;
+    let pid = child.id().unwrap_or(0) as i32;
+    if let Err(e) = write_pidfile(spec.pidfile, pid).await {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        anyhow::bail!("failed to record tun helper pidfile {}: {e}", spec.pidfile);
+    }
     for _ in 0..10 {
         if silent(&[IP, "link", "show", iface]).await == 0 {
             return Ok(());
@@ -344,8 +350,11 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
             Some(x) => x,
             None => fresh_iface(spec.iface_file).await,
         };
-        let pid = read_pidfile(spec.pidfile).await;
-        if !(pid > 0 && pid_matches_bin(pid, spec.bin).await) {
+        let alive = match read_pid_record(spec.pidfile).await {
+            Some(record) => pid_record_matches_bin(record, spec.bin).await,
+            None => false,
+        };
+        if !alive {
             let target = helper_target(h.slot, &plan.ports);
             bring_up_tun_helper(h, &spec, &iface, target, &ext.opts).await?;
         }
@@ -356,13 +365,7 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
             engine: ext.engine,
             slot: TunSlot::Force,
         });
-        kill_if_running(
-            read_pidfile(force.pidfile).await,
-            &[force.bin.to_owned()],
-            force.pidfile,
-            true,
-        )
-        .await?;
+        kill_if_running(force.pidfile, &[force.bin.to_owned()], true).await?;
         remove_file(force.iface_file).await;
     }
     let iface_of = |slot: TunSlot| {
@@ -472,9 +475,13 @@ async fn start_inner(
     loop {
         // stopDataPath always runs before a start/restart (Service), so the pidfile is
         // clean here — that teardown is what fixes engine-switch orphans.
-        let child = spawn_core(bin, cfg, Path::new(log), DATADIR, false).await?;
+        let mut child = spawn_core(bin, cfg, Path::new(log), DATADIR, false).await?;
         let core_pid = child.id().unwrap_or(0) as i32;
-        let _ = write_text(PIDFILE, &core_pid.to_string()).await;
+        if let Err(e) = write_pidfile(PIDFILE, core_pid).await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return fail(&format!("failed to record core pidfile {PIDFILE}: {e}")).await;
+        }
 
         // An external tun engine needs a userspace tun + helper + manual routing;
         // a native sing-box auto_routes its own tun.
@@ -558,14 +565,11 @@ async fn iface_traffic(iface: Option<&str>) -> (u64, u64) {
 
 /// Which core is actually running (PID truth), or `None`.
 async fn running_engine() -> Option<CoreEngine> {
-    let pid = read_pidfile(PIDFILE).await;
-    if pid <= 0 {
-        return None;
-    }
-    if pid_matches_bin(pid, XRAY_BIN).await {
+    let record = read_pid_record(PIDFILE).await?;
+    if pid_record_matches_bin(record, XRAY_BIN).await {
         return Some(CoreEngine::Xray);
     }
-    if pid_matches_bin(pid, SINGBOX_BIN).await {
+    if pid_record_matches_bin(record, SINGBOX_BIN).await {
         return Some(CoreEngine::SingBox);
     }
     None
@@ -687,29 +691,22 @@ impl Platform for AndroidPlatform {
         // Stop the core first, gracefully: a sing-box auto_route core removes its own
         // ip rules + tun on shutdown. Doing this before clear_routing_rules (which
         // would delete the tun out from under it) lets that self-cleanup run.
-        kill_if_running(read_pidfile(PIDFILE).await, &core_bins(), PIDFILE, true).await?;
+        kill_if_running(PIDFILE, &core_bins(), true).await?;
         clear_routing_rules(&rs).await;
         remove_file(TUN_IFACE_FILE).await;
         remove_file(TUN2_IFACE_FILE).await;
         // Match the helper binary the running data-path actually used (from the
         // recorded document) so an engine switch never orphans the old helper. Stop it
         // gracefully too: a sidecar sing-box removes the ip rule it added for its tun
-        // only on a clean exit.
+        // only on a clean exit. Attempt both helpers even if the first fails.
         let helper_bin = running_helper_bin().await;
-        kill_if_running(
-            read_pidfile(TUN2SOCKS_PIDFILE).await,
-            &[helper_bin.to_owned()],
-            TUN2SOCKS_PIDFILE,
-            true,
-        )
-        .await?;
-        kill_if_running(
-            read_pidfile(TUN2SOCKS2_PIDFILE).await,
-            &[helper_bin.to_owned()],
-            TUN2SOCKS2_PIDFILE,
-            true,
-        )
-        .await?;
+        let main_res = kill_if_running(TUN2SOCKS_PIDFILE, &[helper_bin.to_owned()], true).await;
+        let force_res = kill_if_running(TUN2SOCKS2_PIDFILE, &[helper_bin.to_owned()], true).await;
+        match (main_res, force_res) {
+            (Ok(()), Ok(())) => {}
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
+            (Err(e1), Err(e2)) => anyhow::bail!("{e1}; {e2}"),
+        }
         // And sweep what a helper that died before it could clean up left behind.
         clear_orphaned_tun_rules().await;
         // Drop the pre-document `tun-engine` marker if an old version left one.
@@ -764,8 +761,10 @@ impl Platform for AndroidPlatform {
     async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
         let doc = read_state().await.unwrap_or_default();
         let (socks_port, http_port, force_port) = doc.listening_ports(http_port().await);
-        let pid = read_pidfile(PIDFILE).await;
-        let running = pid > 0 && pid_matches_any(pid, &core_bins()).await;
+        let running = match read_pid_record(PIDFILE).await {
+            Some(record) => pid_record_matches_any(record, &core_bins()).await,
+            None => false,
+        };
         Ok(ProxyStatus {
             running,
             socks_port,
@@ -903,8 +902,10 @@ impl Platform for AndroidPlatform {
     }
 
     async fn data_path_healthy(&self) -> Option<bool> {
-        let core_pid = read_pidfile(PIDFILE).await;
-        if !(core_pid > 0 && pid_matches_any(core_pid, &core_bins()).await) {
+        let Some(core_record) = read_pid_record(PIDFILE).await else {
+            return Some(false);
+        };
+        if !pid_record_matches_any(core_record, &core_bins()).await {
             return Some(false);
         }
         // An external-tun data-path also relies on its tun helpers; a native sing-box
@@ -914,8 +915,10 @@ impl Platform for AndroidPlatform {
         // black-holed in an unbridged tun.
         let state = read_state().await.unwrap_or_default();
         for spec in watched_helpers(&state) {
-            let pid = read_pidfile(spec.pidfile).await;
-            if !(pid > 0 && pid_matches_bin(pid, spec.bin).await) {
+            let Some(record) = read_pid_record(spec.pidfile).await else {
+                return Some(false);
+            };
+            if !pid_record_matches_bin(record, spec.bin).await {
                 return Some(false);
             }
         }

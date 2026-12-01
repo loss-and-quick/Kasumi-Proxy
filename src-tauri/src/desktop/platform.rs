@@ -25,7 +25,9 @@ use kasumi_backend::platform::{
     AppFilterCapability, AppInfo, BackendPaths, Engine, InstalledCores, Platform,
     PlatformCapabilities, StopDataPath, TestCore, spawn_local_test_core,
 };
-use kasumi_backend::proc::{kill_if_running, pid_matches_any, pid_matches_bin, read_pidfile};
+use kasumi_backend::proc::{
+    kill_if_running, pid_record_matches_any, pid_record_matches_bin, read_pid_record, write_pidfile,
+};
 use kasumi_core::contract::{LogTarget, RunState, ServiceState};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits, TunPlan};
 use kasumi_core::data_path_state::DataPathState;
@@ -173,14 +175,11 @@ impl DesktopPlatform {
 
     /// Which core is actually running (PID truth), or `None`.
     async fn running_engine(&self) -> Option<CoreEngine> {
-        let pid = read_pidfile(&self.p.pidfile).await;
-        if pid <= 0 {
-            return None;
-        }
-        if pid_matches_bin(pid, &self.p.xray_bin).await {
+        let record = read_pid_record(&self.p.pidfile).await?;
+        if pid_record_matches_bin(record, &self.p.xray_bin).await {
             return Some(CoreEngine::Xray);
         }
-        if pid_matches_bin(pid, &self.p.singbox_bin).await {
+        if pid_record_matches_bin(record, &self.p.singbox_bin).await {
             return Some(CoreEngine::SingBox);
         }
         None
@@ -216,9 +215,15 @@ impl DesktopPlatform {
     /// stayed up. Shared by the native and external-tun bring-ups.
     async fn spawn_core_verify(&self, bin: &str, cfg: &str, log: &Path) -> anyhow::Result<()> {
         let dat_dir = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        let child = spawn_core(bin, cfg, log, &dat_dir, false).await?;
+        let mut child = spawn_core(bin, cfg, log, &dat_dir, false).await?;
         let pid = child.id().unwrap_or(0) as i32;
-        let _ = write_text(&self.p.pidfile, &pid.to_string()).await;
+        if let Err(e) = write_pidfile(&self.p.pidfile, pid).await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return self
+                .fail(&format!("failed to record core pidfile: {e}"))
+                .await;
+        }
         if !verify_core_alive(pid, bin, 6, Duration::from_millis(250)).await {
             return self
                 .fail(&format!("core exited on startup — see {}", log.display()))
@@ -345,7 +350,7 @@ impl DesktopPlatform {
         // The core's own outbounds escape the tun (see above), so the helper needs no
         // fwmark — its upstream is loopback (the core's SOCKS) and never hits routing
         // anyway.
-        let helper = tun_engine::spawn(
+        let mut helper = tun_engine::spawn(
             ext.engine,
             &self.p,
             &iface,
@@ -354,11 +359,15 @@ impl DesktopPlatform {
             &ext.opts,
         )
         .await?;
-        let _ = write_text(
-            &self.p.tun2socks_pidfile,
-            &helper.id().unwrap_or(0).to_string(),
-        )
-        .await;
+        if let Err(e) =
+            write_pidfile(&self.p.tun2socks_pidfile, helper.id().unwrap_or(0) as i32).await
+        {
+            let _ = helper.kill().await;
+            let _ = helper.wait().await;
+            return self
+                .fail(&format!("failed to record tun helper pidfile: {e}"))
+                .await;
+        }
         // The helper creates the tun device; wait for it before addressing/routing.
         self.os.await_tun_up(&iface).await?;
         routing::apply_external_tun_routing(
@@ -535,13 +544,7 @@ impl Platform for DesktopPlatform {
         // Stop the core first, gracefully: a sing-box auto_route core removes its
         // own routes + tun on terminate. Then tear down the manual routing (no-op
         // for a native sing-box — no route-state file) and the external tun helper.
-        kill_if_running(
-            read_pidfile(&self.p.pidfile).await,
-            &self.p.core_bins(),
-            &self.p.pidfile,
-            true,
-        )
-        .await?;
+        kill_if_running(&self.p.pidfile, &self.p.core_bins(), true).await?;
         routing::clear_external_tun_routing(&self.p.route_state_file).await;
         // Fallback: a native sing-box core that didn't exit cleanly (crash / SIGKILL)
         // leaves its auto_route ip-rules/tables behind; sweep them so they don't
@@ -549,15 +552,9 @@ impl Platform for DesktopPlatform {
         // priorities).
         routing::clear_singbox_autoroute(&self.p.tun_iface_file, &self.p.tun2_iface_file).await;
         // Stop the tun helper gracefully too: a sidecar sing-box tears its tun down
-        // only on a clean exit. Passing `helper_bins()` verifies identity and start
+        // only on a clean exit. Passing `helper_bins()` verifies identity and launch
         // time inside `kill_if_running` so a recycled PID is never signalled.
-        kill_if_running(
-            read_pidfile(&self.p.tun2socks_pidfile).await,
-            &self.p.helper_bins(),
-            &self.p.tun2socks_pidfile,
-            true,
-        )
-        .await?;
+        kill_if_running(&self.p.tun2socks_pidfile, &self.p.helper_bins(), true).await?;
         // Drop the pre-document `tun-engine` marker if an old version left one.
         remove_file(&format!("{}/tun-engine", self.p.run_dir)).await;
         remove_file(&self.p.tun_iface_file).await;
@@ -613,8 +610,10 @@ impl Platform for DesktopPlatform {
     async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
         let doc = self.read_state().await.unwrap_or_default();
         let (socks_port, http_port, force_port) = doc.listening_ports(self.http_port().await);
-        let pid = read_pidfile(&self.p.pidfile).await;
-        let running = pid > 0 && pid_matches_any(pid, &self.p.core_bins()).await;
+        let running = match read_pid_record(&self.p.pidfile).await {
+            Some(record) => pid_record_matches_any(record, &self.p.core_bins()).await,
+            None => false,
+        };
         Ok(ProxyStatus {
             running,
             socks_port,
@@ -676,8 +675,10 @@ impl Platform for DesktopPlatform {
     }
 
     async fn data_path_healthy(&self) -> Option<bool> {
-        let core_pid = read_pidfile(&self.p.pidfile).await;
-        if !(core_pid > 0 && pid_matches_any(core_pid, &self.p.core_bins()).await) {
+        let Some(core_record) = read_pid_record(&self.p.pidfile).await else {
+            return Some(false);
+        };
+        if !pid_record_matches_any(core_record, &self.p.core_bins()).await {
             return Some(false);
         }
         // An external-tun data-path also relies on its helper process; a native
@@ -686,8 +687,10 @@ impl Platform for DesktopPlatform {
         // upgrade) its pid must be present AND alive — a missing pidfile means the
         // helper never came up, which is unhealthy, so the watchdog rebuilds it.
         if let Some(helper_bin) = self.expected_helper_bin().await {
-            let t = read_pidfile(&self.p.tun2socks_pidfile).await;
-            if !(t > 0 && pid_matches_bin(t, &helper_bin).await) {
+            let Some(helper_record) = read_pid_record(&self.p.tun2socks_pidfile).await else {
+                return Some(false);
+            };
+            if !pid_record_matches_bin(helper_record, &helper_bin).await {
                 return Some(false);
             }
         }

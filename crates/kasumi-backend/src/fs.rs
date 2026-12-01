@@ -39,6 +39,15 @@ pub async fn remove_file(path: impl AsRef<Path>) {
     let _ = fs::remove_file(path).await;
 }
 
+/// Remove `path`, treating a missing file as `Ok(())` and propagating other errors.
+pub async fn try_remove_file(path: impl AsRef<Path>) -> std::io::Result<()> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Names of the entries directly under `dir`; empty if it can't be read.
 pub async fn list_names(dir: impl AsRef<Path>) -> Vec<String> {
     let Ok(mut rd) = fs::read_dir(dir).await else {
@@ -71,5 +80,11 @@ mod tests {
         assert!(!exists(&p).await);
         // Removing a gone file is a no-op.
         remove_file(&p).await;
+        try_remove_file(&p).await.unwrap();
+
+        // Removing a directory fails instead of silently succeeding.
+        let sub = dir.path().join("subdir");
+        tokio::fs::create_dir(&sub).await.unwrap();
+        assert!(try_remove_file(&sub).await.is_err());
     }
 }
