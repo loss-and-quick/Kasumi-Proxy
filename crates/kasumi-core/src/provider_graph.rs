@@ -90,7 +90,13 @@ pub const DEFAULT_BURST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Rule keys that carry no condition: the rule's dispatch target, the legacy
 /// `type` label Xray ignores, and its observability label. Everything else a provider may
 /// write on a rule is a condition from Xray's own list.
-const RULE_METADATA_KEYS: [&str; 4] = ["type", "ruleTag", "outboundTag", "balancerTag"];
+pub(crate) const RULE_METADATA_KEYS: [&str; 4] = ["type", "ruleTag", "outboundTag", "balancerTag"];
+
+/// Real Xray `RawFieldRule` fields (`infra/conf/router.go`) that Kasumi does not
+/// support and must reject rather than strip as inert metadata.
+pub(crate) const UNSUPPORTED_XRAY_RULE_KEYS: [&str; 1] = ["webhook"];
+
+pub(crate) const BALANCER_KEYS: [&str; 4] = ["tag", "selector", "strategy", "fallbackTag"];
 
 /// These select a context or its TCP/UDP coverage, rather than external
 /// policy. `port` is classified by its coverage below.
@@ -894,6 +900,12 @@ impl ProviderFragment {
                         reason: "unsupported observatory key",
                     });
                 }
+            }
+            if obj.contains_key("probeURL") && obj.contains_key("probeUrl") {
+                return Err(SanitizeError::Incompatible {
+                    path: format!("{path}.probeUrl"),
+                    reason: "conflicting probeURL and probeUrl fields",
+                });
             }
             let probe_url = obj
                 .get("probeURL")

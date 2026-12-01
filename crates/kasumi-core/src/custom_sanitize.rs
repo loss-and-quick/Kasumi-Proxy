@@ -10,8 +10,13 @@ use std::fmt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::provider_graph::{ProviderFragment, validate_stream_security};
+use crate::provider_graph::{
+    ALLOWED_BURST_OBSERVATORY_KEYS, ALLOWED_OBSERVATORY_KEYS, ALLOWED_PING_CONFIG_KEYS,
+    BALANCER_KEYS, ProviderFragment, RULE_METADATA_KEYS, UNSUPPORTED_XRAY_RULE_KEYS,
+    validate_stream_security,
+};
 use crate::sub_ingest::limits;
+use crate::xray_config::XRAY_RULE_CONDITIONS;
 
 /// Outbound protocols a provider config may use.
 const PROTOCOLS: [&str; 12] = [
@@ -183,30 +188,18 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
         return Err(SanitizeError::NoProxyOutbound);
     }
 
-    let routing = top.get("routing");
+    let routing = sanitize_routing(top.get("routing"), &mut dropped)?;
     let remarks = top
         .get("remarks")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let observatory = top.get("observatory");
-    let mut burst_observatory = top.get("burstObservatory").cloned();
-    if let Some(Value::Object(bo)) = &mut burst_observatory
-        && let Some(Value::Object(pc)) = bo.get_mut("pingConfig")
-    {
-        // Direct reachability diagnostics belong to Kasumi. `tag` is an inert
-        // provider label: Xray's HealthPingConfig has no such field.
-        for field in ["connectivity", "tag"] {
-            let path = format!("burstObservatory.pingConfig.{field}");
-            if pc.remove(field).is_some() && !dropped.contains(&path) {
-                dropped.push(path);
-            }
-        }
-    }
+    let observatory = sanitize_observatory(top.get("observatory"), &mut dropped)?;
+    let burst_observatory = sanitize_burst_observatory(top.get("burstObservatory"), &mut dropped)?;
 
     let fragment = ProviderFragment::build(
         outbounds,
-        routing,
-        observatory,
+        routing.as_ref(),
+        observatory.as_ref(),
         burst_observatory.as_ref(),
         &ingress_tags,
     )?;
@@ -233,14 +226,172 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
 
     Ok(SanitizedXray {
         outbounds: sanitized_outbounds,
-        routing: routing.cloned(),
+        routing,
         remarks,
-        observatory: observatory.cloned(),
+        observatory,
         burst_observatory,
         ingress_tags,
         dropped,
         fragment,
     })
+}
+
+fn push_dropped(dropped: &mut Vec<String>, path: impl Into<String>) {
+    let path = path.into();
+    if !dropped.contains(&path) {
+        dropped.push(path);
+    }
+}
+
+fn reject_non_canonical_keys(
+    obj: &Map<String, Value>,
+    canonical_keys: &[&str],
+    base_path: &str,
+) -> Result<(), SanitizeError> {
+    for k in obj.keys() {
+        if !canonical_keys.contains(&k.as_str())
+            && let Some(&canon) = canonical_keys.iter().find(|c| c.eq_ignore_ascii_case(k))
+        {
+            return Err(SanitizeError::Incompatible {
+                path: format!("{base_path}.{canon}"),
+                reason: "non-canonical schema field alias",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_routing(
+    routing: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = routing else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(r_obj) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+
+    reject_non_canonical_keys(r_obj, &["rules", "balancers"], "routing")?;
+
+    if let Some(Value::Array(balancers)) = r_obj.get_mut("balancers") {
+        for (i, b) in balancers.iter_mut().enumerate() {
+            let Some(b_obj) = b.as_object_mut() else {
+                continue;
+            };
+            let b_path = format!("routing.balancers[{i}]");
+            reject_non_canonical_keys(b_obj, &BALANCER_KEYS, &b_path)?;
+            if let Some(Value::Object(strat)) = b_obj.get_mut("strategy") {
+                reject_non_canonical_keys(
+                    strat,
+                    &["type", "settings"],
+                    &format!("{b_path}.strategy"),
+                )?;
+                if let Some(Value::Object(settings)) = strat.get_mut("settings") {
+                    reject_non_canonical_keys(
+                        settings,
+                        &["costs"],
+                        &format!("{b_path}.strategy.settings"),
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(rules)) = r_obj.get_mut("rules") {
+        for (i, rule) in rules.iter_mut().enumerate() {
+            let Some(rule_obj) = rule.as_object_mut() else {
+                continue;
+            };
+            let rule_path = format!("routing.rules[{i}]");
+            for k in rule_obj.keys() {
+                let is_exact = RULE_METADATA_KEYS.contains(&k.as_str())
+                    || XRAY_RULE_CONDITIONS.contains(&k.as_str())
+                    || UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str());
+                if !is_exact
+                    && let Some(&canon) = RULE_METADATA_KEYS
+                        .iter()
+                        .chain(XRAY_RULE_CONDITIONS.iter())
+                        .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
+                        .find(|c| c.eq_ignore_ascii_case(k))
+                {
+                    return Err(SanitizeError::Incompatible {
+                        path: format!("{rule_path}.{canon}"),
+                        reason: "non-canonical schema field alias",
+                    });
+                }
+            }
+            let before = rule_obj.len();
+            rule_obj.retain(|k, _| {
+                RULE_METADATA_KEYS.contains(&k.as_str())
+                    || XRAY_RULE_CONDITIONS.contains(&k.as_str())
+                    || UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str())
+            });
+            if rule_obj.len() != before {
+                push_dropped(dropped, rule_path);
+            }
+        }
+    }
+
+    Ok(Some(cloned))
+}
+
+fn sanitize_observatory(
+    observatory: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = observatory else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(obj) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+    reject_non_canonical_keys(obj, &ALLOWED_OBSERVATORY_KEYS, "observatory")?;
+    let before = obj.len();
+    obj.retain(|k, _| ALLOWED_OBSERVATORY_KEYS.contains(&k.as_str()));
+    if obj.len() != before {
+        push_dropped(dropped, "observatory");
+    }
+    Ok(Some(cloned))
+}
+
+fn sanitize_burst_observatory(
+    burst_observatory: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = burst_observatory else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(bo) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+    reject_non_canonical_keys(bo, &ALLOWED_BURST_OBSERVATORY_KEYS, "burstObservatory")?;
+    let before = bo.len();
+    bo.retain(|k, _| ALLOWED_BURST_OBSERVATORY_KEYS.contains(&k.as_str()));
+    if bo.len() != before {
+        push_dropped(dropped, "burstObservatory");
+    }
+
+    if let Some(Value::Object(pc)) = bo.get_mut("pingConfig") {
+        reject_non_canonical_keys(pc, &ALLOWED_PING_CONFIG_KEYS, "burstObservatory.pingConfig")?;
+        // Direct reachability diagnostics belong to Kasumi. `tag` is an inert
+        // provider label: Xray's HealthPingConfig has no such field.
+        for field in ["connectivity", "tag"] {
+            if pc.remove(field).is_some() {
+                push_dropped(dropped, format!("burstObservatory.pingConfig.{field}"));
+            }
+        }
+        let before_pc = pc.len();
+        pc.retain(|k, _| ALLOWED_PING_CONFIG_KEYS.contains(&k.as_str()));
+        if pc.len() != before_pc {
+            push_dropped(dropped, "burstObservatory.pingConfig");
+        }
+    }
+
+    Ok(Some(cloned))
 }
 
 /// True for an outbound that carries no traffic to a proxy server.

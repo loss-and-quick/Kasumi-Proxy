@@ -1064,4 +1064,28 @@ pub(crate) mod tests {
             IngestError::NoProfiles
         );
     }
+
+    #[test]
+    fn xray_config_with_inert_rule_tag_imports_with_omission_warning() {
+        let mut cfg = xray_config(Some("Provider"), "a.example");
+        cfg["routing"]["rules"] = serde_json::json!([
+            { "type": "field", "ip": ["geoip:private"], "outboundTag": "direct" },
+            { "type": "field", "tag": "ads", "domain": ["geosite:category-ads"], "outboundTag": "direct" },
+            { "tag": "default-proxy", "network": "tcp,udp", "outboundTag": "proxy" }
+        ]);
+        let body = cfg.to_string();
+        let ing = ingest(&allowed(body.as_bytes())).unwrap();
+        assert_eq!(ing.profiles.len(), 1);
+        assert_eq!(ing.profiles[0].meta().remarks, "Provider");
+        assert!(
+            ing.warnings.iter().any(|w| matches!(
+                w,
+                SubWarning::ProviderSettingsOmitted { paths, .. }
+                    if paths.contains(&"routing.rules[1]".to_string())
+                        && paths.contains(&"routing.rules[2]".to_string())
+            )),
+            "expected ProviderSettingsOmitted warning, got: {:?}",
+            ing.warnings
+        );
+    }
 }
