@@ -37,9 +37,18 @@ use kasumi_log::{Area, ks_warn};
 #[cfg(unix)]
 const HELPER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectPolicy {
+    Never,
+    WithoutElevation,
+    AllowElevation,
+}
+
 #[cfg(any(not(unix), test))]
 type ReconnectFn = Box<
-    dyn Fn() -> std::pin::Pin<
+    dyn Fn(
+            bool,
+        ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = anyhow::Result<PersistentClient>> + Send>,
         > + Send
         + Sync,
@@ -69,8 +78,8 @@ impl RecoverableSession {
             .clone()
     }
 
-    async fn call(&self, req: PrivRequest, allow_reconnect: bool) -> anyhow::Result<PrivReply> {
-        self.call_with_client(req, allow_reconnect)
+    async fn call(&self, req: PrivRequest, policy: ReconnectPolicy) -> anyhow::Result<PrivReply> {
+        self.call_with_client(req, policy)
             .await
             .map(|(reply, _)| reply)
     }
@@ -78,16 +87,17 @@ impl RecoverableSession {
     async fn call_with_client(
         &self,
         req: PrivRequest,
-        allow_reconnect: bool,
+        policy: ReconnectPolicy,
     ) -> anyhow::Result<(PrivReply, Arc<PersistentClient>)> {
         let failed = self.current();
         match failed.call(req.clone()).await {
             Ok(reply) => Ok((reply, failed)),
-            Err(e) if allow_reconnect && e.is::<PersistentConnClosed>() => {
+            Err(e) if policy != ReconnectPolicy::Never && e.is::<PersistentConnClosed>() => {
+                let allow_elevation = policy == ReconnectPolicy::AllowElevation;
                 let _guard = self.reconnect_lock.lock().await;
                 let current = self.current();
                 let fresh = if Arc::ptr_eq(&current, &failed) {
-                    let next = Arc::new((self.reconnect)().await?);
+                    let next = Arc::new((self.reconnect)(allow_elevation).await?);
                     *self.client.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
                     next
                 } else {
@@ -127,12 +137,15 @@ impl RemotePlatform {
         #[cfg(not(unix))]
         let platform = {
             let paths = local.desktop_paths().clone();
-            let reconnect: ReconnectFn = Box::new(move || {
+            let reconnect: ReconnectFn = Box::new(move |allow_elevation| {
                 let paths = paths.clone();
                 Box::pin(async move {
-                    super::connect_service(&paths)
-                        .await
-                        .map(Client::into_persistent)
+                    let client = if allow_elevation {
+                        super::connect::connect_service(&paths).await?
+                    } else {
+                        super::connect::reconnect_service_no_elevation(&paths).await?
+                    };
+                    Ok(client.into_persistent())
                 })
             });
             Self {
@@ -144,13 +157,14 @@ impl RemotePlatform {
     }
 
     async fn call(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
-        self.call_with_policy(req, true).await
+        self.call_with_policy(req, ReconnectPolicy::AllowElevation)
+            .await
     }
 
     async fn call_with_policy(
         &self,
         req: PrivRequest,
-        #[cfg_attr(unix, allow(unused_variables))] allow_reconnect: bool,
+        #[cfg_attr(unix, allow(unused_variables))] policy: ReconnectPolicy,
     ) -> anyhow::Result<PrivReply> {
         #[cfg(unix)]
         {
@@ -158,7 +172,7 @@ impl RemotePlatform {
         }
         #[cfg(not(unix))]
         {
-            self.session.call(req, allow_reconnect).await
+            self.session.call(req, policy).await
         }
     }
 }
@@ -208,12 +222,8 @@ impl Platform for RemotePlatform {
     }
 
     async fn service_state(&self) -> anyhow::Result<ServiceState> {
-        #[cfg(unix)]
-        let allow_reconnect = true;
-        #[cfg(not(unix))]
-        let allow_reconnect = !self.local.desktop_paths().portable;
         match self
-            .call_with_policy(PrivRequest::ServiceState, allow_reconnect)
+            .call_with_policy(PrivRequest::ServiceState, ReconnectPolicy::WithoutElevation)
             .await?
         {
             PrivReply::State(s) => Ok(s),
@@ -234,7 +244,10 @@ impl Platform for RemotePlatform {
     }
 
     async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
-        match self.call(PrivRequest::ProxyStatus).await? {
+        match self
+            .call_with_policy(PrivRequest::ProxyStatus, ReconnectPolicy::Never)
+            .await?
+        {
             PrivReply::Proxy {
                 running,
                 socks_port,
@@ -295,7 +308,7 @@ impl Platform for RemotePlatform {
 
     async fn data_path_healthy(&self) -> Option<bool> {
         match self
-            .call_with_policy(PrivRequest::DataPathHealthy, false)
+            .call_with_policy(PrivRequest::DataPathHealthy, ReconnectPolicy::Never)
             .await
         {
             Ok(PrivReply::Healthy { healthy }) => healthy,
@@ -322,7 +335,10 @@ impl Platform for RemotePlatform {
         #[cfg(unix)]
         let (reply, client) = (self.client.call(req).await?, self.client.clone());
         #[cfg(not(unix))]
-        let (reply, client) = self.session.call_with_client(req, true).await?;
+        let (reply, client) = self
+            .session
+            .call_with_client(req, ReconnectPolicy::AllowElevation)
+            .await?;
         let handle = match reply {
             PrivReply::TestCoreSpawned { handle } => handle,
             other => anyhow::bail!("unexpected reply to SpawnTestCore: {other:?}"),
@@ -574,6 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_reply_fails_without_replay_and_next_explicit_call_reconnects() {
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -589,23 +606,23 @@ mod tests {
             }
         });
 
-        let reconnects = Arc::new(AtomicUsize::new(0));
+        let elevation_args = Arc::new(Mutex::new(Vec::new()));
         let pings = Arc::new(AtomicUsize::new(0));
         let boot_inits = Arc::new(AtomicUsize::new(0));
         let proxy_calls = Arc::new(AtomicUsize::new(0));
 
         let reconnect: ReconnectFn = {
-            let reconnects = reconnects.clone();
+            let elevation_args = elevation_args.clone();
             let pings = pings.clone();
             let boot_inits = boot_inits.clone();
             let proxy_calls = proxy_calls.clone();
-            Box::new(move || {
-                let reconnects = reconnects.clone();
+            Box::new(move |allow_elevation| {
+                let elevation_args = elevation_args.clone();
                 let pings = pings.clone();
                 let boot_inits = boot_inits.clone();
                 let proxy_calls = proxy_calls.clone();
                 Box::pin(async move {
-                    reconnects.fetch_add(1, Ordering::SeqCst);
+                    elevation_args.lock().unwrap().push(allow_elevation);
                     let (client, srv) = duplex_persistent_client("pipe-1");
                     tokio::spawn(async move {
                         let (read, mut write) = tokio::io::split(srv);
@@ -655,23 +672,40 @@ mod tests {
         let session = RecoverableSession::new(initial, reconnect);
 
         // The operation that received the malformed reply fails and is not replayed.
-        assert!(session.call(PrivRequest::BootInit, true).await.is_err());
-        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+        assert!(
+            session
+                .call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation)
+                .await
+                .is_err()
+        );
+        assert!(elevation_args.lock().unwrap().is_empty());
 
-        // The next explicit operation reconnects, completes Ping, and succeeds.
-        match session.call(PrivRequest::ProxyStatus, true).await.unwrap() {
+        // A Never-policy call fails without invoking reconnect.
+        let err = session
+            .call(PrivRequest::ProxyStatus, ReconnectPolicy::Never)
+            .await
+            .unwrap_err();
+        assert!(err.is::<PersistentConnClosed>(), "got: {err}");
+        assert!(elevation_args.lock().unwrap().is_empty());
+
+        // The next AllowElevation operation reconnects, completes Ping, and succeeds.
+        match session
+            .call(PrivRequest::ProxyStatus, ReconnectPolicy::AllowElevation)
+            .await
+            .unwrap()
+        {
             PrivReply::Proxy { socks_port, .. } => assert_eq!(socks_port, 10808),
             other => panic!("expected Proxy, got {other:?}"),
         }
-        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(&*elevation_args.lock().unwrap(), &[true]);
         assert_eq!(pings.load(Ordering::SeqCst), 1);
         assert_eq!(boot_inits.load(Ordering::SeqCst), 0);
         assert_eq!(proxy_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn cancelled_call_with_malformed_reply_recovers_on_explicit_call_only() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn cancelled_call_with_malformed_reply_respects_reconnect_policies() {
+        use std::sync::Mutex;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::sync::Notify;
 
@@ -695,13 +729,16 @@ mod tests {
             }
         });
 
-        let reconnects = Arc::new(AtomicUsize::new(0));
+        let elevation_args = Arc::new(Mutex::new(Vec::new()));
         let reconnect: ReconnectFn = {
-            let reconnects = reconnects.clone();
-            Box::new(move || {
-                let reconnects = reconnects.clone();
+            let elevation_args = elevation_args.clone();
+            Box::new(move |allow_elevation| {
+                let elevation_args = elevation_args.clone();
                 Box::pin(async move {
-                    reconnects.fetch_add(1, Ordering::SeqCst);
+                    elevation_args.lock().unwrap().push(allow_elevation);
+                    if !allow_elevation {
+                        anyhow::bail!("elevation required");
+                    }
                     let (client, srv) = duplex_persistent_client("pipe-1");
                     tokio::spawn(async move {
                         let (read, mut write) = tokio::io::split(srv);
@@ -736,7 +773,7 @@ mod tests {
         let session = RecoverableSession::new(initial, reconnect);
 
         {
-            let call_a = session.call(PrivRequest::BootInit, true);
+            let call_a = session.call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation);
             tokio::pin!(call_a);
             tokio::select! {
                 res = &mut call_a => panic!("call A should wait on barrier: {res:?}"),
@@ -745,24 +782,116 @@ mod tests {
         }
         release_reply.notify_one();
 
-        // A non-reconnecting call observes the closed pipe without triggering reconnect.
+        // Never policy observes the closed pipe without invoking reconnect.
         let err = session
-            .call(PrivRequest::DataPathHealthy, false)
+            .call(PrivRequest::DataPathHealthy, ReconnectPolicy::Never)
             .await
             .unwrap_err();
         assert!(err.is::<PersistentConnClosed>(), "got: {err}");
-        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+        assert!(elevation_args.lock().unwrap().is_empty());
 
-        // An explicit call recovers and succeeds.
+        // WithoutElevation invokes reconnect(false); when that fails, the session stays closed.
+        let err = session
+            .call(PrivRequest::ServiceState, ReconnectPolicy::WithoutElevation)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("elevation required"), "got: {err}");
+        assert_eq!(&*elevation_args.lock().unwrap(), &[false]);
+
+        // A subsequent AllowElevation call invokes reconnect(true) and succeeds.
         assert_eq!(
-            session.call(PrivRequest::BootInit, true).await.unwrap(),
+            session
+                .call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation)
+                .await
+                .unwrap(),
             PrivReply::Ok
         );
-        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(&*elevation_args.lock().unwrap(), &[false, true]);
+    }
+
+    #[tokio::test]
+    async fn without_elevation_reconnects_when_service_is_available() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        use super::super::proto::{PROTOCOL_VERSION, WireReply, WireRequest};
+
+        let (initial, initial_srv) = duplex_persistent_client("pipe-0");
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(initial_srv);
+            let mut lines = BufReader::new(read).lines();
+            if let Ok(Some(_)) = lines.next_line().await {
+                let _ = write.write_all(b"{bad\n").await;
+                let _ = write.flush().await;
+            }
+        });
+
+        let elevation_args = Arc::new(Mutex::new(Vec::new()));
+        let reconnect: ReconnectFn = {
+            let elevation_args = elevation_args.clone();
+            Box::new(move |allow_elevation| {
+                let elevation_args = elevation_args.clone();
+                Box::pin(async move {
+                    elevation_args.lock().unwrap().push(allow_elevation);
+                    let (client, srv) = duplex_persistent_client("pipe-1");
+                    tokio::spawn(async move {
+                        let (read, mut write) = tokio::io::split(srv);
+                        let mut lines = BufReader::new(read).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let wire: WireRequest = serde_json::from_str(&line).unwrap();
+                            let reply = match wire.req {
+                                PrivRequest::Ping => PrivReply::Pong {
+                                    protocol: Some(PROTOCOL_VERSION),
+                                },
+                                PrivRequest::DataPathHealthy => PrivReply::Healthy {
+                                    healthy: Some(true),
+                                },
+                                other => panic!("unexpected request: {other:?}"),
+                            };
+                            let mut buf = serde_json::to_vec(&WireReply {
+                                id: Some(wire.id),
+                                reply,
+                            })
+                            .unwrap();
+                            buf.push(b'\n');
+                            if write.write_all(&buf).await.is_err() {
+                                break;
+                            }
+                            let _ = write.flush().await;
+                        }
+                    });
+                    client.handshake().await?;
+                    Ok(client)
+                })
+            })
+        };
+
+        let session = RecoverableSession::new(initial, reconnect);
+        assert!(
+            session
+                .call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            session
+                .call(
+                    PrivRequest::DataPathHealthy,
+                    ReconnectPolicy::WithoutElevation
+                )
+                .await
+                .unwrap(),
+            PrivReply::Healthy {
+                healthy: Some(true)
+            }
+        );
+        assert_eq!(&*elevation_args.lock().unwrap(), &[false]);
     }
 
     #[tokio::test]
     async fn concurrent_explicit_calls_after_close_reconnect_only_once() {
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::sync::Notify;
@@ -780,19 +909,23 @@ mod tests {
         });
 
         let reconnects = Arc::new(AtomicUsize::new(0));
+        let elevation_args = Arc::new(Mutex::new(Vec::new()));
         let reconnect_entered = Arc::new(Notify::new());
         let release_reconnect = Arc::new(Notify::new());
 
         let reconnect: ReconnectFn = {
             let reconnects = reconnects.clone();
+            let elevation_args = elevation_args.clone();
             let reconnect_entered = reconnect_entered.clone();
             let release_reconnect = release_reconnect.clone();
-            Box::new(move || {
+            Box::new(move |allow_elevation| {
                 let reconnects = reconnects.clone();
+                let elevation_args = elevation_args.clone();
                 let reconnect_entered = reconnect_entered.clone();
                 let release_reconnect = release_reconnect.clone();
                 Box::pin(async move {
                     reconnects.fetch_add(1, Ordering::SeqCst);
+                    elevation_args.lock().unwrap().push(allow_elevation);
                     reconnect_entered.notify_one();
                     release_reconnect.notified().await;
                     let (client, srv) = duplex_persistent_client("pipe-1");
@@ -836,21 +969,41 @@ mod tests {
         };
 
         let session = Arc::new(RecoverableSession::new(initial, reconnect));
-        assert!(session.call(PrivRequest::BootInit, true).await.is_err());
+        assert!(
+            session
+                .call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation)
+                .await
+                .is_err()
+        );
 
         let c1 = tokio::spawn({
             let session = session.clone();
-            async move { session.call(PrivRequest::BootInit, true).await }
+            async move {
+                session
+                    .call(PrivRequest::BootInit, ReconnectPolicy::AllowElevation)
+                    .await
+            }
         });
         reconnect_entered.notified().await;
 
         let c2 = tokio::spawn({
             let session = session.clone();
-            async move { session.call(PrivRequest::ProxyStatus, true).await }
+            async move {
+                session
+                    .call(PrivRequest::ProxyStatus, ReconnectPolicy::AllowElevation)
+                    .await
+            }
         });
         let c3 = tokio::spawn({
             let session = session.clone();
-            async move { session.call(PrivRequest::DataPathHealthy, true).await }
+            async move {
+                session
+                    .call(
+                        PrivRequest::DataPathHealthy,
+                        ReconnectPolicy::AllowElevation,
+                    )
+                    .await
+            }
         });
         tokio::task::yield_now().await;
 
@@ -868,5 +1021,6 @@ mod tests {
             }
         );
         assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(&*elevation_args.lock().unwrap(), &[true]);
     }
 }

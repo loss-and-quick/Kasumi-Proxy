@@ -41,9 +41,25 @@ fn helper_bin() -> anyhow::Result<PathBuf> {
 /// Connect to the data-path service, setting it up on first run. Resolves once the
 /// service answers a `Ping` over its pipe.
 pub async fn connect_service(paths: &DesktopPaths) -> anyhow::Result<Client> {
+    connect_service_inner(paths, true).await
+}
+
+/// Reconnect to an already-installed data-path service without triggering UAC
+/// elevation (no portable transient launch and no elevated `--install`).
+pub async fn reconnect_service_no_elevation(paths: &DesktopPaths) -> anyhow::Result<Client> {
+    connect_service_inner(paths, false).await
+}
+
+async fn connect_service_inner(
+    paths: &DesktopPaths,
+    allow_elevation: bool,
+) -> anyhow::Result<Client> {
     // Portable: no installed service — run the helper transiently under UAC (the
     // mirror of the Linux pkexec helper), leaving nothing behind.
     if paths.portable {
+        if !allow_elevation {
+            anyhow::bail!("portable helper exited; elevation is required to relaunch it");
+        }
         ks_info!(
             Area::Helper,
             "portable build: starting transient elevated helper"
@@ -70,6 +86,9 @@ pub async fn connect_service(paths: &DesktopPaths) -> anyhow::Result<Client> {
         Err(_) => {}
     }
     if !is_installed() {
+        if !allow_elevation {
+            anyhow::bail!("data-path service is not installed");
+        }
         // One-time elevated install (UAC). Registers + grants the user start rights.
         ks_info!(
             Area::Helper,
@@ -238,7 +257,7 @@ async fn connect_and_ping(pipe: &str) -> anyhow::Result<Client> {
 
 /// Retry the pipe connect briefly while the freshly-started helper binds `pipe`.
 async fn connect_with_retry(pipe: &str) -> anyhow::Result<Client> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(35);
     let mut last_err = String::from("no attempt completed");
     loop {
         match connect_and_ping(pipe).await {

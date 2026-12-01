@@ -248,6 +248,13 @@ async fn serve_pipe(
             }
         }
 
+        if super::reap_finished_active(&mut active).await {
+            teardown(&platform).await;
+            if owner.is_some() {
+                break;
+            }
+        }
+
         let client = client_session(&server);
         let serving = active.as_ref().map(|(_, session)| *session);
         match super::session::admit(owner, client, serving) {
@@ -331,11 +338,15 @@ async fn teardown(platform: &Arc<dyn Platform>) {
         .await;
 }
 
+const TRANSIENT_LOCK_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Portable lifetime: bind `pipe_name`, serve the GUI's single connection, then tear
 /// the data-path down and return so the process exits. No loop, no SCM — the helper
 /// lives exactly as long as the GUI, like the Linux pkexec helper. The initial accept
 /// is bounded so a GUI that crashes before dialing can't leave us elevated forever.
 async fn serve_transient(platform: Arc<dyn Platform>, pipe_name: &str) -> anyhow::Result<()> {
+    let runtime_lock =
+        super::acquire_runtime_lock(&platform.paths().run_dir, TRANSIENT_LOCK_TIMEOUT).await?;
     let security = PipeSecurity::new()?;
     let server = bind_pipe(pipe_name, &security, true)?;
 
@@ -354,6 +365,7 @@ async fn serve_transient(platform: Arc<dyn Platform>, pipe_name: &str) -> anyhow
         ks_warn!(Area::Helper, "connection ended: {e}");
     }
     teardown(&platform).await;
+    drop(runtime_lock);
     Ok(())
 }
 
