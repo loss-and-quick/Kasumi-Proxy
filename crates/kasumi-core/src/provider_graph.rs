@@ -1180,7 +1180,6 @@ impl ProviderFragment {
         struct ValidatedRule {
             inbound_tags: Vec<String>,
             is_virtual: bool,
-            is_conditional: bool,
             target: TargetRef,
             map: Map<String, Value>,
         }
@@ -1209,27 +1208,17 @@ impl ProviderFragment {
                 // `type`, so providers commonly omit it; it is not checked here.
                 validate_network_field(r_obj, &path)?;
 
-                let ob_tag = r_obj.get("outboundTag").and_then(Value::as_str);
-                let bal_tag = r_obj.get("balancerTag").and_then(Value::as_str);
+                let ob_tag = r_obj
+                    .get("outboundTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let bal_tag = r_obj
+                    .get("balancerTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 let target = match (ob_tag, bal_tag) {
-                    (Some(ot), None) => {
-                        if !seen_tags.contains(ot) {
-                            return Err(SanitizeError::Incompatible {
-                                path: format!("{path}.outboundTag"),
-                                reason: "unknown outbound tag",
-                            });
-                        }
-                        TargetRef::Outbound(ot.to_string())
-                    }
-                    (None, Some(bt)) => {
-                        if !balancer_tags.contains(bt) {
-                            return Err(SanitizeError::Incompatible {
-                                path: format!("{path}.balancerTag"),
-                                reason: "unknown balancer tag",
-                            });
-                        }
-                        TargetRef::Balancer(bt.to_string())
-                    }
+                    (Some(ot), None) => TargetRef::Outbound(ot.to_string()),
+                    (None, Some(bt)) => TargetRef::Balancer(bt.to_string()),
                     _ => {
                         return Err(SanitizeError::Incompatible {
                             path,
@@ -1282,14 +1271,35 @@ impl ProviderFragment {
                         reason: "context-scoped conditional rules are not supported",
                     });
                 }
+                // External conditional rules are dropped and never passed to Xray,
+                // so their target tags need not exist in outbounds or balancers.
                 if !is_virtual && is_conditional {
                     dropped_warnings.push(format!("routing.rules[{i}]"));
+                    continue;
+                }
+
+                match &target {
+                    TargetRef::Outbound(ot) => {
+                        if !seen_tags.contains(ot.as_str()) {
+                            return Err(SanitizeError::Incompatible {
+                                path: format!("{path}.outboundTag"),
+                                reason: "unknown outbound tag",
+                            });
+                        }
+                    }
+                    TargetRef::Balancer(bt) => {
+                        if !balancer_tags.contains(bt.as_str()) {
+                            return Err(SanitizeError::Incompatible {
+                                path: format!("{path}.balancerTag"),
+                                reason: "unknown balancer tag",
+                            });
+                        }
+                    }
                 }
 
                 validated_rules.push(ValidatedRule {
                     inbound_tags: in_tags,
                     is_virtual,
-                    is_conditional,
                     target,
                     map: r_obj.clone(),
                 });
@@ -1305,7 +1315,7 @@ impl ProviderFragment {
                     if r.is_virtual {
                         r.inbound_tags.iter().any(|t| t == vtag)
                     } else {
-                        r.inbound_tags.is_empty() && !r.is_conditional
+                        r.inbound_tags.is_empty()
                     }
                 })
                 .collect();
@@ -1353,7 +1363,7 @@ impl ProviderFragment {
         // External entry target
         let mut listener_unconditional_targets: Vec<(Vec<String>, TargetRef)> = Vec::new();
         for r in &validated_rules {
-            if !r.is_virtual && !r.inbound_tags.is_empty() && !r.is_conditional {
+            if !r.is_virtual && !r.inbound_tags.is_empty() {
                 let mut tags = r.inbound_tags.clone();
                 tags.sort();
                 listener_unconditional_targets.push((tags, r.target.clone()));
@@ -1371,10 +1381,8 @@ impl ProviderFragment {
             }
         }
 
-        let entry_applicable: Vec<&ValidatedRule> = validated_rules
-            .iter()
-            .filter(|r| !r.is_virtual && !r.is_conditional)
-            .collect();
+        let entry_applicable: Vec<&ValidatedRule> =
+            validated_rules.iter().filter(|r| !r.is_virtual).collect();
 
         let entry_tcp_target = entry_applicable
             .iter()

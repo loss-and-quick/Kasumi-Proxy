@@ -2283,3 +2283,225 @@ fn costs_on_case_folded_non_leastload_strategies_are_rejected() {
         );
     }
 }
+
+#[test]
+fn external_conditional_rules_with_unknown_targets_are_dropped_and_idempotent() {
+    let cfg = json!({
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                { "type": "field", "domain": ["domain:example.com"], "outboundTag": "DIRECT" },
+                { "type": "field", "inboundTag": ["socks-in"], "port": "53", "outboundTag": "dns-out" },
+                { "type": "field", "ip": ["10.0.0.0/8"], "outboundTag": "api" },
+                { "type": "field", "port": "443", "balancerTag": "missing-lb" },
+                { "type": "field", "network": "tcp,udp", "outboundTag": "node-a" }
+            ]
+        }
+    });
+
+    let sanitized = sanitize_provider_xray(&cfg).expect("external conditional rules must drop");
+    assert_eq!(
+        sanitized.dropped,
+        vec![
+            "routing.rules[0]".to_string(),
+            "routing.rules[1]".to_string(),
+            "routing.rules[2]".to_string(),
+            "routing.rules[3]".to_string(),
+        ]
+    );
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+
+    let rendered = sanitized
+        .fragment
+        .render(&cfg.to_string())
+        .expect("render succeeds");
+    assert_eq!(rendered.target, Target::Outbound("proxy".into()));
+    assert!(rendered.rules.is_empty());
+
+    let persisted = sanitized.into_provider_json();
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize succeeds");
+    assert_eq!(
+        resanitized.dropped,
+        vec![
+            "routing.rules[0]".to_string(),
+            "routing.rules[1]".to_string(),
+            "routing.rules[2]".to_string(),
+            "routing.rules[3]".to_string(),
+        ]
+    );
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+
+    let rerendered = resanitized
+        .fragment
+        .render(&persisted.to_string())
+        .expect("re-render succeeds");
+    assert!(rerendered.rules.is_empty());
+}
+
+#[test]
+fn unconditional_rules_with_unknown_targets_are_rejected() {
+    let entry_case_mismatch = json!({
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [{ "type": "field", "network": "tcp,udp", "outboundTag": "DIRECT" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&entry_case_mismatch).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].outboundTag".into(),
+            reason: "unknown outbound tag",
+        }
+    );
+
+    let entry_unknown_balancer = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "missing-lb" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&entry_unknown_balancer).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].balancerTag".into(),
+            reason: "unknown balancer tag",
+        }
+    );
+
+    let context_case_mismatch = json!({
+        "outbounds": [loopback(Some("lb-entry"), "v-ctx"), server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [{ "type": "field", "inboundTag": ["v-ctx"], "network": "tcp,udp", "outboundTag": "DIRECT" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&context_case_mismatch).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].outboundTag".into(),
+            reason: "unknown outbound tag",
+        }
+    );
+
+    let context_unknown_balancer = json!({
+        "outbounds": [loopback(Some("lb-entry"), "v-ctx"), server("node-a")],
+        "routing": {
+            "rules": [{ "type": "field", "inboundTag": ["v-ctx"], "network": "tcp,udp", "balancerTag": "missing-lb" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&context_unknown_balancer).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].balancerTag".into(),
+            reason: "unknown balancer tag",
+        }
+    );
+
+    let listener_unknown_outbound = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{ "type": "field", "inboundTag": ["socks-in"], "outboundTag": "missing" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&listener_unknown_outbound).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].outboundTag".into(),
+            reason: "unknown outbound tag",
+        }
+    );
+}
+
+#[test]
+fn context_scoped_conditional_rules_with_unknown_targets_are_rejected() {
+    for rule in [
+        json!({
+            "type": "field",
+            "inboundTag": ["v-context"],
+            "domain": ["example.com"],
+            "outboundTag": "unknown-out"
+        }),
+        json!({
+            "type": "field",
+            "inboundTag": ["v-context"],
+            "ip": ["10.0.0.0/8"],
+            "balancerTag": "unknown-bal"
+        }),
+    ] {
+        let cfg = json!({
+            "outbounds": [loopback(Some("lb-entry"), "v-context"), server("exit")],
+            "routing": { "rules": [rule] }
+        });
+        assert_eq!(
+            sanitize_provider_xray(&cfg).unwrap_err(),
+            SanitizeError::Incompatible {
+                path: "routing.rules[0]".into(),
+                reason: "context-scoped conditional rules are not supported",
+            }
+        );
+    }
+}
+
+#[test]
+fn empty_rule_target_strings_are_treated_as_unset() {
+    let empty_outbound_with_balancer = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "balancers": [{ "tag": "lb", "selector": ["node-"] }],
+            "rules": [{ "network": "tcp,udp", "outboundTag": "", "balancerTag": "lb" }]
+        }
+    });
+    let sanitized_bal = sanitize_provider_xray(&empty_outbound_with_balancer)
+        .expect("empty outboundTag with valid balancerTag must succeed");
+    assert_eq!(
+        sanitized_bal.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Balancer("lb".into())
+    );
+
+    let empty_balancer_with_outbound = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{ "network": "tcp,udp", "outboundTag": "node-a", "balancerTag": "" }]
+        }
+    });
+    let sanitized_ob = sanitize_provider_xray(&empty_balancer_with_outbound)
+        .expect("empty balancerTag with valid outboundTag must succeed");
+    assert_eq!(
+        sanitized_ob.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+
+    let conditional_empty_outbound = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{ "domain": ["example.com"], "outboundTag": "", "balancerTag": "missing-lb" }]
+        }
+    });
+    let sanitized_cond = sanitize_provider_xray(&conditional_empty_outbound)
+        .expect("external conditional rule with empty outboundTag must drop");
+    assert_eq!(sanitized_cond.dropped, vec!["routing.rules[0]".to_string()]);
+
+    for bad_rule in [
+        json!({ "network": "tcp,udp", "outboundTag": "", "balancerTag": "" }),
+        json!({ "network": "tcp,udp" }),
+        json!({ "domain": ["example.com"], "outboundTag": "", "balancerTag": "" }),
+        json!({ "network": "tcp,udp", "outboundTag": "node-a", "balancerTag": "lb" }),
+    ] {
+        let cfg = json!({
+            "outbounds": [server("node-a")],
+            "routing": {
+                "balancers": [{ "tag": "lb", "selector": ["node-"] }],
+                "rules": [bad_rule]
+            }
+        });
+        assert_eq!(
+            sanitize_provider_xray(&cfg).unwrap_err(),
+            SanitizeError::Incompatible {
+                path: "routing.rules[0]".into(),
+                reason: "rule must specify either outboundTag or balancerTag",
+            }
+        );
+    }
+}
