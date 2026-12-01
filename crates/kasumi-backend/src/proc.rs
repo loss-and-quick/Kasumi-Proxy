@@ -2210,11 +2210,14 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
 
         // Another candidate matches despite the failing candidate: proceed to kill and remove pidfile.
+        // Reap from another task: without pidfd the exit check polls /proc, where an
+        // unreaped zombie reads as an unconfirmed exit and the stop would error.
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
         kill_if_running(&pidfile, &[bad_candidate, exe], false)
             .await
             .unwrap();
         assert!(!crate::fs::exists(&pidfile).await);
-        let status = child.wait().await.unwrap();
+        let status = reaped.await.unwrap();
         assert!(!status.success());
     }
 
