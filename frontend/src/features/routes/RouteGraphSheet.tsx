@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo } from "react";
 import { Icon, ListRow, MiddleEllipsis, Sheet } from "../../components";
 import { useFormatters, useT } from "../../i18n";
-import { PROXY_OUTBOUND, refEnabled, routeBlocks } from "../../lib/routes";
+import { refEnabled, routeBlocks } from "../../lib/routes";
 import { useIsWide } from "../../lib/useIsWide";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
@@ -101,8 +101,9 @@ export function RouteGraphSheet({
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
   const catchAllRules = useAppStore((s) => s.catchAllRules);
   const labels = useProfileLabels();
-  const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const groups = useAppStore((s) => s.groups);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
   const saveRoute = useAppStore((s) => s.saveRoute);
   const notify = useAppStore((s) => s.notify);
 
@@ -112,12 +113,12 @@ export function RouteGraphSheet({
   const graph = useMemo(() => {
     const colorOf = (routeId: string) => routeColor(routes.findIndex((r) => r.id === routeId));
     const graph = buildRouteGraph(routes, ruleBlocks, catchAllRules);
-    const proxyId = outNodeId(PROXY_OUTBOUND);
+    const proxyId = outNodeId({ kind: "active" });
     const hasProxy = graph.nodes.some((n) => n.id === proxyId);
-    if (activeId && activeId !== PROXY_OUTBOUND && hasProxy) {
-      const activeNodeId = outNodeId(activeId);
+    if (activeTarget && hasProxy) {
+      const activeNodeId = outNodeId(activeTarget);
       if (!graph.nodes.some((n) => n.id === activeNodeId)) {
-        graph.nodes.push({ id: activeNodeId, kind: "out", tag: activeId });
+        graph.nodes.push({ id: activeNodeId, kind: "out", target: activeTarget });
       }
       graph.edges.push({
         id: "proxy-resolves",
@@ -147,7 +148,9 @@ export function RouteGraphSheet({
             vertical,
             icon: "route",
             title: route ? routeName(route, t) : "",
-            sub: route ? scopeSummary(route, t, formatters, groups, labels) : undefined,
+            sub: route
+              ? scopeSummary(route, t, formatters, groups, labels, proxyGroups)
+              : undefined,
             color: colorOf(n.routeId),
             dim,
           },
@@ -174,8 +177,13 @@ export function RouteGraphSheet({
         data: {
           kind: n.kind,
           vertical,
-          icon: n.tag === "block" ? "block" : n.tag === "direct" ? "near_me" : "shield_moon",
-          ...outboundParts(n.tag, t, labels),
+          icon:
+            n.target.kind === "block"
+              ? "block"
+              : n.target.kind === "direct"
+                ? "near_me"
+                : "shield_moon",
+          ...outboundParts(n.target, t, labels, proxyGroups),
           dim,
           hasSource: resolveEdge != null && n.id === resolveEdge.source,
         },
@@ -225,11 +233,12 @@ export function RouteGraphSheet({
     catchAllRules,
     labels,
     groups,
+    proxyGroups,
     selectedId,
     isWide,
     t,
     formatters,
-    activeId,
+    activeTarget,
     refs,
   ]);
 

@@ -535,7 +535,7 @@ mod tests {
     fn rule_to(outbound: &str, domain: &str) -> RoutingRule {
         serde_json::from_value(json!({
             "id": domain, "remarks": domain, "enabled": true,
-            "outboundTag": outbound, "domain": [domain],
+            "target": outbound, "domain": [domain],
         }))
         .unwrap()
     }

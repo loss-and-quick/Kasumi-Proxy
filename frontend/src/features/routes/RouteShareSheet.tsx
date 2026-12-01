@@ -8,11 +8,13 @@
 
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Btn, Field, SectionLabel, Segmented, Sheet } from "../../components";
-import type { Route, RoutePackage, RouteSharePayload } from "../../generated/bindings";
+import type { Route, RouteSharePayload } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { linkInputText } from "../../lib/add-input";
+import type { RoutePackage } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
 import { nativeDialogsAvailable, openTextFile, saveTextFile } from "../../lib/native-dialog";
+import { routePackageNamesTarget } from "../../lib/routes";
 import { errorMessage } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { useLinkInput } from "../add/useLinkInput";
@@ -52,9 +54,10 @@ export function RouteShareSheet({
     exportJson: "",
     flatJson: "",
     namesProfiles: false,
+    namesGroups: false,
   });
   useEffect(() => {
-    setSharePayload({ exportJson: "", flatJson: "", namesProfiles: false });
+    setSharePayload({ exportJson: "", flatJson: "", namesProfiles: false, namesGroups: false });
     let active = true;
     bridge
       .buildRouteShare(route, ruleBlocks)
@@ -97,6 +100,8 @@ export function RouteShareSheet({
   const happLinks = link?.kind === "routing" ? link.links : [];
   // A Happ routing link comes in the way a shared route does.
   const packages = pkg ? [pkg] : happLinks.map((l) => l.package);
+  const importNamesProfiles = packages.some((item) => routePackageNamesTarget(item, "profile"));
+  const importNamesGroups = packages.some((item) => routePackageNamesTarget(item, "proxyGroup"));
   const importHint = !importText.trim()
     ? t("routes.share.importHint")
     : pkg
@@ -152,6 +157,7 @@ export function RouteShareSheet({
         <div className="hint" style={{ margin: "6px 0 8px" }}>
           {t(format === "route" ? "routes.share.asRouteHint" : "routes.share.asListHint")}
           {sharePayload.namesProfiles && ` ${t("routes.share.profilesNote")}`}
+          {sharePayload.namesGroups && ` ${t("routes.share.proxyGroupsNote")}`}
         </div>
         <Field
           label={t("routes.share.exportLabel")}
@@ -229,6 +235,8 @@ export function RouteShareSheet({
         </div>
         <div className="hint" style={{ marginTop: 10 }}>
           {t("routes.share.importNote")}
+          {importNamesProfiles && ` ${t("routes.share.profilesNote")}`}
+          {importNamesGroups && ` ${t("routes.share.proxyGroupsNote")}`}
         </div>
       </Sheet>
 

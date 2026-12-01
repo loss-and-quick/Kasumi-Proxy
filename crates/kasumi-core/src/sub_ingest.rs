@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::custom_sanitize::{SanitizeError, sanitize_provider_xray};
 use crate::profile::{Custom, CustomOrigin, Profile};
 use crate::share::{meta as share_meta, parse_share_link, parse_share_links};
-use crate::singbox_import::{SingboxImport, import_singbox};
+use crate::singbox_import::{ImportedGroup, import_singbox};
 use crate::sub_changes::host_of;
 pub use crate::sub_meta_types::{ContentHint, PayloadKind, SubErrorKind, SubWarning};
 
@@ -56,6 +56,7 @@ pub struct IngestInput<'a> {
 pub struct Ingested {
     /// Not yet stamped with the subscription and group.
     pub profiles: Vec<Profile>,
+    pub groups: Vec<ImportedGroup>,
     pub meta: MetaMap,
     pub routing: Vec<RoutingAction>,
     pub encrypted: bool,
@@ -231,6 +232,7 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
     let encrypted = decrypted || stored_encrypted;
     let mut warnings = map_warnings(&parsed.warnings);
 
+    let mut groups = Vec::new();
     let profiles = match parsed.payload {
         Payload::Links(links) => {
             let mut seen = HashSet::new();
@@ -265,19 +267,38 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
             xray_configs(input, &parsed.meta, &a, kind, &mut warnings)?
         }
         Payload::SingBoxJson(v) => {
-            let SingboxImport { profiles, skipped } = import_singbox(&v);
-            if skipped > 0 {
-                warnings.push(SubWarning::SkippedOutbounds { count: skipped });
+            let import = import_singbox(&v);
+            if import.skipped > 0 || import.duplicate_group_tags > 0 {
+                warnings.push(SubWarning::SkippedOutbounds {
+                    count: import.skipped.saturating_add(import.duplicate_group_tags),
+                });
             }
-            if profiles.is_empty() {
+            if import.unsupported_members > 0 {
+                warnings.push(SubWarning::GroupMembersUnsupported {
+                    count: import.unsupported_members,
+                });
+            }
+            if import.duplicate_members > 0 {
+                warnings.push(SubWarning::DuplicateGroupMembers {
+                    count: import.duplicate_members,
+                });
+            }
+            if import.nested_groups > 0 {
+                warnings.push(SubWarning::NestedGroupsUnsupported {
+                    count: import.nested_groups,
+                });
+            }
+            if import.profiles.is_empty() {
                 return Err(IngestError::NoProfiles);
             }
-            profiles
+            groups = import.groups;
+            import.profiles
         }
     };
 
     Ok(Ingested {
         profiles,
+        groups,
         meta: parsed.meta,
         routing: parsed.routing,
         encrypted,
@@ -452,6 +473,7 @@ fn legacy_fallback(
     }
     Some(Ingested {
         profiles,
+        groups: Vec::new(),
         meta,
         routing,
         encrypted,
@@ -481,6 +503,43 @@ fn content_hint(input: &IngestInput) -> ContentHint {
 
 const SAMPLE_CHARS: usize = 80;
 
+fn redact_skipped_sample(line: &str) -> String {
+    let cleaned = single_line(&normalize_untrusted_text(line));
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(sep) = rest.find("://") {
+        let prefix = &rest[..sep];
+        let scheme_start = prefix
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | ',' | ';'))
+            .map_or(0, |i| i + 1);
+        out.push_str(&rest[..scheme_start]);
+        let scheme = &rest[scheme_start..sep];
+        let after_sep = &rest[sep + 3..];
+        let end = after_sep
+            .find(char::is_whitespace)
+            .unwrap_or(after_sep.len());
+        if scheme.is_empty() {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(scheme);
+            out.push_str("://[redacted]");
+        }
+        rest = &after_sep[end..];
+    }
+    out.push_str(rest);
+    let lower = out.to_ascii_lowercase();
+    if out.contains('@')
+        || lower.contains("password")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("uuid")
+        || lower.contains("key=")
+    {
+        return "[redacted]".into();
+    }
+    out.chars().take(SAMPLE_CHARS).collect()
+}
+
 fn map_warnings(warnings: &[happ_sub::Warning]) -> Vec<SubWarning> {
     let mut out = Vec::new();
     let mut skipped = 0u32;
@@ -489,13 +548,7 @@ fn map_warnings(warnings: &[happ_sub::Warning]) -> Vec<SubWarning> {
         match w {
             happ_sub::Warning::SkippedLine(line) => {
                 skipped += 1;
-                // Shown to the user, so it gets the same cleaning as provider text.
-                sample.get_or_insert_with(|| {
-                    single_line(&normalize_untrusted_text(line))
-                        .chars()
-                        .take(SAMPLE_CHARS)
-                        .collect()
-                });
+                sample.get_or_insert_with(|| redact_skipped_sample(line));
             }
             happ_sub::Warning::InvalidRouting(message) => out.push(SubWarning::InvalidRouting {
                 message: message.clone(),
@@ -671,8 +724,12 @@ pub(crate) mod tests {
         assert_eq!(ing.profiles.len(), 29);
         assert_eq!(count(&ing.profiles, "vless"), 25);
         assert_eq!(count(&ing.profiles, "hysteria2"), 4);
-        // Its selector, urltest group and `direct` are no reason to warn.
-        assert!(ing.warnings.is_empty(), "{:?}", ing.warnings);
+        assert_eq!(ing.groups.len(), 2);
+        // The fixture's selector embeds urltest group 'Best Latency', generating a nested group warning.
+        assert_eq!(
+            ing.warnings,
+            [SubWarning::NestedGroupsUnsupported { count: 1 }]
+        );
         assert_eq!(ing.meta.profile_title(), Some("Example VPN 🗽"));
     }
 
@@ -688,7 +745,45 @@ pub(crate) mod tests {
         let body = serde_json::to_vec(&body).unwrap();
         let ing = ingest(&input(URL, &[], &body)).unwrap();
         assert_eq!(ing.profiles.len(), 1);
-        assert_eq!(ing.warnings, [SubWarning::SkippedOutbounds { count: 1 }]);
+        assert_eq!(
+            ing.warnings,
+            [
+                SubWarning::SkippedOutbounds { count: 1 },
+                SubWarning::GroupMembersUnsupported { count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn singbox_group_duplicate_valid_members_dedup_is_separate_from_unsupported() {
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "proxy", "outbounds": ["ok", "ok", "direct"] },
+            { "type": "vless", "tag": "ok", "server": "ok.example", "server_port": 443,
+              "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811" },
+            { "type": "direct", "tag": "direct" },
+        ]});
+        let body = serde_json::to_vec(&body).unwrap();
+        let ing = ingest(&input(URL, &[], &body)).unwrap();
+        assert_eq!(ing.profiles.len(), 1);
+        assert_eq!(
+            ing.warnings,
+            [
+                SubWarning::GroupMembersUnsupported { count: 1 },
+                SubWarning::DuplicateGroupMembers { count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn singbox_payload_with_groups_but_zero_usable_profiles_errors_no_profiles() {
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "proxy", "outbounds": ["direct"] },
+            { "type": "urltest", "tag": "auto", "outbounds": ["direct"] },
+            { "type": "direct", "tag": "direct" },
+        ]});
+        let body = serde_json::to_vec(&body).unwrap();
+        let err = ingest(&input(URL, &[], &body)).unwrap_err();
+        assert_eq!(err, IngestError::NoProfiles);
     }
 
     fn encrypted(key_id: &str, plaintext: &[u8]) -> (Vec<(String, String)>, Vec<u8>) {
@@ -1062,6 +1157,59 @@ pub(crate) mod tests {
         assert_eq!(
             ingest(&allowed(only_split.as_bytes())).unwrap_err(),
             IngestError::NoProfiles
+        );
+    }
+
+    #[test]
+    fn skipped_line_sample_redacts_credentials_and_uris() {
+        let body = b"user:secretpass@proxy.example:8080\n\
+                     vless://22222222-2222-2222-2222-222222222222@good.example:443?type=tcp#Good\n";
+        let ing = ingest(&input(URL, &[], body)).unwrap();
+        assert_eq!(ing.profiles.len(), 1);
+        let Some(SubWarning::SkippedLines { count, sample }) = ing
+            .warnings
+            .iter()
+            .find(|w| matches!(w, SubWarning::SkippedLines { .. }))
+        else {
+            panic!("expected SkippedLines warning: {:?}", ing.warnings);
+        };
+        assert_eq!(*count, 1);
+        assert!(!sample.contains("secretpass"));
+        assert_eq!(sample, "[redacted]");
+
+        let mapped = map_warnings(&[happ_sub::Warning::SkippedLine(
+            "vless://11111111-1111-1111-1111-111111111111@bad.example:notaport?pbk=secret#bad"
+                .into(),
+        )]);
+        let Some(SubWarning::SkippedLines { sample, .. }) = mapped.first() else {
+            panic!("expected SkippedLines warning: {mapped:?}");
+        };
+        assert!(!sample.contains("11111111-1111-1111-1111-111111111111"));
+        assert!(!sample.contains("secret"));
+        assert!(sample.contains("[redacted]"));
+
+        assert_eq!(
+            redact_skipped_sample("Remaining traffic: unlimited"),
+            "Remaining traffic: unlimited"
+        );
+    }
+
+    #[test]
+    fn singbox_duplicate_group_tags_and_invalid_members_surface_warnings() {
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "vless", "tag": "ok", "server": "ok.example", "server_port": 443,
+              "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811" },
+            { "type": "selector", "tag": "proxy", "outbounds": ["ok", 123, null] },
+            { "type": "urltest", "tag": "proxy", "outbounds": ["ok"] },
+        ]});
+        let body = serde_json::to_vec(&body).unwrap();
+        let ing = ingest(&input(URL, &[], &body)).unwrap();
+        assert_eq!(
+            ing.warnings,
+            [
+                SubWarning::SkippedOutbounds { count: 1 },
+                SubWarning::GroupMembersUnsupported { count: 2 },
+            ]
         );
     }
 }

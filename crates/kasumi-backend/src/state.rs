@@ -111,7 +111,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.profiles = vec![sample_vless()];
-        state.active_id = Some(state.profiles[0].meta().id.clone());
+        state.set_active_profile(Some(state.profiles[0].meta().id.clone()));
         write_app_state(&p, &state).await.unwrap();
 
         // app-state.json holds no profiles; profiles.json holds them.
@@ -123,7 +123,7 @@ mod tests {
         // Reading merges them back.
         let merged = read_app_state(&p).await.unwrap();
         assert_eq!(merged.profiles.len(), 1);
-        assert_eq!(merged.active_id, state.active_id);
+        assert_eq!(merged.active_target, state.active_target);
     }
 
     #[tokio::test]
@@ -166,7 +166,7 @@ mod tests {
         // Typed as it is on disk, the flat profile fails the whole document.
         assert!(read_json::<AppState>(&p.paths().app_state).await.is_none());
         let state = read_state_shell(&p.paths().app_state).await.unwrap();
-        assert_eq!(state.active_id.as_deref(), Some("t1"));
+        assert_eq!(state.active_profile_id(), Some("t1"));
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.schema_version, kasumi_core::migrate::SCHEMA_VERSION);
     }

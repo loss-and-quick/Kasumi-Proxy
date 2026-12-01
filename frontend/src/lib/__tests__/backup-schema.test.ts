@@ -30,6 +30,22 @@ describe("BackupSchema", () => {
     expect(parsed.success && parsed.data.profiles).toEqual([flat]);
   });
 
+  it("preserves legacy keys for backend migration", () => {
+    const legacy = {
+      ...v0Backup,
+      outboundTag: "proxy",
+      finalOutbound: "direct",
+      unknownLegacyOption: { enabled: true },
+    };
+    const parsed = BackupSchema.parse(legacy) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      activeId: "t1",
+      outboundTag: "proxy",
+      finalOutbound: "direct",
+      unknownLegacyOption: { enabled: true },
+    });
+  });
+
   it("still refuses a document that isn't a backup", () => {
     expect(BackupSchema.safeParse({ profiles: [flat] }).success).toBe(false);
     expect(BackupSchema.safeParse({ ...v0Backup, groups: "Main" }).success).toBe(false);

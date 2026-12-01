@@ -350,7 +350,7 @@ mod tests {
         let mut state = default_app_state();
         state.profiles = vec![profile];
         state.asset_files = vec![asset("geoip", url, None)];
-        state.active_id = Some(active.clone());
+        state.set_active_profile(Some(active.clone()));
         state.settings.asset_auto_update = true;
         state.settings.asset_update_interval = MIN_ASSET_UPDATE_INTERVAL;
         write_app_state(p, &state).await.unwrap();

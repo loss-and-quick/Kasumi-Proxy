@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
+use crate::proxy_group::ActiveTarget;
 pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
 /// Canonical log-file identifiers (backend log paths ↔ UI log picker).
@@ -232,10 +233,10 @@ pub struct ServiceStatus {
     #[serde(flatten)]
     pub service: ServiceState,
     pub active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_target: Option<ActiveTarget>,
     /// e.g. `"Xray 25.5.16"`.
     pub core: String,
-    /// The running data path was started from settings that have since changed;
-    /// one restart applies them all. Always `false` while nothing is running.
     #[serde(default)]
     pub pending_restart: bool,
     /// Round trip of the latest successful connectivity probe through the running
@@ -243,6 +244,39 @@ pub struct ServiceStatus {
     /// or while a saved switch to `active_id` is not running yet.
     #[serde(default)]
     pub latency_ms: Option<u64>,
+    /// Runtime state of proxy groups (effective members, health, errors).
+    #[serde(default)]
+    pub groups: Vec<GroupRuntime>,
+}
+
+/// Native health and latency observation for a proxy group member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemberHealth {
+    pub member_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Runtime state for a proxy group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRuntime {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_member_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_member_key: Option<String>,
+    #[serde(default)]
+    pub members: Vec<GroupMemberHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Reply to the on-demand connectivity probe. It names the profile whose core
@@ -363,9 +397,11 @@ mod tests {
                 tether_offload_bypass: false,
             },
             active_id: Some("p1".into()),
+            active_target: Some(ActiveTarget::profile("p1")),
             core: "Xray 25.5.16".into(),
             pending_restart: true,
             latency_ms: Some(42),
+            groups: Vec::new(),
         };
         let v: serde_json::Value = serde_json::to_value(&status).unwrap();
         // Flattened ServiceState fields + camelCase keys, error omitted when None.

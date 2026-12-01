@@ -46,6 +46,10 @@ webpki-roots = "0.26"
 x509-parser = "0.18"
 hex = "0.4"
 base64 = "0.22"
+percent-encoding = "2"
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
+tonic-prost = "0.14"
 
 # Process identity is OS-specific: POSIX reads /proc + kill(2) (libc); Windows
 # queries the process image path + TerminateProcess (windows-sys). Children die
@@ -73,3 +77,4 @@ rsa = "0.9"
 h2 = "0.4"
 http = "1"
 bytes = "1"
+tokio-stream = { version = "0.1", features = ["net"] }

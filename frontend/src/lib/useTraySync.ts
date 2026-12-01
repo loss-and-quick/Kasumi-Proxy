@@ -39,15 +39,16 @@ function stateLabelKey(state: string) {
 export function useTraySync(): void {
   const t = useT();
   const profiles = useAppStore((s) => s.profiles);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
   const labels = useProfileLabels();
-  const activeId = useAppStore((s) => s.activeId);
-  const recentIds = useAppStore((s) => s.recentProfileIds);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const recentTargets = useAppStore((s) => s.recentTargets);
   const service = useAppStore((s) => s.service);
   const uploadRate = useAppStore((s) => s.uploadRate);
   const downloadRate = useAppStore((s) => s.downloadRate);
   const testResults = useAppStore((s) => s.testResults);
   const routingMode = useAppStore((s) => s.settings.routingMode);
-  const setActive = useAppStore((s) => s.setActive);
+  const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const setSetting = useAppStore((s) => s.setSetting);
   const toggleService = useAppStore((s) => s.toggleService);
   const restart = useAppStore((s) => s.restart);
@@ -59,18 +60,32 @@ export function useTraySync(): void {
   // ping, routing mode, service state, or language changes.
   useEffect(() => {
     if (!isTauri()) return;
-    const items = recentIds
-      .map((id) => profiles.find((p) => p.meta.id === id))
-      .filter((p): p is NonNullable<typeof p> => !!p)
-      .map((p) => {
+    const targets = recentTargets.length ? recentTargets : activeTarget ? [activeTarget] : [];
+    const items = targets.flatMap((target) => {
+      if (target.kind === "profile") {
+        const p = profiles.find((x) => x.meta.id === target.id);
+        if (!p) return [];
         const name = profileRefText(labels, p.meta.id, p.meta.id);
         const ping = testResults[p.meta.id]?.ping;
-        return {
-          id: p.meta.id,
-          name: ping != null && ping >= 0 ? `${name} · ${ping} ms` : name,
-          active: p.meta.id === activeId,
-        };
-      });
+        return [
+          {
+            id: p.meta.id,
+            name: ping != null && ping >= 0 ? `${name} · ${ping} ms` : name,
+            active: activeTarget?.kind === "profile" && activeTarget.id === p.meta.id,
+          },
+        ];
+      }
+      const g = proxyGroups.find((x) => x.id === target.id);
+      if (!g) return [];
+      const modeBadge = g.mode === "autoLatency" ? t("tray.modeAuto") : t("tray.modeManual");
+      return [
+        {
+          id: g.id,
+          name: `${g.name} [${modeBadge}]`,
+          active: activeTarget?.kind === "proxyGroup" && activeTarget.id === g.id,
+        },
+      ];
+    });
     void commands.updateTray(
       items,
       {
@@ -89,13 +104,30 @@ export function useTraySync(): void {
       connected,
       routingMode,
     );
-  }, [profiles, labels, activeId, recentIds, testResults, routingMode, running, connected, t]);
+  }, [
+    profiles,
+    proxyGroups,
+    labels,
+    activeTarget,
+    recentTargets,
+    testResults,
+    routingMode,
+    running,
+    connected,
+    t,
+  ]);
 
   // Push a live tooltip + state icon on every status tick (cheap — no menu rebuild).
   useEffect(() => {
     if (!isTauri()) return;
-    const active = profiles.find((p) => p.meta.id === activeId);
-    const activeName = active ? active.meta.remarks || active.meta.id : null;
+    let activeName: string | null = null;
+    if (activeTarget?.kind === "profile") {
+      const active = profiles.find((p) => p.meta.id === activeTarget.id);
+      activeName = active ? active.meta.remarks || active.meta.id : null;
+    } else if (activeTarget?.kind === "proxyGroup") {
+      const group = proxyGroups.find((g) => g.id === activeTarget.id);
+      activeName = group ? group.name : null;
+    }
     const stateLabel = t(stateLabelKey(service.state));
     let tooltip = `Kasumi Proxy — ${stateLabel}`;
     if (activeName) tooltip += ` · ${activeName}`;
@@ -104,7 +136,7 @@ export function useTraySync(): void {
     // so the tooltip carries the same restart cue the Overview banner shows.
     if (running && service.pendingRestart) tooltip += `\n${t("overview.pendingRestart")}`;
     void commands.setTrayStatus(tooltip, service.state);
-  }, [service, uploadRate, downloadRate, activeId, profiles, running, t]);
+  }, [service, uploadRate, downloadRate, activeTarget, profiles, proxyGroups, running, t]);
 
   // Route native menu clicks back to the store.
   useEffect(() => {
@@ -113,12 +145,15 @@ export function useTraySync(): void {
       const action = e.payload;
       if (action === "start" || action === "stop") void toggleService();
       else if (action === "restart") void restart();
-      else if (action.startsWith("activate:")) void setActive(action.slice("activate:".length));
-      else if (action.startsWith("routing:")) {
+      else if (action.startsWith("activate:")) {
+        const id = action.slice("activate:".length);
+        const isGroup = proxyGroups.some((g) => g.id === id);
+        void setActiveTarget(isGroup ? { kind: "proxyGroup", id } : { kind: "profile", id });
+      } else if (action.startsWith("routing:")) {
         const mode = ROUTING_MODE_OPTS.find((m) => m === action.slice("routing:".length));
         if (mode) void setSetting("routingMode", mode);
       }
     });
     return () => void pending.then((un) => un()).catch(() => {});
-  }, [toggleService, restart, setActive, setSetting]);
+  }, [toggleService, restart, setActiveTarget, setSetting, proxyGroups]);
 }

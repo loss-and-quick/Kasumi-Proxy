@@ -10,6 +10,7 @@ import type { AppState_Serialize, Profile, Route, TestKind } from "../generated/
 import { SCHEMA_VERSION } from "../generated/defaults";
 import { translateCurrent } from "../i18n";
 import type {
+  ActiveTarget,
   AdvancedSettings,
   AppState,
   AssetFile,
@@ -17,7 +18,10 @@ import type {
   BackupRestored,
   Capabilities,
   CoreResolution,
+  GroupRuntime,
   MutationIntent,
+  ProxyGroup,
+  ProxyGroupMember,
   ReadinessReport,
   ResourceUpdateMode,
   RoutingImport,
@@ -26,7 +30,7 @@ import type {
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
-import { isServiceUp } from "../lib/bridge";
+import { isServiceUp, normalizeActiveTarget } from "../lib/bridge";
 import { bridge } from "../lib/bridge-provider";
 import { BASE_GROUP_ID, type GroupChoice, groupNamed } from "../lib/groups";
 import { showNativeToast } from "../lib/ksu-webui";
@@ -35,8 +39,8 @@ import {
   type CatchAllRules,
   newRoute,
   type RoutePackage,
+  refEnabled,
   routeBlocks,
-  routeFor,
 } from "../lib/routes";
 import { uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
@@ -88,6 +92,13 @@ interface Store extends AppState {
   toasts: ToastItem[];
   recentActivity: ActivityEvent[];
   recentProfileIds: string[]; // most-recently-activated first, for the tray quick-switch
+  recentTargets: ActiveTarget[];
+  groupRuntimes: Record<string, GroupRuntime>;
+  resolvedRouteId: string | null;
+
+  // Convenience getter for profile-oriented screens
+  activeId: string | null;
+  activeProfileId: string | null;
 
   hydrate: () => Promise<void>;
   refreshReadiness: () => void;
@@ -95,10 +106,20 @@ interface Store extends AppState {
   dismissToast: (id: string) => void;
 
   // service
-  setActive: (id: string) => Promise<void>;
+  setActiveTarget: (target: ActiveTarget | string | null) => Promise<void>;
+  setActive: (id: string | null) => Promise<void>;
   toggleService: () => Promise<void>;
   restart: () => Promise<void>;
   refreshStatus: () => Promise<void>;
+
+  // proxy groups
+  addProxyGroup: (group: ProxyGroup) => Promise<void>;
+  updateProxyGroup: (group: ProxyGroup) => Promise<void>;
+  removeProxyGroup: (id: string) => Promise<void>;
+  cloneProxyGroup: (id: string, newId: string, name: string) => Promise<void>;
+  reorderProxyGroups: (from: number, to: number) => Promise<void>;
+  setProxyGroupMembers: (id: string, members: ProxyGroupMember[]) => Promise<void>;
+  selectGroupMember: (groupId: string, memberKey: string | null) => Promise<void>;
 
   // profiles
   upsertProfile: (p: Profile) => Promise<void>;
@@ -231,6 +252,32 @@ export const useAppStore = create<Store>((set, get) => {
       )
       .catch((e: unknown) => logError("core resolution failed", {}, errorStack(e)));
   };
+  type RouteInputs = Pick<AppState, "activeTarget" | "routes" | "profiles">;
+  let routeResolution: (RouteInputs & { request: Promise<string | null> }) | undefined;
+  const resolveRoute = ({ activeTarget, routes, profiles }: RouteInputs) => {
+    if (
+      routeResolution &&
+      routeResolution.activeTarget === activeTarget &&
+      routeResolution.routes === routes &&
+      routeResolution.profiles === profiles
+    )
+      return routeResolution.request;
+    const request = activeTarget
+      ? bridge.resolvedRoute(activeTarget).catch((e: unknown) => {
+          logError("route resolution failed", {}, errorStack(e));
+          return null;
+        })
+      : Promise.resolve("");
+    routeResolution = { activeTarget, routes, profiles, request };
+    return request;
+  };
+  const refreshResolvedRoute = (state: RouteInputs) => {
+    const request = resolveRoute(state);
+    void request.then((id) => {
+      if (routeResolution?.request === request) set({ resolvedRouteId: id || null });
+    });
+    return request;
+  };
   // Adopt the canonical persisted-state slice the backend returned (the rest of
   // the store — service status, toasts, etc. — is UI-only and left untouched).
   const applyState = (next: AppState) => {
@@ -244,20 +291,26 @@ export const useAppStore = create<Store>((set, get) => {
       const testResults = stale
         ? Object.fromEntries(Object.entries(s.testResults).filter(([id]) => ids.has(id)))
         : s.testResults;
+      const activeProfileId = next.activeTarget?.kind === "profile" ? next.activeTarget.id : null;
       return {
         profiles: next.profiles,
         groups: next.groups,
         subscriptions: next.subscriptions,
         ruleBlocks: next.ruleBlocks,
         routes: next.routes,
+        resolvedRouteId: null,
         assetFiles: next.assetFiles,
         settings: mergeSettings(next.settings),
-        activeId: next.activeId,
+        activeTarget: next.activeTarget,
+        proxyGroups: next.proxyGroups,
+        activeId: activeProfileId,
+        activeProfileId,
         version: next.version ?? __MODULE_VERSION__,
         testResults,
       };
     });
     get().refreshReadiness();
+    return refreshResolvedRoute(next);
   };
   // The single write path: dispatch one domain intent and render the canonical
   // AppState the backend returns. No local invariant logic, no full-state shipping.
@@ -279,19 +332,23 @@ export const useAppStore = create<Store>((set, get) => {
     "reorderRoutingRules",
     "importRoutingRules",
   ]);
-  const routingEditTouchesRunningPath = (intent: MutationIntent): boolean => {
-    const { routes, profiles, activeId } = get();
-    const active = profiles.find((p) => p.meta.id === activeId);
-    const activeRoute = active ? routeFor(routes, active) : null;
+  const routingEditTouchesRunningPath = (
+    intent: MutationIntent,
+    state: RouteInputs,
+    id: string,
+  ) => {
+    const { routes, activeTarget } = state;
+    const activeRoute = routes.find((route) => route.id === id);
     if (!activeRoute) return false;
-    const uses = (blockId: string) => routeBlocks(activeRoute).some((r) => r.blockId === blockId);
+    const uses = (blockId: string) =>
+      routeBlocks(activeRoute).some((r) => r.blockId === blockId && refEnabled(r));
     switch (intent.kind) {
       case "upsertRoute":
         return intent.route.id === activeRoute.id;
       case "removeRoute":
         return intent.id === activeRoute.id;
       case "setProfileRoute":
-        return intent.profileId === activeId;
+        return activeTarget?.kind === "profile" && intent.profileId === activeTarget.id;
       case "upsertRuleBlock":
         return uses(intent.block.id);
       case "removeRuleBlock":
@@ -305,26 +362,34 @@ export const useAppStore = create<Store>((set, get) => {
         return true;
     }
   };
-  const mutate = (intent: MutationIntent) =>
-    bridge
-      .mutate(intent)
-      .then((next) => {
-        applyState(next);
-        if (
-          ROUTING_KINDS.has(intent.kind) &&
-          isServiceUp(get().service.state) &&
-          !routingEditTouchesRunningPath(intent)
-        )
-          get().notify(translateCurrent("store.routingEditNoRestart"));
-      })
-      .catch((e: unknown) => {
-        get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        throw new ReportedError(e);
-      });
+  const mutate = async (intent: MutationIntent) => {
+    const before = get();
+    const beforeId =
+      ROUTING_KINDS.has(intent.kind) && isServiceUp(before.service.state)
+        ? await resolveRoute(before)
+        : null;
+    try {
+      const next = await bridge.mutate(intent);
+      const after = applyState(next);
+      if (beforeId === null || routingEditTouchesRunningPath(intent, before, beforeId)) return;
+      const afterId = await after;
+      if (
+        afterId !== null &&
+        routeResolution?.request === after &&
+        isServiceUp(get().service.state) &&
+        !routingEditTouchesRunningPath(intent, next, afterId)
+      )
+        get().notify(translateCurrent("store.routingEditNoRestart"));
+    } catch (e: unknown) {
+      get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+      throw new ReportedError(e);
+    }
+  };
   // Settings edits are merged and written in order. Each write sends the whole
   // settings block, built from the store, which only updates once the backend
   // answers; two edits in a row (or in one tick) would otherwise each start from
   // the old block and the second would undo the first.
+  let targetSwitchChain: Promise<void> = Promise.resolve();
   let settingsPatch: Partial<AdvancedSettings> | null = null;
   let settingsChain: Promise<void> = Promise.resolve();
   const writeSettings = (patch: Partial<AdvancedSettings>): Promise<void> => {
@@ -380,9 +445,13 @@ export const useAppStore = create<Store>((set, get) => {
       get().notify(translateCurrent("store.sub.updateFailed", { name: sub.remarks }));
       return;
     }
+    const subGroups = (next.proxyGroups ?? []).filter(
+      (g) => g.origin.kind === "subscription" && g.origin.subId === id,
+    );
     get().notify(
       translateCurrent("store.sub.updatedProfiles", {
         count: updated?.count ?? 0,
+        groups: subGroups.length,
         name: sub.remarks,
       }),
     );
@@ -428,8 +497,17 @@ export const useAppStore = create<Store>((set, get) => {
       activeId && latencyMs != null && get().testResults[activeId]?.ping !== latencyMs
         ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
         : {};
+    const groupRuntimes: Record<string, GroupRuntime> = Object.fromEntries(
+      (service.groups ?? []).map((g) => [g.groupId, g]),
+    );
     const wasPending = get().service.pendingRestart;
-    set({ service: { ...service, pendingRestart }, uploadRate, downloadRate, ...freshPing });
+    set({
+      service: { ...service, pendingRestart },
+      uploadRate,
+      downloadRate,
+      groupRuntimes,
+      ...freshPing,
+    });
     // The cue also lands as a toast on the flip, so it reaches whichever
     // screen the edit was made from, not only Settings and Overview.
     if (!wasPending && pendingRestart) get().notify(translateCurrent("overview.pendingRestart"));
@@ -440,19 +518,7 @@ export const useAppStore = create<Store>((set, get) => {
   // through immediately, so at most an in-flight edit races this.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
     try {
-      const state = await bridge.readState();
-      set({
-        profiles: state.profiles,
-        groups: state.groups,
-        subscriptions: state.subscriptions,
-        ruleBlocks: state.ruleBlocks,
-        routes: state.routes,
-        assetFiles: state.assetFiles,
-        settings: mergeSettings(state.settings),
-        activeId: state.activeId,
-      });
-      refreshCoreResolutions(state.profiles);
-      get().refreshReadiness();
+      applyState(await bridge.readState());
     } catch {
       return;
     }
@@ -485,8 +551,9 @@ export const useAppStore = create<Store>((set, get) => {
       }
       setTimeout(resolve, 0);
     });
-  const showStartingState = async (nextActiveId: string | null) => {
+  const showStartingState = async (nextTarget: ActiveTarget | null) => {
     lastTrafficSample = null;
+    const nextActiveId = nextTarget?.kind === "profile" ? nextTarget.id : null;
     set((s) => ({
       busy: true,
       uploadRate: 0,
@@ -495,6 +562,7 @@ export const useAppStore = create<Store>((set, get) => {
         ...s.service,
         state: "connecting",
         activeId: nextActiveId,
+        activeTarget: nextTarget,
         pendingRestart: false,
         latencyMs: null,
       },
@@ -517,11 +585,19 @@ export const useAppStore = create<Store>((set, get) => {
   // The backend removes the configs and picks the next active profile; the data
   // path only changes when the active one was among them.
   const withdrawProviderConfigs = async (subId: string) => {
-    const before = get().activeId;
+    const curActiveId = get().activeId;
+    const before =
+      get().activeTarget ?? (curActiveId ? { kind: "profile" as const, id: curActiveId } : null);
     await mutate({ kind: "withdrawProviderConfigs", subId });
-    const after = get().activeId;
-    if (after === before || !isServiceUp(get().service.state)) return;
-    if (after) await get().setActive(after);
+    const nextActiveId = get().activeId;
+    const after =
+      get().activeTarget ?? (nextActiveId ? { kind: "profile" as const, id: nextActiveId } : null);
+    if (
+      (before?.kind === after?.kind && before?.id === after?.id) ||
+      !isServiceUp(get().service.state)
+    )
+      return;
+    if (after) await get().setActiveTarget(after);
     else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
   };
 
@@ -531,9 +607,14 @@ export const useAppStore = create<Store>((set, get) => {
     subscriptions: [],
     ruleBlocks: [],
     routes: [],
+    resolvedRouteId: null,
     assetFiles: [],
     settings: EMPTY_SETTINGS,
+    activeTarget: null,
+    proxyGroups: [],
     activeId: null,
+    activeProfileId: null,
+    groupRuntimes: {},
     hydrated: false,
     busy: false,
     pinging: new Set<string>(),
@@ -549,12 +630,15 @@ export const useAppStore = create<Store>((set, get) => {
     toasts: [],
     recentActivity: [],
     recentProfileIds: [],
+    recentTargets: [],
     caps: null,
     uploadRate: 0,
     downloadRate: 0,
     service: {
       state: "stopped",
       activeId: null,
+      activeTarget: null,
+      groups: [],
       uploadBytes: 0,
       downloadBytes: 0,
       uptimeSec: 0,
@@ -573,16 +657,22 @@ export const useAppStore = create<Store>((set, get) => {
       // what it returns.
       const assetFiles0 = state.assetFiles;
       const settings = mergeSettings(state.settings);
+      const activeProfileId = state.activeTarget?.kind === "profile" ? state.activeTarget.id : null;
       set({
         ...state,
         assetFiles: assetFiles0,
         settings,
         version: __MODULE_VERSION__,
         hydrated: true,
-        recentProfileIds: state.activeId ? [state.activeId] : [],
+        resolvedRouteId: null,
+        activeId: activeProfileId,
+        activeProfileId,
+        recentTargets: state.activeTarget ? [state.activeTarget] : [],
+        recentProfileIds: activeProfileId ? [activeProfileId] : [],
       });
       refreshCoreResolutions(state.profiles);
       get().refreshReadiness();
+      refreshResolvedRoute(state);
       // Status/caps first — fast and needed for UI responsiveness.
       bridge.onStatus((service) => syncService(service));
       try {
@@ -635,7 +725,7 @@ export const useAppStore = create<Store>((set, get) => {
       }
     },
     refreshReadiness() {
-      const targetId = get().activeId;
+      const activeTarget = get().activeTarget;
       const seq = ++readinessSeq;
       set({
         readinessReport: null,
@@ -643,12 +733,15 @@ export const useAppStore = create<Store>((set, get) => {
         readinessFailed: false,
       });
       bridge
-        .checkReadiness(targetId ?? undefined)
+        .checkReadiness(activeTarget)
         .then((report) => {
           if (
             seq === readinessSeq &&
-            get().activeId === targetId &&
-            (report.profileId == null || report.profileId === targetId)
+            ((!activeTarget && !report.target && !report.profileId) ||
+              (activeTarget &&
+                (report.target
+                  ? report.target.kind === activeTarget.kind && report.target.id === activeTarget.id
+                  : report.profileId === activeTarget.id)))
           ) {
             set({
               readinessReport: report,
@@ -658,7 +751,7 @@ export const useAppStore = create<Store>((set, get) => {
           }
         })
         .catch((e: unknown) => {
-          if (seq === readinessSeq && get().activeId === targetId) {
+          if (seq === readinessSeq) {
             set({
               readinessReport: null,
               readinessChecking: false,
@@ -689,16 +782,32 @@ export const useAppStore = create<Store>((set, get) => {
       }
     },
 
-    async setActive(id) {
-      set((s) => ({
-        recentProfileIds: [id, ...s.recentProfileIds.filter((x) => x !== id)].slice(0, 5),
-      }));
-      await mutate({ kind: "setActive", id });
-      if (isServiceUp(get().service.state)) {
+    async setActiveTarget(target) {
+      const norm = normalizeActiveTarget(target);
+      if (norm) {
+        set((s) => ({
+          recentTargets: [
+            norm,
+            ...s.recentTargets.filter((x) => !(x.kind === norm.kind && x.id === norm.id)),
+          ].slice(0, 5),
+          recentProfileIds:
+            norm.kind === "profile"
+              ? [norm.id, ...s.recentProfileIds.filter((x) => x !== norm.id)].slice(0, 5)
+              : s.recentProfileIds,
+        }));
+      }
+      const run = async () => {
+        await mutate({ kind: "setActiveTarget", target: norm });
+        if (!isServiceUp(get().service.state)) return;
         try {
-          await showStartingState(id);
-          syncService(await bridge.start(id));
-          const remarks = get().profiles.find((p) => p.meta.id === id)?.meta.remarks ?? id;
+          await showStartingState(norm);
+          syncService(await bridge.start(norm));
+          let remarks = norm?.id ?? "";
+          if (norm?.kind === "profile") {
+            remarks = get().profiles.find((p) => p.meta.id === norm.id)?.meta.remarks ?? norm.id;
+          } else if (norm?.kind === "proxyGroup") {
+            remarks = get().proxyGroups.find((g) => g.id === norm.id)?.name ?? norm.id;
+          }
           pushActivity(
             "swap_horiz",
             translateCurrent("activity.profileSwitched", { remarks }),
@@ -711,21 +820,37 @@ export const useAppStore = create<Store>((set, get) => {
           set({ busy: false });
           await get().refreshStatus();
         }
-      }
+      };
+      const operation = targetSwitchChain.catch(() => {}).then(run);
+      targetSwitchChain = operation.catch(() => {});
+      await operation;
+    },
+    async setActive(id) {
+      await get().setActiveTarget(id ? { kind: "profile", id } : null);
     },
     async toggleService() {
-      const { service, activeId } = get();
+      const { service } = get();
+      const curId = get().activeId;
+      const activeTarget =
+        get().activeTarget ?? (curId ? { kind: "profile" as const, id: curId } : null);
       try {
         if (isServiceUp(service.state)) {
           set({ busy: true });
           syncService(await bridge.stop());
           pushActivity("stop_circle", translateCurrent("activity.serviceStopped"), "var(--error)");
           get().notify(translateCurrent("store.service.stopped"));
-        } else if (activeId) {
-          await showStartingState(activeId);
-          syncService(await bridge.start(activeId));
-          const remarks =
-            get().profiles.find((p) => p.meta.id === activeId)?.meta.remarks ?? activeId;
+        } else if (activeTarget) {
+          await showStartingState(activeTarget);
+          syncService(await bridge.start(activeTarget));
+          let remarks = activeTarget.id;
+          if (activeTarget.kind === "profile") {
+            remarks =
+              get().profiles.find((p) => p.meta.id === activeTarget.id)?.meta.remarks ??
+              activeTarget.id;
+          } else if (activeTarget.kind === "proxyGroup") {
+            remarks =
+              get().proxyGroups.find((g) => g.id === activeTarget.id)?.name ?? activeTarget.id;
+          }
           pushActivity(
             "play_circle",
             translateCurrent("activity.serviceStarted", { remarks }),
@@ -743,18 +868,28 @@ export const useAppStore = create<Store>((set, get) => {
       }
     },
     async restart() {
-      const { activeId } = get();
+      const { service } = get();
+      const curId = get().activeId;
+      const activeTarget =
+        get().activeTarget ?? (curId ? { kind: "profile" as const, id: curId } : null);
+      const target =
+        activeTarget ??
+        service.activeTarget ??
+        (service.activeId ? { kind: "profile" as const, id: service.activeId } : null);
       try {
-        if (activeId) {
-          await showStartingState(activeId);
-          syncService(await bridge.start(activeId));
+        if (target) {
+          await showStartingState(target);
+          syncService(await bridge.start(target));
         } else {
-          await showStartingState(get().service.activeId);
+          await showStartingState(service.activeTarget ?? null);
           syncService(await bridge.restart());
         }
-        const remarks =
-          get().profiles.find((p) => p.meta.id === (activeId ?? get().service.activeId))?.meta
-            .remarks ?? "";
+        let remarks = target?.id ?? "";
+        if (target?.kind === "profile") {
+          remarks = get().profiles.find((p) => p.meta.id === target.id)?.meta.remarks ?? target.id;
+        } else if (target?.kind === "proxyGroup") {
+          remarks = get().proxyGroups.find((g) => g.id === target.id)?.name ?? target.id;
+        }
         pushActivity(
           "restart_alt",
           translateCurrent("activity.serviceRestarted", { remarks }),
@@ -777,12 +912,13 @@ export const useAppStore = create<Store>((set, get) => {
       );
     },
     async removeProfile(id) {
-      if (get().activeId === id)
+      const activeId = get().activeProfileId ?? get().activeId;
+      if (activeId === id)
         await stopServiceIfRunning(translateCurrent("store.service.stoppedProfileRemoved"));
       await mutate({ kind: "removeProfiles", ids: [id] });
     },
     async removeProfiles(ids) {
-      const activeId = get().activeId;
+      const activeId = get().activeProfileId ?? get().activeId;
       if (activeId != null && ids.includes(activeId))
         await stopServiceIfRunning(translateCurrent("store.service.stoppedProfileDeleted"));
       await mutate({ kind: "removeProfiles", ids });
@@ -913,13 +1049,13 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     async removeUnreachable(groupId?: string) {
-      const { profiles, activeId, testResults } = get();
+      const { profiles, activeProfileId, testResults } = get();
       const unreachable = unreachableIds(profiles, testResults, groupId);
       if (!unreachable.size) {
         get().notify(translateCurrent("store.ping.noUnreachable"));
         return;
       }
-      if (activeId != null && unreachable.has(activeId))
+      if (activeProfileId != null && unreachable.has(activeProfileId))
         await stopServiceIfRunning(translateCurrent("store.service.stoppedProfileRemoved"));
       // Test results live only in the frontend store, so the backend can't tell
       // which profiles are unreachable — remove them by the ids we resolved here.
@@ -957,11 +1093,15 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     async removeDuplicates(groupId?: string) {
-      const { profiles, activeId } = get();
+      const { profiles, activeProfileId } = get();
       const before = profiles.length;
       // Dedup runs server-side and always keeps the active profile, so the running
       // data-path is never affected.
-      await mutate({ kind: "deduplicateProfiles", activeId, groupId: groupId ?? null });
+      await mutate({
+        kind: "deduplicateProfiles",
+        activeId: activeProfileId,
+        groupId: groupId ?? null,
+      });
       const removed = before - get().profiles.length;
       if (!removed) {
         get().notify(translateCurrent("store.dedup.none"));
@@ -972,6 +1112,43 @@ export const useAppStore = create<Store>((set, get) => {
         translateCurrent("activity.duplicatesRemoved", { count: removed }),
       );
       get().notify(translateCurrent("store.dedup.done", { count: removed }));
+    },
+
+    async addProxyGroup(group) {
+      await mutate({ kind: "addProxyGroup", group });
+    },
+    async updateProxyGroup(group) {
+      await mutate({ kind: "updateProxyGroup", group });
+    },
+    async removeProxyGroup(id) {
+      const { activeTarget } = get();
+      if (activeTarget?.kind === "proxyGroup" && activeTarget.id === id) {
+        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      }
+      await mutate({ kind: "removeProxyGroup", id });
+    },
+    async cloneProxyGroup(id, newId, name) {
+      await mutate({ kind: "cloneProxyGroup", id, newId, name });
+    },
+    async reorderProxyGroups(from, to) {
+      await mutate({ kind: "reorderProxyGroups", from, to });
+    },
+    async setProxyGroupMembers(id, members) {
+      await mutate({ kind: "setProxyGroupMembers", id, members });
+    },
+    async selectGroupMember(groupId, memberKey) {
+      const switchResult = await bridge.selectGroupMember(groupId, memberKey).then(
+        (result) => ({ kind: "result" as const, result }),
+        (error: unknown) => ({ kind: "error" as const, error }),
+      );
+      try {
+        applyState(await bridge.readState());
+        await get().refreshStatus();
+      } catch (error) {
+        if (switchResult.kind === "result" && switchResult.result.ok) throw error;
+      }
+      if (switchResult.kind === "error") throw switchResult.error;
+      if (!switchResult.result.ok) throw new Error(translateCurrent("overview.failed"));
     },
 
     async addGroup(name, subId) {
@@ -994,8 +1171,8 @@ export const useAppStore = create<Store>((set, get) => {
     },
     async removeGroup(id) {
       if (id === "g-main") return;
-      const { profiles, activeId } = get();
-      const activeProfile = profiles.find((p) => p.meta.id === activeId);
+      const { profiles, activeProfileId } = get();
+      const activeProfile = profiles.find((p) => p.meta.id === activeProfileId);
       // The group holding the active profile is protected from deletion.
       if (activeProfile?.meta.groupId === id) {
         get().notify(translateCurrent("profiles.groups.lockedActive"));
@@ -1018,10 +1195,19 @@ export const useAppStore = create<Store>((set, get) => {
       if (withdrawn) await withdrawProviderConfigs(sub.id);
     },
     async removeSub(id, deleteGroup = false) {
-      const { profiles, activeId } = get();
-      const activeProfile = profiles.find((p) => p.meta.id === activeId);
-      if (activeProfile?.meta.subId === id)
-        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      const { profiles } = get();
+      const curId = get().activeId;
+      const activeTarget =
+        get().activeTarget ?? (curId ? { kind: "profile" as const, id: curId } : null);
+      if (activeTarget?.kind === "profile") {
+        const activeProfile = profiles.find((p) => p.meta.id === activeTarget.id);
+        if (activeProfile?.meta.subId === id)
+          await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      } else if (activeTarget?.kind === "proxyGroup") {
+        const group = get().proxyGroups.find((g) => g.id === activeTarget.id);
+        if (group?.origin.kind === "subscription" && group.origin.subId === id)
+          await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      }
       await mutate({ kind: "removeSub", id, deleteGroup });
     },
     async resolveSubChange(subId, digests, accept, activate) {
@@ -1084,7 +1270,15 @@ export const useAppStore = create<Store>((set, get) => {
     updateRoutingRule(blockId, id, rulePatch) {
       const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
       if (!rule) return Promise.resolve();
-      return mutate({ kind: "upsertRoutingRule", blockId, rule: { ...rule, ...rulePatch } });
+      return mutate({
+        kind: "upsertRoutingRule",
+        blockId,
+        rule: {
+          ...rule,
+          ...rulePatch,
+          target: rulePatch.target ?? rule.target,
+        },
+      });
     },
     removeRoutingRule(blockId, id) {
       return mutate({ kind: "removeRoutingRule", blockId, id });
@@ -1094,13 +1288,25 @@ export const useAppStore = create<Store>((set, get) => {
     },
     importRoutingRules(blockId, rules, mode) {
       // Re-id imported rules so they never collide with existing ones.
-      const incoming = rules.map((rule) => ({ ...rule, id: uid() }));
+      const incoming: RoutingRule[] = rules.map((rule) => ({
+        ...rule,
+        id: uid(),
+        target: rule.target ?? { kind: "active" },
+      }));
       return mutate({ kind: "importRoutingRules", blockId, rules: incoming, mode });
     },
 
     async addRuleBlock(name, rules = [], place) {
       const id = uid();
-      const block = { id, name, rules: rules.map((rule) => ({ ...rule, id: uid() })) };
+      const block = {
+        id,
+        name,
+        rules: rules.map((rule) => ({
+          ...rule,
+          id: uid(),
+          target: rule.target ?? { kind: "active" },
+        })),
+      };
       await mutate({ kind: "upsertRuleBlock", block });
       const route = place && get().routes.find((r) => r.id === place.routeId);
       if (route) {
@@ -1154,7 +1360,19 @@ export const useAppStore = create<Store>((set, get) => {
       while (get().routes.some((route) => route.id === id)) {
         id = uid();
       }
-      await mutate({ kind: "importRoutePackage", id, package: pkg });
+      const routePackage = {
+        name: pkg.name,
+        finalTarget: pkg.finalTarget ?? { kind: "active" as const },
+        blocks: pkg.blocks.map((b) => ({
+          name: b.name,
+          enabled: b.enabled !== false,
+          rules: b.rules.map((r) => ({
+            ...r,
+            target: r.target ?? { kind: "active" as const },
+          })),
+        })),
+      };
+      await mutate({ kind: "importRoutePackage", id, package: routePackage });
       return id;
     },
 

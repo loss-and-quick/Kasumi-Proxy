@@ -5,10 +5,16 @@
 use std::collections::{HashMap, HashSet};
 
 use fancy_regex::Regex;
+use serde_json::Value;
 
 use crate::custom_sanitize::{differs_only_in_reality_pick, provider_outbounds_identity};
 use crate::enums::Security;
 use crate::profile::{CustomOrigin, Profile};
+pub use crate::proxy_group::{
+    ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+    ProxyGroupMode, ProxyGroupOrigin, stamp_imported_groups,
+};
+use crate::singbox_import::{ImportedGroup, ImportedMemberStatus};
 use crate::state::{BASE_GROUP_ID, Subscription};
 
 /// A compiled profile filter (a leading `(?i)` selects case-insensitive).
@@ -116,12 +122,13 @@ pub fn profile_matches_filter(profile: &Profile, filter: &ProfileFilter) -> bool
 /// that re-creates ids.
 pub fn same_profile_identity(a: &Profile, b: &Profile) -> bool {
     match (provider_config_identity(a), provider_config_identity(b)) {
-        (None, None) => {
-            a.protocol() == b.protocol()
-                && a.address() == b.address()
-                && a.port() == b.port()
-                && a.meta().remarks == b.meta().remarks
-        }
+        (None, None) => match (
+            ProfileIdentity::from_profile(a),
+            ProfileIdentity::from_profile(b),
+        ) {
+            (Some(ida), Some(idb)) => ida == idb,
+            _ => false,
+        },
         (Some(Some(x)), Some(Some(y))) => x == y,
         _ => false,
     }
@@ -138,38 +145,44 @@ fn provider_config_identity(p: &Profile) -> Option<Option<String>> {
     }
 }
 
-fn profile_dedup_key(p: &Profile) -> String {
+fn profile_dedup_value(p: &Profile) -> Value {
     let mut v = serde_json::to_value(p).expect("profile serializes");
     if let Some(meta) = v.get_mut("meta").and_then(|m| m.as_object_mut()) {
         for k in ["id", "remarks", "subId", "groupId", "coreType", "via"] {
             meta.remove(k);
         }
     }
-    v.to_string()
+    v
 }
 
-/// Drop duplicate endpoints, keeping the first (or the active one).
+fn profile_dedup_key_with_chain(p: &Profile, profiles: &[Profile]) -> String {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = Some(p);
+    while let Some(profile) = current {
+        if !seen.insert(profile.meta().id.as_str()) {
+            chain.push(serde_json::json!({ "cycle": profile.meta().id }));
+            break;
+        }
+        chain.push(profile_dedup_value(profile));
+        current = profile
+            .meta()
+            .via
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|candidate| candidate.meta().id == id));
+        if current.is_none() && profile.meta().via.is_some() {
+            chain.push(serde_json::json!({ "missing": profile.meta().via }));
+        }
+    }
+    serde_json::to_string(&chain).expect("dedup chain serializes")
+}
+
 pub fn deduplicate_profiles(
     profiles: &[Profile],
     active_id: Option<&str>,
 ) -> (Vec<Profile>, usize) {
-    let mut seen: HashMap<String, String> = HashMap::new(); // key -> kept profile id
-    for p in profiles {
-        let key = profile_dedup_key(p);
-        let is_active = active_id == Some(p.meta().id.as_str());
-        if !seen.contains_key(&key) || is_active {
-            seen.insert(key, p.meta().id.clone());
-        }
-    }
-    let kept: Vec<Profile> = profiles
-        .iter()
-        .filter(|p| {
-            seen.get(&profile_dedup_key(p)).map(String::as_str) == Some(p.meta().id.as_str())
-        })
-        .cloned()
-        .collect();
-    let removed = profiles.len() - kept.len();
-    (kept, removed)
+    let (kept, removed, _) = deduplicate_profiles_scoped_with_remap(profiles, active_id, None);
+    (kept, removed.len())
 }
 
 /// Dedup only within `group_id` (or everything when it's `None`/`"all"`), keeping
@@ -180,6 +193,16 @@ pub fn deduplicate_profiles_scoped(
     active_id: Option<&str>,
     group_id: Option<&str>,
 ) -> (Vec<Profile>, HashSet<String>) {
+    let (kept, removed_ids, _) =
+        deduplicate_profiles_scoped_with_remap(profiles, active_id, group_id);
+    (kept, removed_ids)
+}
+
+pub fn deduplicate_profiles_scoped_with_remap(
+    profiles: &[Profile],
+    active_id: Option<&str>,
+    group_id: Option<&str>,
+) -> (Vec<Profile>, HashSet<String>, HashMap<String, String>) {
     let affected: Vec<Profile> = match group_id {
         None | Some("all") => profiles.to_vec(),
         Some(g) => profiles
@@ -188,19 +211,35 @@ pub fn deduplicate_profiles_scoped(
             .cloned()
             .collect(),
     };
-    let (kept_affected, _) = deduplicate_profiles(&affected, active_id);
-    let kept_ids: HashSet<&str> = kept_affected.iter().map(|p| p.meta().id.as_str()).collect();
-    let removed_ids: HashSet<String> = affected
-        .iter()
-        .filter(|p| !kept_ids.contains(p.meta().id.as_str()))
-        .map(|p| p.meta().id.clone())
-        .collect();
-    let kept = profiles
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for p in &affected {
+        let key = profile_dedup_key_with_chain(p, profiles);
+        let is_active = active_id == Some(p.meta().id.as_str());
+        if !seen.contains_key(&key) || is_active {
+            seen.insert(key, p.meta().id.clone());
+        }
+    }
+    let mut removed_ids = HashSet::new();
+    let mut remapped_ids = HashMap::new();
+    for p in &affected {
+        let key = profile_dedup_key_with_chain(p, profiles);
+        let kept_id = seen.get(&key).expect("key was inserted");
+        if *kept_id != p.meta().id {
+            removed_ids.insert(p.meta().id.clone());
+            remapped_ids.insert(p.meta().id.clone(), kept_id.clone());
+        }
+    }
+    let mut kept = profiles
         .iter()
         .filter(|p| !removed_ids.contains(&p.meta().id))
         .cloned()
-        .collect();
-    (kept, removed_ids)
+        .collect::<Vec<_>>();
+    for p in &mut kept {
+        if let Some(via) = p.meta().via.clone() {
+            p.meta_mut().via = remapped_ids.get(&via).cloned().or(Some(via));
+        }
+    }
+    (kept, removed_ids, remapped_ids)
 }
 
 /// Remove a subscription's profiles, preserving any manually moved to another group.
@@ -216,11 +255,11 @@ pub fn remove_profiles_by_sub_id(
         .collect()
 }
 
-/// `p` came from `sub_id` and still sits in its group; one the user moved
-/// elsewhere is theirs.
+/// `p` came from `sub_id` and still sits in its effective group; one the user
+/// moved elsewhere is theirs.
 pub(crate) fn owned_by_sub(p: &Profile, sub_id: &str, sub_group_id: Option<&str>) -> bool {
     let m = p.meta();
-    m.sub_id.as_deref() == Some(sub_id) && sub_group_id.is_none_or(|g| m.group_id == g)
+    m.sub_id.as_deref() == Some(sub_id) && m.group_id == sub_group_id.unwrap_or(BASE_GROUP_ID)
 }
 
 /// Move a subscription's profiles from `old_group` to `new_group` in place,
@@ -262,8 +301,6 @@ pub fn map_fetched_subscription_profiles(
         .collect()
 }
 
-/// Re-resolve the active id after a subscription refresh (exact identity, else
-/// same-name fallback so the selection follows an endpoint change).
 pub fn next_active_id_after_subscription_update(
     profiles: &[Profile],
     active_id: Option<&str>,
@@ -273,9 +310,6 @@ pub fn next_active_id_after_subscription_update(
     refreshed_id(profiles, active_id?, sub_id, fresh_mapped)
 }
 
-/// Where a reference to profile `id` points after `sub_id`'s profiles were
-/// re-created with new ids: unchanged when `id` isn't one of them, else the
-/// refreshed profile with the same identity (then the same name), else `None`.
 pub fn refreshed_id(
     profiles: &[Profile],
     id: &str,
@@ -297,10 +331,51 @@ pub fn refreshed_id(
         .map(|p| p.meta().id.clone())
 }
 
+pub fn refreshed_id_in_group(
+    profiles: &[Profile],
+    id: &str,
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+    fresh_mapped: &[Profile],
+) -> Option<String> {
+    let Some(old) = profiles.iter().find(|p| p.meta().id == id) else {
+        return Some(id.to_string());
+    };
+    if !owned_by_sub(old, sub_id, sub_group_id) {
+        return Some(id.to_string());
+    }
+    if let Some(exact) = fresh_mapped.iter().find(|p| same_profile_identity(p, old)) {
+        return Some(exact.meta().id.clone());
+    }
+    fresh_mapped
+        .iter()
+        .find(|p| p.protocol() == old.protocol() && p.meta().remarks == old.meta().remarks)
+        .map(|p| p.meta().id.clone())
+}
+
+fn matching_old_profile<'a>(
+    profiles: &'a [Profile],
+    fresh: &Profile,
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+) -> Option<&'a Profile> {
+    profiles
+        .iter()
+        .find(|p| owned_by_sub(p, sub_id, sub_group_id) && same_profile_identity(p, fresh))
+        .or_else(|| {
+            profiles.iter().find(|p| {
+                owned_by_sub(p, sub_id, sub_group_id)
+                    && p.protocol() == fresh.protocol()
+                    && p.meta().remarks == fresh.meta().remarks
+            })
+        })
+}
+
 pub struct SubApplyResult {
     pub profiles: Vec<Profile>,
     pub subscriptions: Vec<Subscription>,
     pub active_id: Option<String>,
+    pub active_target: Option<ActiveTarget>,
     /// The pre-update active profile belonged to this subscription.
     pub active_affected: bool,
 }
@@ -324,19 +399,21 @@ pub fn apply_subscription_profiles(
     let old_active = profiles
         .iter()
         .find(|p| Some(p.meta().id.as_str()) == active_id)
-        .filter(|p| p.meta().sub_id.as_deref() == Some(sub.id.as_str()));
+        .filter(|p| owned_by_sub(p, sub.id.as_str(), sub.group_id.as_deref()));
     let active_affected = old_active.is_some();
-    let next_active =
-        next_active_id_after_subscription_update(profiles, active_id, &sub.id, fresh_mapped);
+    let next_active = active_id.and_then(|id| {
+        refreshed_id_in_group(profiles, id, &sub.id, sub.group_id.as_deref(), fresh_mapped)
+    });
 
     // A share link carries no chain, so a refreshed profile keeps the `via` the
     // user gave its previous copy; then every `via` into this subscription follows
     // its hop to the hop's new id (or is dropped when the hop is gone).
     let mut fresh: Vec<Profile> = fresh_mapped.to_vec();
     for f in &mut fresh {
-        if let Some(old) = profiles.iter().find(|p| {
-            p.meta().sub_id.as_deref() == Some(sub.id.as_str()) && same_profile_identity(p, f)
-        }) {
+        if let Some(old) =
+            matching_old_profile(profiles, f, sub.id.as_str(), sub.group_id.as_deref())
+            && f.meta().via.is_none()
+        {
             f.meta_mut().via = old.meta().via.clone();
         }
         if let Some(old) = old_active
@@ -349,7 +426,13 @@ pub fn apply_subscription_profiles(
     new_profiles.extend(fresh);
     for p in &mut new_profiles {
         if let Some(via) = p.meta().via.clone() {
-            p.meta_mut().via = refreshed_id(profiles, &via, &sub.id, fresh_mapped);
+            p.meta_mut().via = refreshed_id_in_group(
+                profiles,
+                &via,
+                &sub.id,
+                sub.group_id.as_deref(),
+                fresh_mapped,
+            );
         }
     }
 
@@ -372,8 +455,400 @@ pub fn apply_subscription_profiles(
     SubApplyResult {
         profiles: new_profiles,
         subscriptions: new_subs,
+        active_target: next_active
+            .as_ref()
+            .map(|id| ActiveTarget::Profile { id: id.clone() }),
         active_id: next_active,
         active_affected,
+    }
+}
+
+/// Filter imported group members against the surviving mapped profiles before
+/// stamping or applying member limits. Members that were valid servers in the
+/// provider config but dropped by the subscription filter or platform protocol
+/// withholding are removed so they do not consume member slots or appear as
+/// broken entries; unsupported/missing tags stay unavailable.
+pub fn filter_imported_groups_for_profiles(
+    groups: &[ImportedGroup],
+    mapped: &[Profile],
+) -> Vec<ImportedGroup> {
+    groups
+        .iter()
+        .map(|ig| {
+            let mut dropped_tags = HashSet::new();
+            let members =
+                ig.members
+                    .iter()
+                    .filter(|im| {
+                        if im.status != ImportedMemberStatus::Available {
+                            return true;
+                        }
+                        let resolved =
+                            im.profile_id
+                                .as_deref()
+                                .is_some_and(|pid| mapped.iter().any(|p| p.meta().id == pid))
+                                || im.identity.as_ref().is_some_and(|snap| {
+                                    mapped.iter().any(|p| snap.matches_profile(p))
+                                });
+                        if !resolved {
+                            dropped_tags.insert(im.source_tag.as_str());
+                        }
+                        resolved
+                    })
+                    .cloned()
+                    .collect();
+            let selector_default = ig
+                .selector_default
+                .as_ref()
+                .filter(|tag| !dropped_tags.contains(tag.as_str()))
+                .cloned();
+            ImportedGroup {
+                source_tag: ig.source_tag.clone(),
+                name: ig.name.clone(),
+                mode: ig.mode,
+                members,
+                selector_default,
+                options: ig.options.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Enforce `member_limit` on subscription-owned proxy groups while prioritizing
+/// the selected member and available members over unavailable entries. Returns
+/// the total number of dropped members across all groups of `sub_id`.
+pub fn bound_subscription_group_members(
+    groups: &mut [ProxyGroup],
+    sub_id: &str,
+    member_limit: usize,
+) -> usize {
+    let mut dropped = 0;
+    for group in groups.iter_mut() {
+        let ProxyGroupOrigin::Subscription { sub_id: s, .. } = &group.origin else {
+            continue;
+        };
+        if s != sub_id || group.members.len() <= member_limit {
+            continue;
+        }
+        let mut keep = vec![false; group.members.len()];
+        let mut kept = 0usize;
+        if let Some(sel) = group.selected_member_key.as_deref()
+            && let Some(idx) = group.members.iter().position(|m| m.key == sel)
+            && kept < member_limit
+        {
+            keep[idx] = true;
+            kept += 1;
+        }
+        for (idx, member) in group.members.iter().enumerate() {
+            if kept >= member_limit {
+                break;
+            }
+            if !keep[idx] && member.profile_id.is_some() {
+                keep[idx] = true;
+                kept += 1;
+            }
+        }
+        for (idx, _) in group.members.iter().enumerate() {
+            if kept >= member_limit {
+                break;
+            }
+            if !keep[idx] {
+                keep[idx] = true;
+                kept += 1;
+            }
+        }
+        let before = group.members.len();
+        let mut iter = keep.into_iter();
+        group.members.retain(|_| iter.next().unwrap_or(false));
+        dropped += before - group.members.len();
+    }
+    dropped
+}
+
+fn is_hashed_member_key(key: &str) -> bool {
+    (key.starts_with("tag-r-") || key.starts_with("tag-h-") || key.starts_with("tag-c-"))
+        && key.len() == 22
+        && key[6..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn recover_unavailable_member(
+    member: &mut ProxyGroupMember,
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+    fresh_profiles: &[Profile],
+) {
+    if member.profile_id.is_some() {
+        return;
+    }
+    if let Some(p) = fresh_profiles
+        .iter()
+        .find(|p| owned_by_sub(p, sub_id, sub_group_id) && member.identity.matches_profile(p))
+        .or_else(|| {
+            fresh_profiles.iter().find(|p| {
+                owned_by_sub(p, sub_id, sub_group_id)
+                    && p.protocol() == member.identity.protocol
+                    && p.meta().remarks == member.identity.remarks
+            })
+        })
+        .or_else(|| {
+            member.source_tag.as_deref().and_then(|tag| {
+                fresh_profiles
+                    .iter()
+                    .find(|p| owned_by_sub(p, sub_id, sub_group_id) && p.meta().remarks == tag)
+            })
+        })
+    {
+        member.profile_id = Some(p.meta().id.clone());
+        if let Some(snap) = ProfileIdentity::from_profile(p) {
+            member.identity = snap;
+        }
+    }
+}
+
+/// Reconcile proxy groups after a successful subscription update.
+pub fn reconcile_subscription_proxy_groups(
+    existing_groups: &[ProxyGroup],
+    stamped_fresh_groups: &[ProxyGroup],
+    sub_id: &str,
+    old_profiles: &[Profile],
+    fresh_profiles: &[Profile],
+) -> Vec<ProxyGroup> {
+    let sub_group_id = fresh_profiles.first().map(|p| p.meta().group_id.as_str());
+    reconcile_subscription_proxy_groups_in_group(
+        existing_groups,
+        stamped_fresh_groups,
+        sub_id,
+        sub_group_id,
+        true,
+        old_profiles,
+        fresh_profiles,
+    )
+}
+
+/// Reconcile proxy groups for `sub_id` using its effective `sub_group_id`.
+/// When `authoritative_groups` is false (e.g. legacy share-link fallback),
+/// existing subscription-owned groups are preserved and repointed rather than
+/// deleted.
+pub fn reconcile_subscription_proxy_groups_in_group(
+    existing_groups: &[ProxyGroup],
+    stamped_fresh_groups: &[ProxyGroup],
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+    authoritative_groups: bool,
+    old_profiles: &[Profile],
+    fresh_profiles: &[Profile],
+) -> Vec<ProxyGroup> {
+    let mut out = Vec::new();
+    let mut handled_fresh_tags = HashSet::new();
+
+    for existing in existing_groups {
+        match &existing.origin {
+            ProxyGroupOrigin::Subscription {
+                sub_id: s,
+                source_tag,
+            } if s == sub_id => {
+                if !authoritative_groups {
+                    let mut kept = existing.clone();
+                    repoint_group_members(
+                        &mut kept,
+                        sub_id,
+                        sub_group_id,
+                        old_profiles,
+                        fresh_profiles,
+                    );
+                    let selected = kept.selected_member_key.as_deref().and_then(|sel| {
+                        kept.members
+                            .iter()
+                            .find(|m| m.key == sel)
+                            .and_then(|m| m.profile_id.clone())
+                    });
+                    let mut missing = Vec::new();
+                    for member in &mut kept.members {
+                        let Some(previous_id) = member.profile_id.take() else {
+                            continue;
+                        };
+                        let replaced = old_profiles.iter().any(|p| {
+                            owned_by_sub(p, sub_id, sub_group_id) && p.meta().id == previous_id
+                        });
+                        if !replaced || selected.as_deref() == Some(previous_id.as_str()) {
+                            member.profile_id = Some(previous_id);
+                        } else {
+                            missing.push(member.clone());
+                        }
+                    }
+                    kept.members.extend(missing);
+                    out.push(kept);
+                    continue;
+                }
+                if !authoritative_groups {
+                    out.push(existing.clone());
+                    continue;
+                }
+                if let Some(fresh) = stamped_fresh_groups.iter().find(|fg| match &fg.origin {
+                    ProxyGroupOrigin::Subscription {
+                        sub_id: fs,
+                        source_tag: ft,
+                    } => fs == sub_id && ft == source_tag,
+                    _ => false,
+                }) {
+                    handled_fresh_tags.insert(source_tag.clone());
+                    let mut updated = fresh.clone();
+                    updated.id.clone_from(&existing.id);
+                    if fresh.mode == ProxyGroupMode::Manual {
+                        // A group that just became Manual has no preference yet:
+                        // the provider's selector default applies once. An existing
+                        // Manual group keeps default-once behaviour instead.
+                        let preserved = existing.selected_member_key.as_deref().and_then(|sel| {
+                            let existing_member = existing.members.iter().find(|m| m.key == sel);
+                            let existing_tag =
+                                existing_member.and_then(|m| m.source_tag.as_deref());
+                            existing_tag
+                                .and_then(|tag| {
+                                    fresh
+                                        .members
+                                        .iter()
+                                        .find(|fm| fm.source_tag.as_deref() == Some(tag))
+                                        .map(|fm| fm.key.clone())
+                                })
+                                .or_else(|| {
+                                    fresh
+                                        .members
+                                        .iter()
+                                        .find(|fm| fm.key == sel)
+                                        .map(|fm| fm.key.clone())
+                                })
+                                .or_else(|| {
+                                    existing_tag.map(crate::proxy_group::imported_member_key)
+                                })
+                                .or_else(|| {
+                                    if existing_member.is_none() && is_hashed_member_key(sel) {
+                                        Some(sel.to_string())
+                                    } else {
+                                        Some(crate::proxy_group::imported_member_key(sel))
+                                    }
+                                })
+                        });
+                        updated.selected_member_key = if existing.mode == ProxyGroupMode::Manual {
+                            preserved
+                        } else {
+                            preserved.or_else(|| fresh.selected_member_key.clone())
+                        };
+                        // Retain a missing selected member as unavailable so the
+                        // group keeps its preference without pointing at a ghost key.
+                        if let Some(ref sel_key) = updated.selected_member_key
+                            && !updated.members.iter().any(|m| m.key == *sel_key)
+                        {
+                            let missing = existing
+                                .members
+                                .iter()
+                                .find(|m| {
+                                    m.key == *sel_key
+                                        || existing.selected_member_key.as_deref()
+                                            == Some(m.key.as_str())
+                                })
+                                .cloned()
+                                .map(|mut m| {
+                                    m.key = sel_key.clone();
+                                    m.profile_id = None;
+                                    m
+                                })
+                                .unwrap_or_else(|| {
+                                    let raw_sel =
+                                        existing.selected_member_key.as_deref().unwrap_or(sel_key);
+                                    ProxyGroupMember {
+                                        key: sel_key.clone(),
+                                        profile_id: None,
+                                        identity: ProfileIdentity::unresolved(raw_sel),
+                                        source_tag: (!is_hashed_member_key(raw_sel))
+                                            .then(|| raw_sel.to_string()),
+                                    }
+                                });
+                            updated.members.push(missing);
+                        }
+                        for member in &mut updated.members {
+                            recover_unavailable_member(
+                                member,
+                                sub_id,
+                                sub_group_id,
+                                fresh_profiles,
+                            );
+                        }
+                    } else {
+                        updated.selected_member_key = None;
+                    }
+                    out.push(updated);
+                }
+                // Absent from fresh body -> dropped
+            }
+            ProxyGroupOrigin::Subscription { .. } => {
+                let mut kept = existing.clone();
+                repoint_group_members(
+                    &mut kept,
+                    sub_id,
+                    sub_group_id,
+                    old_profiles,
+                    fresh_profiles,
+                );
+                out.push(kept);
+            }
+            ProxyGroupOrigin::User => {
+                let mut kept = existing.clone();
+                if kept.membership == ProxyGroupMembership::Explicit {
+                    repoint_group_members(
+                        &mut kept,
+                        sub_id,
+                        sub_group_id,
+                        old_profiles,
+                        fresh_profiles,
+                    );
+                }
+                out.push(kept);
+            }
+        }
+    }
+
+    // Append new groups from fresh import:
+    for fresh in stamped_fresh_groups {
+        if let ProxyGroupOrigin::Subscription {
+            sub_id: s,
+            source_tag,
+        } = &fresh.origin
+            && s == sub_id
+            && !handled_fresh_tags.contains(source_tag)
+        {
+            out.push(fresh.clone());
+        }
+    }
+
+    out
+}
+
+fn repoint_group_members(
+    group: &mut ProxyGroup,
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+    old_profiles: &[Profile],
+    fresh_profiles: &[Profile],
+) {
+    for member in &mut group.members {
+        if let Some(ref pid) = member.profile_id {
+            let was_in_sub = old_profiles
+                .iter()
+                .any(|p| owned_by_sub(p, sub_id, sub_group_id) && p.meta().id == *pid);
+            if was_in_sub {
+                let new_id =
+                    refreshed_id_in_group(old_profiles, pid, sub_id, sub_group_id, fresh_profiles);
+                member.profile_id = new_id.clone();
+                if let Some(ref nid) = new_id
+                    && let Some(p) = fresh_profiles.iter().find(|p| p.meta().id == *nid)
+                    && let Some(snap) = ProfileIdentity::from_profile(p)
+                {
+                    member.identity = snap;
+                }
+            }
+        } else {
+            recover_unavailable_member(member, sub_id, sub_group_id, fresh_profiles);
+        }
     }
 }
 
@@ -926,5 +1401,787 @@ mod tests {
             p.tls()
                 .is_some_and(|t| t.sni == "q1w2e3r4t5.sni.example.com")
         }));
+    }
+
+    #[test]
+    fn stamp_imported_groups_sets_deterministic_id_and_initial_selection() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut prof =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        prof.meta_mut().id = "p-1".into();
+        prof.meta_mut().sub_id = Some("s1".into());
+
+        let imported = vec![
+            ImportedGroup {
+                source_tag: "proxy".into(),
+                name: "Proxy Selector".into(),
+                mode: ProxyGroupMode::Manual,
+                members: vec![ImportedGroupMember {
+                    source_tag: "node-1".into(),
+                    profile_id: Some("p-1".into()),
+                    identity: ProfileIdentity::from_profile(&prof),
+                    status: ImportedMemberStatus::Available,
+                }],
+                selector_default: Some("node-1".into()),
+                options: None,
+            },
+            ImportedGroup {
+                source_tag: "auto".into(),
+                name: "Auto Urltest".into(),
+                mode: ProxyGroupMode::AutoLatency,
+                members: vec![ImportedGroupMember {
+                    source_tag: "node-1".into(),
+                    profile_id: Some("p-1".into()),
+                    identity: ProfileIdentity::from_profile(&prof),
+                    status: ImportedMemberStatus::Available,
+                }],
+                selector_default: Some("node-1".into()),
+                options: Some(crate::proxy_group::SingboxGroupOptions {
+                    url: Some("https://cp.example.com".into()),
+                    interval: Some("5m".into()),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let stamped = stamp_imported_groups(&imported, &[prof.clone()], "s1");
+        assert_eq!(stamped.len(), 2);
+
+        // Group 1: Manual selector
+        assert_eq!(
+            stamped[0].id,
+            crate::proxy_group::deterministic_sub_group_id("s1", "proxy")
+        );
+        assert_eq!(stamped[0].name, "Proxy Selector");
+        assert_eq!(stamped[0].mode, ProxyGroupMode::Manual);
+        assert_eq!(stamped[0].selected_member_key.as_deref(), Some("node-1"));
+        assert_eq!(stamped[0].members.len(), 1);
+        assert_eq!(stamped[0].members[0].key, "node-1");
+        assert_eq!(stamped[0].members[0].profile_id.as_deref(), Some("p-1"));
+        assert_eq!(stamped[0].members[0].source_tag.as_deref(), Some("node-1"));
+
+        // Group 2: AutoLatency urltest
+        assert_eq!(
+            stamped[1].id,
+            crate::proxy_group::deterministic_sub_group_id("s1", "auto")
+        );
+        assert_eq!(stamped[1].mode, ProxyGroupMode::AutoLatency);
+        assert_eq!(stamped[1].selected_member_key, None); // AutoLatency has no selected_member_key
+        assert_eq!(
+            stamped[1]
+                .singbox_options
+                .as_ref()
+                .unwrap()
+                .interval
+                .as_deref(),
+            Some("5m")
+        );
+    }
+
+    #[test]
+    fn reconcile_preserves_user_selection_across_uuid_churn() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut old_p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        old_p1.meta_mut().id = "old-p1".into();
+        old_p1.meta_mut().sub_id = Some("s1".into());
+
+        let mut old_p2 =
+            p("vless://22222222-2222-2222-2222-222222222222@nl.example:443?type=tcp#Node 2");
+        old_p2.meta_mut().id = "old-p2".into();
+        old_p2.meta_mut().sub_id = Some("s1".into());
+
+        let old_profiles = vec![old_p1.clone(), old_p2.clone()];
+
+        // Existing group has user selection preference on "node-2"
+        let existing_group = ProxyGroup {
+            id: "pg-s1-sel".into(),
+            name: "Selector".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![
+                ProxyGroupMember {
+                    key: "node-1".into(),
+                    profile_id: Some("old-p1".into()),
+                    identity: ProfileIdentity::from_profile(&old_p1).unwrap(),
+                    source_tag: Some("node-1".into()),
+                },
+                ProxyGroupMember {
+                    key: "node-2".into(),
+                    profile_id: Some("old-p2".into()),
+                    identity: ProfileIdentity::from_profile(&old_p2).unwrap(),
+                    source_tag: Some("node-2".into()),
+                },
+            ],
+            selected_member_key: Some("node-2".into()),
+            singbox_options: None,
+        };
+
+        // Fresh fetch re-creates profiles with new UUIDs
+        let mut fresh_p1 = old_p1.clone();
+        fresh_p1.meta_mut().id = "fresh-p1".into();
+        let mut fresh_p2 = old_p2.clone();
+        fresh_p2.meta_mut().id = "fresh-p2".into();
+        let fresh_profiles = vec![fresh_p1.clone(), fresh_p2.clone()];
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![
+                ImportedGroupMember {
+                    source_tag: "node-1".into(),
+                    profile_id: Some("fresh-p1".into()),
+                    identity: ProfileIdentity::from_profile(&fresh_p1),
+                    status: ImportedMemberStatus::Available,
+                },
+                ImportedGroupMember {
+                    source_tag: "node-2".into(),
+                    profile_id: Some("fresh-p2".into()),
+                    identity: ProfileIdentity::from_profile(&fresh_p2),
+                    status: ImportedMemberStatus::Available,
+                },
+            ],
+            selector_default: Some("node-1".into()), // default is node-1, but user had chosen node-2
+            options: None,
+        }];
+
+        let stamped = stamp_imported_groups(&fresh_imported, &fresh_profiles, "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[existing_group],
+            &stamped,
+            "s1",
+            &old_profiles,
+            &fresh_profiles,
+        );
+
+        assert_eq!(reconciled.len(), 1);
+        // User selection "node-2" must be preserved, not overwritten by selector_default "node-1"
+        assert_eq!(reconciled[0].selected_member_key.as_deref(), Some("node-2"));
+        // Member keys are unchanged, and profile_ids point to fresh UUIDs
+        assert_eq!(reconciled[0].members[0].key, "node-1");
+        assert_eq!(
+            reconciled[0].members[0].profile_id.as_deref(),
+            Some("fresh-p1")
+        );
+        assert_eq!(reconciled[0].members[1].key, "node-2");
+        assert_eq!(
+            reconciled[0].members[1].profile_id.as_deref(),
+            Some("fresh-p2")
+        );
+    }
+
+    #[test]
+    fn reconcile_preserves_user_selection_when_member_temporarily_missing() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut old_p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        old_p1.meta_mut().id = "old-p1".into();
+        old_p1.meta_mut().sub_id = Some("s1".into());
+
+        let existing_group = ProxyGroup {
+            id: "pg-s1-sel".into(),
+            name: "Selector".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p1".into()),
+                identity: ProfileIdentity::from_profile(&old_p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-temp-gone".into()),
+            singbox_options: None,
+        };
+
+        let mut fresh_p1 = old_p1.clone();
+        fresh_p1.meta_mut().id = "fresh-p1".into();
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector Updated".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("fresh-p1".into()),
+                identity: ProfileIdentity::from_profile(&fresh_p1),
+                status: ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+
+        let stamped = stamp_imported_groups(&fresh_imported, &[fresh_p1.clone()], "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[existing_group],
+            &stamped,
+            "s1",
+            &[old_p1],
+            &[fresh_p1],
+        );
+
+        assert_eq!(reconciled.len(), 1);
+        // Recovery semantics: preserve preference even when temporarily missing
+        assert_eq!(
+            reconciled[0].selected_member_key.as_deref(),
+            Some("node-temp-gone")
+        );
+    }
+
+    #[test]
+    fn reconcile_adds_new_groups_and_removes_absent_groups() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        p1.meta_mut().id = "p-1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let old_group = ProxyGroup {
+            id: "pg-s1-old-tag".into(),
+            name: "Old Group".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "old-tag".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "new-tag".into(),
+            name: "New Group".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1),
+                status: ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+
+        let stamped = stamp_imported_groups(&fresh_imported, &[p1.clone()], "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[old_group],
+            &stamped,
+            "s1",
+            &[p1.clone()],
+            &[p1.clone()],
+        );
+
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(
+            reconciled[0].id,
+            crate::proxy_group::deterministic_sub_group_id("s1", "new-tag")
+        );
+        assert_eq!(reconciled[0].selected_member_key.as_deref(), Some("node-1"));
+    }
+
+    #[test]
+    fn reconcile_recovers_unavailable_member_in_user_group_when_profile_returns() {
+        let mut prof =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        prof.meta_mut().id = "fresh-p1".into();
+        prof.meta_mut().sub_id = Some("s1".into());
+
+        let ident = ProfileIdentity::from_profile(&prof).unwrap();
+
+        // User group has an unavailable member (profile_id is None) with matching identity
+        let user_group = ProxyGroup {
+            id: "user-group".into(),
+            name: "My Group".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: None,
+                identity: ident,
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+
+        let reconciled =
+            reconcile_subscription_proxy_groups(&[user_group], &[], "s1", &[], &[prof]);
+
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(
+            reconciled[0].members[0].profile_id.as_deref(),
+            Some("fresh-p1")
+        );
+    }
+
+    #[test]
+    fn reconcile_refresh_adding_default_to_existing_group_with_none_selection_stays_none() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        p1.meta_mut().id = "p-1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let existing_group = ProxyGroup {
+            id: "pg-s1-sel".into(),
+            name: "Selector".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1),
+                status: ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+
+        let stamped = stamp_imported_groups(&fresh_imported, &[p1.clone()], "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[existing_group],
+            &stamped,
+            "s1",
+            &[p1.clone()],
+            &[p1.clone()],
+        );
+
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].selected_member_key, None);
+    }
+
+    #[test]
+    fn moved_profiles_stay_untouched_when_sub_group_is_none_or_assigned() {
+        for sub_group in [None, Some("g-sub")] {
+            let effective = sub_group.unwrap_or(BASE_GROUP_ID);
+            let s = sub("s1", sub_group);
+
+            let mut owned = p("vless://11111111-1111-1111-1111-111111111111@a.ex:443?type=tcp#A");
+            owned.meta_mut().id = "owned-old".into();
+            owned.meta_mut().sub_id = Some("s1".into());
+            owned.meta_mut().group_id = effective.into();
+
+            let mut moved = p("vless://11111111-1111-1111-1111-111111111111@a.ex:443?type=tcp#A");
+            moved.meta_mut().id = "moved-id".into();
+            moved.meta_mut().sub_id = Some("s1".into());
+            moved.meta_mut().group_id = "g-custom".into();
+
+            let mut fresh = p("vless://22222222-2222-2222-2222-222222222222@a.ex:443?type=tcp#A");
+            fresh.meta_mut().id = "fresh-id".into();
+            let mapped = map_fetched_subscription_profiles(&[fresh], &s, &profile_filter_regex(""));
+
+            let res = apply_subscription_profiles(
+                &[owned.clone(), moved.clone()],
+                std::slice::from_ref(&s),
+                Some("moved-id"),
+                &s,
+                &mapped,
+                "now",
+            );
+            assert_eq!(res.active_id.as_deref(), Some("moved-id"));
+            assert!(!res.active_affected);
+            assert!(res.profiles.iter().any(|x| x.meta().id == "moved-id"));
+            assert!(res.profiles.iter().any(|x| x.meta().id == "fresh-id"));
+            assert!(!res.profiles.iter().any(|x| x.meta().id == "owned-old"));
+
+            assert_eq!(
+                refreshed_id_in_group(
+                    &[owned.clone(), moved.clone()],
+                    "moved-id",
+                    "s1",
+                    sub_group,
+                    &mapped,
+                )
+                .as_deref(),
+                Some("moved-id")
+            );
+
+            let user_group = ProxyGroup {
+                id: "ug".into(),
+                name: "User".into(),
+                engine: crate::enums::CoreEngine::SingBox,
+                origin: ProxyGroupOrigin::User,
+                mode: ProxyGroupMode::Manual,
+                membership: ProxyGroupMembership::Explicit,
+                members: vec![ProxyGroupMember {
+                    key: "k-moved".into(),
+                    profile_id: Some("moved-id".into()),
+                    identity: ProfileIdentity::from_profile(&moved).unwrap(),
+                    source_tag: None,
+                }],
+                selected_member_key: Some("k-moved".into()),
+                singbox_options: None,
+            };
+            let reconciled = reconcile_subscription_proxy_groups_in_group(
+                &[user_group],
+                &[],
+                "s1",
+                sub_group,
+                true,
+                &[owned, moved],
+                &mapped,
+            );
+            assert_eq!(
+                reconciled[0].members[0].profile_id.as_deref(),
+                Some("moved-id")
+            );
+        }
+    }
+
+    #[test]
+    fn via_preserved_across_endpoint_change_with_same_name() {
+        let s = sub("s1", Some("g-main"));
+        let mut old = p("vless://11111111-1111-1111-1111-111111111111@old.ex:443?type=tcp#Exit");
+        old.meta_mut().id = "old-exit".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        old.meta_mut().via = Some("manual-hop".into());
+
+        let mut hop = p("trojan://pw@hop.ex:443#Hop");
+        hop.meta_mut().id = "manual-hop".into();
+
+        let mut fresh = p("vless://22222222-2222-2222-2222-222222222222@new.ex:8443?type=tcp#Exit");
+        fresh.meta_mut().id = "new-exit".into();
+        let mapped = map_fetched_subscription_profiles(&[fresh], &s, &profile_filter_regex(""));
+
+        let res = apply_subscription_profiles(
+            &[old, hop],
+            std::slice::from_ref(&s),
+            None,
+            &s,
+            &mapped,
+            "now",
+        );
+        let updated = res
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "new-exit")
+            .unwrap();
+        assert_eq!(updated.meta().via.as_deref(), Some("manual-hop"));
+    }
+
+    #[test]
+    fn dedup_preserves_distinct_via_chains_and_remaps_via_references() {
+        let mut hop_a1 = p("trojan://pw@hop-a.ex:443#HopA1");
+        hop_a1.meta_mut().id = "hop-a1".into();
+        let mut hop_a2 = p("trojan://pw@hop-a.ex:443#HopA2");
+        hop_a2.meta_mut().id = "hop-a2".into();
+        let mut hop_b = p("trojan://pw@hop-b.ex:443#HopB");
+        hop_b.meta_mut().id = "hop-b".into();
+
+        let mut exit_direct =
+            p("vless://11111111-1111-1111-1111-111111111111@exit.ex:443?type=tcp#Direct");
+        exit_direct.meta_mut().id = "exit-direct".into();
+        let mut exit_via_a2 =
+            p("vless://11111111-1111-1111-1111-111111111111@exit.ex:443?type=tcp#ViaA2");
+        exit_via_a2.meta_mut().id = "exit-via-a2".into();
+        exit_via_a2.meta_mut().via = Some("hop-a2".into());
+        let mut exit_via_b =
+            p("vless://11111111-1111-1111-1111-111111111111@exit.ex:443?type=tcp#ViaB");
+        exit_via_b.meta_mut().id = "exit-via-b".into();
+        exit_via_b.meta_mut().via = Some("hop-b".into());
+
+        let (kept, removed, remap) = deduplicate_profiles_scoped_with_remap(
+            &[hop_a1, hop_a2, hop_b, exit_direct, exit_via_a2, exit_via_b],
+            None,
+            None,
+        );
+        assert_eq!(removed.len(), 1);
+        assert_eq!(remap.get("hop-a2").map(String::as_str), Some("hop-a1"));
+        assert_eq!(kept.len(), 5);
+        let kept_via_a = kept.iter().find(|x| x.meta().id == "exit-via-a2").unwrap();
+        assert_eq!(kept_via_a.meta().via.as_deref(), Some("hop-a1"));
+        assert!(kept.iter().any(|x| x.meta().id == "exit-direct"));
+        assert!(kept.iter().any(|x| x.meta().id == "exit-via-b"));
+    }
+
+    #[test]
+    fn reconcile_retains_missing_selected_member_and_recovers_by_name_or_source_tag() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        p1.meta_mut().id = "p-1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let mut p2 =
+            p("vless://22222222-2222-2222-2222-222222222222@nl.example:443?type=tcp#Node 2");
+        p2.meta_mut().id = "p-2".into();
+        p2.meta_mut().sub_id = Some("s1".into());
+
+        let existing_group = ProxyGroup {
+            id: crate::proxy_group::deterministic_sub_group_id("s1", "sel"),
+            name: "Selector".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![
+                ProxyGroupMember {
+                    key: "node-1".into(),
+                    profile_id: Some("p-1".into()),
+                    identity: ProfileIdentity::from_profile(&p1).unwrap(),
+                    source_tag: Some("node-1".into()),
+                },
+                ProxyGroupMember {
+                    key: "node-2".into(),
+                    profile_id: Some("p-2".into()),
+                    identity: ProfileIdentity::from_profile(&p2).unwrap(),
+                    source_tag: Some("node-2".into()),
+                },
+            ],
+            selected_member_key: Some("node-2".into()),
+            singbox_options: None,
+        };
+
+        // Refresh drops node-2 from fresh members: node-2 must stay in members as unavailable.
+        let fresh_imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1),
+                status: ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+        let stamped = stamp_imported_groups(&fresh_imported, std::slice::from_ref(&p1), "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[existing_group],
+            &stamped,
+            "s1",
+            &[p1.clone(), p2],
+            std::slice::from_ref(&p1),
+        );
+        assert_eq!(reconciled[0].selected_member_key.as_deref(), Some("node-2"));
+        let retained = reconciled[0]
+            .members
+            .iter()
+            .find(|m| m.key == "node-2")
+            .expect("missing selected member retained as unavailable");
+        assert_eq!(retained.profile_id, None);
+
+        // Next refresh brings back Node 2 on a new endpoint: user group recovers by name.
+        let mut p2_moved_ep =
+            p("vless://33333333-3333-3333-3333-333333333333@nl2.example:8443?type=tcp#Node 2");
+        p2_moved_ep.meta_mut().id = "p-2-new".into();
+        p2_moved_ep.meta_mut().sub_id = Some("s1".into());
+        let user_group = ProxyGroup {
+            id: "ug".into(),
+            name: "User".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![retained.clone()],
+            selected_member_key: Some("node-2".into()),
+            singbox_options: None,
+        };
+        let recovered =
+            reconcile_subscription_proxy_groups(&[user_group], &[], "s1", &[], &[p1, p2_moved_ep]);
+        assert_eq!(
+            recovered[0].members[0].profile_id.as_deref(),
+            Some("p-2-new")
+        );
+    }
+
+    #[test]
+    fn reconcile_auto_to_manual_transition_applies_selector_default() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut p1 =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        p1.meta_mut().id = "p-1".into();
+        p1.meta_mut().sub_id = Some("s1".into());
+
+        let existing_auto = ProxyGroup {
+            id: crate::proxy_group::deterministic_sub_group_id("s1", "grp"),
+            name: "Group".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "grp".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        let fresh_manual = vec![ImportedGroup {
+            source_tag: "grp".into(),
+            name: "Group".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![ImportedGroupMember {
+                source_tag: "node-1".into(),
+                profile_id: Some("p-1".into()),
+                identity: ProfileIdentity::from_profile(&p1),
+                status: ImportedMemberStatus::Available,
+            }],
+            selector_default: Some("node-1".into()),
+            options: None,
+        }];
+        let stamped = stamp_imported_groups(&fresh_manual, std::slice::from_ref(&p1), "s1");
+        let reconciled = reconcile_subscription_proxy_groups(
+            &[existing_auto],
+            &stamped,
+            "s1",
+            std::slice::from_ref(&p1),
+            std::slice::from_ref(&p1),
+        );
+        assert_eq!(reconciled[0].mode, ProxyGroupMode::Manual);
+        assert_eq!(reconciled[0].selected_member_key.as_deref(), Some("node-1"));
+    }
+
+    #[test]
+    fn legacy_fallback_preserves_and_repoints_existing_subscription_groups() {
+        let mut old_p =
+            p("vless://11111111-1111-1111-1111-111111111111@de.example:443?type=tcp#Node 1");
+        old_p.meta_mut().id = "old-p".into();
+        old_p.meta_mut().sub_id = Some("s1".into());
+
+        let mut fresh_p = old_p.clone();
+        fresh_p.meta_mut().id = "fresh-p".into();
+
+        let existing_group = ProxyGroup {
+            id: crate::proxy_group::deterministic_sub_group_id("s1", "sel"),
+            name: "Selector".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "node-1".into(),
+                profile_id: Some("old-p".into()),
+                identity: ProfileIdentity::from_profile(&old_p).unwrap(),
+                source_tag: Some("node-1".into()),
+            }],
+            selected_member_key: Some("node-1".into()),
+            singbox_options: None,
+        };
+
+        let reconciled = reconcile_subscription_proxy_groups_in_group(
+            &[existing_group],
+            &[],
+            "s1",
+            None,
+            false,
+            &[old_p],
+            &[fresh_p],
+        );
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(
+            reconciled[0].members[0].profile_id.as_deref(),
+            Some("fresh-p")
+        );
+    }
+
+    #[test]
+    fn filter_and_bound_imported_groups_prioritizes_selected_and_available_members() {
+        use crate::singbox_import::{ImportedGroup, ImportedGroupMember, ImportedMemberStatus};
+
+        let mut keep = p("vless://11111111-1111-1111-1111-111111111111@us.example:443?type=tcp#US");
+        keep.meta_mut().id = "keep-id".into();
+        let mut dropped =
+            p("vless://22222222-2222-2222-2222-222222222222@hk.example:443?type=tcp#HK");
+        dropped.meta_mut().id = "drop-id".into();
+
+        let imported = vec![ImportedGroup {
+            source_tag: "sel".into(),
+            name: "Selector".into(),
+            mode: ProxyGroupMode::Manual,
+            members: vec![
+                ImportedGroupMember {
+                    source_tag: "hk".into(),
+                    profile_id: Some("drop-id".into()),
+                    identity: ProfileIdentity::from_profile(&dropped),
+                    status: ImportedMemberStatus::Available,
+                },
+                ImportedGroupMember {
+                    source_tag: "unknown-1".into(),
+                    profile_id: None,
+                    identity: None,
+                    status: ImportedMemberStatus::UnknownTag,
+                },
+                ImportedGroupMember {
+                    source_tag: "unknown-2".into(),
+                    profile_id: None,
+                    identity: None,
+                    status: ImportedMemberStatus::UnknownTag,
+                },
+                ImportedGroupMember {
+                    source_tag: "us".into(),
+                    profile_id: Some("keep-id".into()),
+                    identity: ProfileIdentity::from_profile(&keep),
+                    status: ImportedMemberStatus::Available,
+                },
+            ],
+            selector_default: Some("hk".into()),
+            options: None,
+        }];
+
+        let filtered = filter_imported_groups_for_profiles(&imported, std::slice::from_ref(&keep));
+        assert_eq!(filtered[0].selector_default, None);
+        assert_eq!(filtered[0].members.len(), 3);
+        assert!(!filtered[0].members.iter().any(|m| m.source_tag == "hk"));
+
+        let mut stamped = stamp_imported_groups(&filtered, &[keep], "s1");
+        let truncated = bound_subscription_group_members(&mut stamped, "s1", 2);
+        assert_eq!(truncated, 1);
+        assert_eq!(stamped[0].members.len(), 2);
+        assert!(stamped[0].members.iter().any(|m| m.key == "us"));
     }
 }

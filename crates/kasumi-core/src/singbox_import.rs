@@ -1,7 +1,8 @@
-//! A provider's sing-box config decomposed into typed profiles. The config never
-//! runs as sent: each server outbound becomes the profile its share link would give,
-//! with the share parser's defaults, and everything else (inbounds, route, dns, log,
-//! experimental, selectors) is left out.
+//! A provider's sing-box config decomposed into typed profiles and proxy groups.
+//! The config never runs as sent: each server outbound becomes the profile its
+//! share link would give, with the share parser's defaults; selector and urltest
+//! outbounds are imported as proxy groups, and everything else (inbounds, route,
+//! dns, log, experimental) is left out.
 
 // Transport/Tls carry many fields of which an outbound sets a handful.
 #![allow(clippy::field_reassign_with_default)]
@@ -9,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use happ_sub::meta::{normalize_untrusted_text, single_line};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config_shared::{normalize_cert_pin_hex, parse_ws_early_data};
@@ -21,23 +23,86 @@ use crate::profile::{
     Anytls, Hysteria2, Naive, Profile, Shadowsocks, Shadowtls, Trojan, Tuic, Vless, Vmess,
     WG_DEFAULT_LOCAL_ADDRESS, Wireguard,
 };
+use crate::proxy_group::{ProfileIdentity, ProxyGroupMode, SingboxGroupOptions};
 use crate::share::{apply_ss_plugin, as_cc, as_fingerprint, as_flow, as_ss_method, meta};
 
 /// What a sing-box config yields.
 #[derive(Debug, Default)]
 pub struct SingboxImport {
     pub profiles: Vec<Profile>,
+    pub groups: Vec<ImportedGroup>,
     /// Entries Kasumi can't import: unknown or unsupported types and unreadable
-    /// servers. Routing outbounds such as `direct` or `selector` are not counted.
+    /// servers. Service outbounds such as `direct` or `dns` and group outbounds
+    /// are not counted.
     pub skipped: u32,
+    pub unsupported_members: u32,
+    pub nested_groups: u32,
+    pub duplicate_members: u32,
+    pub duplicate_group_tags: u32,
+    pub invalid_members: u32,
 }
 
-/// Outbounds that route or group traffic instead of reaching a server. Nearly
-/// every sing-box config has some, so leaving them out is not worth a warning.
-const ROUTING_TYPES: [&str; 5] = ["direct", "block", "dns", "selector", "urltest"];
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedGroup {
+    pub source_tag: String,
+    pub name: String,
+    pub mode: ProxyGroupMode,
+    pub members: Vec<ImportedGroupMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector_default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<SingboxGroupOptions>,
+}
 
-/// Map the server outbounds and WireGuard endpoints of a sing-box config to profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedGroupMember {
+    pub source_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ProfileIdentity>,
+    pub status: ImportedMemberStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportedMemberStatus {
+    #[default]
+    Available,
+    ServiceOutbound,
+    NestedGroup,
+    UnknownTag,
+}
+
+/// Outbounds that route traffic internally rather than reaching a server.
+const SERVICE_TYPES: [&str; 3] = ["direct", "block", "dns"];
+
+/// Outbounds that group servers (imported as proxy groups).
+const GROUP_TYPES: [&str; 2] = ["selector", "urltest"];
+
+/// Map the server outbounds and WireGuard endpoints of a sing-box config to profiles and proxy groups.
 pub fn import_singbox(config: &Value) -> SingboxImport {
+    let mut service_tags = HashMap::new();
+    let mut declared_tags = HashSet::new();
+    for key in ["outbounds", "endpoints"] {
+        for entry in config
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let tag = text(entry, "tag");
+            let typ = text(entry, "type");
+            if !tag.is_empty() {
+                declared_tags.insert(tag.clone());
+                if SERVICE_TYPES.contains(&typ.as_str()) {
+                    service_tags.entry(tag).or_insert(typ);
+                }
+            }
+        }
+    }
     let entries = ["outbounds", "endpoints"]
         .into_iter()
         .filter_map(|k| config.get(k).and_then(Value::as_array))
@@ -45,10 +110,21 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
     let mut out = SingboxImport::default();
     let mut pending = Vec::new();
     let mut rejected = Vec::new();
+    let mut pending_groups = Vec::new();
+    let mut group_tags = HashSet::new();
+
     for entry in entries {
         let tag = text(entry, "tag");
+        let typ = text(entry, "type");
+        if GROUP_TYPES.contains(&typ.as_str()) {
+            if !tag.is_empty() {
+                group_tags.insert(tag);
+            }
+            pending_groups.push(entry);
+            continue;
+        }
         let Some(profile) = server(entry) else {
-            if !ROUTING_TYPES.contains(&text(entry, "type").as_str()) {
+            if !SERVICE_TYPES.contains(&typ.as_str()) {
                 out.skipped += 1;
                 if !tag.is_empty() {
                     rejected.push(tag);
@@ -56,7 +132,15 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
             }
             continue;
         };
-        pending.push((profile, tag, text(entry, "detour")));
+        let detour = text(entry, "detour");
+        let is_direct_detour = service_tags.get(&detour).is_some_and(|t| t == "direct")
+            || (!declared_tags.contains(&detour) && detour == "direct");
+        let detour = if is_direct_detour {
+            String::new()
+        } else {
+            detour
+        };
+        pending.push((profile, tag, detour));
     }
 
     let mut remaining_by_tag = HashMap::new();
@@ -65,7 +149,7 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         if !tag.is_empty() {
             *remaining_by_tag.entry(tag.clone()).or_insert(0usize) += 1;
         }
-        if !detour.is_empty() && detour != "direct" {
+        if !detour.is_empty() {
             dependents.entry(detour.clone()).or_default().push(index);
         }
     }
@@ -128,17 +212,19 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
         if !removed[index] && !tag.is_empty() {
             by_tag
                 .entry(tag.clone())
-                .or_insert(profile.meta().id.clone());
+                .or_insert_with(|| profile.meta().id.clone());
         }
     }
 
+    let mut surviving_by_tag = HashMap::new();
+    let mut surviving_by_tag_identity = HashMap::new();
     // `detour` dials through another outbound: Kasumi's chain, when that one is a
     // server here too.
-    for (index, (mut p, _, detour)) in pending.into_iter().enumerate() {
+    for (index, (mut p, tag, detour)) in pending.into_iter().enumerate() {
         if removed[index] {
             continue;
         }
-        let via = if detour.is_empty() || detour == "direct" {
+        let via = if detour.is_empty() {
             None
         } else {
             let Some(via) = by_tag.get(&detour).filter(|id| **id != p.meta().id) else {
@@ -148,8 +234,156 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
             Some(via.clone())
         };
         p.meta_mut().via = via;
+        if !tag.is_empty() {
+            surviving_by_tag
+                .entry(tag.clone())
+                .or_insert_with(|| p.meta().id.clone());
+            if let Some(snap) = ProfileIdentity::from_profile(&p) {
+                surviving_by_tag_identity.entry(tag).or_insert(snap);
+            }
+        }
         out.profiles.push(p);
     }
+
+    let mut seen_group_tags = HashSet::new();
+    for entry in pending_groups {
+        let source_tag = text(entry, "tag");
+        if source_tag.is_empty() {
+            continue;
+        }
+        if !seen_group_tags.insert(source_tag.clone()) {
+            out.duplicate_group_tags += 1;
+            continue;
+        }
+        let name = single_line(&normalize_untrusted_text(&source_tag));
+        let typ = text(entry, "type");
+        let mode = match typ.as_str() {
+            "urltest" => ProxyGroupMode::AutoLatency,
+            _ => ProxyGroupMode::Manual,
+        };
+        let selector_default = if mode == ProxyGroupMode::Manual {
+            entry
+                .get("default")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let options = {
+            let url = (mode == ProxyGroupMode::AutoLatency)
+                .then(|| {
+                    entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten();
+            let interval = (mode == ProxyGroupMode::AutoLatency)
+                .then(|| {
+                    entry
+                        .get("interval")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten();
+            let tolerance = (mode == ProxyGroupMode::AutoLatency)
+                .then(|| entry.get("tolerance"))
+                .flatten()
+                .and_then(|v| {
+                    if let Some(n) = v.as_u64() {
+                        u16::try_from(n).ok()
+                    } else if let Some(n) = v.as_i64() {
+                        u16::try_from(n).ok()
+                    } else if let Some(s) = v.as_str() {
+                        s.trim().parse::<u16>().ok()
+                    } else {
+                        None
+                    }
+                });
+            let idle_timeout = (mode == ProxyGroupMode::AutoLatency)
+                .then(|| {
+                    entry
+                        .get("idle_timeout")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten();
+            let interrupt_exist_connections = entry
+                .get("interrupt_exist_connections")
+                .and_then(Value::as_bool);
+            Some(SingboxGroupOptions {
+                url,
+                interval,
+                tolerance,
+                idle_timeout,
+                interrupt_exist_connections,
+            })
+        };
+
+        let mut members = Vec::new();
+        let mut seen_in_group = HashSet::new();
+        if let Some(outbound_list) = entry.get("outbounds").and_then(Value::as_array) {
+            for m in outbound_list {
+                let Some(mtag) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    out.invalid_members += 1;
+                    out.unsupported_members += 1;
+                    continue;
+                };
+                if !seen_in_group.insert(mtag.to_string()) {
+                    out.duplicate_members += 1;
+                    continue;
+                }
+                if let Some(pid) = surviving_by_tag.get(mtag) {
+                    members.push(ImportedGroupMember {
+                        source_tag: mtag.to_string(),
+                        profile_id: Some(pid.clone()),
+                        identity: surviving_by_tag_identity.get(mtag).cloned(),
+                        status: ImportedMemberStatus::Available,
+                    });
+                } else if group_tags.contains(mtag) {
+                    out.nested_groups += 1;
+                    members.push(ImportedGroupMember {
+                        source_tag: mtag.to_string(),
+                        profile_id: None,
+                        identity: None,
+                        status: ImportedMemberStatus::NestedGroup,
+                    });
+                } else if service_tags.contains_key(mtag)
+                    || (!declared_tags.contains(mtag) && SERVICE_TYPES.contains(&mtag))
+                {
+                    out.unsupported_members += 1;
+                    members.push(ImportedGroupMember {
+                        source_tag: mtag.to_string(),
+                        profile_id: None,
+                        identity: None,
+                        status: ImportedMemberStatus::ServiceOutbound,
+                    });
+                } else {
+                    out.unsupported_members += 1;
+                    members.push(ImportedGroupMember {
+                        source_tag: mtag.to_string(),
+                        profile_id: None,
+                        identity: None,
+                        status: ImportedMemberStatus::UnknownTag,
+                    });
+                }
+            }
+        }
+
+        out.groups.push(ImportedGroup {
+            source_tag,
+            name,
+            mode,
+            members,
+            selector_default,
+            options,
+        });
+    }
+
     out
 }
 
@@ -170,7 +404,7 @@ fn skip_cyclic_detours(pending: &[(Profile, String, String)], removed: &mut [boo
         .iter()
         .enumerate()
         .map(|(index, (_, _, detour))| {
-            if removed[index] || detour.is_empty() || detour == "direct" {
+            if removed[index] || detour.is_empty() {
                 None
             } else {
                 canonical.get(detour.as_str()).copied()
@@ -391,10 +625,11 @@ fn server(o: &Value) -> Option<Profile> {
 
 /// The endpoint form (`endpoints[]`, a peer list) and the older outbound form.
 fn wireguard(o: &Value, m: Meta) -> Option<Profile> {
-    let peer = o
-        .get("peers")
-        .and_then(Value::as_array)
-        .and_then(|p| p.first());
+    let peers = o.get("peers").and_then(Value::as_array);
+    if peers.is_some_and(|p| p.len() > 1) {
+        return None;
+    }
+    let peer = peers.and_then(|p| p.first());
     let (peer, address, port, public_key) = match peer {
         Some(p) => (p, text(p, "address"), port_of(p, "port")?, "public_key"),
         None => (
@@ -1648,5 +1883,396 @@ mod tests {
             tls.pcs,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn import_singbox_selector_and_urltest_groups() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "vless",
+                    "tag": "node-2",
+                    "server": "node2.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node2.example" }
+                },
+                {
+                    "type": "selector",
+                    "tag": "manual-group",
+                    "outbounds": ["node-1", "node-2"],
+                    "default": "node-2"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto-group",
+                    "outbounds": ["node-1", "node-2"],
+                    "url": "https://cp.cloudflare.com/generate_204",
+                    "interval": "3m",
+                    "tolerance": 50,
+                    "idle_timeout": "30m",
+                    "interrupt_exist_connections": true
+                }
+            ]
+        }));
+
+        assert_eq!(imported.profiles.len(), 2);
+        assert_eq!(imported.groups.len(), 2);
+
+        let selector = &imported.groups[0];
+        assert_eq!(selector.source_tag, "manual-group");
+        assert_eq!(selector.mode, ProxyGroupMode::Manual);
+        assert_eq!(selector.selector_default.as_deref(), Some("node-2"));
+        assert_eq!(selector.members.len(), 2);
+        assert_eq!(selector.members[0].source_tag, "node-1");
+        assert_eq!(
+            selector.members[0].profile_id,
+            Some(imported.profiles[0].meta().id.clone())
+        );
+        assert_eq!(selector.members[0].status, ImportedMemberStatus::Available);
+        assert_eq!(selector.members[1].source_tag, "node-2");
+        assert_eq!(
+            selector.members[1].profile_id,
+            Some(imported.profiles[1].meta().id.clone())
+        );
+        assert_eq!(selector.members[1].status, ImportedMemberStatus::Available);
+
+        let urltest = &imported.groups[1];
+        assert_eq!(urltest.source_tag, "auto-group");
+        assert_eq!(urltest.mode, ProxyGroupMode::AutoLatency);
+        assert!(urltest.selector_default.is_none());
+        let opts = urltest.options.as_ref().unwrap();
+        assert_eq!(
+            opts.url.as_deref(),
+            Some("https://cp.cloudflare.com/generate_204")
+        );
+        assert_eq!(opts.interval.as_deref(), Some("3m"));
+        assert_eq!(opts.tolerance, Some(50));
+        assert_eq!(opts.idle_timeout.as_deref(), Some("30m"));
+        assert_eq!(opts.interrupt_exist_connections, Some(true));
+    }
+
+    #[test]
+    fn import_singbox_group_duplicate_tags_deduplicated_with_warning_count() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "selector",
+                    "tag": "dedup-group",
+                    "outbounds": ["node-1", "node-1", "node-1"]
+                }
+            ]
+        }));
+
+        assert_eq!(imported.groups.len(), 1);
+        assert_eq!(imported.groups[0].members.len(), 1);
+        assert_eq!(imported.groups[0].members[0].source_tag, "node-1");
+        assert_eq!(imported.duplicate_members, 2);
+    }
+
+    #[test]
+    fn import_singbox_group_unsupported_and_nested_members_preserved() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "urltest",
+                    "tag": "nested-auto",
+                    "outbounds": ["node-1"]
+                },
+                {
+                    "type": "selector",
+                    "tag": "mixed-group",
+                    "outbounds": ["node-1", "direct", "nested-auto", "unknown-srv"]
+                }
+            ]
+        }));
+
+        assert_eq!(imported.groups.len(), 2);
+        let mixed = &imported.groups[1];
+        assert_eq!(mixed.source_tag, "mixed-group");
+        assert_eq!(mixed.members.len(), 4);
+
+        assert_eq!(mixed.members[0].source_tag, "node-1");
+        assert_eq!(mixed.members[0].status, ImportedMemberStatus::Available);
+        assert!(mixed.members[0].profile_id.is_some());
+
+        assert_eq!(mixed.members[1].source_tag, "direct");
+        assert_eq!(
+            mixed.members[1].status,
+            ImportedMemberStatus::ServiceOutbound
+        );
+        assert!(mixed.members[1].profile_id.is_none());
+
+        assert_eq!(mixed.members[2].source_tag, "nested-auto");
+        assert_eq!(mixed.members[2].status, ImportedMemberStatus::NestedGroup);
+        assert!(mixed.members[2].profile_id.is_none());
+
+        assert_eq!(mixed.members[3].source_tag, "unknown-srv");
+        assert_eq!(mixed.members[3].status, ImportedMemberStatus::UnknownTag);
+        assert!(mixed.members[3].profile_id.is_none());
+
+        assert_eq!(imported.nested_groups, 1);
+        assert_eq!(imported.unsupported_members, 2); // direct + unknown-srv
+    }
+
+    #[test]
+    fn selector_interrupt_exist_connections_survives_import_and_build() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "selector",
+                    "tag": "selector",
+                    "outbounds": ["node-1"],
+                    "default": "node-1",
+                    "interrupt_exist_connections": true,
+                    "url": "https://ignored.example"
+                }
+            ]
+        }));
+        let options = imported.groups[0].options.as_ref().unwrap();
+        assert_eq!(options.interrupt_exist_connections, Some(true));
+        assert_eq!(options.url, None);
+
+        let stamped = crate::proxy_group::stamp_imported_groups(
+            &imported.groups,
+            &imported.profiles,
+            "sub-1",
+        );
+        let built = crate::core_config::build_target_config(crate::core_config::CoreBuildInput {
+            target: crate::proxy_group::ActiveTarget::proxy_group(&stamped[0].id),
+            profiles: &imported.profiles,
+            proxy_groups: &stamped,
+            rules: &[],
+            settings: &crate::state::AdvancedSettings::default(),
+            srs_dir: "",
+            host: crate::data_path_plan::HostTraits {
+                proxy_modes: true,
+                app_routing: crate::data_path_plan::AppRouting::PerProcess,
+                pinned_singbox_stack: None,
+            },
+        })
+        .unwrap();
+        let selector = built.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["type"] == "selector")
+            .unwrap();
+        assert_eq!(selector["interrupt_exist_connections"], true);
+        assert!(selector.get("url").is_none());
+    }
+
+    #[test]
+    fn import_singbox_urltest_numeric_tolerance_builds_and_emits_number() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto-group",
+                    "outbounds": ["node-1"],
+                    "url": "https://cp.cloudflare.com/generate_204",
+                    "interval": "3m",
+                    "tolerance": 50,
+                    "idle_timeout": "30m"
+                }
+            ]
+        }));
+        assert_eq!(imported.groups.len(), 1);
+        let opts = imported.groups[0].options.as_ref().unwrap();
+        assert_eq!(opts.tolerance, Some(50));
+
+        let stamped = crate::proxy_group::stamp_imported_groups(
+            &imported.groups,
+            &imported.profiles,
+            "sub-1",
+        );
+        let target = crate::proxy_group::ActiveTarget::proxy_group(&stamped[0].id);
+        let settings = crate::state::AdvancedSettings::default();
+
+        let built = crate::core_config::build_target_config(crate::core_config::CoreBuildInput {
+            target,
+            profiles: &imported.profiles,
+            proxy_groups: &stamped,
+            rules: &[],
+            settings: &settings,
+            srs_dir: "",
+            host: crate::data_path_plan::HostTraits {
+                proxy_modes: true,
+                app_routing: crate::data_path_plan::AppRouting::PerProcess,
+                pinned_singbox_stack: None,
+            },
+        })
+        .unwrap();
+
+        let outbounds = built.config["outbounds"].as_array().unwrap();
+        let auto_ob = outbounds.iter().find(|o| o["type"] == "urltest").unwrap();
+        assert_eq!(auto_ob["tolerance"], 50);
+        assert_eq!(auto_ob["interval"], "3m");
+
+        // Non-numeric tolerance is rejected (None), numeric string is accepted, overflow is rejected
+        let invalid = import_singbox(&json!({
+            "outbounds": [{
+                "type": "urltest", "tag": "g", "outbounds": ["node-1"],
+                "tolerance": "invalid"
+            }]
+        }));
+        assert_eq!(invalid.groups[0].options.as_ref().unwrap().tolerance, None);
+
+        let overflow = import_singbox(&json!({
+            "outbounds": [{
+                "type": "urltest", "tag": "g", "outbounds": ["node-1"],
+                "tolerance": 70000
+            }]
+        }));
+        assert_eq!(overflow.groups[0].options.as_ref().unwrap().tolerance, None);
+
+        let str_num = import_singbox(&json!({
+            "outbounds": [{
+                "type": "urltest", "tag": "g", "outbounds": ["node-1"],
+                "tolerance": "50"
+            }]
+        }));
+        assert_eq!(
+            str_num.groups[0].options.as_ref().unwrap().tolerance,
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn multi_peer_wireguard_endpoint_is_rejected_with_skipped_count() {
+        let imported = import_singbox(&json!({
+            "endpoints": [
+                {
+                    "type": "wireguard",
+                    "tag": "wg-multi",
+                    "private_key": "priv",
+                    "address": ["10.0.0.2/32"],
+                    "peers": [
+                        { "address": "1.1.1.1", "port": 51820, "public_key": "pub1" },
+                        { "address": "2.2.2.2", "port": 51820, "public_key": "pub2" }
+                    ]
+                }
+            ],
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "via-wg",
+                    "server": "exit.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "detour": "wg-multi"
+                }
+            ]
+        }));
+        assert!(imported.profiles.is_empty());
+        assert_eq!(imported.skipped, 2);
+    }
+
+    #[test]
+    fn duplicate_group_tags_and_non_string_members_are_counted() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": UUID
+                },
+                {
+                    "type": "selector",
+                    "tag": "dup-group",
+                    "outbounds": ["node-1", 42, null, "", { "tag": "obj" }]
+                },
+                {
+                    "type": "urltest",
+                    "tag": "dup-group",
+                    "outbounds": ["node-1"]
+                }
+            ]
+        }));
+        assert_eq!(imported.groups.len(), 1);
+        assert_eq!(imported.duplicate_group_tags, 1);
+        assert_eq!(imported.invalid_members, 4);
+        assert_eq!(imported.unsupported_members, 4);
+    }
+
+    #[test]
+    fn service_outbounds_follow_actual_tag_type_mapping() {
+        let imported = import_singbox(&json!({
+            "outbounds": [
+                { "type": "direct", "tag": "custom-direct" },
+                { "type": "block", "tag": "direct" },
+                {
+                    "type": "vless",
+                    "tag": "ok-custom-direct",
+                    "server": "ok.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "detour": "custom-direct"
+                },
+                {
+                    "type": "vless",
+                    "tag": "bad-literal-direct",
+                    "server": "bad.example",
+                    "server_port": 443,
+                    "uuid": UUID,
+                    "detour": "direct"
+                },
+                {
+                    "type": "selector",
+                    "tag": "sel",
+                    "outbounds": ["ok-custom-direct", "custom-direct", "direct"]
+                }
+            ]
+        }));
+        assert_eq!(imported.profiles.len(), 1);
+        assert_eq!(imported.profiles[0].meta().remarks, "ok-custom-direct");
+        assert_eq!(imported.profiles[0].meta().via, None);
+        assert_eq!(imported.skipped, 1);
+        let members = &imported.groups[0].members;
+        assert_eq!(members[0].status, ImportedMemberStatus::Available);
+        assert_eq!(members[1].status, ImportedMemberStatus::ServiceOutbound);
+        assert_eq!(members[2].status, ImportedMemberStatus::ServiceOutbound);
     }
 }

@@ -33,7 +33,7 @@ use strum::IntoEnumIterator;
 
 use happ_sub::MergeMode;
 use kasumi_core::core::{core_conflict, forced_core};
-use kasumi_core::core_config::build_core_config;
+use kasumi_core::core_config::{CoreBuildInput, build_core_config, build_target_config};
 use kasumi_core::data_path_plan::{AppRouting, HostTraits};
 use kasumi_core::enums::{
     CongestionControl, CoreEngine, Fingerprint, Flow, HeaderType, Hysteria2Obfs, Network,
@@ -42,6 +42,10 @@ use kasumi_core::enums::{
 use kasumi_core::mixins::Transport;
 use kasumi_core::outbound_bind::{UplinkSource, bind_uplink_outbounds, mark_egress_outbounds};
 use kasumi_core::profile::{Profile, Protocol};
+use kasumi_core::proxy_group::{
+    ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+    ProxyGroupMode, ProxyGroupOrigin, RouteTarget, SingboxGroupOptions,
+};
 use kasumi_core::share::parse_share_link;
 use kasumi_core::singbox_config::{SINGBOX_ESCAPE_MARK, apply_singbox_cache_file};
 use kasumi_core::state::{
@@ -613,17 +617,23 @@ struct Case {
     needs_geo: bool,
     /// Other profiles in the state besides `profile` (proxy-chain hops).
     others: Vec<Profile>,
+    /// The active target is this proxy group rather than `profile` (which then
+    /// only stands in as one of its members' profiles).
+    root_group: Option<ProxyGroup>,
+    /// Other proxy groups in the state: the groups routing rules name.
+    groups: Vec<ProxyGroup>,
 }
 
 /// A couple of plain (non-geo) routing rules: a domain → direct and an IP →
 /// direct. These exercise Rules-mode rule emission without needing geo data.
 fn plain_rules() -> Vec<RoutingRule> {
+    use kasumi_core::proxy_group::RouteTarget;
     vec![
         RoutingRule {
             id: "d".into(),
             remarks: "direct-domain".into(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             domain: Some(vec!["example.com".into()]),
             ip: None,
             port: None,
@@ -637,7 +647,7 @@ fn plain_rules() -> Vec<RoutingRule> {
             id: "i".into(),
             remarks: "direct-ip".into(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             domain: None,
             ip: Some(vec!["10.0.0.0/8".into()]),
             port: None,
@@ -653,6 +663,7 @@ fn plain_rules() -> Vec<RoutingRule> {
 /// The flat list a profile gets from a route with one block and "everything
 /// else → direct".
 fn route_final_direct_rules() -> Vec<RoutingRule> {
+    use kasumi_core::proxy_group::RouteTarget;
     use kasumi_core::route::{RouteBlockRef, RuleBlock, default_route, resolve_route};
     let mut state = kasumi_core::state::default_app_state();
     state.rule_blocks = vec![RuleBlock {
@@ -666,7 +677,7 @@ fn route_final_direct_rules() -> Vec<RoutingRule> {
             block_id: "b".into(),
             enabled: true,
         }],
-        final_outbound: "direct".into(),
+        final_target: RouteTarget::Direct,
         ..default_route()
     }];
     let profile = kasumi_core::share::parse_share_link("vless://u@e.x:443?type=tcp#P", None)
@@ -677,11 +688,12 @@ fn route_final_direct_rules() -> Vec<RoutingRule> {
 /// Rules exercising the port / network / protocol match fields (both builders
 /// emit these into routing rule objects).
 fn match_field_rules() -> Vec<RoutingRule> {
+    use kasumi_core::proxy_group::RouteTarget;
     vec![RoutingRule {
         id: "pnp".into(),
         remarks: "port-network-protocol".into(),
         enabled: true,
-        outbound_tag: "direct".into(),
+        target: RouteTarget::Direct,
         domain: Some(vec!["cdn.example".into()]),
         ip: None,
         port: Some("80,443,8080-8090".into()),
@@ -696,11 +708,12 @@ fn match_field_rules() -> Vec<RoutingRule> {
 /// Rules left with nothing to match on, next to one real rule: the builders must
 /// leave them out rather than emit a rule Xray refuses or sing-box widens.
 fn conditionless_rules() -> Vec<RoutingRule> {
+    use kasumi_core::proxy_group::RouteTarget;
     let rule = |id: &str| RoutingRule {
         id: id.into(),
         remarks: id.into(),
         enabled: true,
-        outbound_tag: "block".into(),
+        target: RouteTarget::Block,
         domain: None,
         ip: None,
         port: None,
@@ -725,7 +738,7 @@ fn conditionless_rules() -> Vec<RoutingRule> {
         },
         RoutingRule {
             domain: Some(vec!["domain:real.example".into()]),
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             ..rule("real")
         },
     ]
@@ -735,11 +748,12 @@ fn conditionless_rules() -> Vec<RoutingRule> {
 /// path, directory), an Android package, and a source CIDR, alone and next to a
 /// domain (which sing-box also turns into a scoped DNS rule).
 fn source_match_rules() -> Vec<RoutingRule> {
+    use kasumi_core::proxy_group::RouteTarget;
     let rule = |id: &str| RoutingRule {
         id: id.into(),
         remarks: id.into(),
         enabled: true,
-        outbound_tag: "direct".into(),
+        target: RouteTarget::Direct,
         domain: None,
         ip: None,
         port: None,
@@ -1178,6 +1192,8 @@ fn settings_cases() -> Vec<Case> {
                 rules: rules.clone(),
                 needs_geo,
                 others: vec![],
+                root_group: None,
+                groups: vec![],
             });
         }
     }
@@ -1280,29 +1296,39 @@ const HOST: HostTraits = HostTraits {
 fn build_config(
     profile: &Profile,
     others: &[Profile],
+    root_group: Option<&ProxyGroup>,
+    groups: &[ProxyGroup],
     settings: &AdvancedSettings,
     rules: &[RoutingRule],
     srs_dir: &Path,
-) -> Option<(Value, CoreEngine)> {
+) -> Result<(Value, CoreEngine), String> {
     let profiles: Vec<Profile> = std::iter::once(profile.clone())
         .chain(others.iter().cloned())
         .collect();
-    let built = build_core_config(
-        profile,
-        settings,
+    let all_groups: Vec<ProxyGroup> = root_group
+        .into_iter()
+        .chain(groups.iter())
+        .cloned()
+        .collect();
+    let target = root_group
+        .map(|g| ActiveTarget::proxy_group(&g.id))
+        .unwrap_or_else(|| ActiveTarget::profile(&profile.meta().id));
+    let built = build_target_config(CoreBuildInput {
+        target,
+        profiles: &profiles,
+        proxy_groups: &all_groups,
         rules,
-        &profiles,
-        &srs_dir.to_string_lossy(),
-        HOST,
-    )
-    .ok()?;
+        settings,
+        srs_dir: &srs_dir.to_string_lossy(),
+        host: HOST,
+    })?;
     let engine = built.engine();
     let mut config = built.config;
     // The backend adds the cache file to every sing-box config it launches.
     if engine == CoreEngine::SingBox {
         apply_singbox_cache_file(&mut config, "cache.db", settings);
     }
-    Some((config, engine))
+    Ok((config, engine))
 }
 
 fn write_config(cfg: &Value) -> (tempfile::TempDir, PathBuf) {
@@ -1455,12 +1481,29 @@ fn validate_all_with(cases: Vec<Case>, adjust: impl Fn(CoreEngine, &mut Value)) 
         rules,
         needs_geo,
         others,
+        root_group,
+        groups,
     } in cases
     {
-        let Some((mut cfg_value, engine)) =
-            build_config(&profile, &others, &settings, &rules, srs_dir.path())
-        else {
-            continue; // our builder declined this combo — not a core problem.
+        let is_group_case =
+            root_group.is_some() || !groups.is_empty() || name.starts_with("group/");
+        let (mut cfg_value, engine) = match build_config(
+            &profile,
+            &others,
+            root_group.as_ref(),
+            &groups,
+            &settings,
+            &rules,
+            srs_dir.path(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) if is_group_case => {
+                lint_failures.push(format!("[{name}] builder error in group case: {e}"));
+                continue;
+            }
+            Err(_) => {
+                continue; // our builder declined this combo — not a core problem.
+            }
         };
         adjust(engine, &mut cfg_value);
         built += 1;
@@ -1634,6 +1677,8 @@ fn protocol_matrix_validates_against_real_cores() {
             needs_geo: false,
             profile,
             others: vec![],
+            root_group: None,
+            groups: vec![],
         })
         .collect();
     validate_all(cases);
@@ -1678,6 +1723,8 @@ fn chain_cases() -> Vec<Case> {
                 rules: vec![],
                 needs_geo: false,
                 others: vec![mid.clone(), entry.clone()],
+                root_group: None,
+                groups: vec![],
             });
         }
     }
@@ -1731,7 +1778,7 @@ fn link_corpus_validates_against_real_cores() {
             let mut p = profile.clone();
             p.meta_mut().core_type = Some(engine);
             let settings = AdvancedSettings::default();
-            if build_config(&p, &[], &settings, &[], srs_dir.path()).is_none() {
+            if build_config(&p, &[], None, &[], &settings, &[], srs_dir.path()).is_err() {
                 failures.push(format!("[{name}] {engine:?} build failed: {link}"));
                 continue;
             }
@@ -1742,6 +1789,8 @@ fn link_corpus_validates_against_real_cores() {
                 rules: vec![],
                 needs_geo: false,
                 others: vec![],
+                root_group: None,
+                groups: vec![],
             });
         }
     }
@@ -1782,6 +1831,8 @@ fn mixed_chain_cases() -> Vec<Case> {
             rules: vec![],
             needs_geo: false,
             others: vec![mid, entry.clone()],
+            root_group: None,
+            groups: vec![],
         });
     }
     cases
@@ -1792,9 +1843,16 @@ fn chain_with_a_singbox_only_hop_runs_on_singbox() {
     let cases = mixed_chain_cases();
     let srs_dir = tempfile::tempdir().unwrap();
     for c in &cases {
-        let (_, engine) =
-            build_config(&c.profile, &c.others, &c.settings, &c.rules, srs_dir.path())
-                .unwrap_or_else(|| panic!("[{}] chain didn't build", c.name));
+        let (_, engine) = build_config(
+            &c.profile,
+            &c.others,
+            None,
+            &[],
+            &c.settings,
+            &c.rules,
+            srs_dir.path(),
+        )
+        .unwrap_or_else(|e| panic!("[{}] chain didn't build: {e}", c.name));
         assert_eq!(engine, CoreEngine::SingBox, "[{}]", c.name);
     }
     validate_all(cases);
@@ -1826,6 +1884,209 @@ fn chain_needing_both_cores_is_refused_by_name() {
         err.contains("\"xhttp-exit\"") && err.contains("\"tuic-mid\""),
         "{err}"
     );
+}
+
+/// Native proxy groups: manual and auto-latency groups on both cores, as the
+/// active root and as a rule target, covering WireGuard and proxy chains.
+fn group_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let trojan = parse_share_link("trojan://pw@a.example:443#A", None).unwrap();
+    let vless = parse_share_link(
+        "vless://11111111-1111-1111-1111-111111111111@b.example:443?type=ws&security=tls&sni=b.example#B",
+        None,
+    )
+    .unwrap();
+    let wg: Profile = serde_json::from_value(json!({
+        "protocol": "wireguard",
+        "meta": { "id": "w", "remarks": "wg", "groupId": "g-main" },
+        "endpoint": { "address": "127.0.0.1", "port": 51820 },
+        "secretKey": "sOs7Qk6VSmoowjvnQw37LUnV39bIG2rOjmmVItntGUw=",
+        "peerPublicKey": "xK8Tw4nv6TBWHl3WlVqoMLVrNsejQdC7/7jiTlR2rg8=",
+        "localAddress": "10.0.0.2/32",
+    }))
+    .unwrap();
+    let id_a = ProfileIdentity::from_profile(&trojan).unwrap();
+    let id_b = ProfileIdentity::from_profile(&vless).unwrap();
+    let id_w = ProfileIdentity::from_profile(&wg).unwrap();
+    let members = |items: &[(&str, &str, &ProfileIdentity)]| {
+        items
+            .iter()
+            .map(|(key, pid, id)| ProxyGroupMember {
+                key: (*key).into(),
+                profile_id: Some((*pid).into()),
+                identity: (*id).clone(),
+                source_tag: None,
+            })
+            .collect()
+    };
+    let grp = |id: &str, engine: CoreEngine, mode: ProxyGroupMode, m| ProxyGroup {
+        id: id.into(),
+        name: id.into(),
+        engine,
+        origin: ProxyGroupOrigin::User,
+        mode,
+        membership: ProxyGroupMembership::Explicit,
+        members: m,
+        selected_member_key: None,
+        singbox_options: None,
+    };
+    let rule_to_side = vec![RoutingRule {
+        id: "side-rule".into(),
+        remarks: "side".into(),
+        enabled: true,
+        target: RouteTarget::ProxyGroup { id: "side".into() },
+        domain: Some(vec!["side.example".into()]),
+        ip: None,
+        port: None,
+        network: None,
+        protocol: None,
+        process: None,
+        package_name: None,
+        source_ip: None,
+    }];
+    let mut a = trojan.clone();
+    a.meta_mut().id = "a".into();
+    let mut b = vless.clone();
+    b.meta_mut().id = "b".into();
+    let w = wg.clone();
+    let mut hop = parse_share_link("trojan://pw@hop.example:443#H", None).unwrap();
+    hop.meta_mut().id = "hop".into();
+    hop.meta_mut().remarks = "hop".into();
+    let mut chained = parse_share_link(
+        "vless://22222222-2222-2222-2222-222222222222@c.example:443?type=ws&security=tls&sni=c.example#C",
+        None,
+    )
+    .unwrap();
+    chained.meta_mut().id = "c".into();
+    chained.meta_mut().via = Some("hop".into());
+    let id_c = ProfileIdentity::from_profile(&chained).unwrap();
+    let profiles = vec![b, w];
+
+    for engine in [CoreEngine::Xray, CoreEngine::SingBox] {
+        let e = wire(&engine);
+        // 1. Manual group as the root.
+        let m_root = grp(
+            "root",
+            engine,
+            ProxyGroupMode::Manual,
+            members(&[
+                ("m-a", "a", &id_a),
+                ("m-b", "b", &id_b),
+                ("m-w", "w", &id_w),
+            ]),
+        );
+        cases.push(Case {
+            name: format!("group/{e}/manual-root"),
+            profile: a.clone(),
+            settings: AdvancedSettings::default(),
+            rules: vec![],
+            needs_geo: false,
+            others: profiles.clone(),
+            root_group: Some(m_root),
+            groups: vec![],
+        });
+
+        // 2. AutoLatency group as the root. On sing-box it is a urltest, so the
+        // group options a provider or the user can set ride along: a numeric
+        // tolerance must survive the builder and the pinned core's check.
+        let mut a_root = grp(
+            "root",
+            engine,
+            ProxyGroupMode::AutoLatency,
+            members(&[("m-a", "a", &id_a), ("m-b", "b", &id_b)]),
+        );
+        if engine == CoreEngine::SingBox {
+            a_root.singbox_options = Some(SingboxGroupOptions {
+                url: None,
+                interval: Some("3m".into()),
+                tolerance: Some(50),
+                idle_timeout: Some("1m".into()),
+                interrupt_exist_connections: None,
+            });
+        }
+        cases.push(Case {
+            name: format!("group/{e}/auto-root"),
+            profile: a.clone(),
+            settings: AdvancedSettings::default(),
+            rules: vec![],
+            needs_geo: false,
+            others: profiles.clone(),
+            root_group: Some(a_root),
+            groups: vec![],
+        });
+
+        if engine == CoreEngine::SingBox {
+            let long_interval = grp(
+                "long-interval",
+                engine,
+                ProxyGroupMode::AutoLatency,
+                members(&[("m-a", "a", &id_a), ("m-b", "b", &id_b)]),
+            );
+            cases.push(Case {
+                name: "group/singbox/auto-default-idle-timeout".into(),
+                profile: a.clone(),
+                settings: AdvancedSettings {
+                    group_probe_interval_secs: 3600,
+                    ..Default::default()
+                },
+                rules: vec![],
+                needs_geo: false,
+                others: profiles.clone(),
+                root_group: Some(long_interval),
+                groups: vec![],
+            });
+        }
+
+        // 3. Profile root with a group as a rule target.
+        let mut prof_root = a.clone();
+        prof_root.meta_mut().core_type = Some(engine);
+        let side = grp(
+            "side",
+            engine,
+            ProxyGroupMode::Manual,
+            members(&[("m-b", "b", &id_b), ("m-w", "w", &id_w)]),
+        );
+        cases.push(Case {
+            name: format!("group/{e}/rule-target"),
+            profile: prof_root,
+            settings: AdvancedSettings {
+                routing_mode: RoutingMode::Rules,
+                ..Default::default()
+            },
+            rules: rule_to_side.clone(),
+            needs_geo: false,
+            others: profiles.clone(),
+            root_group: None,
+            groups: vec![side],
+        });
+
+        // 4. Group with member via-chain.
+        let chain_group = grp(
+            "root",
+            engine,
+            ProxyGroupMode::Manual,
+            members(&[("m-a", "a", &id_a), ("m-c", "c", &id_c)]),
+        );
+        let mut chain_others = profiles.clone();
+        chain_others.push(chained.clone());
+        chain_others.push(hop.clone());
+        cases.push(Case {
+            name: format!("group/{e}/member-via-chain"),
+            profile: a.clone(),
+            settings: AdvancedSettings::default(),
+            rules: vec![],
+            needs_geo: false,
+            others: chain_others,
+            root_group: Some(chain_group),
+            groups: vec![],
+        });
+    }
+    cases
+}
+
+#[test]
+fn group_matrix_validates_against_real_cores() {
+    validate_all(group_cases());
 }
 #[test]
 fn settings_matrix_validates_against_real_cores() {
@@ -1903,6 +2164,8 @@ fn provider_custom_cases() -> Vec<Case> {
         rules,
         needs_geo: false,
         others: vec![],
+        root_group: None,
+        groups: vec![],
     })
     .collect();
     // A provider whose routing sends everything to a balancer while its first
@@ -1926,6 +2189,8 @@ fn provider_custom_cases() -> Vec<Case> {
             rules: plain_rules(),
             needs_geo: false,
             others: vec![],
+            root_group: None,
+            groups: vec![],
         });
     }
     cases
@@ -2107,6 +2372,8 @@ fn xray_array_body_cases() -> Vec<Case> {
             rules: vec![],
             needs_geo: true,
             others: vec![],
+            root_group: None,
+            groups: vec![],
         })
         .collect()
 }
@@ -2161,6 +2428,8 @@ fn singbox_body_cases() -> Vec<Case> {
                 rules: vec![],
                 needs_geo: false,
                 others: vec![],
+                root_group: None,
+                groups: vec![],
             }
         })
         .collect()
@@ -2183,7 +2452,7 @@ fn profile_target_cases() -> Vec<Case> {
         id: id.into(),
         remarks: id.into(),
         enabled: true,
-        outbound_tag: outbound.into(),
+        target: kasumi_core::proxy_group::RouteTarget::from_legacy_tag(outbound),
         domain: Some(vec![format!("{id}.example")]),
         ip: None,
         port: None,
@@ -2237,6 +2506,8 @@ fn profile_target_cases() -> Vec<Case> {
                 rules: rules.clone(),
                 needs_geo: false,
                 others: others.clone(),
+                root_group: None,
+                groups: vec![],
             }
         })
         .collect()
@@ -2269,6 +2540,8 @@ fn bridged_cases() -> Vec<Case> {
         rules: vec![],
         needs_geo: false,
         others: vec![],
+        root_group: None,
+        groups: vec![],
     };
     // A provider `dns` outbound that forwards non-IP queries to its own server.
     let mut provider_dns = provider_custom_cases().remove(0);
@@ -2393,6 +2666,8 @@ fn every_shadowsocks_cipher_validates_on_a_core_that_runs_it() {
                 rules: vec![],
                 needs_geo: false,
                 others: vec![],
+                root_group: None,
+                groups: vec![],
             });
         }
     }

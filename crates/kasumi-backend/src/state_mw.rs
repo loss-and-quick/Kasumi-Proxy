@@ -26,8 +26,9 @@
 //! not scattered across init sites.
 
 use kasumi_core::chain::fixup_dangling_via;
+use kasumi_core::normalize::normalize_proxy_groups;
 use kasumi_core::route::normalize_routes;
-use kasumi_core::state::{AppState, fixup_active_id, fixup_dangling_groups};
+use kasumi_core::state::{AppState, fixup_active_target, fixup_dangling_groups};
 
 /// A single write-side rule. Pure: no I/O, deterministic, trivially unit-testable.
 ///
@@ -80,11 +81,7 @@ impl Default for WriteChain {
     }
 }
 
-/// Null a dangling `active_id` after the edit. The single invariant
-/// [`kasumi_core::core_config`] depends on (it looks the active profile up by id and
-/// fails when it's missing); enforced here so backup imports, headless sub-updates
-/// that drop the active, and direct `profiles.json` edits can't leave it pointing at
-/// a profile that no longer exists. Runs last, after any rule that removes profiles.
+/// Null a dangling active target after the edit. Runs last, after any rule that removes profiles or groups.
 pub struct FixupDanglingActiveId;
 
 impl WriteMiddleware for FixupDanglingActiveId {
@@ -93,7 +90,21 @@ impl WriteMiddleware for FixupDanglingActiveId {
     }
 
     fn apply(&self, _prev: &AppState, next: &mut AppState) {
-        fixup_active_id(next);
+        fixup_active_target(next);
+    }
+}
+
+/// Normalize proxy groups: dedupe group IDs/member keys, clamp member/group counts,
+/// drop selected_member_key on Auto groups, and clear dangling member profile IDs.
+pub struct FixupProxyGroups;
+
+impl WriteMiddleware for FixupProxyGroups {
+    fn name(&self) -> &'static str {
+        "fixup-proxy-groups"
+    }
+
+    fn apply(&self, _prev: &AppState, next: &mut AppState) {
+        normalize_proxy_groups(next);
     }
 }
 
@@ -151,10 +162,9 @@ impl WriteMiddleware for FixupRoutes {
 pub fn default_chain() -> WriteChain {
     let mut chain = WriteChain::new();
     chain.push(FixupDanglingGroups);
-    // Runs last so it sees the final profile set; add profile-removing rules before
-    // it as the graph grows.
-    chain.push(FixupDanglingActiveId);
     chain.push(FixupDanglingVia);
+    chain.push(FixupProxyGroups);
+    chain.push(FixupDanglingActiveId);
     // After every rule that removes profiles or groups.
     chain.push(FixupRoutes);
     chain
@@ -178,14 +188,14 @@ mod tests {
         let prev = default_app_state();
         let mut next = default_app_state();
         next.profiles = vec![a];
-        next.active_id = Some("ghost".into()); // not in profiles
+        next.set_active_profile(Some("ghost".into())); // not in profiles
         default_chain().run(&prev, &mut next);
-        assert_eq!(next.active_id, None);
+        assert_eq!(next.active_target, None);
 
         // A live active id survives.
-        next.active_id = Some("live".into());
+        next.set_active_profile(Some("live".into()));
         default_chain().run(&prev, &mut next);
-        assert_eq!(next.active_id.as_deref(), Some("live"));
+        assert_eq!(next.active_profile_id(), Some("live"));
     }
 
     #[test]
@@ -241,7 +251,7 @@ mod tests {
 
     #[test]
     fn default_chain_has_the_fixup_rules() {
-        assert_eq!(default_chain().len(), 4);
+        assert_eq!(default_chain().len(), 5);
     }
 
     #[test]
@@ -264,5 +274,48 @@ mod tests {
         let mut next = default_app_state();
         chain.run(&prev, &mut next);
         assert_eq!(next.settings.tun_mtu, 2222);
+    }
+
+    #[test]
+    fn write_chain_repairs_dangling_via_before_dynamic_proxy_group_resolution() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let mut exit = p("vless://u1@e.x:443?type=tcp#Exit");
+        exit.meta_mut().id = "exit".into();
+        exit.meta_mut().group_id = "g-main".into();
+        exit.meta_mut().via = Some("deleted-hop".into());
+
+        let prev = default_app_state();
+        let mut next = default_app_state();
+        next.profiles = vec![exit];
+        next.proxy_groups = vec![ProxyGroup {
+            id: "pg-dyn".into(),
+            name: "Dynamic".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        }];
+
+        default_chain().run(&prev, &mut next);
+        assert_eq!(next.profiles[0].meta().via, None);
+        assert_eq!(next.proxy_groups[0].members.len(), 1);
+        assert_eq!(
+            next.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("exit")
+        );
+
+        let once = next.clone();
+        default_chain().run(&prev, &mut next);
+        assert_eq!(next, once);
     }
 }

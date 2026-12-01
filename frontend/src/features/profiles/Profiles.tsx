@@ -6,17 +6,19 @@
 
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Btn, Card, confirm, Icon } from "../../components";
-import type { Profile, TestKind } from "../../generated/bindings";
+import type { Profile, ProxyGroup, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { bridge } from "../../lib/bridge-provider";
 import { fuzzyFilterSort } from "../../lib/fuzzy";
 import { BASE_GROUP_ID, type GroupChoice, groupChoiceReady } from "../../lib/groups";
-import { profileSearchText } from "../../lib/profile-utils";
+import { profileSearchText, uid } from "../../lib/profile-utils";
+import { errorMessage, wasReported } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import type { NewProfile } from "../editor/Editor";
 import { copyText } from "./clipboard";
 import { askRemoveUnreachable } from "./confirmations";
+import { groupRowTap } from "./groupTap";
 import { planLocateActive } from "./locate";
 import { groupSections, sortProfiles } from "./order";
 import { PingActionsSheet } from "./PingActionsSheet";
@@ -39,6 +41,20 @@ const QrCodeSheet = lazy(() =>
 const ManageGroupsSheet = lazy(() =>
   import("./ManageGroupsSheet").then((module) => ({ default: module.ManageGroupsSheet })),
 );
+const ProxyGroupSheet = lazy(() =>
+  import("./ProxyGroupSheet").then((module) => ({ default: module.ProxyGroupSheet })),
+);
+const ProxyGroupEditor = lazy(() =>
+  import("./ProxyGroupEditor").then((module) => ({ default: module.ProxyGroupEditor })),
+);
+const DeleteProxyGroupDialog = lazy(() =>
+  import("./DeleteProxyGroupDialog").then((module) => ({ default: module.DeleteProxyGroupDialog })),
+);
+const ProxyGroupActionsSheet = lazy(() =>
+  import("./ProxyGroupActionsSheet").then((module) => ({
+    default: module.ProxyGroupActionsSheet,
+  })),
+);
 
 export default function Profiles({
   onOpenEditor,
@@ -48,9 +64,12 @@ export default function Profiles({
   const profiles = useAppStore((s) => s.profiles);
   const testResults = useAppStore((s) => s.testResults);
   const groups = useAppStore((s) => s.groups);
-  const activeId = useAppStore((s) => s.activeId);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
+  const activeId = useAppStore((s) => s.activeProfileId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const notify = useAppStore((s) => s.notify);
   const setActive = useAppStore((s) => s.setActive);
+  const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const cloneProfile = useAppStore((s) => s.cloneProfile);
   const removeProfile = useAppStore((s) => s.removeProfile);
   const removeProfiles = useAppStore((s) => s.removeProfiles);
@@ -63,9 +82,40 @@ export default function Profiles({
   const removeDuplicates = useAppStore((s) => s.removeDuplicates);
   const selectBest = useAppStore((s) => s.selectBest);
   const resolveGroup = useAppStore((s) => s.resolveGroup);
+  const removeProxyGroup = useAppStore((s) => s.removeProxyGroup);
+  const cloneProxyGroup = useAppStore((s) => s.cloneProxyGroup);
   const t = useT();
 
+  async function handleCloneProxyGroup(group: ProxyGroup) {
+    const name = t("proxyGroups.cloneName", { name: group.name });
+    try {
+      const limits = await bridge.proxyGroupLimits();
+      if ([...name.trim()].length > limits.maxNameLen) {
+        notify(t("proxyGroups.cloneNameTooLong", { limit: limits.maxNameLen }));
+        return;
+      }
+      if (useAppStore.getState().proxyGroups.length >= limits.maxGroups) {
+        notify(t("proxyGroups.cloneLimitReached", { limit: limits.maxGroups }));
+        return;
+      }
+      const newId = `pg-${uid()}`;
+      await cloneProxyGroup(group.id, newId, name);
+      const groups = useAppStore.getState().proxyGroups;
+      if (groups.some((group) => group.id === newId)) {
+        notify(t("proxyGroups.cloned", { name }));
+      } else {
+        notify(t("overview.failed"));
+      }
+    } catch (e) {
+      if (!wasReported(e)) notify(t("store.write.failed", { error: errorMessage(e) }));
+    }
+  }
+
   const [pingSheetOpen, setPingSheetOpen] = useState(false);
+  const [selectedProxyGroup, setSelectedProxyGroup] = useState<ProxyGroup | null>(null);
+  const [editorGroup, setEditorGroup] = useState<ProxyGroup | null | "new">(null);
+  const [deleteProxyGroupTarget, setDeleteProxyGroupTarget] = useState<ProxyGroup | null>(null);
+  const [actionsGroup, setActionsGroup] = useState<ProxyGroup | null>(null);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const targetRowRef = useRef<HTMLDivElement | null>(null);
@@ -308,6 +358,17 @@ export default function Profiles({
     setSelected({});
   }
 
+  const visibleProxyGroups = useMemo(() => {
+    if (groupFilter !== "all") return [];
+    if (!query.trim()) return proxyGroups;
+    const q = query.toLowerCase();
+    return proxyGroups.filter(
+      (g) =>
+        g.name.toLowerCase().includes(q) ||
+        g.members.some((m) => m.identity.remarks?.toLowerCase().includes(q)),
+    );
+  }, [groupFilter, query, proxyGroups]);
+
   return (
     <div className="app-region screen-enter">
       <ProfilesToolbar
@@ -347,10 +408,21 @@ export default function Profiles({
         highlightId={highlightId}
         groups={orderedGroups}
         byGroup={byGroup}
+        proxyGroups={visibleProxyGroups}
         activeId={activeId}
         bulkMode={bulkMode}
         selected={selected}
         emptyText={t("profiles.noResults")}
+        onActivate={(g) => {
+          // Tapping the group already in use manages its connection; any other tap switches to it.
+          if (groupRowTap(g, activeTarget) === "manage") setSelectedProxyGroup(g);
+          else void setActiveTarget({ kind: "proxyGroup", id: g.id });
+        }}
+        onEditProxyGroup={(g) => setEditorGroup(g)}
+        onMoreProxyGroup={(g) => setActionsGroup(g)}
+        // Groups are global, so the section (and its create button) only show on
+        // the "All" tab; on folder tabs onCreateProxyGroup is omitted entirely.
+        onCreateProxyGroup={groupFilter === "all" ? () => setEditorGroup("new") : undefined}
         empty={
           // First run: "no matching profiles" would read as a failed search.
           profiles.length === 0 ? (
@@ -426,9 +498,16 @@ export default function Profiles({
               closeSheetProfile();
             }}
             onClone={(profile) => {
-              cloneProfile(profile.meta.id);
-              closeSheetProfile();
-              notify(t("profiles.cloneDone"));
+              void (async () => {
+                try {
+                  await cloneProfile(profile.meta.id);
+                  closeSheetProfile();
+                  notify(t("profiles.cloneDone"));
+                } catch (error) {
+                  if (!wasReported(error))
+                    notify(t("store.write.failed", { error: errorMessage(error) }));
+                }
+              })();
             }}
             onShare={(profile) => {
               void doShare(profile);
@@ -504,12 +583,96 @@ export default function Profiles({
           profile={confirmDel}
           onClose={() => setConfirmDel(null)}
           onConfirm={(profile) => {
-            removeProfile(profile.meta.id);
-            notify(t("profiles.deleted"));
-            setConfirmDel(null);
+            void (async () => {
+              try {
+                await removeProfile(profile.meta.id);
+                notify(t("profiles.deleted"));
+                setConfirmDel(null);
+              } catch (error) {
+                if (!wasReported(error))
+                  notify(t("store.write.failed", { error: errorMessage(error) }));
+              }
+            })();
           }}
         />
       </Suspense>
+
+      {selectedProxyGroup && (
+        <Suspense fallback={null}>
+          <ProxyGroupSheet
+            group={proxyGroups.find((g) => g.id === selectedProxyGroup.id) ?? selectedProxyGroup}
+            onClose={() => setSelectedProxyGroup(null)}
+            onEdit={(g) => {
+              setSelectedProxyGroup(null);
+              setEditorGroup(g);
+            }}
+            onClone={handleCloneProxyGroup}
+            onDelete={(g) => {
+              if (g.origin.kind === "subscription") return;
+              setSelectedProxyGroup(null);
+              setDeleteProxyGroupTarget(g);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {actionsGroup && (
+        <Suspense fallback={null}>
+          <ProxyGroupActionsSheet
+            group={proxyGroups.find((g) => g.id === actionsGroup.id) ?? actionsGroup}
+            onClose={() => setActionsGroup(null)}
+            onActivate={(g) => {
+              void setActiveTarget({ kind: "proxyGroup", id: g.id });
+              setActionsGroup(null);
+            }}
+            onMembers={(g) => {
+              setSelectedProxyGroup(g);
+              setActionsGroup(null);
+            }}
+            onEdit={(g) => {
+              setEditorGroup(g);
+              setActionsGroup(null);
+            }}
+            onClone={(g) => {
+              void handleCloneProxyGroup(g);
+              setActionsGroup(null);
+            }}
+            onDelete={(g) => {
+              setDeleteProxyGroupTarget(g);
+              setActionsGroup(null);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {editorGroup && (
+        <Suspense fallback={null}>
+          <ProxyGroupEditor
+            open={!!editorGroup}
+            group={
+              editorGroup === "new"
+                ? null
+                : (proxyGroups.find((g) => g.id === editorGroup.id) ?? editorGroup)
+            }
+            onClose={() => setEditorGroup(null)}
+            onClone={handleCloneProxyGroup}
+          />
+        </Suspense>
+      )}
+
+      {deleteProxyGroupTarget && (
+        <Suspense fallback={null}>
+          <DeleteProxyGroupDialog
+            group={deleteProxyGroupTarget}
+            onClose={() => setDeleteProxyGroupTarget(null)}
+            onConfirm={async (g) => {
+              await removeProxyGroup(g.id);
+              setDeleteProxyGroupTarget(null);
+              notify(t("profiles.deleted"));
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

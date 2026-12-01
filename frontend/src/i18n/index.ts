@@ -183,6 +183,14 @@ const I18nContext = createContext<I18nCtx>({
 
 // ---- provider ------------------------------------------------
 
+/** Mirror the selected locale onto the document: pronunciation (`lang`) and
+ *  text direction (`dir`, RTL for Arabic) follow every language change. */
+export function applyDocumentLocale(lang: Lang) {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(detectLang);
   const [dicts, setDicts] = useState<LocaleCache>(() => ({ ...DICT_CACHE }));
@@ -194,6 +202,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    applyDocumentLocale(lang);
+
     let cancelled = false;
 
     void loadLocale(lang).then((dict) => {

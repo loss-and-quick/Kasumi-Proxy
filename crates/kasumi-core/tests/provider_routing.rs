@@ -801,7 +801,7 @@ fn test_emitted_config_virtual_tag_collision_and_scoping() {
         id: "user-rule-1".into(),
         remarks: "User Direct".into(),
         enabled: true,
-        outbound_tag: "direct".into(),
+        target: kasumi_core::proxy_group::RouteTarget::Direct,
         domain: Some(vec!["blocked.example".into()]),
         ip: None,
         port: None,

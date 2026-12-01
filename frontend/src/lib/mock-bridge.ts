@@ -8,24 +8,34 @@
 // ============================================================
 
 import type {
+  ActiveTarget,
   AssetDraftInput,
   AssetDraftIssue,
   BlockCatchAllReport,
+  CoreConflict,
+  CoreEngine,
   Endpoint,
+  GroupRuntime_Serialize as GroupRuntime,
+  ImportedGroup_Serialize as ImportedGroup,
   Meta,
   Profile,
   ProfileFieldIssue,
   Protocol,
+  ProxyGroup_Serialize as ProxyGroup,
   ResolvedImport_Serialize as ResolvedImport,
-  RoutingRule,
+  ResolvedProxyGroupMembers,
+  RouteTarget,
+  RoutingRule_Serialize as RoutingRule,
   SubscriptionUrlSecurity,
   Tls,
   Transport,
 } from "../generated/bindings";
 import {
   DEFAULT_CORE_BY_PROTOCOL,
+  DEFAULT_ROUTE_ID,
   HAPP_VERSION,
   INCY_VERSION,
+  LOCKED_CORE_BY_PROTOCOL,
   SCHEMA_VERSION,
   SHARE_LINK_SCHEMES,
 } from "../generated/defaults";
@@ -35,7 +45,9 @@ import type {
   AppState,
   Bridge,
   ConnectionProbe,
+  FetchSubscriptionResult,
   ProbeTlsCertRequest,
+  ProxyGroupMemberCompatibility,
   ReadinessReport,
   ResourceUpdateMode,
   Route,
@@ -45,8 +57,17 @@ import type {
   ServiceStatus,
   TlsCertInfo,
 } from "./bridge";
+import { normalizeActiveTarget } from "./bridge";
 import { emptyProfile, type ProfileOf, profileAddress, profilePort } from "./profile-utils";
-import { exportRoutePackage, flattenRoute, parseRoutePackage, routeNamesProfiles } from "./routes";
+import {
+  exportRoutePackage,
+  flattenRoute,
+  parseRoutePackage,
+  routeFor,
+  routeForTarget,
+  routeNamesTarget,
+  routeTargetFromLegacy,
+} from "./routes";
 import { seedAppState } from "./seed";
 import { uid } from "./utils";
 
@@ -70,6 +91,69 @@ function mk<P extends Protocol>(
   return base;
 }
 
+/**
+ * Mock parity with `core::capability_core`: the engine the profile's protocol or
+ * transport pins, or null when it is freely selectable. A core preference
+ * (`meta.coreType`) deliberately pins nothing — only a capability does.
+ */
+function capabilityCore(p: Profile): CoreEngine | null {
+  if (p.protocol === "custom") return "xray";
+  const locked = LOCKED_CORE_BY_PROTOCOL[p.protocol];
+  if (locked) return locked;
+  const transport = "transport" in p ? p.transport : undefined;
+  switch (transport?.kind) {
+    case "h2":
+    case "quic":
+      return "sing-box";
+    case "kcp":
+    case "xhttp":
+      return "xray";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Mock parity with `core::chain_forced_core`: the one engine `p` and every hop
+ * of its `meta.via` chain can run on, or a conflict when hops pin both cores.
+ * A broken chain counts as no hops (the config builders report it).
+ */
+function chainForcedCore(
+  p: Profile,
+  profiles: Profile[],
+): { forced: CoreEngine | null; conflict: CoreConflict | null } {
+  const byId = new Map(profiles.map((q) => [q.meta.id, q]));
+  const members = [p];
+  const seen = new Set([p.meta.id]);
+  let next = p.meta.via ?? null;
+  while (next) {
+    if (seen.has(next)) break;
+    seen.add(next);
+    const hop = byId.get(next);
+    if (!hop) break;
+    members.push(hop);
+    next = hop.meta.via ?? null;
+  }
+  let xray: Profile | null = null;
+  let singBox: Profile | null = null;
+  for (const member of members) {
+    const core = capabilityCore(member);
+    if (core === "xray" && !xray) xray = member;
+    if (core === "sing-box" && !singBox) singBox = member;
+  }
+  if (xray && singBox) {
+    return {
+      forced: null,
+      conflict: {
+        kind: "chainCoreConflict",
+        xray: xray.meta.remarks,
+        singBox: singBox.meta.remarks,
+      },
+    };
+  }
+  return { forced: xray ? "xray" : singBox ? "sing-box" : null, conflict: null };
+}
+
 const safeRegex = (source: string): RegExp | null => {
   try {
     return new RegExp(source);
@@ -78,11 +162,99 @@ const safeRegex = (source: string): RegExp | null => {
   }
 };
 
+/** The members a group resolves to right now (mock parity with
+ * `proxy_group::resolve_dynamic_members` plus the explicit-member filter). */
+function resolveMembersSync(group: ProxyGroup): ResolvedProxyGroupMembers {
+  const limit = Math.max(2, state.settings.groupMemberLimit ?? 256);
+  const compatibility = state.profiles.map((p) => {
+    if (p.protocol === "custom") {
+      return {
+        profileId: p.meta.id,
+        compatible: false,
+        reason: "customMultiOutbound" as const,
+        memberKey: null,
+        identity: null,
+      };
+    }
+    const chain = chainForcedCore(p, state.profiles);
+    const reason = chain.conflict
+      ? ("coreConflict" as const)
+      : chain.forced && chain.forced !== group.engine
+        ? ("forcedCoreMismatch" as const)
+        : null;
+    return {
+      profileId: p.meta.id,
+      compatible: reason === null,
+      reason,
+      memberKey: reason === null ? `mock:${p.meta.id}` : null,
+      identity:
+        reason === null
+          ? {
+              protocol: p.protocol,
+              address: profileAddress(p),
+              port: profilePort(p),
+              remarks: p.meta.remarks,
+            }
+          : null,
+    };
+  });
+  const compatible = new Map(compatibility.map((result) => [result.profileId, result]));
+  const excluded: ResolvedProxyGroupMembers["excluded"] = [];
+  const addProfile = (profile: Profile) => {
+    const result = compatible.get(profile.meta.id);
+    if (!result?.compatible || !result.memberKey || !result.identity) {
+      if (result?.reason) excluded.push({ profileId: profile.meta.id, reason: result.reason });
+      return null;
+    }
+    return {
+      key: result.memberKey,
+      profileId: profile.meta.id,
+      identity: result.identity,
+      sourceTag: null,
+    };
+  };
+  if (group.membership.kind === "explicit") {
+    const members = group.members.filter((member) => {
+      if (!member.profileId) return true;
+      const profile = state.profiles.find((item) => item.meta.id === member.profileId);
+      if (!profile) return true;
+      const result = compatible.get(profile.meta.id);
+      if (result?.compatible) return true;
+      if (result?.reason) excluded.push({ profileId: profile.meta.id, reason: result.reason });
+      return false;
+    });
+    return { members: members.slice(0, limit), excluded, truncated: members.length > limit };
+  }
+  const filter = group.membership.filter?.trim();
+  const matcher = filter ? safeRegex(filter) : null;
+  const matches = (profile: Profile) => {
+    const text = [
+      profile.meta.remarks,
+      profile.protocol,
+      profileAddress(profile),
+      String(profilePort(profile) ?? ""),
+    ].join(" ");
+    return !matcher || matcher.test(text);
+  };
+  const candidates = state.profiles.filter((profile) =>
+    group.membership.kind === "folder"
+      ? profile.meta.groupId === group.membership.folderId && matches(profile)
+      : profile.meta.subId === group.membership.subId && matches(profile),
+  );
+  const members = candidates.flatMap((profile) => {
+    const member = addProfile(profile);
+    return member ? [member] : [];
+  });
+  return { members: members.slice(0, limit), excluded, truncated: members.length > limit };
+}
+
 /** Simulated state (in-memory, lost on reload) */
 let state: AppState = seedAppState();
 let serviceState: ServiceStatus = {
   state: "stopped",
   activeId: null,
+  activeTarget: null,
+  groups: [],
   uploadBytes: 0,
   downloadBytes: 0,
   uptimeSec: 0,
@@ -92,6 +264,66 @@ let serviceState: ServiceStatus = {
   latencyMs: null,
   tetherOffloadBypass: false,
 };
+
+function materializedGroupIds(target: ActiveTarget | null): Set<string> {
+  return target?.kind === "proxyGroup" ? new Set([target.id]) : new Set();
+}
+
+function computeMockGroupRuntimes(
+  groups: ProxyGroup[],
+  target: ActiveTarget | null,
+): GroupRuntime[] {
+  const materialized = materializedGroupIds(target);
+  return groups.map((g) => {
+    const members = materialized.has(g.id) ? g.members : [];
+    let desiredMemberKey = g.selectedMemberKey ?? null;
+    let effectiveMemberKey: string | null = null;
+    if (members.length > 0) {
+      if (g.mode === "manual") {
+        const selected = members.find((member) => member.key === desiredMemberKey);
+        effectiveMemberKey = (selected ?? members[0]).key;
+        desiredMemberKey = effectiveMemberKey;
+      } else {
+        desiredMemberKey = null;
+        effectiveMemberKey = members[0].key;
+      }
+    }
+    return {
+      groupId: g.id,
+      desiredMemberKey,
+      effectiveMemberKey,
+      members: members.map((m) => ({
+        memberKey: m.key,
+        alive: true,
+        delayMs: simPing(),
+        lastError: null,
+      })),
+      error: null,
+      stale: false,
+    };
+  });
+}
+
+function refreshMockProxyGroups() {
+  const profiles = new Set(state.profiles.map((profile) => profile.meta.id));
+  state = {
+    ...state,
+    proxyGroups: state.proxyGroups.map((group) => {
+      const members =
+        group.membership.kind === "explicit"
+          ? group.members.map((member) =>
+              member.profileId && !profiles.has(member.profileId)
+                ? { ...member, profileId: null }
+                : member,
+            )
+          : resolveMembersSync(group).members;
+      const selectedMemberKey = members.some((member) => member.key === group.selectedMemberKey)
+        ? group.selectedMemberKey
+        : null;
+      return { ...group, members, selectedMemberKey };
+    }),
+  };
+}
 
 function cloneServiceStatus(): ServiceStatus {
   return { ...serviceState };
@@ -223,16 +455,63 @@ function simResolveImport(text: string): ResolvedImport {
   return out;
 }
 
+const statusListeners = new Set<(s: ServiceStatus) => void>();
+let startGeneration = 0;
+let uptimeTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopUptimeTimer() {
+  if (uptimeTimer !== null) {
+    clearInterval(uptimeTimer);
+    uptimeTimer = null;
+  }
+}
+
+function startUptimeTimer() {
+  stopUptimeTimer();
+  uptimeTimer = setInterval(() => {
+    if (serviceState.state !== "connected") return;
+    serviceState = {
+      ...serviceState,
+      uptimeSec: serviceState.uptimeSec + 1,
+      uploadBytes: serviceState.uploadBytes + Math.floor(Math.random() * 100),
+      downloadBytes: serviceState.downloadBytes + Math.floor(Math.random() * 500),
+    };
+  }, 1000);
+}
+
+function notifyStatusListeners() {
+  const current = cloneServiceStatus();
+  for (const cb of statusListeners) {
+    try {
+      cb(current);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export const mockBridge: Bridge = {
-  async start(profileId: string) {
-    state.activeId = profileId;
+  async start(target?: string | ActiveTarget | null) {
+    const generation = ++startGeneration;
+    const norm = normalizeActiveTarget(target ?? state.activeTarget);
+    state.activeTarget = norm;
+    const activeId = norm?.kind === "profile" ? norm.id : null;
+    let engine: "xray" | "sing-box" = "xray";
+    if (norm?.kind === "proxyGroup") {
+      const g = state.proxyGroups.find((x) => x.id === norm.id);
+      if (g) engine = g.engine;
+    }
+    stopUptimeTimer();
     serviceState = {
       ...serviceState,
       state: "connecting",
-      activeId: profileId,
+      activeId,
+      activeTarget: norm,
+      engine,
+      groups: computeMockGroupRuntimes(state.proxyGroups, norm),
     };
-    // Simulate async service start
     await new Promise((r) => setTimeout(r, 600));
+    if (generation !== startGeneration) return cloneServiceStatus();
     serviceState = {
       ...serviceState,
       state: "connected",
@@ -242,20 +521,20 @@ export const mockBridge: Bridge = {
       uptimeSec: 0,
       latencyMs: simPing(),
     };
-    // Start uptime counter
-    setInterval(() => {
-      serviceState.uptimeSec++;
-      serviceState.uploadBytes += Math.floor(Math.random() * 100);
-      serviceState.downloadBytes += Math.floor(Math.random() * 500);
-    }, 1000);
+    startUptimeTimer();
+    notifyStatusListeners();
     return cloneServiceStatus();
   },
 
   async stop() {
+    ++startGeneration;
+    stopUptimeTimer();
     serviceState = {
       ...serviceState,
       state: "stopped",
       activeId: null,
+      activeTarget: null,
+      groups: [],
       uploadBytes: 0,
       downloadBytes: 0,
       uptimeSec: 0,
@@ -264,12 +543,117 @@ export const mockBridge: Bridge = {
     return cloneServiceStatus();
   },
 
-  async restart() {
+  async restart(target?: string | ActiveTarget | null) {
     await this.stop();
-    if (state.activeId) {
-      return this.start(state.activeId);
+    const t = target ?? state.activeTarget;
+    if (t) {
+      return this.start(t);
     }
     return cloneServiceStatus();
+  },
+
+  async selectGroupMember(groupId: string, memberKey: string | null) {
+    const group = state.proxyGroups.find((x) => x.id === groupId);
+    if (!group) throw new Error(`group not found: ${groupId}`);
+    if (group.mode !== "manual")
+      throw new Error(`cannot select member on non-manual group ${groupId}`);
+    const member = memberKey ? group.members.find((item) => item.key === memberKey) : undefined;
+    if (memberKey && !member) throw new Error(`member ${memberKey} not found in group ${groupId}`);
+    if (
+      memberKey &&
+      (!member?.profileId ||
+        !state.profiles.some((profile) => profile.meta.id === member.profileId))
+    ) {
+      throw new Error(`member ${memberKey} is unavailable in group ${groupId}`);
+    }
+    state = {
+      ...state,
+      proxyGroups: state.proxyGroups.map((item) =>
+        item.id === groupId ? { ...item, selectedMemberKey: memberKey } : item,
+      ),
+    };
+    const runtime = serviceState.groups.find((item) => item.groupId === groupId);
+    if (!runtime || !materializedGroupIds(serviceState.activeTarget).has(groupId)) {
+      notifyStatusListeners();
+      return { ok: true };
+    }
+    const target = memberKey
+      ? runtime.members.find((item) => item.memberKey === memberKey)
+      : runtime.members[0];
+    if (!target) {
+      serviceState = {
+        ...serviceState,
+        groups: serviceState.groups.map((item) =>
+          item.groupId === groupId
+            ? {
+                ...item,
+                desiredMemberKey: memberKey,
+                error: "Member is not materialized; restart required",
+              }
+            : item,
+        ),
+      };
+      notifyStatusListeners();
+      throw new Error(
+        `member ${memberKey} is not materialized in group ${groupId}; restart required`,
+      );
+    }
+    serviceState = {
+      ...serviceState,
+      groups: serviceState.groups.map((item) =>
+        item.groupId === groupId
+          ? {
+              ...item,
+              desiredMemberKey: target.memberKey,
+              effectiveMemberKey: target.memberKey,
+              error: null,
+              stale: false,
+            }
+          : item,
+      ),
+    };
+    notifyStatusListeners();
+    return { ok: true };
+  },
+
+  async dumpConfig(target?: string | ActiveTarget | null) {
+    const norm = normalizeActiveTarget(target ?? state.activeTarget);
+    return JSON.stringify({ target: norm, mock: true }, null, 2);
+  },
+
+  async resolvedRoute(target: ActiveTarget) {
+    return routeForTarget(state.routes, target, state.profiles)?.id ?? "";
+  },
+
+  async routeRootEngines(routeIds?: string[]): Promise<CoreEngine[]> {
+    const matches = (routeId: string) =>
+      routeIds ? routeIds.includes(routeId) : routeId === DEFAULT_ROUTE_ID;
+    const engines = new Set<CoreEngine>();
+    for (const profile of state.profiles) {
+      const assigned = routeFor(state.routes, profile);
+      if (!matches(assigned?.id ?? DEFAULT_ROUTE_ID)) continue;
+      const chain = chainForcedCore(profile, state.profiles);
+      if (chain.conflict) continue;
+      engines.add(
+        chain.forced ??
+          profile.meta.coreType ??
+          state.settings.coreByProtocol[profile.protocol] ??
+          DEFAULT_CORE_BY_PROTOCOL[profile.protocol],
+      );
+    }
+    for (const group of state.proxyGroups) {
+      const assigned = routeForTarget(
+        state.routes,
+        { kind: "proxyGroup", id: group.id },
+        state.profiles,
+      );
+      if (matches(assigned?.id ?? DEFAULT_ROUTE_ID)) engines.add(group.engine);
+    }
+    return [...engines];
+  },
+
+  async proxyGroupLimits() {
+    return { maxGroups: 64, maxNameLen: 128 };
   },
 
   async status(): Promise<ServiceStatus> {
@@ -277,10 +661,14 @@ export const mockBridge: Bridge = {
   },
 
   onStatus(cb: (s: ServiceStatus) => void): () => void {
+    statusListeners.add(cb);
     const interval = setInterval(async () => {
       cb(await this.status());
     }, 2000);
-    return () => clearInterval(interval);
+    return () => {
+      statusListeners.delete(cb);
+      clearInterval(interval);
+    };
   },
 
   async capabilities() {
@@ -380,7 +768,7 @@ export const mockBridge: Bridge = {
     const target = input?.target ?? "daemon";
     const lines = input?.lines ?? 200;
     return Promise.resolve(`[${new Date().toISOString()}] [MOCK:${target}] Service status: ${serviceState.state}
-[${new Date().toISOString()}] [MOCK:${target}] Active profile: ${state.activeId ?? "none"}
+[${new Date().toISOString()}] [MOCK:${target}] Active target: ${state.activeTarget?.id ?? "none"}
 [${new Date().toISOString()}] [MOCK:${target}] Xray 25.5.16 running (pid: ${Math.floor(Math.random() * 99999)})
 [${new Date().toISOString()}] [MOCK:${target}] TUN engine helper running (pid: ${Math.floor(Math.random() * 99999)})
 [${new Date().toISOString()}] [MOCK:${target}] Traffic: ↑ ${serviceState.uploadBytes} B · ↓ ${serviceState.downloadBytes} B
@@ -408,6 +796,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       ruleBlocks: [...state.ruleBlocks],
       routes: [...state.routes],
       assetFiles: [...state.assetFiles],
+      proxyGroups: [...state.proxyGroups],
     });
   },
 
@@ -418,16 +807,92 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     // No backend in dev: apply the intent locally with the same logic the Rust
     // backend runs, then return the canonical state.
     state = applyMutation(state, intent);
+    refreshMockProxyGroups();
     // Like the backend: a settings change while running waits for a restart.
     if (intent.kind === "setSettings" && serviceState.state === "connected")
       serviceState = { ...serviceState, pendingRestart: true };
     return this.readState();
   },
 
-  async fetchSubscription(url: string): Promise<Profile[]> {
+  async fetchSubscription(url: string): Promise<FetchSubscriptionResult> {
     // Simulate network delay
     await new Promise((r) => setTimeout(r, 800));
-    return simFetchSub(url);
+    return {
+      profiles: simFetchSub(url),
+      groups: [],
+    };
+  },
+
+  async stampImportedGroups(
+    groups: ImportedGroup[],
+    _profiles: Profile[],
+    subId: string,
+  ): Promise<ProxyGroup[]> {
+    return groups.map((g) => ({
+      id: `pg-${subId}-${g.sourceTag}`,
+      name: g.name,
+      engine: "sing-box" as const,
+      origin: { kind: "subscription" as const, subId, sourceTag: g.sourceTag },
+      mode: g.mode,
+      membership: { kind: "explicit" as const },
+      members: g.members.map((m) => ({
+        key: m.sourceTag,
+        profileId: m.profileId ?? null,
+        identity: m.identity ?? {
+          protocol: "vless" as const,
+          address: "",
+          remarks: m.sourceTag,
+        },
+        sourceTag: m.sourceTag,
+      })),
+      selectedMemberKey: g.selectorDefault ?? null,
+      singboxOptions: g.options ?? null,
+    }));
+  },
+
+  async validateProxyGroupMembers(
+    engine: CoreEngine,
+    profiles: Profile[],
+  ): Promise<ProxyGroupMemberCompatibility[]> {
+    // Mock parity with `proxy_group::member_incompatibility_reason` as far as the
+    // mock's core-resolution data reaches (custom, conflict, forced mismatch);
+    // the backend's full capability matrix stays authoritative.
+    return profiles.map((p) => {
+      if (p.protocol === "custom") {
+        return {
+          profileId: p.meta.id,
+          compatible: false,
+          reason: "customMultiOutbound",
+        };
+      }
+      const chain = chainForcedCore(p, profiles);
+      if (chain.conflict) {
+        return { profileId: p.meta.id, compatible: false, reason: "coreConflict" };
+      }
+      if (chain.forced && chain.forced !== engine) {
+        return {
+          profileId: p.meta.id,
+          compatible: false,
+          reason: "forcedCoreMismatch",
+        };
+      }
+      return {
+        profileId: p.meta.id,
+        compatible: true,
+        reason: null,
+        memberKey: `mock:${p.meta.id}`,
+        identity: {
+          protocol: p.protocol,
+          address: profileAddress(p),
+          port: profilePort(p),
+          remarks: p.meta.remarks,
+        },
+      };
+    });
+  },
+
+  async resolveProxyGroupMembers(group: ProxyGroup): Promise<ResolvedProxyGroupMembers> {
+    return resolveMembersSync(group);
   },
 
   // Dev stand-in for the backend's server-side apply: fetch + filter + stamp +
@@ -445,6 +910,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       }));
     const others = state.profiles.filter((p) => p.meta.subId !== sub.id);
     state = { ...state, profiles: [...others, ...mapped] };
+    refreshMockProxyGroups();
     return this.readState();
   },
 
@@ -586,13 +1052,22 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return { ok: true };
   },
 
-  // Dev stub: the generated per-protocol default table (no capability matrix — the
-  // real answer lives behind the backend's `resolveCores`).
+  // Mock parity with `core::resolve_core` as far as the mock reaches: the
+  // chain's forced core, else the profile's core preference, else the protocol
+  // default. A preference is not a capability, so it never pins the core.
   async resolveCores(profiles: Profile[]) {
-    return profiles.map((p) => ({
-      resolved: p.meta.coreType ?? DEFAULT_CORE_BY_PROTOCOL[p.protocol],
-      forced: null,
-    }));
+    return profiles.map((p) => {
+      const chain = chainForcedCore(p, profiles);
+      if (chain.conflict) {
+        return {
+          resolved: DEFAULT_CORE_BY_PROTOCOL[p.protocol],
+          forced: null,
+          conflict: chain.conflict,
+        };
+      }
+      const preferred = p.meta.coreType ?? DEFAULT_CORE_BY_PROTOCOL[p.protocol];
+      return { resolved: chain.forced ?? preferred, forced: chain.forced };
+    });
   },
 
   // Dev stub: every other stored profile (no loop check — the real answer lives
@@ -607,8 +1082,78 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return [];
   },
 
-  async checkReadiness(_profileId?: string): Promise<ReadinessReport> {
-    return { profileId: _profileId ?? null, engine: null, ok: true, issues: [] };
+  async checkReadiness(target?: string | ActiveTarget | null): Promise<ReadinessReport> {
+    const norm = normalizeActiveTarget(target ?? state.activeTarget);
+    const profileId = norm?.kind === "profile" ? norm.id : null;
+    if (norm?.kind !== "proxyGroup") {
+      return { profileId, target: norm, engine: "xray", ok: true, issues: [] };
+    }
+    // Mock parity with the backend's group readiness: not found, empty, a
+    // missing membership source, or a member the group's engine cannot run.
+    const group = state.proxyGroups.find((x) => x.id === norm.id);
+    if (!group) {
+      return {
+        profileId: null,
+        target: norm,
+        engine: null,
+        ok: false,
+        issues: [{ kind: "groupNotFound", id: norm.id }],
+      };
+    }
+    const issues: ReadinessReport["issues"] = [];
+    if (group.members.length === 0) issues.push({ kind: "groupEmpty", id: group.id });
+    if (
+      group.membership.kind === "folder" &&
+      !state.groups.some((x) => x.id === group.membership.folderId)
+    ) {
+      issues.push({
+        kind: "groupSourceNotFound",
+        group_id: group.id,
+        source_kind: "folder",
+        source_id: group.membership.folderId,
+      });
+    }
+    if (
+      group.membership.kind === "subscription" &&
+      !state.subscriptions.some((x) => x.id === group.membership.subId)
+    ) {
+      issues.push({
+        kind: "groupSourceNotFound",
+        group_id: group.id,
+        source_kind: "subscription",
+        source_id: group.membership.subId,
+      });
+    }
+    for (const member of group.members) {
+      const profile = member.profileId
+        ? state.profiles.find((p) => p.meta.id === member.profileId)
+        : undefined;
+      if (!profile || profile.protocol === "custom") {
+        issues.push({
+          kind: "groupMemberUnavailable",
+          group_id: group.id,
+          member_key: member.key,
+        });
+        continue;
+      }
+      const chain = chainForcedCore(profile, state.profiles);
+      if (chain.conflict) {
+        issues.push({
+          kind: "configError",
+          message: `proxy group "${group.id}", member "${member.key}": chain core conflict`,
+        });
+        continue;
+      }
+      if (chain.forced && chain.forced !== group.engine) {
+        issues.push({
+          kind: "groupEngineMismatch",
+          group_id: group.id,
+          expected: group.engine,
+          actual: chain.forced,
+        });
+      }
+    }
+    return { profileId: null, target: norm, engine: group.engine, ok: issues.length === 0, issues };
   },
 
   // Dev stub: no clash check (the real answer lives behind the backend's
@@ -708,7 +1253,8 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return {
       exportJson: exportRoutePackage(route, blocks),
       flatJson: flattenRoute(route, blocks),
-      namesProfiles: routeNamesProfiles(route, blocks),
+      namesProfiles: routeNamesTarget(route, blocks, "profile"),
+      namesGroups: routeNamesTarget(route, blocks, "proxyGroup"),
     };
   },
 
@@ -749,12 +1295,19 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       if (!Array.isArray(val) || val.length === 0) return [];
       const rules: RoutingRule[] = [];
       for (const item of val) {
-        if (!item || typeof item !== "object" || typeof item.outboundTag !== "string") return [];
+        const rawTarget =
+          item.target ??
+          (typeof item.outboundTag === "string" ? routeTargetFromLegacy(item.outboundTag) : null);
+        if (!item || typeof item !== "object" || !rawTarget) return [];
+        const target: RouteTarget =
+          typeof rawTarget === "object"
+            ? (rawTarget as RouteTarget)
+            : routeTargetFromLegacy(String(rawTarget));
         rules.push({
           id: typeof item.id === "string" && item.id.trim() ? item.id : uid(),
           remarks: typeof item.remarks === "string" ? item.remarks : "",
           enabled: item.enabled !== false,
-          outboundTag: item.outboundTag,
+          target,
           domain: Array.isArray(item.domain) ? item.domain : undefined,
           ip: Array.isArray(item.ip) ? item.ip : undefined,
           port: typeof item.port === "string" ? item.port : undefined,

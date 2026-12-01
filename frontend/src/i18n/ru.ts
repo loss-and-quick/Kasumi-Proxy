@@ -48,6 +48,8 @@ const ru = {
   "tray.show": "Показать",
   "tray.quit": "Выход",
   "tray.recent": "Недавние профили",
+  "tray.modeAuto": "Авто",
+  "tray.modeManual": "Вручную",
   "overview.profilesCounter": "Профили",
   "overview.groupsCounter": "Группы",
   "overview.subsCounter": "Подписки",
@@ -982,6 +984,21 @@ const ru = {
     many: "# клиентских настроек из конфигов провайдера пропущено и не применено",
     other: "# клиентские настройки из конфигов провайдера пропущены и не применены",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    one: "# участник группы ссылается на неподдерживаемый сервис или неизвестный тег",
+    few: "# участника группы ссылаются на неподдерживаемый сервис или неизвестный тег",
+    many: "# участников группы ссылаются на неподдерживаемый сервис или неизвестный тег",
+    other: "# участников группы ссылаются на неподдерживаемый сервис или неизвестный тег",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    other: "Пропущены дубликаты участников группы: #",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    one: "# вложенная прокси-группа пропущена",
+    few: "# вложенные прокси-группы пропущены",
+    many: "# вложенных прокси-групп пропущено",
+    other: "# вложенных прокси-групп пропущено",
+  }),
   "subs.menu.more": "Ещё",
   "subs.menu.history": "Изменения от провайдера",
   "subs.menu.historySub": plural("count", {
@@ -1404,8 +1421,26 @@ const ru = {
   "store.sub.updating": "Обновление {name}…",
   "store.sub.noneEnabled": "Нет включённых подписок для обновления",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(Number(count), { one: "# профиль", few: "# профиля", many: "# профилей", other: "# профиля" }, runtime)}`;
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(
+      Number(count),
+      { one: "# профиль", few: "# профиля", many: "# профилей", other: "# профиля" },
+      runtime,
+    );
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        {
+          one: "# прокси-группа",
+          few: "# прокси-группы",
+          many: "# прокси-групп",
+          other: "# прокси-группы",
+        },
+        runtime,
+      );
+      return `${name}: ${pStr}, ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1592,7 +1627,8 @@ const ru = {
     "Маршрут с блоками для Kasumi Proxy. Привязки к профилям остаются здесь.",
   "routes.share.asListHint":
     "Все его правила одним обычным списком — для других клиентов или режима Custom.",
-  "routes.share.profilesNote": "Правила с выходом через профиль экспортируются как «Прокси».",
+  "routes.share.profilesNote":
+    "Цели профилей сохраняются в общем файле, но действуют только на этом устройстве и после импорта их нужно выбрать заново.",
   "routes.share.import": "Импорт маршрута",
   "routes.share.importLabel": "Маршрут для импорта",
   "routes.share.importHint": "Вставьте JSON маршрута или ссылку happ://routing",
@@ -1620,6 +1656,134 @@ const ru = {
     "С какими правилами маршрутизации работает профиль в режиме «Редактор правил».",
   "overview.route": "Маршрут: {route}",
   "overview.routeOpen": "Открыть маршрут",
+  "proxyGroups.title": "Прокси-группы",
+  "proxyGroups.emptyTitle": "Прокси-групп пока нет",
+  "proxyGroups.emptyHint":
+    "Прокси-группа направляет трафик через несколько серверов с ручным переключением или автовыбором по задержке. Папки служат только для упорядочивания профилей.",
+  "proxyGroups.create": "Новая прокси-группа",
+  "proxyGroups.memberCount": plural("count", {
+    one: "# участник",
+    few: "# участника",
+    many: "# участников",
+    other: "# участника",
+  }),
+  "proxyGroups.mode.manual": "Вручную",
+  "proxyGroups.mode.auto": "Авто",
+  "proxyGroups.origin.subscription": "Подписка",
+  "proxyGroups.sheet.active": "Активна",
+  "proxyGroups.sheet.activate": "Сделать активной",
+  "proxyGroups.sheet.edit": "Изменить",
+  "proxyGroups.sheet.clone": "Клонировать",
+  "proxyGroups.sheet.cloneToEdit": "Клонировать для редактирования",
+  "proxyGroups.sheet.delete": "Удалить группу",
+  "proxyGroups.sheet.members": "Участники",
+  "proxyGroups.sheet.subscriptionBanner":
+    "Управляется подпиской и защищена от изменений. Клонируйте, чтобы создать редактируемую копию.",
+  "proxyGroups.sheet.probeSummary":
+    "Проверка задержки каждые {interval} с. Настроить в Настройках.",
+  "proxyGroups.sheet.status.applying": "Применение…",
+  "proxyGroups.sheet.status.current": "Текущий",
+  "proxyGroups.sheet.status.lastKnown": "Последний известный",
+
+  "proxyGroups.sheet.status.unhealthy": "Недоступен",
+  "proxyGroups.sheet.memberUnavailable": "Профиль отсутствует или удалён",
+  "proxyGroups.sheet.tcpPing": "TCP пинг",
+  "proxyGroups.sheet.realPing": "Реальный пинг",
+  "proxyGroups.editor.newTitle": "Новая прокси-группа",
+  "proxyGroups.editor.editTitle": "Редактирование прокси-группы",
+  "proxyGroups.editor.name": "Название группы",
+  "proxyGroups.editor.nameRequired": "Укажите название группы",
+  "proxyGroups.editor.nameHint":
+    "При выборе папки или подписки пустое имя автоматически заполняется названием выбранного источника.",
+  "proxyGroups.editor.engine": "Ядро",
+  "proxyGroups.editor.mode": "Режим выбора",
+  "proxyGroups.editor.mode.manualSub":
+    "Пользователь выбирает активный сервер напрямую без перезапуска ядра",
+  "proxyGroups.editor.mode.autoSub":
+    "Ядро измеряет задержку и переключается на самый быстрый доступный узел",
+  "proxyGroups.editor.membership": "Источник участников",
+  "proxyGroups.editor.membership.explicit": "Список вручную",
+  "proxyGroups.editor.membership.folder": "Папка",
+  "proxyGroups.editor.membership.subscription": "Подписка",
+  "proxyGroups.editor.membership.filter": "Фильтр по имени (регулярное выражение)",
+  "proxyGroups.editor.membership.filterHint":
+    "В группу войдут только профили, имя которых совпадает с фильтром",
+  "proxyGroups.editor.members": "Участники",
+  "proxyGroups.editor.addMember": "Добавить участника",
+  "proxyGroups.editor.moveMemberUp": "Переместить {name} выше",
+  "proxyGroups.editor.moveMemberDown": "Переместить {name} ниже",
+  "proxyGroups.editor.removeMember": "Удалить {name}",
+  "proxyGroups.editor.emptyMembers": "Добавьте хотя бы один профиль в группу",
+  "proxyGroups.editor.save": "Сохранить",
+  "proxyGroups.editor.restartWarning":
+    "Структурные изменения (ядро, режим, состав) потребуют перезапуска активного ядра",
+  "proxyGroups.editor.readOnlyNotice":
+    "Эта группа импортирована из подписки. Её структура управляется провайдером и не может быть изменена напрямую.",
+  "proxyGroups.editor.incompatible": "Несовместимо с ядром {engine}",
+  "proxyGroups.editor.validationFailed": "Проверка совместимости участников недоступна",
+
+  "proxyGroups.editor.coreConflict": "Конфликт требований к ядру",
+  "proxyGroups.editor.singBoxUnsupported": "Не поддерживается sing-box",
+  "proxyGroups.editor.customMultiOutbound":
+    "Пользовательские multi-outbound профили нельзя добавить в группы",
+  "proxyGroups.editor.forcedCoreMismatch": "Требуется ядро {engine}",
+  "proxyGroups.editor.alreadyAdded": "Уже добавлен",
+  "proxyGroups.editor.needSub": "Выберите подписку",
+  "profilePicker.proxyGroups": "Прокси-группы",
+  "profilePicker.engineMismatch": "Требуется ядро {engine}",
+  "profilePicker.engineMismatchMixed":
+    "Не поддерживается всеми ядрами, используемыми этими маршрутами",
+  "routes.scope.proxyGroups": "Прокси-группы",
+  "proxyGroups.delete.title": "Удалить прокси-группу?",
+  "proxyGroups.delete.body": "Вы уверены, что хотите удалить «{name}»?",
+  "proxyGroups.delete.activeWarning":
+    "Эта прокси-группа сейчас выбрана в качестве активного подключения. Её удаление остановит работу ядра.",
+  "proxyGroups.delete.routesWarning": "Привязана к маршрутам: {routes}",
+  "proxyGroups.delete.rulesWarning": "Используется в правилах маршрутизации: {rules}",
+  "proxyGroups.delete.finalWarning": "Используется как конечное назначение маршрутов: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "Этот профиль входит в прокси-группы: {groups}. При удалении он станет недоступен в этих группах.",
+  "settings.proxyGroups": "Прокси-группы",
+  "settings.groupMemberLimit": "Лимит участников в группе",
+  "settings.groupMemberLimitSub":
+    "Максимум профилей в одной прокси-группе (ручной и динамической). Без верхнего предела; фоновый трафик растёт с числом участников.",
+  "settings.groupProbeInterval": "Интервал проверки задержки авто-групп",
+  "settings.groupProbeIntervalSub":
+    "Частота фоновой проверки узлов в авто-группах. Частые проверки увеличивают расход трафика.",
+  "settings.groupProbeInterval.custom": "Свой ({seconds} с)",
+  "subs.proxyGroupsCount": plural("count", {
+    one: "# группа",
+    few: "# группы",
+    many: "# групп",
+    other: "# группы",
+  }),
+  "proxyGroups.sheet.status.fallback": "Резерв",
+  "proxyGroups.sheet.status.desired": "Выбран",
+  "proxyGroups.sheet.status.stale": "Устарело",
+  "proxyGroups.sheet.status.fallbackActive": "Переключено на резервный узел",
+  "proxyGroups.sheet.excludedHint": "Исключено несовместимых профилей: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "Достигнут лимит участников ({limit}). Другие профили могут быть скрыты.",
+  "readiness.groupNotFound": "Прокси-группа не найдена",
+  "readiness.groupEmpty": "В прокси-группе нет участников",
+  "readiness.groupMemberUnavailable": "Выбранный участник группы недоступен",
+  "readiness.groupEngineMismatch": "Прокси-группа требует {expected}, но активно ядро {actual}",
+  "readiness.groupSourceNotFound": "Источник прокси-группы не найден",
+  "routes.share.proxyGroupsNote":
+    "Правила с назначением в прокси-группу локальны для устройства и потребуют повторного выбора при импорте.",
+  "settings.groupProbeInterval.30s": "30 с",
+  "settings.groupProbeInterval.1m": "1 мин",
+  "settings.groupProbeInterval.3m": "3 мин",
+  "settings.groupProbeInterval.5m": "5 мин",
+  "settings.groupProbeInterval.10m": "10 мин",
+  "proxyGroups.cloneName": "{name} (Копия)",
+  "proxyGroups.cloned": "Скопировано «{name}»",
+  "proxyGroups.cloneLimitReached": "Достигнут предел групп прокси ({limit})",
+
+  "proxyGroups.cloneNameTooLong": "Имя длиннее {limit} символов",
+
+  "proxyGroups.editor.incompatibleMembersError":
+    "Некоторые участники несовместимы с {engine}: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default ru;

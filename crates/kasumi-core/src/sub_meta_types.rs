@@ -97,6 +97,18 @@ pub enum SubWarning {
         count: u32,
         paths: Vec<String>,
     },
+    /// Group members referencing unsupported service outbounds or unknown tags.
+    GroupMembersUnsupported {
+        count: u32,
+    },
+    /// Duplicate group members omitted while importing.
+    DuplicateGroupMembers {
+        count: u32,
+    },
+    /// Nested proxy groups in sing-box config (not supported in v1).
+    NestedGroupsUnsupported {
+        count: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]

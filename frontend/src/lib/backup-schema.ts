@@ -6,4 +6,4 @@ import { AppState_DeserializeSchema } from "../generated/schemas";
  *  lift an old profile before typing it, leaving out one that still doesn't fit. */
 export const BackupSchema = AppState_DeserializeSchema.extend({
   profiles: z.array(z.unknown()).optional(),
-});
+}).passthrough();

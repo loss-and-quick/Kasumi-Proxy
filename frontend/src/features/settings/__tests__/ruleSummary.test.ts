@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import type { RoutingRule } from "../../../generated/bindings";
 import { type I18nFormatters, loadLocale, type Translate, translate } from "../../../i18n";
+import type { RoutingRule } from "../../../lib/bridge";
 import { ruleSummary } from "../helpers";
 
 const mockFormatters: I18nFormatters = {
@@ -13,7 +13,7 @@ const rule = (fields: Partial<RoutingRule>): RoutingRule => ({
   id: "r1",
   remarks: "test rule",
   enabled: true,
-  outboundTag: "proxy",
+  target: { kind: "active" },
   ...fields,
 });
 
@@ -33,7 +33,7 @@ describe("ruleSummary", () => {
 
   it("shows packages when rule specifies only package names", () => {
     const summary = ruleSummary(
-      rule({ packageName: ["com.example.app"], outboundTag: "direct" }),
+      rule({ packageName: ["com.example.app"], target: { kind: "direct" } }),
       tEn,
       mockFormatters,
     );
@@ -44,7 +44,7 @@ describe("ruleSummary", () => {
 
   it("shows source IPs when rule specifies only source IP", () => {
     const summary = ruleSummary(
-      rule({ sourceIp: ["192.168.1.0/24"], outboundTag: "block" }),
+      rule({ sourceIp: ["192.168.1.0/24"], target: { kind: "block" } }),
       tEn,
       mockFormatters,
     );

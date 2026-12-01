@@ -29,3 +29,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # A rejected config fails the test — and therefore this script.
 cargo test --manifest-path "$ROOT/Cargo.toml" \
 	-p kasumi-core --test core_validation -- --nocapture
+
+# Run the real-core group runtime integration tests (gated on staged binaries).
+cargo test --manifest-path "$ROOT/Cargo.toml" \
+	-p kasumi-backend --test group_runtime -- --nocapture

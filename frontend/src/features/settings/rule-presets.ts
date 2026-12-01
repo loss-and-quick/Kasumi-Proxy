@@ -4,8 +4,8 @@
 // RoutingRule (with a generated id) in the open block when the user taps it.
 // ============================================================
 
-import type { RoutingRule } from "../../generated/bindings";
 import type { DictKey } from "../../i18n";
+import type { RoutingRule } from "../../lib/bridge";
 import { uid } from "../../lib/utils";
 
 export type QuickRule = {
@@ -20,25 +20,25 @@ export const QUICK_RULES: QuickRule[] = [
     id: "ads",
     labelKey: "settings.rulePreset.ads",
     icon: "block",
-    rule: { outboundTag: "block", domain: ["geosite:category-ads-all"] },
+    rule: { target: { kind: "block" }, domain: ["geosite:category-ads-all"] },
   },
   {
     id: "private",
     labelKey: "settings.rulePreset.private",
     icon: "near_me",
-    rule: { outboundTag: "direct", ip: ["geoip:private"] },
+    rule: { target: { kind: "direct" }, ip: ["geoip:private"] },
   },
   {
     id: "cn",
     labelKey: "settings.rulePreset.cn",
     icon: "public",
-    rule: { outboundTag: "direct", domain: ["geosite:cn"], ip: ["geoip:cn"] },
+    rule: { target: { kind: "direct" }, domain: ["geosite:cn"], ip: ["geoip:cn"] },
   },
   {
     id: "quic",
     labelKey: "settings.rulePreset.blockQuic",
     icon: "block",
-    rule: { outboundTag: "block", network: "udp", port: "443" },
+    rule: { target: { kind: "block" }, network: "udp", port: "443" },
   },
 ];
 

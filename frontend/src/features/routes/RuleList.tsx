@@ -7,8 +7,8 @@
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { Btn, Chip, ListRow, Sortable, Switch, useSortableSensors } from "../../components";
-import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
+import type { RoutingRule } from "../../lib/bridge";
 import type { RuleBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
@@ -33,7 +33,9 @@ export function RuleList({
   const reorderRoutingRules = useAppStore((s) => s.reorderRoutingRules);
   const rules = block.rules;
   const labels = useProfileLabels();
-  const profileName = (tag: string) => outboundLabel(tag, t, labels);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
+  const targetName = (target: RoutingRule["target"]) =>
+    outboundLabel(target, t, labels, proxyGroups);
   const fallbackText = useTargetFallbackText();
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
@@ -66,10 +68,10 @@ export function RuleList({
                       title={rule.remarks || t("settings.routingRuleDefault", { n: index + 1 })}
                       sub={
                         <>
-                          {ruleSummary(rule, t, formatters, profileName)}
-                          {fallbackText(rule.outboundTag) && (
+                          {ruleSummary(rule, t, formatters, targetName)}
+                          {fallbackText(rule.target) && (
                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
-                              {fallbackText(rule.outboundTag)}
+                              {fallbackText(rule.target)}
                             </div>
                           )}
                           {index === catchAllIndex && (

@@ -15,13 +15,14 @@ mod watchers;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use tokio::sync::{Mutex, broadcast};
 
-use kasumi_core::contract::PushFrame;
+use kasumi_core::contract::{GroupRuntime, PushFrame};
 use kasumi_core::mutate::{Backup, MutationIntent};
+use kasumi_core::proxy_group::{ActiveTarget, ProxyGroupMode};
 
 use crate::commands::{self, BackupRestored, Command, CommandError, Response};
 use crate::platform::Platform;
@@ -34,10 +35,17 @@ use self::status::ProbeVerdict;
 
 const EVENT_CHANNEL_CAP: usize = 64;
 
+fn unmaterialized_member_error(group_id: &str, member_key: &str) -> String {
+    format!(
+        "member {member_key} in group {group_id} is not materialized in the running data path; restart to apply the saved selection"
+    )
+}
+
 pub struct Service {
+    self_ref: Weak<Service>,
     platform: Arc<dyn Platform>,
     /// The single in-flight lifecycle chain; held across a start/stop/restart.
-    serialize: Mutex<()>,
+    serialize: Arc<Mutex<()>>,
     /// Serializes `Mutate` writes so two concurrent edits (both transports dispatch
     /// each command on its own task) can't read-modify-write over each other.
     state_write: Mutex<()>,
@@ -49,6 +57,8 @@ pub struct Service {
     /// Per-asset last fetch attempt (ms), for the asset updater's backoff.
     asset_attempts: Mutex<HashMap<String, i64>>,
     auto_started: AtomicBool,
+    /// Bounded counter of consecutive lost-session recovery restarts.
+    lost_session_recoveries: AtomicU32,
     /// Latest connectivity-probe result; the watchdog refreshes it, `current_status`
     /// overlays it onto a process-up state to tell Connected from NoInternet.
     connectivity: StdMutex<ProbeVerdict>,
@@ -85,21 +95,24 @@ pub struct Service {
 impl Service {
     /// Build a service over `platform`, probing core versions once for status labels.
     pub async fn new(platform: Arc<dyn Platform>) -> Arc<Self> {
+        let _ = crate::fsjson::ensure_private_dir(&platform.paths().data_dir).await;
         let cores = platform
             .capabilities()
             .await
             .map(|c| c.cores)
             .unwrap_or_default();
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAP);
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
             platform,
-            serialize: Mutex::new(()),
+            serialize: Arc::new(Mutex::new(())),
             state_write: Mutex::new(()),
             events,
             cores,
             sub_attempts: Mutex::new(HashMap::new()),
             asset_attempts: Mutex::new(HashMap::new()),
             auto_started: AtomicBool::new(false),
+            lost_session_recoveries: AtomicU32::new(0),
             connectivity: StdMutex::new(ProbeVerdict::default()),
             data_path_generation: AtomicU64::new(0),
             probe_slot: AtomicU64::new(0),
@@ -120,12 +133,36 @@ impl Service {
     /// other command is the stateless dispatch.
     pub async fn dispatch(&self, cmd: Command) -> Result<Response, CommandError> {
         match cmd {
-            Command::Start { profile_id } => self.serialized(LifecycleCmd::Start(profile_id)).await,
+            Command::Start { profile_id, target } => {
+                let t = target.or_else(|| profile_id.map(ActiveTarget::profile));
+                self.serialized(LifecycleCmd::Start(t)).await
+            }
             Command::Stop => self.serialized(LifecycleCmd::Stop).await,
-            Command::Restart { profile_id } => {
-                self.serialized(LifecycleCmd::Restart(profile_id)).await
+            Command::Restart { profile_id, target } => {
+                let t = target.or_else(|| profile_id.map(ActiveTarget::profile));
+                self.serialized(LifecycleCmd::Restart(t)).await
             }
             Command::ReloadAppFilter => self.serialized(LifecycleCmd::ReloadAppFilter).await,
+            Command::SelectProxyGroupMember {
+                group_id,
+                member_key,
+            } => {
+                // Serialized with lifecycle operations and shielded from caller
+                // cancellation once the lock is acquired so persistence and
+                // runtime/native reconciliation complete atomically.
+                let ser = Arc::clone(&self.serialize).lock_owned().await;
+                let this = self
+                    .self_ref
+                    .upgrade()
+                    .ok_or_else(|| CommandError("service unavailable".into()))?;
+                tokio::spawn(async move {
+                    let _ser = ser;
+                    this.select_proxy_group_member_tx(group_id, member_key)
+                        .await
+                })
+                .await
+                .map_err(|_| CommandError("selection task failed".into()))?
+            }
             Command::Mutate { intent } => {
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
@@ -159,6 +196,7 @@ impl Service {
                     &*self.platform,
                     self,
                     &self.serialize,
+                    &self.state_write,
                     &self.sub_cookies,
                     &sub_id,
                 )
@@ -227,9 +265,244 @@ impl Service {
         self.spawn_network_watch();
         self.spawn_resume_watch();
         self.spawn_watchdog();
+        self.spawn_group_watcher();
         self.spawn_sub_updater();
         self.spawn_asset_updater();
         self.spawn_status_push();
         self.spawn_log_trim();
+    }
+
+    async fn select_proxy_group_member_tx(
+        &self,
+        group_id: String,
+        member_key: Option<String>,
+    ) -> Result<Response, CommandError> {
+        // 1. Lock order: serialize -> state_write. Validate & persist desired preference.
+        {
+            let _sw = self.state_write.lock().await;
+            let state = crate::state::read_app_state(&*self.platform)
+                .await
+                .ok_or_else(|| CommandError("app-state not found".into()))?;
+
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| CommandError(format!("group not found: {group_id}")))?;
+
+            if group.mode != ProxyGroupMode::Manual {
+                return Err(CommandError(format!(
+                    "cannot select member on non-manual group {group_id}"
+                )));
+            }
+
+            if let Some(ref key) = member_key {
+                let member = group
+                    .members
+                    .iter()
+                    .find(|member| &member.key == key)
+                    .ok_or_else(|| {
+                        CommandError(format!(
+                            "member {key} is unavailable or was deleted from group {group_id}"
+                        ))
+                    })?;
+                if let Some(reason) = kasumi_core::group_compile::unavailable_member(
+                    member,
+                    &state.profiles,
+                    group.engine,
+                ) {
+                    return Err(CommandError(format!(
+                        "member {key} is unavailable in group {group_id}: {reason}"
+                    )));
+                }
+            }
+
+            commands::run_mutation(
+                &*self.platform,
+                &MutationIntent::SelectProxyGroupMember {
+                    id: group_id.clone(),
+                    member_key: member_key.clone(),
+                },
+            )
+            .await?;
+        }
+
+        // 2. Distinguish an unrelated secondary group (not materialized in the
+        // running session -> save-only succeeds) from a running group whose
+        // member is not materialized or whose control session is unavailable.
+        enum RunningGroupTarget {
+            NotRunning,
+            SessionLost {
+                generation: u64,
+                materialized: kasumi_core::group_compile::MaterializedGroup,
+            },
+            Live {
+                generation: u64,
+                client: crate::group_control::CoreGroupClient,
+                materialized: kasumi_core::group_compile::MaterializedGroup,
+            },
+        }
+
+        let target = {
+            let r_lock = self.running_config.lock().unwrap();
+            match r_lock.as_ref() {
+                None => RunningGroupTarget::NotRunning,
+                Some(running) => match running.config.groups.get(&group_id) {
+                    None => RunningGroupTarget::NotRunning,
+                    Some(mat_grp) => match running.control_session.as_ref() {
+                        Some(session) => RunningGroupTarget::Live {
+                            generation: running.generation,
+                            client: session.client(),
+                            materialized: session
+                                .groups
+                                .get(&group_id)
+                                .cloned()
+                                .unwrap_or_else(|| mat_grp.clone()),
+                        },
+                        None => RunningGroupTarget::SessionLost {
+                            generation: running.generation,
+                            materialized: mat_grp.clone(),
+                        },
+                    },
+                },
+            }
+        };
+
+        match target {
+            RunningGroupTarget::NotRunning => {
+                self.emit_status().await;
+                Ok(Response::Ok)
+            }
+            RunningGroupTarget::SessionLost {
+                generation,
+                materialized,
+            } => {
+                let reason = match member_key.as_deref() {
+                    Some(key) if !materialized.members.iter().any(|m| m.key == key) => {
+                        unmaterialized_member_error(&group_id, key)
+                    }
+                    _ => format!(
+                        "control session for group {group_id} is unavailable; restart to apply"
+                    ),
+                };
+                {
+                    let mut running = self.running_config.lock().unwrap();
+                    if let Some(path) = running.as_mut().filter(|r| r.generation == generation) {
+                        path.selection_revision += 1;
+                        let entry =
+                            path.group_runtimes
+                                .entry(group_id.clone())
+                                .or_insert_with(|| GroupRuntime {
+                                    group_id: group_id.clone(),
+                                    desired_member_key: None,
+                                    effective_member_key: None,
+                                    members: Vec::new(),
+                                    error: None,
+                                    stale: false,
+                                });
+                        entry.desired_member_key = member_key;
+                        entry.error = Some(reason.clone());
+                        entry.stale = true;
+                    }
+                }
+                self.emit_status().await;
+                Err(CommandError(reason))
+            }
+            RunningGroupTarget::Live {
+                generation,
+                client,
+                materialized,
+            } => {
+                if let Some(key) = member_key.as_deref()
+                    && !materialized.members.iter().any(|m| m.key == key)
+                {
+                    let reason = unmaterialized_member_error(&group_id, key);
+                    {
+                        let mut running = self.running_config.lock().unwrap();
+                        if let Some(path) = running.as_mut().filter(|r| r.generation == generation)
+                        {
+                            path.selection_revision += 1;
+                            let entry =
+                                path.group_runtimes
+                                    .entry(group_id.clone())
+                                    .or_insert_with(|| GroupRuntime {
+                                        group_id: group_id.clone(),
+                                        desired_member_key: None,
+                                        effective_member_key: None,
+                                        members: Vec::new(),
+                                        error: None,
+                                        stale: false,
+                                    });
+                            entry.desired_member_key = Some(key.to_string());
+                            entry.error = Some(reason.clone());
+                        }
+                    }
+                    self.emit_status().await;
+                    return Err(CommandError(reason));
+                }
+
+                let target_member = match member_key.as_deref() {
+                    Some(key) => materialized
+                        .members
+                        .iter()
+                        .find(|m| m.key == key)
+                        .ok_or_else(|| CommandError(unmaterialized_member_error(&group_id, key)))?,
+                    None => materialized.members.first().ok_or_else(|| {
+                        CommandError(format!("no selectable member in group {group_id}"))
+                    })?,
+                };
+
+                let result = client
+                    .apply_and_verify_manual(&materialized, target_member)
+                    .await;
+
+                let mut invalidate_root = false;
+                {
+                    let mut running = self.running_config.lock().unwrap();
+                    if let Some(path) = running.as_mut().filter(|r| r.generation == generation) {
+                        path.selection_revision += 1;
+                        let entry =
+                            path.group_runtimes
+                                .entry(group_id.clone())
+                                .or_insert_with(|| GroupRuntime {
+                                    group_id: group_id.clone(),
+                                    desired_member_key: None,
+                                    effective_member_key: None,
+                                    members: Vec::new(),
+                                    error: None,
+                                    stale: false,
+                                });
+                        entry.desired_member_key =
+                            member_key.or_else(|| Some(target_member.key.clone()));
+                        let root_changed = match &result {
+                            Ok(verified_key) => {
+                                let changed = entry.stale
+                                    || entry.effective_member_key.as_ref() != Some(verified_key);
+                                entry.effective_member_key = Some(verified_key.clone());
+                                entry.error = None;
+                                entry.stale = false;
+                                changed
+                            }
+                            Err(e) => {
+                                entry.error = Some(e.to_string());
+                                entry.stale = true;
+                                true
+                            }
+                        };
+                        invalidate_root = materialized.is_root && root_changed;
+                    }
+                }
+                if invalidate_root {
+                    self.invalidate_root_connectivity();
+                }
+                self.emit_status().await;
+                if let Err(e) = result {
+                    return Err(CommandError(format!(
+                        "failed to switch member for group {group_id}: {e}"
+                    )));
+                }
+                Ok(Response::Ok)
+            }
+        }
     }
 }

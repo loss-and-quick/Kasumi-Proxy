@@ -470,6 +470,22 @@ pub fn chain_conflicts(p: &Profile, profiles: &[Profile]) -> Vec<HopConflict> {
         .collect()
 }
 
+/// Whether a typed profile and its entire proxy chain can be built on `engine`.
+/// Custom multi-outbound profiles cannot be proxy group members.
+pub fn can_profile_build_on_engine(p: &Profile, profiles: &[Profile], engine: CoreEngine) -> bool {
+    if matches!(p, Profile::Custom(_)) {
+        return false;
+    }
+    if core_conflict(p).is_some() {
+        return false;
+    }
+    match chain_forced_core(p, profiles) {
+        Ok(Some((e, _))) => e == engine,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// The core a profile runs on when nothing forces it: its override, else the
 /// per-protocol table, else the protocol default.
 pub fn preferred_core(p: &Profile, s: &AdvancedSettings) -> CoreEngine {

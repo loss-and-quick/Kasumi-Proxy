@@ -23,7 +23,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   const groups = useAppStore((s) => s.groups);
   const subscriptions = useAppStore((s) => s.subscriptions);
   const profiles = useAppStore((s) => s.profiles);
-  const activeId = useAppStore((s) => s.activeId);
+  const activeId = useAppStore((s) => s.activeProfileId);
   const addGroup = useAppStore((s) => s.addGroup);
   const renameGroup = useAppStore((s) => s.renameGroup);
   const removeGroup = useAppStore((s) => s.removeGroup);

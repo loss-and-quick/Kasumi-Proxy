@@ -6,9 +6,9 @@
 
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { Btn, confirm, Field, SectionLabel, Sheet } from "../../components";
-import type { RoutingRule } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { linkInputText } from "../../lib/add-input";
+import type { RoutingRule } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
 import { nativeDialogsAvailable, openTextFile, saveTextFile } from "../../lib/native-dialog";
 import { errorMessage } from "../../store/errors";

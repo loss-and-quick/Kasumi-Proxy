@@ -24,9 +24,7 @@ use kasumi_core::contract::{
 };
 use kasumi_core::enums::wire_value;
 use kasumi_core::state::RoutingMode;
-#[cfg(target_os = "linux")]
-use kasumi_log::ks_warn;
-use kasumi_log::{Area, ks_error, ks_info};
+use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
 pub mod defaults;
 pub mod desktop;
@@ -602,6 +600,30 @@ pub fn export_generated() {
     std::fs::write(defaults::DEFAULTS_PATH, defaults::render()).expect("export defaults");
 }
 
+async fn forward_push_frames<F>(
+    service: &Service,
+    mut frames: tokio::sync::broadcast::Receiver<PushFrame>,
+    mut emit: F,
+) where
+    F: FnMut(PushFrame),
+{
+    loop {
+        match frames.recv().await {
+            Ok(frame) => emit(frame),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                ks_warn!(
+                    Area::Ui,
+                    "desktop push stream lagged by {skipped} frame(s); resynchronizing status"
+                );
+                if let Some(status) = service.current_status().await {
+                    emit(PushFrame::Status { value: status });
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The GUI process never elevates itself: on Linux and Windows it sets up its
@@ -769,11 +791,12 @@ pub fn run() {
                     }
                 };
 
-                // Re-emit the Service's push frames as typed events.
+                // Re-emit the Service's push frames as typed events, recovering after lag.
                 let emit_handle = handle.clone();
-                let mut frames = service.subscribe();
+                let emit_service = Arc::clone(&service);
+                let frames = service.subscribe();
                 tauri::async_runtime::spawn(async move {
-                    while let Ok(frame) = frames.recv().await {
+                    forward_push_frames(&emit_service, frames, |frame| {
                         let _ = match frame {
                             PushFrame::Status { value } => StatusChanged(value).emit(&emit_handle),
                             PushFrame::SubApplied { value } => {
@@ -783,7 +806,8 @@ pub fn run() {
                                 AssetsUpdated(value).emit(&emit_handle)
                             }
                         };
-                    }
+                    })
+                    .await;
                 });
 
                 // Publish; the watch retains it, so even after `tx` drops here every
@@ -895,5 +919,62 @@ mod tests {
             .unwrap_err();
         assert_ne!(err.to_string(), RESTART);
         assert_eq!(err.to_string(), "core binary missing");
+    }
+
+    #[tokio::test]
+    async fn push_forwarding_recovers_after_broadcast_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform: Arc<dyn Platform> =
+            Arc::new(DesktopPlatform::with_paths(tempdir_paths(dir.path()), false).unwrap());
+        platform.boot_init().await.unwrap();
+        let service = Service::new(platform).await;
+
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let svc_clone = Arc::clone(&service);
+        let task = tokio::spawn(async move {
+            forward_push_frames(&svc_clone, rx, move |frame| {
+                let _ = out_tx.send(frame);
+            })
+            .await;
+        });
+
+        // Overflow the 2-slot channel so the receiver observes RecvError::Lagged.
+        for i in 0..5 {
+            let _ = tx.send(PushFrame::SubApplied {
+                value: SubAppliedEvent {
+                    sub_id: format!("s-{i}"),
+                    remarks: format!("Sub {i}"),
+                    count: i,
+                },
+            });
+        }
+        // Send one more frame after the lag burst and close the sender.
+        let _ = tx.send(PushFrame::AssetsUpdated {
+            value: AssetsUpdatedEvent {
+                remarks: vec!["geoip.dat".into()],
+                restart_pending: false,
+            },
+        });
+        drop(tx);
+
+        task.await.unwrap();
+        let mut received = Vec::new();
+        while let Ok(frame) = out_rx.try_recv() {
+            received.push(frame);
+        }
+        assert!(
+            received
+                .iter()
+                .any(|f| matches!(f, PushFrame::Status { .. })),
+            "lag recovery must resynchronize current status: {received:?}"
+        );
+        assert!(
+            received.iter().any(|f| matches!(
+                f,
+                PushFrame::AssetsUpdated { value } if value.remarks == vec!["geoip.dat"]
+            )),
+            "forwarding must continue after lag: {received:?}"
+        );
     }
 }

@@ -16,7 +16,9 @@ on:
       - scripts/binary-versions.sh
       - scripts/fetch-binaries.sh
       - scripts/binaries.json
+      - scripts/check-binary-compat.sh
       - crates/kasumi-core/**
+      - crates/kasumi-backend/**
   schedule:
     - cron: "0 0 * * 0" # Sunday — a day before the Monday release cron
   workflow_dispatch:

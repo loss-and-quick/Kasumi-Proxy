@@ -9,6 +9,7 @@
 //! by higher layers (the `Service` and the jobs module) and join this enum in their
 //! own slices; nothing here proxies them over a socket.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -24,7 +25,7 @@ use kasumi_core::core::{
     chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core,
     rule_target_fallbacks, xray_only_settings,
 };
-use kasumi_core::core_config::{CoreConfig, build_core_config};
+use kasumi_core::core_config::{CoreBuildInput, CoreConfig};
 use kasumi_core::data_path_plan::AppRouting;
 use kasumi_core::enums::{CoreEngine, wire_value};
 use kasumi_core::import_input::{
@@ -33,7 +34,11 @@ use kasumi_core::import_input::{
 };
 use kasumi_core::mutate::{Backup, ImportMode, MutationIntent, apply_mutation};
 use kasumi_core::profile::{
-    Profile, ProfileFieldIssue, Protocol, switch_protocol, validate_profile,
+    CustomOrigin, Profile, ProfileFieldIssue, Protocol, switch_protocol, validate_profile,
+};
+use kasumi_core::proxy_group::{
+    ProxyGroup, ProxyGroupLimits, ProxyGroupMemberCompatibility, ProxyGroupMode,
+    ResolvedProxyGroupMembers,
 };
 use kasumi_core::request_identity::{IdentityInput, ResolvedIdentity};
 use kasumi_core::route::{
@@ -42,12 +47,13 @@ use kasumi_core::route::{
 };
 use kasumi_core::share::{export_share_link, parse_share_links};
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
+use kasumi_core::singbox_import::ImportedGroup;
 use kasumi_core::state::{
-    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule,
-    default_app_state,
+    ActiveTarget, AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RouteTarget,
+    RoutingMode, RoutingRule, default_app_state,
 };
 use kasumi_core::sub_changes::consented_keys;
-use kasumi_core::sub_ingest::stored_for_url;
+use kasumi_core::sub_ingest::{IngestInput, ingest, stored_for_url, withhold_unavailable_profiles};
 
 pub use crate::tls_probe::TlsCertInfo;
 use kasumi_core::sub_policy::safe_provider_link;
@@ -55,7 +61,7 @@ use kasumi_log::{Area, ks_warn};
 
 use crate::fs::{read_text, write_text};
 use crate::fsjson::read_json;
-use crate::net::{FetchUrlOptions, fetch_url, used_ports};
+use crate::net::{FetchUrlOptions, fetch, fetch_deadline, used_ports};
 use crate::platform::{AppInfo, Platform};
 
 /// First port `freePorts` probes when the caller doesn't pin a start.
@@ -153,7 +159,10 @@ pub enum Command {
     WsInfo,
     #[serde(rename_all = "camelCase")]
     DumpConfig {
+        #[serde(default)]
         profile_id: String,
+        #[serde(default)]
+        target: Option<ActiveTarget>,
     },
     #[serde(rename_all = "camelCase")]
     TestLog {
@@ -267,6 +276,8 @@ pub enum Command {
     CheckReadiness {
         #[serde(default)]
         profile_id: Option<String>,
+        #[serde(default)]
+        target: Option<ActiveTarget>,
     },
     // Lifecycle: stateful, owned by the Service's serialized chain. The stateless
     // `dispatch` rejects them; `Service::dispatch` intercepts and runs them.
@@ -274,14 +285,54 @@ pub enum Command {
     Start {
         #[serde(default)]
         profile_id: Option<String>,
+        #[serde(default)]
+        target: Option<ActiveTarget>,
     },
     Stop,
     #[serde(rename_all = "camelCase")]
     Restart {
         #[serde(default)]
         profile_id: Option<String>,
+        #[serde(default)]
+        target: Option<ActiveTarget>,
     },
     ReloadAppFilter,
+    /// Select a proxy group's active member preference, applying it live if running.
+    #[serde(rename_all = "camelCase")]
+    SelectProxyGroupMember {
+        group_id: String,
+        #[serde(default)]
+        member_key: Option<String>,
+    },
+    /// Stamp imported proxy groups with subscription context, member keys, and snapshots.
+    #[serde(rename_all = "camelCase")]
+    StampImportedGroups {
+        groups: Vec<ImportedGroup>,
+        profiles: Vec<Profile>,
+        sub_id: String,
+    },
+    /// Validate candidate profiles for membership in a proxy group on the given engine.
+    #[serde(rename_all = "camelCase")]
+    ValidateProxyGroupMembers {
+        engine: CoreEngine,
+        profiles: Vec<Profile>,
+    },
+    /// Resolve dynamic or explicit members of a proxy group with capability checks and truncation (no IO).
+    #[serde(rename_all = "camelCase")]
+    ResolveProxyGroupMembers {
+        group: Box<ProxyGroup>,
+    },
+    /// Look up the route id that an active target runs with. Returns the route id, or empty string if no route matches.
+    #[serde(rename_all = "camelCase")]
+    ResolvedRoute {
+        target: ActiveTarget,
+    },
+    #[serde(rename_all = "camelCase")]
+    RouteRootEngines {
+        #[serde(default)]
+        route_ids: Option<Vec<String>>,
+    },
+    ProxyGroupLimits,
     // Fetch one subscription and apply it server-side (the same path the headless
     // updater uses), persisting and restarting the active data-path when affected.
     // Needs the Service's serializer + lifecycle, so the stateless `dispatch` rejects
@@ -363,7 +414,23 @@ pub enum Response {
     FilterRegexValid(bool),
     SubscriptionUrlSecurity(kasumi_core::sub_policy::SubscriptionUrlSecurity),
     TlsCert(Box<TlsCertInfo>),
+    FetchResult(Box<FetchSubscriptionResult>),
+    ProxyGroups(Vec<ProxyGroup>),
+    ProxyGroupMemberCompatibility(Vec<ProxyGroupMemberCompatibility>),
+    ResolvedProxyGroupMembers(Box<ResolvedProxyGroupMembers>),
+    RouteRootEngines(Vec<CoreEngine>),
+    ProxyGroupLimits(ProxyGroupLimits),
 }
+
+/// Result of fetching a subscription: parsed profiles and any imported proxy groups.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchSubscriptionResult {
+    pub profiles: Vec<Profile>,
+    pub groups: Vec<ImportedGroup>,
+}
+
+pub type FetchResult = FetchSubscriptionResult;
 
 /// A restored backup: the new state and how many of its profiles were left out.
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -378,20 +445,52 @@ pub struct BackupRestored {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ReadinessIssue {
     NoActiveProfile,
-    CoreConflict { conflict: CoreConflict },
+    NoActiveTarget,
+    GroupNotFound {
+        id: String,
+    },
+    GroupEmpty {
+        id: String,
+    },
+    GroupMemberUnavailable {
+        group_id: String,
+        member_key: String,
+    },
+    GroupEngineMismatch {
+        group_id: String,
+        expected: CoreEngine,
+        actual: CoreEngine,
+    },
+    GroupSourceNotFound {
+        group_id: String,
+        source_kind: String,
+        source_id: String,
+    },
+    CoreConflict {
+        conflict: CoreConflict,
+    },
     PortCollision(PortCollision),
-    MissingGeoAssets { assets: Vec<String> },
-    ConfigError { message: String },
+    MissingGeoAssets {
+        assets: Vec<String>,
+    },
+    ConfigError {
+        message: String,
+    },
 }
 
-/// Unified startup readiness report for a profile under current settings and routes.
+/// Unified startup readiness report for a profile or group under current settings and routes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadinessReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ActiveTarget>,
     pub engine: Option<CoreEngine>,
     pub ok: bool,
     pub issues: Vec<ReadinessIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReadinessIssue>,
 }
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
@@ -412,11 +511,21 @@ async fn list_dir(dir: &Path, suffix: &str) -> Vec<String> {
     out
 }
 
-/// Resolve a profile by id and build its launch config, then let the platform apply
-/// any OS-specific tweaks. The server-side replacement for the UI building config.
+/// Build the launch config of a profile, then let the platform apply any
+/// OS-specific tweaks.
 pub(crate) async fn build_profile_config(
     platform: &dyn Platform,
     id: &str,
+) -> Result<CoreConfig, CommandError> {
+    build_config_for_target(platform, &ActiveTarget::profile(id)).await
+}
+
+/// Resolve `target` — the active profile or proxy group — and build its launch
+/// config, then let the platform apply any OS-specific tweaks. The server-side
+/// replacement for the UI building config.
+pub(crate) async fn build_config_for_target(
+    platform: &dyn Platform,
+    target: &ActiveTarget,
 ) -> Result<CoreConfig, CommandError> {
     let paths = platform.paths();
     // The full read path (migration + normalization), so state written by an
@@ -425,19 +534,40 @@ pub(crate) async fn build_profile_config(
         .await
         .ok_or_else(|| err("app-state not found"))?;
     let profiles = &state.profiles;
-    let profile = profiles
-        .iter()
-        .find(|p| p.meta().id == id)
-        .ok_or_else(|| err(format!("profile not found: {id}")))?;
-    refuse_unavailable(platform, profile, profiles)?;
-    let rules = kasumi_core::route::resolve_route(&state, profile);
+    if let Some(id) = target.profile_id() {
+        let profile = profiles
+            .iter()
+            .find(|p| p.meta().id == id)
+            .ok_or_else(|| err(format!("profile not found: {id}")))?;
+        refuse_unavailable(platform, profile, profiles)?;
+    }
+    let rules = kasumi_core::route::resolve_route_for_target(&state, target);
     let srs_dir = paths.srs_dir.to_str().unwrap_or("");
     let settings = &state.settings;
     let host = platform.host_traits();
     // The plan normalizes the proxy mode for the host, so a non-tun mode restored
     // from a desktop backup still builds the tun an Android data path needs.
-    let mut built =
-        build_core_config(profile, settings, &rules, profiles, srs_dir, host).map_err(err)?;
+    let mut built = kasumi_core::core_config::build_target_config(CoreBuildInput {
+        target: target.clone(),
+        profiles,
+        proxy_groups: &state.proxy_groups,
+        rules: &rules,
+        settings,
+        srs_dir,
+        host,
+    })
+    .map_err(err)?;
+    // Every member of every group the config carries is an outbound this
+    // platform's core would have to run.
+    for group in built.groups.values() {
+        for member in &group.members {
+            let Some(profile) = profiles.iter().find(|p| p.meta().id == member.profile_id) else {
+                continue;
+            };
+            refuse_unavailable(platform, profile, profiles)
+                .map_err(|e| err(format!("proxy group \"{}\": {}", group.id, e.0)))?;
+        }
+    }
     if built.engine() == CoreEngine::SingBox {
         apply_singbox_cache_file(
             &mut built.config,
@@ -489,77 +619,357 @@ fn unavailable_reason(p: &Profile) -> String {
     }
 }
 
-/// Unified startup readiness check for a profile under current settings and routes.
+fn member_unavailable_issue(
+    platform: &dyn Platform,
+    group: &ProxyGroup,
+    member: &kasumi_core::proxy_group::ProxyGroupMember,
+    profiles: &[Profile],
+) -> Option<ReadinessIssue> {
+    use kasumi_core::group_compile::MemberUnavailable;
+    match kasumi_core::group_compile::unavailable_member(member, profiles, group.engine) {
+        Some(MemberUnavailable::Missing | MemberUnavailable::Custom) => {
+            Some(ReadinessIssue::GroupMemberUnavailable {
+                group_id: group.id.clone(),
+                member_key: member.key.clone(),
+            })
+        }
+        Some(MemberUnavailable::NeedsEngine(actual)) => Some(ReadinessIssue::GroupEngineMismatch {
+            group_id: group.id.clone(),
+            expected: group.engine,
+            actual,
+        }),
+        Some(MemberUnavailable::CantStart { conflict }) => Some(ReadinessIssue::ConfigError {
+            message: format!(
+                "proxy group \"{}\", member \"{}\": {conflict}",
+                group.id, member.key
+            ),
+        }),
+        Some(MemberUnavailable::BrokenChain(reason)) => Some(ReadinessIssue::ConfigError {
+            message: format!(
+                "proxy group \"{}\", member \"{}\": {reason}",
+                group.id, member.key
+            ),
+        }),
+        None => {
+            let profile = profiles
+                .iter()
+                .find(|p| Some(p.meta().id.as_str()) == member.profile_id.as_deref())?;
+            refuse_unavailable(platform, profile, profiles)
+                .err()
+                .map(|e| ReadinessIssue::ConfigError {
+                    message: format!("proxy group \"{}\": {}", group.id, e.0),
+                })
+        }
+    }
+}
+
+fn collect_group_readiness(
+    platform: &dyn Platform,
+    state: &AppState,
+    group: &ProxyGroup,
+    root_engine: CoreEngine,
+    materialized: Option<&kasumi_core::group_compile::MaterializedGroup>,
+    issues: &mut Vec<ReadinessIssue>,
+    warnings: &mut Vec<ReadinessIssue>,
+) {
+    if group.engine != root_engine {
+        issues.push(ReadinessIssue::GroupEngineMismatch {
+            group_id: group.id.clone(),
+            expected: root_engine,
+            actual: group.engine,
+        });
+        return;
+    }
+    if group.members.is_empty() {
+        issues.push(ReadinessIssue::GroupEmpty {
+            id: group.id.clone(),
+        });
+        return;
+    }
+
+    let mut usable_keys = HashSet::new();
+    let mut member_issues = Vec::new();
+    for member in &group.members {
+        if let Some(issue) = member_unavailable_issue(platform, group, member, &state.profiles) {
+            member_issues.push((member.key.as_str(), issue));
+        } else {
+            usable_keys.insert(member.key.as_str());
+        }
+    }
+
+    let has_usable = materialized
+        .map(|m| !m.members.is_empty())
+        .unwrap_or(!usable_keys.is_empty());
+
+    if !has_usable {
+        for (_, issue) in member_issues {
+            issues.push(issue);
+        }
+        return;
+    }
+
+    let selected_key = (group.mode == ProxyGroupMode::Manual)
+        .then_some(group.selected_member_key.as_deref())
+        .flatten();
+    for (key, issue) in member_issues {
+        if selected_key == Some(key) {
+            issues.push(issue);
+        } else {
+            warnings.push(issue);
+        }
+    }
+}
+
+fn rule_target_group_ids(state: &AppState, target: &ActiveTarget) -> Vec<String> {
+    if state.settings.routing_mode != RoutingMode::Rules {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for rule in kasumi_core::route::resolve_route_for_target(state, target) {
+        if !rule.enabled {
+            continue;
+        }
+        if let RouteTarget::ProxyGroup { id } = rule.target
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Unified startup readiness check for a target under current settings and routes.
 pub(crate) async fn check_readiness(
     platform: &dyn Platform,
-    profile_id: Option<&str>,
+    target: Option<&ActiveTarget>,
 ) -> Result<ReadinessReport, CommandError> {
     let state = crate::state::read_app_state(platform)
         .await
         .unwrap_or_else(default_app_state);
 
-    let id = profile_id
-        .filter(|s| !s.is_empty())
-        .or(state.active_id.as_deref());
-    let Some(id) = id else {
+    let target = target.cloned().or_else(|| state.active_target.clone());
+    let Some(target) = target else {
         return Ok(ReadinessReport {
             profile_id: None,
+            target: None,
             engine: None,
             ok: false,
-            issues: vec![ReadinessIssue::NoActiveProfile],
-        });
-    };
-    let Some(profile) = state.profiles.iter().find(|p| p.meta().id == id) else {
-        return Ok(ReadinessReport {
-            profile_id: Some(id.to_string()),
-            engine: None,
-            ok: false,
-            issues: vec![ReadinessIssue::NoActiveProfile],
+            issues: vec![
+                ReadinessIssue::NoActiveProfile,
+                ReadinessIssue::NoActiveTarget,
+            ],
+            ..Default::default()
         });
     };
 
-    let mut issues = Vec::new();
+    match target {
+        ActiveTarget::Profile { ref id } => {
+            let Some(profile) = state.profiles.iter().find(|p| p.meta().id == *id) else {
+                return Ok(ReadinessReport {
+                    profile_id: Some(id.clone()),
+                    target: Some(ActiveTarget::Profile { id: id.clone() }),
+                    engine: None,
+                    ok: false,
+                    issues: vec![ReadinessIssue::NoActiveProfile],
+                    ..Default::default()
+                });
+            };
 
-    if let Some(c) = state
-        .settings
-        .port_collision(platform.supports_proxy_modes())
-    {
-        issues.push(ReadinessIssue::PortCollision(c));
-    }
+            let mut issues = Vec::new();
+            let mut warnings = Vec::new();
 
-    let engine = match kasumi_core::core::resolve_core(profile, &state.settings, &state.profiles) {
-        Ok(engine) => Some(engine),
-        Err(conflict) => {
-            issues.push(ReadinessIssue::CoreConflict { conflict });
-            None
-        }
-    };
+            if let Some(c) = state
+                .settings
+                .port_collision(platform.supports_proxy_modes())
+            {
+                issues.push(ReadinessIssue::PortCollision(c));
+            }
 
-    if let Some(engine) = engine {
-        match build_profile_config(platform, id).await {
-            Ok(built) => {
-                let cfg_text = serde_json::to_string_pretty(&built.config)
-                    .map_err(|e| CommandError(e.to_string()))?;
-                let missing = crate::lifecycle::missing_geo_assets(platform, engine, &cfg_text);
-                if !missing.is_empty() {
-                    issues.push(ReadinessIssue::MissingGeoAssets { assets: missing });
+            let engine =
+                match kasumi_core::core::resolve_core(profile, &state.settings, &state.profiles) {
+                    Ok(engine) => Some(engine),
+                    Err(conflict) => {
+                        issues.push(ReadinessIssue::CoreConflict { conflict });
+                        None
+                    }
+                };
+
+            if let Some(engine) = engine {
+                match build_profile_config(platform, id).await {
+                    Ok(built) => {
+                        let cfg_text = serde_json::to_string_pretty(&built.config)
+                            .map_err(|e| CommandError(e.to_string()))?;
+                        let missing =
+                            crate::lifecycle::missing_geo_assets(platform, engine, &cfg_text);
+                        if !missing.is_empty() {
+                            issues.push(ReadinessIssue::MissingGeoAssets { assets: missing });
+                        }
+                        for (gid, mat_group) in &built.groups {
+                            if let Some(pg) = state.proxy_groups.iter().find(|g| &g.id == gid) {
+                                collect_group_readiness(
+                                    platform,
+                                    &state,
+                                    pg,
+                                    engine,
+                                    Some(mat_group),
+                                    &mut issues,
+                                    &mut warnings,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let own_config = matches!(
+                            profile,
+                            Profile::Custom(c) if c.origin == CustomOrigin::User
+                        );
+                        let before_len = issues.len();
+                        if !own_config {
+                            for gid in rule_target_group_ids(&state, &target) {
+                                match state.proxy_groups.iter().find(|g| g.id == gid) {
+                                    None => issues.push(ReadinessIssue::GroupNotFound { id: gid }),
+                                    Some(pg) => collect_group_readiness(
+                                        platform,
+                                        &state,
+                                        pg,
+                                        engine,
+                                        None,
+                                        &mut issues,
+                                        &mut warnings,
+                                    ),
+                                }
+                            }
+                        }
+                        if issues.len() == before_len {
+                            issues.push(ReadinessIssue::ConfigError { message: e.0 });
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                issues.push(ReadinessIssue::ConfigError { message: e.0 });
+
+            let ok = issues.is_empty();
+            Ok(ReadinessReport {
+                profile_id: Some(id.clone()),
+                target: Some(ActiveTarget::Profile { id: id.clone() }),
+                engine,
+                ok,
+                issues,
+                warnings,
+            })
+        }
+        ActiveTarget::ProxyGroup { ref id } => {
+            let Some(group) = state.proxy_groups.iter().find(|g| g.id == *id) else {
+                return Ok(ReadinessReport {
+                    profile_id: None,
+                    target: Some(ActiveTarget::ProxyGroup { id: id.clone() }),
+                    engine: None,
+                    ok: false,
+                    issues: vec![ReadinessIssue::GroupNotFound { id: id.clone() }],
+                    ..Default::default()
+                });
+            };
+
+            let mut issues = Vec::new();
+            let mut warnings = Vec::new();
+
+            if let Some(c) = state
+                .settings
+                .port_collision(platform.supports_proxy_modes())
+            {
+                issues.push(ReadinessIssue::PortCollision(c));
             }
+
+            let engine = Some(group.engine);
+
+            match &group.membership {
+                kasumi_core::proxy_group::ProxyGroupMembership::Explicit => {}
+                kasumi_core::proxy_group::ProxyGroupMembership::Folder { folder_id, .. } => {
+                    if !state.groups.iter().any(|g| g.id == *folder_id) {
+                        issues.push(ReadinessIssue::GroupSourceNotFound {
+                            group_id: id.clone(),
+                            source_kind: "folder".into(),
+                            source_id: folder_id.clone(),
+                        });
+                    }
+                }
+                kasumi_core::proxy_group::ProxyGroupMembership::Subscription { sub_id, .. } => {
+                    if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
+                        issues.push(ReadinessIssue::GroupSourceNotFound {
+                            group_id: id.clone(),
+                            source_kind: "subscription".into(),
+                            source_id: sub_id.clone(),
+                        });
+                    }
+                }
+            }
+
+            let mut target_group_ids = vec![id.clone()];
+            for gid in rule_target_group_ids(&state, &target) {
+                if !target_group_ids.contains(&gid) {
+                    target_group_ids.push(gid);
+                }
+            }
+
+            match build_config_for_target(platform, &target).await {
+                Ok(built) => {
+                    let cfg_text = serde_json::to_string_pretty(&built.config)
+                        .map_err(|e| CommandError(e.to_string()))?;
+                    let missing =
+                        crate::lifecycle::missing_geo_assets(platform, group.engine, &cfg_text);
+                    if !missing.is_empty() {
+                        issues.push(ReadinessIssue::MissingGeoAssets { assets: missing });
+                    }
+                    for (gid, mat_group) in &built.groups {
+                        if let Some(pg) = state.proxy_groups.iter().find(|g| &g.id == gid) {
+                            collect_group_readiness(
+                                platform,
+                                &state,
+                                pg,
+                                group.engine,
+                                Some(mat_group),
+                                &mut issues,
+                                &mut warnings,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let before_len = issues.len();
+                    for gid in &target_group_ids {
+                        match state.proxy_groups.iter().find(|g| &g.id == gid) {
+                            None => issues.push(ReadinessIssue::GroupNotFound { id: gid.clone() }),
+                            Some(pg) => collect_group_readiness(
+                                platform,
+                                &state,
+                                pg,
+                                group.engine,
+                                None,
+                                &mut issues,
+                                &mut warnings,
+                            ),
+                        }
+                    }
+                    let has_group_issue = issues[before_len..]
+                        .iter()
+                        .any(|issue| !matches!(issue, ReadinessIssue::GroupSourceNotFound { .. }));
+                    if !has_group_issue {
+                        issues.push(ReadinessIssue::ConfigError { message: e.0 });
+                    }
+                }
+            }
+
+            let ok = issues.is_empty();
+            Ok(ReadinessReport {
+                profile_id: None,
+                target: Some(ActiveTarget::ProxyGroup { id: id.clone() }),
+                engine,
+                ok,
+                issues,
+                warnings,
+            })
         }
     }
-
-    let ok = issues.is_empty();
-    Ok(ReadinessReport {
-        profile_id: Some(id.to_string()),
-        engine,
-        ok,
-        issues,
-    })
 }
-
 /// Run one command against `platform`, returning its typed reply.
 pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response, CommandError> {
     let paths = platform.paths();
@@ -579,27 +989,81 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             user_agent,
             allow_insecure,
         } => {
-            let url = url.trim();
-            if url.is_empty() {
+            let raw_url = url.trim();
+            if raw_url.is_empty() {
                 return Err(err("empty subscription URL"));
             }
+            let fetch_url_str = subscription_fetch_url(raw_url)
+                .map_err(|e| err(format!("the encrypted link could not be decrypted: {e}")))?;
             let proxy = platform
                 .proxy_status()
                 .await
                 .map_err(|e| err(e.to_string()))?;
-            let body = fetch_url(
-                url,
+            let state = crate::state::read_app_state(platform)
+                .await
+                .unwrap_or_else(default_app_state);
+            let input = IdentityInput {
+                defaults: state.settings.request_identity.clone(),
+                request: Default::default(),
+                user_agent: user_agent.unwrap_or_default(),
+                client: Default::default(),
+            };
+            let request = crate::identity::resolve_request(platform, &input, None, &[])
+                .await
+                .profile;
+            let res = fetch(
+                happ_sub::meta::fetch_url(&fetch_url_str),
                 FetchUrlOptions {
                     mode,
                     proxy: Some(proxy),
-                    user_agent,
                     allow_insecure,
+                    headers: request.headers,
+                    max_body_bytes: Some(kasumi_core::sub_ingest::limits().max_body_bytes),
+                    gzip_only: true,
+                    http2: true,
+                    title_case_headers: true,
+                    deadline: Some(fetch_deadline()),
                     ..Default::default()
                 },
             )
             .await
-            .map_err(|e| err(e.to_string()))?;
-            Ok(Response::Text(String::from_utf8_lossy(&body).into_owned()))
+            .map_err(|e| {
+                let message = format!("{e:#}")
+                    .replace(raw_url, "[encrypted-subscription-url]")
+                    .replace(fetch_url_str.as_ref(), "[subscription-url]");
+                err(kasumi_log::redact::in_text(&message))
+            })?;
+
+            let (profiles, groups) = match ingest(&IngestInput {
+                url: &fetch_url_str,
+                headers: &res.headers,
+                body: &res.body,
+                stored: None,
+                merge: happ_sub::MergeMode::Full,
+                allow_provider_configs: false,
+                title: "",
+            }) {
+                Ok(mut ing) => {
+                    withhold_unavailable_profiles(&mut ing, platform.unavailable_protocols());
+                    (ing.profiles, ing.groups)
+                }
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&res.body);
+                    let mut profs = parse_share_links(&text, None);
+                    let unavailable = platform.unavailable_protocols();
+                    profs.retain(|p| !unavailable.contains(&p.protocol()));
+                    (profs, Vec::new())
+                }
+            };
+
+            if profiles.is_empty() {
+                return Err(err("no profiles in subscription body"));
+            }
+
+            Ok(Response::FetchResult(Box::new(FetchSubscriptionResult {
+                profiles,
+                groups,
+            })))
         }
 
         Command::DownloadAsset {
@@ -726,8 +1190,22 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
 
         Command::WsInfo => Ok(Response::WsInfo(read_json(&paths.ws_info).await)),
 
-        Command::DumpConfig { profile_id } => {
-            let built = build_profile_config(platform, &profile_id).await?;
+        Command::DumpConfig { profile_id, target } => {
+            let t = target.or_else(|| {
+                if profile_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(ActiveTarget::profile(profile_id))
+                }
+            });
+            let state = crate::state::read_app_state(platform)
+                .await
+                .ok_or_else(|| err("app-state not found"))?;
+            let t = t.or(state.active_target);
+            let Some(t) = t else {
+                return Err(err("no active target"));
+            };
+            let built = build_config_for_target(platform, &t).await?;
             let text =
                 serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
             Ok(Response::Text(text))
@@ -799,6 +1277,51 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         Command::ParseRoutingRules { text } => {
             let rules = parse_routing_rules_json(&text);
             Ok(Response::RoutingRules(rules))
+        }
+
+        Command::StampImportedGroups {
+            groups,
+            profiles,
+            sub_id,
+        } => {
+            let stamped =
+                kasumi_core::proxy_group::stamp_imported_groups(&groups, &profiles, &sub_id);
+            Ok(Response::ProxyGroups(stamped))
+        }
+
+        Command::ValidateProxyGroupMembers { engine, profiles } => {
+            let res = kasumi_core::proxy_group::validate_proxy_group_members(engine, &profiles);
+            Ok(Response::ProxyGroupMemberCompatibility(res))
+        }
+
+        Command::ResolveProxyGroupMembers { group } => {
+            let state = read_state_or_err(platform).await?;
+            let limit = state.settings.group_member_limit();
+            let res = kasumi_core::proxy_group::resolve_proxy_group_members(
+                &state.profiles,
+                &group,
+                limit,
+            );
+            Ok(Response::ResolvedProxyGroupMembers(Box::new(res)))
+        }
+
+        Command::ResolvedRoute { target } => {
+            let state = read_state_or_err(platform).await?;
+            let route_id = kasumi_core::route::route_for_target(&state, &target)
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
+            Ok(Response::Text(route_id))
+        }
+
+        Command::RouteRootEngines { route_ids } => {
+            let state = read_state_or_err(platform).await?;
+            let engines = kasumi_core::route::route_root_engines(&state, route_ids.as_deref());
+            Ok(Response::RouteRootEngines(engines))
+        }
+
+        Command::ProxyGroupLimits => {
+            let limits = kasumi_core::proxy_group::proxy_group_limits();
+            Ok(Response::ProxyGroupLimits(limits))
         }
 
         Command::ValidateFilterRegex { pattern } => {
@@ -933,8 +1456,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             .await
             .map(Response::Speed)
             .map_err(err),
-        Command::CheckReadiness { profile_id } => {
-            let report = check_readiness(platform, profile_id.as_deref()).await?;
+        Command::CheckReadiness { profile_id, target } => {
+            let t = target.or_else(|| profile_id.map(ActiveTarget::profile));
+            let report = check_readiness(platform, t.as_ref()).await?;
             Ok(Response::Readiness(Box::new(report)))
         }
         Command::ProbeTlsCert {
@@ -957,10 +1481,23 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         | Command::Stop
         | Command::Restart { .. }
         | Command::ReloadAppFilter
+        | Command::SelectProxyGroupMember { .. }
         | Command::ApplySubscription { .. }
         | Command::ProbeConnection => Err(err(
             "stateful commands must be dispatched through the Service",
         )),
+    }
+}
+
+/// The persisted state for commands that must not silently fall back to an
+/// empty one: a missing app-state file is a fresh install (an empty answer is
+/// then the truth), but a file that cannot be read or parsed is an error rather
+/// than a successful empty result.
+async fn read_state_or_err(platform: &dyn Platform) -> Result<AppState, CommandError> {
+    match crate::state::read_app_state(platform).await {
+        Some(state) => Ok(state),
+        None if !platform.paths().app_state.exists() => Ok(default_app_state()),
+        None => Err(err("app state is unreadable")),
     }
 }
 
@@ -976,7 +1513,7 @@ pub(crate) async fn run_mutation(
         .await
         .unwrap_or_else(default_app_state);
     let mut next = prev.clone();
-    apply_mutation(&mut next, intent);
+    apply_mutation(&mut next, intent).map_err(|e| err(e.to_string()))?;
     // A write may not introduce a port clash: the core (or the PAC server) would
     // fail to bind only at the next start. A clash already on disk doesn't block
     // unrelated edits.
@@ -1060,13 +1597,209 @@ mod tests {
     use kasumi_core::state::DEFAULT_LOCAL_SOCKS_PORT;
 
     #[tokio::test]
+    async fn group_runtime_limits_and_route_engines_are_available_to_clients() {
+        let (p, _d) = TestPlatform::new();
+        let limits = dispatch(&p, Command::ProxyGroupLimits).await.unwrap();
+        let Response::ProxyGroupLimits(limits) = limits else {
+            panic!()
+        };
+        assert_eq!(
+            limits.max_groups,
+            kasumi_core::proxy_group::proxy_group_limits().max_groups
+        );
+        assert!(matches!(
+            dispatch(&p, Command::RouteRootEngines { route_ids: None }).await.unwrap(),
+            Response::RouteRootEngines(engines) if engines == kasumi_core::route::route_root_engines(&default_app_state(), None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unavailable_group_members_warn_unless_selected() {
+        use kasumi_core::group_compile::MaterializedGroup;
+        use kasumi_core::proxy_group::{ProxyGroup, ProxyGroupMember, ProxyGroupMode};
+        let (p, _d) = TestPlatform::new();
+        let good = vless();
+        let good_id = good.meta().id.clone();
+        let missing = kasumi_core::proxy_group::ProfileIdentity::from_profile(&good).unwrap();
+        let group = ProxyGroup {
+            id: "g1".into(),
+            name: "g1".into(),
+            engine: CoreEngine::Xray,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Explicit,
+            members: vec![
+                ProxyGroupMember {
+                    key: "good".into(),
+                    profile_id: Some(good_id),
+                    identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&good)
+                        .unwrap(),
+                    source_tag: None,
+                },
+                ProxyGroupMember {
+                    key: "missing".into(),
+                    profile_id: None,
+                    identity: missing,
+                    source_tag: None,
+                },
+            ],
+            selected_member_key: Some("good".into()),
+            singbox_options: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![good];
+        let materialized = MaterializedGroup {
+            id: "g1".into(),
+            engine: CoreEngine::Xray,
+            mode: ProxyGroupMode::Manual,
+            tag: "tag".into(),
+            is_root: true,
+            members: vec![kasumi_core::group_compile::MaterializedMember {
+                key: "good".into(),
+                profile_id: "p".into(),
+                tag: "member".into(),
+            }],
+            selected_member_key: Some("good".into()),
+        };
+        let mut issues = vec![];
+        let mut warnings = vec![];
+        collect_group_readiness(
+            &p,
+            &state,
+            &group,
+            CoreEngine::Xray,
+            Some(&materialized),
+            &mut issues,
+            &mut warnings,
+        );
+        assert!(issues.is_empty());
+        assert_eq!(warnings.len(), 1);
+
+        let mut selected_group = group.clone();
+        selected_group.selected_member_key = Some("missing".into());
+        collect_group_readiness(
+            &p,
+            &state,
+            &selected_group,
+            CoreEngine::Xray,
+            None,
+            &mut issues,
+            &mut warnings,
+        );
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rule_target_validation_only_applies_in_rules_mode() {
+        use kasumi_core::route::{RouteBlockRef, RuleBlock};
+        let mut state = default_app_state();
+        let profile = vless();
+        let profile_id = profile.meta().id.clone();
+        state.routes[0].profiles.push(profile_id.clone());
+        state.profiles.push(profile);
+        state.settings.routing_mode = RoutingMode::Global;
+        state.rule_blocks.push(RuleBlock {
+            id: "b".into(),
+            name: "b".into(),
+            source_sub_id: None,
+            rules: vec![RoutingRule {
+                id: "r".into(),
+                remarks: "r".into(),
+                enabled: true,
+                target: RouteTarget::ProxyGroup { id: "g".into() },
+                domain: None,
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+        });
+        state.routes[0].blocks.push(RouteBlockRef {
+            block_id: "b".into(),
+            enabled: true,
+        });
+        let target = ActiveTarget::profile(&profile_id);
+        assert!(rule_target_group_ids(&state, &target).is_empty());
+        state.settings.routing_mode = RoutingMode::Rules;
+        assert_eq!(
+            rule_target_group_ids(&state, &target),
+            vec!["g".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_uses_request_identity_and_forwards_response_headers() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/sub",
+            listener.local_addr().unwrap().port()
+        );
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            captured
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&raw).into_owned());
+            let body = "vless://u@node.example:443?type=tcp&security=tls#node";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.request_identity.user_agent = "Configured-Agent".into();
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        let Response::FetchResult(result) = dispatch(
+            &p,
+            Command::FetchSubscription {
+                url,
+                mode: FetchMode::Direct,
+                user_agent: Some("Explicit-Agent".into()),
+                allow_insecure: false,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(result.profiles.len(), 1);
+        let request = seen.lock().await[0].clone();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("user-agent: explicit-agent")
+        );
+    }
+
+    #[tokio::test]
     async fn read_state_defaults_when_missing() {
         let (p, _d) = TestPlatform::new();
         let r = dispatch(&p, Command::ReadState).await.unwrap();
         let Response::State(state) = r else {
             panic!("expected state")
         };
-        assert!(state.active_id.is_none());
+        assert!(state.active_target.is_none());
         assert!(state.groups.iter().any(|g| g.id == "g-main"));
     }
 
@@ -1100,14 +1833,14 @@ mod tests {
             .await
             .unwrap();
         assert!(after.profiles.is_empty());
-        assert_eq!(after.active_id, None);
+        assert_eq!(after.active_target, None);
 
         // One Mutate writes both files; ReadState merges them back into one canonical
         // state with profiles included.
         let Response::State(state) = dispatch(&p, Command::ReadState).await.unwrap() else {
             panic!()
         };
-        assert_eq!(state.active_id, None);
+        assert_eq!(state.active_target, None);
         assert!(state.profiles.is_empty());
     }
 
@@ -1261,7 +1994,7 @@ mod tests {
             id: domain.into(),
             remarks: String::new(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             domain: Some(vec![domain.into()]).filter(|_| !domain.is_empty()),
             ip: None,
             port: Some("0-65535".into()),
@@ -1280,6 +2013,120 @@ mod tests {
             panic!()
         };
         assert_eq!(flags, [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_group_members_errors_when_state_is_unreadable() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let (p, _d) = TestPlatform::new();
+        let group = ProxyGroup {
+            id: "g".into(),
+            name: "G".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        // No app-state yet (fresh install): an empty resolution is the truth.
+        let res = dispatch(
+            &p,
+            Command::ResolveProxyGroupMembers {
+                group: Box::new(group.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::ResolvedProxyGroupMembers(resolved) = res else {
+            panic!("expected ResolvedProxyGroupMembers response");
+        };
+        assert!(resolved.members.is_empty());
+
+        // A present-but-unreadable state must surface as an error, not as an
+        // empty resolution.
+        std::fs::write(&p.paths().app_state, "not json").unwrap();
+        let error = dispatch(
+            &p,
+            Command::ResolveProxyGroupMembers {
+                group: Box::new(group),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.0.contains("unreadable"));
+    }
+
+    #[tokio::test]
+    async fn resolved_route_errors_when_state_is_unreadable() {
+        let (p, _d) = TestPlatform::new();
+        std::fs::write(&p.paths().app_state, "not json").unwrap();
+        let error = dispatch(
+            &p,
+            Command::ResolvedRoute {
+                target: ActiveTarget::profile("p1"),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.0.contains("unreadable"));
+    }
+
+    #[tokio::test]
+    async fn mutate_rejects_removing_a_subscription_proxy_group() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+            ProxyGroupValidationError,
+        };
+        use std::sync::Arc;
+
+        let (p, _d) = TestPlatform::new();
+        let group = ProxyGroup {
+            id: "provider-group".into(),
+            name: "Provider Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "provider".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        let mut state = default_app_state();
+        state.subscriptions = vec![kasumi_core::state::Subscription {
+            id: "provider".into(),
+            ..Default::default()
+        }];
+        state.proxy_groups = vec![group.clone()];
+        crate::state::write_app_state(&p, &state).await.unwrap();
+        let service = crate::service::Service::new(Arc::new(p)).await;
+
+        let error = service
+            .dispatch(Command::Mutate {
+                intent: Box::new(MutationIntent::RemoveProxyGroup {
+                    id: group.id.clone(),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.0,
+            ProxyGroupValidationError::StructuralEditToSubscriptionGroup.to_string()
+        );
+        let Response::State(state) = service.dispatch(Command::ReadState).await.unwrap() else {
+            panic!("expected state");
+        };
+        assert_eq!(state.proxy_groups, [group]);
     }
 
     #[tokio::test]
@@ -1468,10 +2315,15 @@ mod tests {
         write_json_atomic(&p.paths().profiles, &vec![prof])
             .await
             .unwrap();
-        let Response::Text(cfg) = dispatch(&p, Command::DumpConfig { profile_id: id })
-            .await
-            .unwrap()
-        else {
+        let Response::Text(cfg) = dispatch(
+            &p,
+            Command::DumpConfig {
+                profile_id: id,
+                target: None,
+            },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
@@ -1488,6 +2340,7 @@ mod tests {
             &p,
             Command::DumpConfig {
                 profile_id: "nope".into(),
+                target: None,
             },
         )
         .await
@@ -2040,10 +2893,100 @@ mod tests {
         // Response is adjacently tagged kind/value.
         let v = serde_json::to_value(Response::Ports(vec![1, 2])).unwrap();
         assert_eq!(v, serde_json::json!({ "kind": "ports", "value": [1, 2] }));
+        let v_fetch =
+            serde_json::to_value(Response::FetchResult(Box::new(FetchSubscriptionResult {
+                profiles: vec![],
+                groups: vec![],
+            })))
+            .unwrap();
+        assert_eq!(
+            v_fetch,
+            serde_json::json!({
+                "kind": "fetchResult",
+                "value": {
+                    "profiles": [],
+                    "groups": []
+                }
+            })
+        );
         assert_eq!(
             serde_json::to_value(Response::Ok).unwrap(),
             serde_json::json!({ "kind": "ok" })
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_returns_fetch_result_with_profiles_and_groups() {
+        let (p, _d) = TestPlatform::new();
+        let body = serde_json::json!({
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "node1.example",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "tls": { "enabled": true, "server_name": "node1.example" }
+                },
+                {
+                    "type": "selector",
+                    "tag": "proxy-sel",
+                    "outbounds": ["node-1"],
+                    "default": "node-1"
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+
+        let (base, _) =
+            crate::testutil::serve(vec![crate::testutil::http_response(200, &[], &body)]).await;
+        let url = format!("{base}/sub");
+        let res = dispatch(
+            &p,
+            Command::FetchSubscription {
+                url,
+                mode: FetchMode::Direct,
+                user_agent: None,
+                allow_insecure: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let Response::FetchResult(boxed) = res else {
+            panic!("expected Response::FetchResult, got {res:?}");
+        };
+        assert_eq!(boxed.profiles.len(), 1);
+        assert_eq!(boxed.groups.len(), 1);
+        assert_eq!(boxed.groups[0].source_tag, "proxy-sel");
+        assert_eq!(boxed.groups[0].members[0].source_tag, "node-1");
+        assert_eq!(
+            boxed.groups[0].members[0].profile_id,
+            Some(boxed.profiles[0].meta().id.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_errors_do_not_echo_the_request_url() {
+        let (p, _d) = TestPlatform::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/private-subscription?token=private-token");
+        let err = dispatch(
+            &p,
+            Command::FetchSubscription {
+                url: url.clone(),
+                mode: FetchMode::Direct,
+                user_agent: None,
+                allow_insecure: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.0.contains(&url), "unredacted error: {}", err.0);
+        assert!(!err.0.contains("private-token"));
     }
 
     #[tokio::test]
@@ -2052,21 +2995,28 @@ mod tests {
         write_json_atomic(&p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
         assert!(!report.ok);
         assert_eq!(report.profile_id, None);
         assert_eq!(report.engine, None);
-        assert_eq!(report.issues, vec![ReadinessIssue::NoActiveProfile]);
+        assert!(report.issues.contains(&ReadinessIssue::NoActiveProfile));
 
         let res = dispatch(
             &p,
             Command::CheckReadiness {
                 profile_id: Some("nonexistent".into()),
+                target: None,
             },
         )
         .await
@@ -2086,7 +3036,7 @@ mod tests {
         let prof = vless();
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
-        state.active_id = Some(id);
+        state.set_active_profile(Some(id));
         state.settings.local_http_port = Some(DEFAULT_LOCAL_SOCKS_PORT);
         write_json_atomic(&p.paths().app_state, &state)
             .await
@@ -2095,9 +3045,15 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2119,13 +3075,13 @@ mod tests {
         let prof = vless();
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
-        state.active_id = Some(id.clone());
+        state.set_active_profile(Some(id.clone()));
         state.settings.routing_mode = RoutingMode::Rules;
         let rule = RoutingRule {
             id: "r1".into(),
             remarks: "geo rule".into(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             domain: Some(vec!["geosite:ru".into()]),
             ip: None,
             port: None,
@@ -2152,9 +3108,15 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2173,7 +3135,7 @@ mod tests {
         let prof = vless();
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
-        state.active_id = Some(id.clone());
+        state.set_active_profile(Some(id.clone()));
         write_json_atomic(&p.paths().app_state, &state)
             .await
             .unwrap();
@@ -2181,9 +3143,15 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2315,7 +3283,7 @@ mod tests {
                 id: "r1".into(),
                 remarks: "".into(),
                 enabled: true,
-                outbound_tag: "proxy".into(),
+                target: RouteTarget::Active,
                 domain: None,
                 ip: None,
                 port: Some("0-65535".into()),
@@ -2350,7 +3318,7 @@ mod tests {
             panic!("expected RoutingRules response");
         };
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].outbound_tag, "direct");
+        assert_eq!(rules[0].outbound_tag(), "direct");
         assert!(!rules[0].id.is_empty());
 
         let res_regex = dispatch(
@@ -2415,5 +3383,404 @@ mod tests {
         assert_eq!(info.sha256_hex.len(), 64);
         assert_eq!(info.sha256_base64.len(), 44);
         assert!(info.subject.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn check_readiness_proxy_group_issues_and_success() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        use kasumi_core::route::{RouteBlockRef, RuleBlock};
+
+        let (p, _d) = TestPlatform::new();
+        let prof = vless();
+        let id = prof.meta().id.clone();
+        let id_profile = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let mut state = default_app_state();
+        state.profiles = vec![prof];
+
+        // 1. GroupNotFound
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: Some(ActiveTarget::proxy_group("missing-group")),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Readiness(report) = res else {
+            panic!()
+        };
+        assert!(!report.ok);
+        assert_eq!(
+            report.issues,
+            vec![ReadinessIssue::GroupNotFound {
+                id: "missing-group".into()
+            }]
+        );
+
+        // 2. GroupEmpty and GroupSourceNotFound
+        let mut group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Empty Dynamic".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "missing-folder".into(),
+                filter: None,
+            },
+            members: Vec::new(),
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group.clone()];
+        state.set_active_group(Some("pg1".into()));
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Readiness(report) = res else {
+            panic!()
+        };
+        assert!(!report.ok);
+        assert!(
+            report
+                .issues
+                .contains(&ReadinessIssue::GroupEmpty { id: "pg1".into() })
+        );
+        assert!(
+            report
+                .issues
+                .contains(&ReadinessIssue::GroupSourceNotFound {
+                    group_id: "pg1".into(),
+                    source_kind: "folder".into(),
+                    source_id: "missing-folder".into(),
+                })
+        );
+
+        // 3. GroupMemberUnavailable (distinct missing identity so normalize does not re-link)
+        group.membership = ProxyGroupMembership::Explicit;
+        let mut missing_identity = id_profile.clone();
+        missing_identity.address = "missing.example".into();
+        group.members = vec![ProxyGroupMember {
+            key: "k1".into(),
+            profile_id: None,
+            identity: missing_identity,
+            source_tag: None,
+        }];
+        state.proxy_groups = vec![group.clone()];
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Readiness(report) = res else {
+            panic!()
+        };
+        assert!(!report.ok);
+        assert_eq!(
+            report.issues,
+            vec![ReadinessIssue::GroupMemberUnavailable {
+                group_id: "pg1".into(),
+                member_key: "k1".into(),
+            }]
+        );
+
+        // 4. Rule with cross-engine group mismatch
+        group.members = vec![ProxyGroupMember {
+            key: "k1".into(),
+            profile_id: Some(id.clone()),
+            identity: id_profile,
+            source_tag: None,
+        }];
+        let secondary_group = ProxyGroup {
+            id: "pg2".into(),
+            name: "Singbox Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: Vec::new(),
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        state.proxy_groups = vec![group, secondary_group];
+        let rule = RoutingRule {
+            id: "rule-grp".into(),
+            remarks: "rule".into(),
+            enabled: true,
+            target: RouteTarget::ProxyGroup { id: "pg2".into() },
+            domain: Some(vec!["example.com".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        state.routes[0].proxy_groups = vec!["pg1".into()];
+        state.settings.routing_mode = RoutingMode::Rules;
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Readiness(report) = res else {
+            panic!()
+        };
+        assert!(!report.ok);
+        assert!(
+            report
+                .issues
+                .contains(&ReadinessIssue::GroupEngineMismatch {
+                    group_id: "pg2".into(),
+                    expected: CoreEngine::Xray,
+                    actual: CoreEngine::SingBox,
+                })
+        );
+
+        // 5. Clean group passes with ok: true
+        state.rule_blocks.clear();
+        state.routes[0].blocks.clear();
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+
+        let res = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: None,
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Readiness(report) = res else {
+            panic!()
+        };
+        assert!(report.ok);
+        assert!(report.issues.is_empty());
+        assert_eq!(report.engine, Some(CoreEngine::Xray));
+        assert_eq!(report.target, Some(ActiveTarget::proxy_group("pg1")));
+    }
+
+    #[tokio::test]
+    async fn dump_config_builds_for_proxy_group_target() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let (p, _d) = TestPlatform::new();
+        let prof = vless();
+        let id = prof.meta().id.clone();
+        let id_profile = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let mut state = default_app_state();
+        state.profiles = vec![prof];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg-root".into(),
+            name: "Root Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(id),
+                identity: id_profile,
+                source_tag: None,
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        }];
+        state.active_target = Some(ActiveTarget::proxy_group("pg-root"));
+
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+
+        // 1. Explicit target DumpConfig
+        let res = dispatch(
+            &p,
+            Command::DumpConfig {
+                profile_id: String::new(),
+                target: Some(ActiveTarget::proxy_group("pg-root")),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Text(cfg) = res else {
+            panic!("expected Text response")
+        };
+        let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        assert_eq!(v["outbounds"][0]["protocol"], "loopback");
+        assert_eq!(v["outbounds"][0]["settings"]["inboundTag"], "proxy-select");
+        assert_eq!(
+            v["routing"]["balancers"][0]["strategy"]["type"],
+            "roundRobin"
+        );
+
+        // 2. Defaulting to state.active_target when none specified
+        let res_default = dispatch(
+            &p,
+            Command::DumpConfig {
+                profile_id: String::new(),
+                target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Text(cfg_default) = res_default else {
+            panic!("expected Text response")
+        };
+        assert_eq!(cfg, cfg_default);
+    }
+
+    #[tokio::test]
+    async fn validate_proxy_group_members_command_returns_compatibility_list() {
+        use kasumi_core::enums::CoreEngine;
+
+        let (p, _d) = TestPlatform::new();
+        let prof = vless();
+        let prof_id = prof.meta().id.clone();
+
+        let res = dispatch(
+            &p,
+            Command::ValidateProxyGroupMembers {
+                engine: CoreEngine::Xray,
+                profiles: vec![prof],
+            },
+        )
+        .await
+        .unwrap();
+
+        let Response::ProxyGroupMemberCompatibility(items) = res else {
+            panic!("expected ProxyGroupMemberCompatibility response, got {res:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].profile_id, prof_id);
+        assert!(items[0].compatible);
+        assert_eq!(items[0].reason, None);
+        assert!(items[0].member_key.is_some());
+        assert!(items[0].identity.is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_group_members_command_resolves_members_and_compatibility() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let (p, _d) = TestPlatform::new();
+        let prof = vless();
+        let prof_id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof];
+        crate::state::write_app_state(&p, &state).await.unwrap();
+
+        let group = ProxyGroup {
+            id: "test-grp".into(),
+            name: "Test Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        let res = dispatch(
+            &p,
+            Command::ResolveProxyGroupMembers {
+                group: Box::new(group),
+            },
+        )
+        .await
+        .unwrap();
+
+        let Response::ResolvedProxyGroupMembers(resolved) = res else {
+            panic!("expected ResolvedProxyGroupMembers response, got {res:?}");
+        };
+        assert_eq!(resolved.members.len(), 1);
+        assert_eq!(
+            resolved.members[0].profile_id.as_deref(),
+            Some(prof_id.as_str())
+        );
+        assert!(!resolved.truncated);
+        assert!(resolved.excluded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolved_route_command_returns_route_id() {
+        let (p, _d) = TestPlatform::new();
+        let prof = vless();
+        let prof_id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof];
+        crate::state::write_app_state(&p, &state).await.unwrap();
+
+        let res = dispatch(
+            &p,
+            Command::ResolvedRoute {
+                target: ActiveTarget::Profile { id: prof_id },
+            },
+        )
+        .await
+        .unwrap();
+
+        let Response::Text(route_id) = res else {
+            panic!("expected Text response, got {res:?}");
+        };
+        assert_eq!(route_id, kasumi_core::route::DEFAULT_ROUTE_ID);
     }
 }

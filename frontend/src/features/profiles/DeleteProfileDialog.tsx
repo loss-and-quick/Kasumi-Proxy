@@ -1,6 +1,8 @@
 import { Btn, Dialog } from "../../components";
 import type { Profile } from "../../generated/bindings";
-import { useT } from "../../i18n";
+import { useFormatters, useT } from "../../i18n";
+import { findProfileProxyGroups } from "../../lib/proxy-groups";
+import { useAppStore } from "../../store/useAppStore";
 
 export function DeleteProfileDialog({
   profile,
@@ -12,6 +14,10 @@ export function DeleteProfileDialog({
   onConfirm: (profile: Profile) => void;
 }) {
   const t = useT();
+  const { formatList } = useFormatters();
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
+
+  const memberOfGroups = profile ? findProfileProxyGroups(profile.meta.id, proxyGroups) : [];
 
   return (
     <Dialog
@@ -33,6 +39,13 @@ export function DeleteProfileDialog({
     >
       <b style={{ color: "var(--on-surface)" }}>{profile?.meta.remarks}</b>{" "}
       {t("profiles.confirmDel.body")}
+      {memberOfGroups.length > 0 && (
+        <div style={{ marginTop: 8, fontSize: 13, color: "var(--warn)" }}>
+          {t("profiles.delete.groupMemberWarning", {
+            groups: formatList(memberOfGroups.map((g) => g.name)),
+          })}
+        </div>
+      )}
     </Dialog>
   );
 }

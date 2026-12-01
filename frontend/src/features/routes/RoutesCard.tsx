@@ -21,6 +21,7 @@ import {
 } from "../../components";
 import type { Route } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
+import { useRouteEngines } from "../../lib/route-engines";
 import {
   catchAllBlockIndex,
   isDefaultRoute,
@@ -28,7 +29,6 @@ import {
   routeBlocks,
   routeEnabled,
   routeFinal,
-  routeFor,
   routesUsing,
 } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
@@ -67,8 +67,10 @@ export function RoutesCard() {
   const profiles = useAppStore((s) => s.profiles);
   const labels = useProfileLabels();
   const groups = useAppStore((s) => s.groups);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
   const saveRoute = useAppStore((s) => s.saveRoute);
-  const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const resolvedRouteId = useAppStore((s) => s.resolvedRouteId);
   const selectedId = useRoutesView((s) => s.routeId);
   const setRouteId = useRoutesView((s) => s.setRouteId);
   const fallbackText = useTargetFallbackText();
@@ -81,10 +83,15 @@ export function RoutesCard() {
   const [pickingFinal, setPickingFinal] = useState(false);
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
+  const rootEngineState = useRouteEngines(route ? [route.id] : undefined);
   if (!route) return null;
 
-  const active = profiles.find((p) => p.meta.id === activeId);
-  const activeRoute = routeFor(routes, active);
+  const activeName =
+    activeTarget?.kind === "profile"
+      ? profiles.find((profile) => profile.meta.id === activeTarget.id)?.meta.remarks
+      : activeTarget?.kind === "proxyGroup"
+        ? proxyGroups.find((group) => group.id === activeTarget.id)?.name
+        : undefined;
   const refs = routeBlocks(route);
   const deadFrom = catchAllBlockIndex(route, catchAllRules);
   const finalReachable = deadFrom < 0;
@@ -160,14 +167,17 @@ export function RoutesCard() {
           title={t("routes.scope.title")}
           sub={
             <>
-              {scopeSummary(route, t, formatters, groups, labels)}
+              {scopeSummary(route, t, formatters, groups, labels, proxyGroups)}
               {!isDefaultRoute(route) && !routeEnabled(route) && (
                 <div style={{ color: "var(--warn)", marginTop: 2 }}>{t("routes.offHint")}</div>
               )}
-              {active && activeRoute?.id === route.id && (
+              {activeTarget && resolvedRouteId === route.id && (
                 <div style={{ color: "var(--primary)", marginTop: 2 }}>
                   {t("routes.activeHere", {
-                    name: profileRefText(labels, active.meta.id, active.meta.remarks),
+                    name:
+                      activeTarget.kind === "profile"
+                        ? profileRefText(labels, activeTarget.id, activeName ?? activeTarget.id)
+                        : (activeName ?? activeTarget.id),
                   })}
                 </div>
               )}
@@ -260,7 +270,7 @@ export function RoutesCard() {
             </div>
           </div>
           <ProfilePickerTrigger
-            value={routeFinal(route)}
+            target={routeFinal(route)}
             choices={finalChoices}
             deletedLabel={t("routes.out.deleted")}
             expanded={pickingFinal}
@@ -319,9 +329,12 @@ export function RoutesCard() {
         {pickingFinal && (
           <ProfilePickerSheet
             title={t("routes.final.title")}
-            value={routeFinal(route)}
+            target={routeFinal(route)}
             choices={finalChoices}
-            onPick={(finalOutbound) => update({ finalOutbound })}
+            rootEngines={rootEngineState.engines}
+            rootEnginesLoading={rootEngineState.loading}
+            rootEnginesFailed={rootEngineState.failed}
+            onPick={(_, target) => update({ finalTarget: target })}
             onClose={() => setPickingFinal(false)}
           />
         )}

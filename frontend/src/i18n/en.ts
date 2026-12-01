@@ -49,6 +49,8 @@ const en = {
   "tray.show": "Show",
   "tray.quit": "Quit",
   "tray.recent": "Recent profiles",
+  "tray.modeAuto": "Auto",
+  "tray.modeManual": "Manual",
   "overview.profilesCounter": "Profiles",
   "overview.groupsCounter": "Groups",
   "overview.subsCounter": "Subs",
@@ -897,6 +899,18 @@ const en = {
     one: "# client-owned setting from provider configs was omitted and not applied",
     other: "# client-owned settings from provider configs were omitted and not applied",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    one: "# group member references an unsupported service outbound or unknown tag",
+    other: "# group members reference unsupported service outbounds or unknown tags",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    one: "# duplicate group member skipped",
+    other: "# duplicate group members skipped",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    one: "# nested proxy group was skipped",
+    other: "# nested proxy groups were skipped",
+  }),
   "subs.menu.more": "More",
   "subs.menu.history": "Provider changes",
   "subs.menu.historySub": plural("count", {
@@ -1272,8 +1286,17 @@ const en = {
   "store.sub.updating": "Updating {name}…",
   "store.sub.noneEnabled": "No enabled subscriptions to update",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(Number(count), { one: "# profile", other: "# profiles" }, runtime)}`;
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(Number(count), { one: "# profile", other: "# profiles" }, runtime);
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        { one: "# proxy group", other: "# proxy groups" },
+        runtime,
+      );
+      return `${name}: ${pStr}, ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1417,7 +1440,8 @@ const en = {
     "The route with its blocks, for Kasumi Proxy. Who it applies to stays here.",
   "routes.share.asListHint":
     "All its rules in one plain list, for other clients or the Custom mode.",
-  "routes.share.profilesNote": "Rules that go through a profile are shared as Proxy.",
+  "routes.share.profilesNote":
+    "Profile targets are preserved in the shared file, but are device-local and need re-selection after import.",
   "routes.share.import": "Import a route",
   "routes.share.importLabel": "Shared route",
   "routes.share.importHint": "Paste the JSON of a shared route or a happ://routing link",
@@ -1437,6 +1461,120 @@ const en = {
   "editor.routeHint": "Which routing rules this profile runs with in Rules mode.",
   "overview.route": "Route: {route}",
   "overview.routeOpen": "Open the route",
+  "proxyGroups.title": "Proxy groups",
+  "proxyGroups.emptyTitle": "No proxy groups yet",
+  "proxyGroups.emptyHint":
+    "A proxy group routes traffic through multiple servers using Manual or Auto-latency selection. Folders only organize your profiles.",
+  "proxyGroups.create": "New proxy group",
+  "proxyGroups.memberCount": plural("count", { one: "# member", other: "# members" }),
+  "proxyGroups.mode.manual": "Manual",
+  "proxyGroups.mode.auto": "Auto",
+  "proxyGroups.origin.subscription": "Subscription",
+  "proxyGroups.sheet.active": "Active",
+  "proxyGroups.sheet.activate": "Activate group",
+  "proxyGroups.sheet.edit": "Edit",
+  "proxyGroups.sheet.clone": "Clone as editable",
+  "proxyGroups.sheet.cloneToEdit": "Clone to edit",
+  "proxyGroups.sheet.delete": "Delete group",
+  "proxyGroups.sheet.members": "Members",
+  "proxyGroups.sheet.subscriptionBanner":
+    "Managed by subscription and read-only. Clone to create an editable copy.",
+  "proxyGroups.sheet.probeSummary": "Probes latency every {interval}s. Configure in Settings.",
+  "proxyGroups.sheet.status.applying": "Applying…",
+  "proxyGroups.sheet.status.current": "Current",
+  "proxyGroups.sheet.status.lastKnown": "Last known",
+
+  "proxyGroups.sheet.status.unhealthy": "Unhealthy",
+  "proxyGroups.sheet.memberUnavailable": "Profile missing or removed",
+  "proxyGroups.sheet.tcpPing": "TCP ping",
+  "proxyGroups.sheet.realPing": "Real ping",
+  "proxyGroups.editor.newTitle": "New Proxy Group",
+  "proxyGroups.editor.editTitle": "Edit Proxy Group",
+  "proxyGroups.editor.name": "Group name",
+  "proxyGroups.editor.nameRequired": "Group name is required",
+  "proxyGroups.editor.nameHint":
+    "For folder or subscription groups, a blank name is filled from the selected source.",
+  "proxyGroups.editor.engine": "Core engine",
+  "proxyGroups.editor.mode": "Selection mode",
+  "proxyGroups.editor.mode.manualSub": "User picks the active server directly without restarting",
+  "proxyGroups.editor.mode.autoSub":
+    "Core measures latency and switches to the fastest healthy node",
+  "proxyGroups.editor.membership": "Membership source",
+  "proxyGroups.editor.membership.explicit": "Explicit list",
+  "proxyGroups.editor.membership.folder": "Folder",
+  "proxyGroups.editor.membership.subscription": "Subscription",
+  "proxyGroups.editor.membership.filter": "Name filter (optional regex)",
+  "proxyGroups.editor.membership.filterHint":
+    "Only profiles whose remarks match will join the group",
+  "proxyGroups.editor.members": "Members",
+  "proxyGroups.editor.addMember": "Add member",
+  "proxyGroups.editor.moveMemberUp": "Move {name} up",
+  "proxyGroups.editor.moveMemberDown": "Move {name} down",
+  "proxyGroups.editor.removeMember": "Remove {name}",
+  "proxyGroups.editor.emptyMembers": "At least one member profile is required",
+  "proxyGroups.editor.save": "Save",
+  "proxyGroups.editor.restartWarning":
+    "Structural changes (engine, mode, membership) will restart the active core",
+  "proxyGroups.editor.readOnlyNotice":
+    "This group was imported from a subscription. Its structure is managed by the provider and cannot be edited directly.",
+  "proxyGroups.editor.incompatible": "Incompatible with {engine} engine",
+  "proxyGroups.editor.validationFailed": "Member compatibility check unavailable",
+
+  "proxyGroups.editor.coreConflict": "Conflicting core requirements",
+  "proxyGroups.editor.singBoxUnsupported": "Not supported by sing-box",
+  "proxyGroups.editor.customMultiOutbound": "Custom multi-outbound profiles cannot join groups",
+  "proxyGroups.editor.forcedCoreMismatch": "Requires {engine} core",
+  "proxyGroups.editor.alreadyAdded": "Already added",
+  "proxyGroups.editor.needSub": "Please select a subscription",
+  "profilePicker.proxyGroups": "Proxy groups",
+  "profilePicker.engineMismatch": "Requires {engine} core",
+  "profilePicker.engineMismatchMixed": "Not compatible with every core used by these routes",
+  "routes.scope.proxyGroups": "Proxy groups",
+  "proxyGroups.delete.title": "Delete proxy group?",
+  "proxyGroups.delete.body": "Are you sure you want to delete “{name}”?",
+  "proxyGroups.delete.activeWarning":
+    "This proxy group is currently the active connection target. Deleting it will stop the running core.",
+  "proxyGroups.delete.routesWarning": "Attached to routes: {routes}",
+  "proxyGroups.delete.rulesWarning": "Referenced by routing rules: {rules}",
+  "proxyGroups.delete.finalWarning": "Used as final destination for routes: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "This profile belongs to proxy groups: {groups}. Removing it will mark it as unavailable in those groups.",
+  "settings.proxyGroups": "Proxy Groups",
+  "settings.groupMemberLimit": "Group member limit",
+  "settings.groupMemberLimitSub":
+    "Maximum profiles per proxy group (explicit and dynamic). No upper bound; probe traffic grows with members.",
+  "settings.groupProbeInterval": "Auto-latency probe interval",
+  "settings.groupProbeIntervalSub":
+    "How often auto-latency groups ping all members. Frequent probes increase background data usage.",
+  "settings.groupProbeInterval.custom": "Custom ({seconds}s)",
+  "subs.proxyGroupsCount": plural("count", { one: "# group", other: "# groups" }),
+  "proxyGroups.sheet.status.fallback": "Fallback",
+  "proxyGroups.sheet.status.desired": "Desired",
+  "proxyGroups.sheet.status.stale": "Stale",
+  "proxyGroups.sheet.status.fallbackActive": "Bypassed by fallback",
+  "proxyGroups.sheet.excludedHint": "Excluded incompatible profiles: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "Member limit reached ({limit}). Additional profiles may be hidden.",
+  "readiness.groupNotFound": "Proxy group not found",
+  "readiness.groupEmpty": "Proxy group has no members",
+  "readiness.groupMemberUnavailable": "Selected group member unavailable",
+  "readiness.groupEngineMismatch": "Proxy group requires {expected}, but active core is {actual}",
+  "readiness.groupSourceNotFound": "Proxy group source not found",
+  "routes.share.proxyGroupsNote":
+    "Rules targeting proxy groups are device-local and will need re-selection on import.",
+  "settings.groupProbeInterval.30s": "30s",
+  "settings.groupProbeInterval.1m": "1m",
+  "settings.groupProbeInterval.3m": "3m",
+  "settings.groupProbeInterval.5m": "5m",
+  "settings.groupProbeInterval.10m": "10m",
+  "proxyGroups.cloneName": "{name} (Copy)",
+  "proxyGroups.cloned": "Cloned “{name}”",
+  "proxyGroups.cloneLimitReached": "Proxy group limit ({limit}) reached",
+
+  "proxyGroups.cloneNameTooLong": "Name exceeds {limit} characters",
+
+  "proxyGroups.editor.incompatibleMembersError":
+    "Some members are incompatible with {engine}: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default en;

@@ -1,0 +1,11 @@
+[package]
+name = "gen-xray-proto"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+tonic-prost-build = "0.14"
+prost-build = "0.14"
+tempfile = "3"

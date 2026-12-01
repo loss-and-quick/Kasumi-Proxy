@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { RoutingRule } from "../../../generated/bindings";
+import type { RoutingRule } from "../../../lib/bridge";
 import { isRedundantCatchAll } from "../helpers";
 
 const rule = (patch: Partial<RoutingRule>): RoutingRule => ({
   id: "r1",
   remarks: "",
   enabled: true,
-  outboundTag: "proxy",
+  target: { kind: "active" },
   ...patch,
 });
 
@@ -28,8 +28,8 @@ describe("isRedundantCatchAll", () => {
   });
 
   it("ignores a catch-all routed anywhere but the proxy", () => {
-    expect(isRedundantCatchAll([catchAll({ outboundTag: "direct" })], 0)).toBe(false);
-    expect(isRedundantCatchAll([catchAll({ outboundTag: "block" })], 0)).toBe(false);
+    expect(isRedundantCatchAll([catchAll({ target: { kind: "direct" } })], 0)).toBe(false);
+    expect(isRedundantCatchAll([catchAll({ target: { kind: "block" } })], 0)).toBe(false);
   });
 
   it("ignores an index that points at no rule", () => {

@@ -7,8 +7,8 @@
 
 import { lazy, Suspense, useState } from "react";
 import { Btn, confirm, Field, Icon, IconBtn, Sheet } from "../../components";
-import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
+import type { RoutingRule } from "../../lib/bridge";
 import { routeBlocks, routesUsing } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { routeName } from "./labels";
@@ -157,6 +157,8 @@ export function RuleBlockSheet({
           <RoutingRuleSheet
             open
             rule={ruleSheet.rule}
+            route={route}
+            routes={usedIn}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
             onDelete={(id) => void removeRoutingRule(block.id, id)}

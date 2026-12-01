@@ -12,9 +12,10 @@
 // both have to match, while "a Russian site or a Russian address" is meant.
 // ============================================================
 
-import type { RoutingRule } from "../../generated/bindings";
+import type { RoutingRule_Serialize as RoutingRule } from "../../generated/bindings";
 import { BLOCK_TEMPLATES as GENERATED_BLOCK_TEMPLATES } from "../../generated/defaults";
 import type { DictKey } from "../../i18n";
+import { routeTargetFromLegacy } from "../../lib/routes";
 
 export type BlockTemplate = (typeof GENERATED_BLOCK_TEMPLATES)[number];
 export type TemplateRule = BlockTemplate["rules"][number];
@@ -35,7 +36,7 @@ export function templateRules(template: BlockTemplate, t: (key: DictKey) => stri
     id: "",
     enabled: true,
     remarks: t(rule.remarksKey as DictKey),
-    outboundTag: rule.outboundTag,
+    target: routeTargetFromLegacy(rule.outboundTag),
     domain: "domain" in rule && rule.domain ? [...rule.domain] : undefined,
     ip: "ip" in rule && rule.ip ? [...rule.ip] : undefined,
     network: "network" in rule ? rule.network : undefined,

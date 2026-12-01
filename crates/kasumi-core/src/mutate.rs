@@ -17,15 +17,25 @@
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{CustomOrigin, Profile};
+use crate::proxy_group::{
+    ActiveTarget, MAX_PROXY_GROUP_KEY_LEN, MAX_PROXY_GROUP_NAME_LEN, MAX_PROXY_GROUPS, ProxyGroup,
+    ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+    ProxyGroupValidationError, RouteTarget, fill_proxy_group_name_from_source,
+    member_incompatibility_reason, repair_proxy_group_ownership, resolve_dynamic_members,
+    validate_proxy_group_membership_filter, validate_proxy_group_structure,
+    validate_remove_proxy_group,
+};
 use crate::route::{
-    DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules, same_block,
-    set_profile_route, unique_block_id, unique_route_id, upsert_route,
+    DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules,
+    repoint_profile_ids, same_block, set_profile_route, unique_block_id, unique_route_id,
+    upsert_route,
 };
 use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, RoutingRule, Subscription,
 };
 use crate::sub_apply::{
-    deduplicate_profiles_scoped, migrate_profiles_to_new_group, remove_profiles_by_sub_id,
+    deduplicate_profiles_scoped_with_remap, migrate_profiles_to_new_group,
+    remove_profiles_by_sub_id,
 };
 use crate::sub_changes::{
     import_routing_link, remove_provider_routing, resolve_changes, withdraw_provider_configs,
@@ -228,12 +238,63 @@ pub enum MutationIntent {
         id: String,
     },
 
+    // ---- proxy groups ----
+    /// Add a new proxy group.
+    #[serde(rename_all = "camelCase")]
+    AddProxyGroup {
+        group: Box<ProxyGroup>,
+    },
+    /// Update an existing proxy group. Rejects structural edits on subscription-origin groups.
+    #[serde(rename_all = "camelCase")]
+    UpdateProxyGroup {
+        group: Box<ProxyGroup>,
+    },
+    /// Remove a proxy group. References in routes and rules remain dangling (fail-closed);
+    /// active target pointing at it is cleared by middleware.
+    #[serde(rename_all = "camelCase")]
+    RemoveProxyGroup {
+        id: String,
+    },
+    /// Reorder proxy groups by index.
+    #[serde(rename_all = "camelCase")]
+    ReorderProxyGroups {
+        from: u32,
+        to: u32,
+    },
+    /// Replace member list of a user-origin proxy group.
+    #[serde(rename_all = "camelCase")]
+    SetProxyGroupMembers {
+        id: String,
+        members: Vec<ProxyGroupMember>,
+    },
+    /// Persist the desired selection preference for a Manual proxy group.
+    #[serde(rename_all = "camelCase")]
+    SelectProxyGroupMember {
+        id: String,
+        #[serde(default)]
+        member_key: Option<String>,
+    },
+    /// Clone a proxy group into an editable user-owned group.
+    #[serde(rename_all = "camelCase")]
+    CloneProxyGroup {
+        id: String,
+        new_id: String,
+        name: String,
+    },
+
     // ---- settings / active ----
     /// Replace the whole settings block (the UI builds the next one from the prev).
     SetSettings {
         settings: Box<AdvancedSettings>,
     },
-    /// Set (or clear) the active profile id.
+    /// Set (or clear) the active target (profile or proxy group).
+    #[serde(rename_all = "camelCase")]
+    SetActiveTarget {
+        #[serde(default)]
+        target: Option<ActiveTarget>,
+    },
+    /// Set (or clear) the active profile id (legacy alias).
+    #[serde(rename_all = "camelCase")]
     SetActive {
         #[serde(default)]
         id: Option<String>,
@@ -315,7 +376,10 @@ fn migrated_backup<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<AppStat
 /// Apply one [`MutationIntent`] to `state` in place. Pure: no I/O. Invariants that
 /// span the edit (dangling `active_id`, orphaned-group profiles) are left to the
 /// write-side middleware chain, which runs after this.
-pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
+pub fn apply_mutation(
+    state: &mut AppState,
+    intent: &MutationIntent,
+) -> Result<(), ProxyGroupValidationError> {
     match intent {
         MutationIntent::UpsertProfile { profile } => {
             upsert_profile_front(&mut state.profiles, (**profile).clone());
@@ -325,6 +389,15 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             state
                 .profiles
                 .retain(|p| !remove.contains(p.meta().id.as_str()));
+            for group in &mut state.proxy_groups {
+                for member in &mut group.members {
+                    if let Some(ref pid) = member.profile_id
+                        && remove.contains(pid.as_str())
+                    {
+                        member.profile_id = None;
+                    }
+                }
+            }
         }
         MutationIntent::CloneProfile {
             id,
@@ -358,12 +431,16 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             active_id,
             group_id,
         } => {
-            let (kept, _) = deduplicate_profiles_scoped(
+            let active = active_id.as_deref().or_else(|| state.active_profile_id());
+            let (kept, _, remap) = deduplicate_profiles_scoped_with_remap(
                 &state.profiles,
-                active_id.as_deref(),
+                active,
                 group_id.as_deref(),
             );
             state.profiles = kept;
+            repoint_profile_ids(state, &|id| {
+                remap.get(id).cloned().or_else(|| Some(id.to_string()))
+            });
         }
 
         MutationIntent::AddGroup { id, name, sub_id } => {
@@ -381,7 +458,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         MutationIntent::RemoveGroup { id } => {
             // The base group can never be removed.
             if id == BASE_GROUP_ID {
-                return;
+                return Ok(());
             }
             state.groups.retain(|g| g.id != *id);
             state.profiles.retain(|p| p.meta().group_id != *id);
@@ -404,7 +481,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             );
             let from = *from as usize;
             if from < pinned {
-                return;
+                return Ok(());
             }
             move_item_by_index(&mut state.groups, from, (*to as usize).max(pinned));
         }
@@ -478,6 +555,21 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             for g in &mut state.groups {
                 if g.sub_id.as_deref() == Some(id.as_str()) {
                     g.sub_id = None;
+                }
+            }
+            // Explicitly remove subscription-origin proxy groups belonging to this subscription.
+            state.proxy_groups.retain(|pg| match &pg.origin {
+                ProxyGroupOrigin::Subscription { sub_id, .. } => sub_id != id,
+                ProxyGroupOrigin::User => true,
+            });
+            // Prune removed profile references from remaining user groups.
+            for pg in &mut state.proxy_groups {
+                for member in &mut pg.members {
+                    if let Some(ref pid) = member.profile_id
+                        && !state.profiles.iter().any(|p| p.meta().id == *pid)
+                    {
+                        member.profile_id = None;
+                    }
                 }
             }
         }
@@ -584,8 +676,9 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 enabled: true,
                 profiles: Vec::new(),
                 groups: Vec::new(),
+                proxy_groups: Vec::new(),
                 blocks: block_refs,
-                final_outbound: package.final_outbound.clone(),
+                final_target: package.final_target.clone(),
                 source_sub_id: None,
             };
             state.routes.push(route);
@@ -602,11 +695,213 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             state.asset_files.retain(|a| a.id != *id);
         }
 
+        MutationIntent::AddProxyGroup { group } => {
+            if state.proxy_groups.iter().any(|g| g.id == group.id) {
+                return Ok(());
+            }
+            let limit = state.settings.group_member_limit();
+            let mut g = (**group).clone();
+            fill_proxy_group_name_from_source(&mut g, &state.groups, &state.subscriptions);
+            validate_proxy_group_membership_filter(&g)?;
+            if g.membership != ProxyGroupMembership::Explicit {
+                g.members = resolve_dynamic_members(&state.profiles, &g, limit);
+            }
+            validate_proxy_group_structure(
+                &g,
+                &state.profiles,
+                state.proxy_groups.len(),
+                limit,
+                true,
+            )?;
+            state.proxy_groups.push(g);
+        }
+        MutationIntent::UpdateProxyGroup { group } => {
+            validate_proxy_group_membership_filter(group)?;
+            let limit = state.settings.group_member_limit();
+            let Some(idx) = state.proxy_groups.iter().position(|g| g.id == group.id) else {
+                return Ok(());
+            };
+            let existing = &state.proxy_groups[idx];
+            let live_sub_owner = match &existing.origin {
+                ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                    state.subscriptions.iter().any(|s| s.id == *sub_id)
+                }
+                ProxyGroupOrigin::User => false,
+            };
+            if live_sub_owner {
+                // Reject structural edits to Subscription-origin groups.
+                if existing.origin != group.origin
+                    || existing.name != group.name
+                    || existing.engine != group.engine
+                    || existing.mode != group.mode
+                    || existing.membership != group.membership
+                    || existing.members != group.members
+                    || existing.singbox_options != group.singbox_options
+                {
+                    return Err(ProxyGroupValidationError::StructuralEditToSubscriptionGroup);
+                }
+                // Allow selected_member_key change on Manual groups only; reject on Auto.
+                if existing.mode == ProxyGroupMode::Manual {
+                    if let Some(ref k) = group.selected_member_key {
+                        if k.trim().is_empty() {
+                            return Err(ProxyGroupValidationError::EmptyMemberKey);
+                        }
+                        if k.chars().count() > MAX_PROXY_GROUP_KEY_LEN {
+                            return Err(ProxyGroupValidationError::MemberKeyTooLong);
+                        }
+                    }
+                    state.proxy_groups[idx].selected_member_key = group.selected_member_key.clone();
+                } else if group.selected_member_key.is_some() {
+                    return Err(ProxyGroupValidationError::AutoGroupHasSelectedMemberKey);
+                }
+                return Ok(());
+            }
+            let mut g = (**group).clone();
+            if matches!(existing.origin, ProxyGroupOrigin::Subscription { .. }) {
+                g.origin = ProxyGroupOrigin::User;
+            }
+            fill_proxy_group_name_from_source(&mut g, &state.groups, &state.subscriptions);
+            if g.membership != ProxyGroupMembership::Explicit {
+                g.members = resolve_dynamic_members(&state.profiles, &g, limit);
+            }
+            validate_proxy_group_structure(
+                &g,
+                &state.profiles,
+                state.proxy_groups.len(),
+                limit,
+                false,
+            )?;
+            state.proxy_groups[idx] = g;
+        }
+        MutationIntent::RemoveProxyGroup { id } => {
+            if let Some(g) = state.proxy_groups.iter().find(|g| g.id == *id) {
+                let live_sub_owner = match &g.origin {
+                    ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                        state.subscriptions.iter().any(|s| s.id == *sub_id)
+                    }
+                    ProxyGroupOrigin::User => false,
+                };
+                if live_sub_owner {
+                    validate_remove_proxy_group(g)?;
+                }
+            }
+            // Remove group. Rules and final targets referencing it are preserved as
+            // dangling (fail-closed for readiness and build); active_target pointing
+            // at it is nulled by the write-side chain.
+            state.proxy_groups.retain(|g| g.id != *id);
+        }
+        MutationIntent::ReorderProxyGroups { from, to } => {
+            move_item_by_index(&mut state.proxy_groups, *from as usize, *to as usize);
+        }
+        MutationIntent::SetProxyGroupMembers { id, members } => {
+            let total_groups = state.proxy_groups.len();
+            let limit = state.settings.group_member_limit();
+            let live_subs: std::collections::HashSet<String> =
+                state.subscriptions.iter().map(|s| s.id.clone()).collect();
+            let Some(g) = state.proxy_groups.iter_mut().find(|g| g.id == *id) else {
+                return Ok(());
+            };
+            if let ProxyGroupOrigin::Subscription { sub_id, .. } = &g.origin {
+                if live_subs.contains(sub_id) {
+                    return Err(ProxyGroupValidationError::StructuralEditToSubscriptionGroup);
+                }
+                g.origin = ProxyGroupOrigin::User;
+            }
+            if g.membership != ProxyGroupMembership::Explicit {
+                return Err(ProxyGroupValidationError::DynamicGroupMembersCannotBeSetDirectly);
+            }
+            let mut candidate = g.clone();
+            candidate.members = members.clone();
+            validate_proxy_group_structure(
+                &candidate,
+                &state.profiles,
+                total_groups,
+                limit,
+                false,
+            )?;
+            g.members = members.clone();
+            if g.mode == ProxyGroupMode::AutoLatency {
+                g.selected_member_key = None;
+            }
+        }
+        MutationIntent::SelectProxyGroupMember { id, member_key } => {
+            let Some(g) = state.proxy_groups.iter_mut().find(|g| g.id == *id) else {
+                return Ok(());
+            };
+            if g.mode != ProxyGroupMode::Manual {
+                return Ok(());
+            }
+            if let Some(k) = member_key
+                && (k.trim().is_empty() || k.chars().count() > MAX_PROXY_GROUP_KEY_LEN)
+            {
+                return Ok(());
+            }
+            g.selected_member_key = member_key.clone();
+        }
+        MutationIntent::CloneProxyGroup { id, new_id, name } => {
+            let name = name.trim();
+            let new_id = new_id.trim();
+            if name.is_empty()
+                || name.chars().count() > MAX_PROXY_GROUP_NAME_LEN
+                || new_id.is_empty()
+                || new_id.chars().count() > MAX_PROXY_GROUP_KEY_LEN
+            {
+                return Ok(());
+            }
+            if state.proxy_groups.len() >= MAX_PROXY_GROUPS {
+                return Ok(());
+            }
+            if state.proxy_groups.iter().any(|g| g.id == new_id) {
+                return Ok(());
+            }
+            let Some(idx) = state.proxy_groups.iter().position(|g| g.id == *id) else {
+                return Ok(());
+            };
+            let source = &state.proxy_groups[idx];
+            let limit = state.settings.group_member_limit();
+            let members = if source.membership == ProxyGroupMembership::Explicit {
+                source.members.clone()
+            } else {
+                resolve_dynamic_members(&state.profiles, source, limit)
+            };
+            let selected_member_key = source
+                .selected_member_key
+                .as_ref()
+                .filter(|sel| members.iter().any(|m| m.key == **sel))
+                .cloned();
+
+            let cloned = ProxyGroup {
+                id: new_id.to_string(),
+                name: name.to_string(),
+                engine: source.engine,
+                origin: ProxyGroupOrigin::User,
+                mode: source.mode,
+                membership: ProxyGroupMembership::Explicit,
+                members,
+                selected_member_key,
+                singbox_options: source.singbox_options.clone(),
+            };
+            state.proxy_groups.insert(idx + 1, cloned);
+        }
+
         MutationIntent::SetSettings { settings } => {
+            let prev_limit = state.settings.group_member_limit();
+            let limit = settings.group_member_limit();
+            if limit < prev_limit
+                && state.proxy_groups.iter().any(|group| {
+                    group.membership == ProxyGroupMembership::Explicit
+                        && group.members.len() > limit
+                })
+            {
+                return Err(ProxyGroupValidationError::MemberCountLimitExceeded);
+            }
             state.settings = (**settings).clone();
         }
+        MutationIntent::SetActiveTarget { target } => {
+            state.active_target = target.clone();
+        }
         MutationIntent::SetActive { id } => {
-            state.active_id = id.clone();
+            state.active_target = id.clone().map(ActiveTarget::profile);
         }
 
         MutationIntent::ImportBackup { incoming, mode } => match mode {
@@ -617,6 +912,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 // backup shares by id is the one already here. A now-dangling
                 // active_id, or a profile whose group the backup lacks, is fixed
                 // by the middleware that runs after this.
+                let prev_subs = std::mem::take(&mut state.subscriptions);
                 let mut profiles = std::mem::take(&mut state.profiles);
                 let known: std::collections::HashSet<String> =
                     profiles.iter().map(|p| p.meta().id.clone()).collect();
@@ -627,8 +923,16 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                         .filter(|p| !known.contains(&p.meta().id))
                         .cloned(),
                 );
+                // The backup's group members and profile references can name
+                // subscription profiles the backup never carried; remap them
+                // against the retained set before normalization runs.
                 *state = (**incoming).clone();
                 state.profiles = profiles;
+                remap_retained_sub_ids(&prev_subs, state);
+                remap_backup_replace_references(state);
+                // A subscription-origin group whose subscription did not come
+                // along becomes user-owned so the owner can repair or delete it.
+                repair_proxy_group_ownership(state);
             }
             ImportMode::Merge => {
                 merge_backup(state, incoming);
@@ -640,10 +944,128 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             *state = (**replacement).clone();
         }
     }
+    Ok(())
 }
 
 fn block_mut<'a>(state: &'a mut AppState, id: &str) -> Option<&'a mut RuleBlock> {
     state.rule_blocks.iter_mut().find(|b| b.id == id)
+}
+
+/// When Replace restores a subscription under a new id for the same URL,
+/// rebind retained profiles from the old subscription id to the restored one.
+fn remap_retained_sub_ids(prev_subs: &[Subscription], state: &mut AppState) {
+    let mut sub_remap = std::collections::HashMap::new();
+    for prev in prev_subs {
+        if prev.url.is_empty() || state.subscriptions.iter().any(|s| s.id == prev.id) {
+            continue;
+        }
+        let mut matches = state
+            .subscriptions
+            .iter()
+            .filter(|s| !s.url.is_empty() && s.url == prev.url);
+        if let Some(next) = matches.next().filter(|_| matches.next().is_none()) {
+            sub_remap.insert(prev.id.as_str(), next.id.clone());
+        }
+    }
+    if sub_remap.is_empty() {
+        return;
+    }
+    for profile in &mut state.profiles {
+        if let Some(old_sub) = profile.meta().sub_id.as_deref()
+            && let Some(new_sub) = sub_remap.get(old_sub)
+        {
+            profile.meta_mut().sub_id = Some(new_sub.clone());
+        }
+    }
+}
+
+/// Repoint an imported backup's proxy-group members and profile references at
+/// the retained profile set. Canonical backups carry no subscription profiles,
+/// so a member can name a profile id that was never fetched on this device; its
+/// stored identity finds the one retained profile with that identity, and an
+/// ambiguous or absent match leaves the member unavailable for later recovery
+/// instead of pointing at an arbitrary profile.
+fn remap_backup_replace_references(state: &mut AppState) {
+    let profiles = state.profiles.clone();
+    let mut id_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut ambiguous_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for group in &mut state.proxy_groups {
+        for member in &mut group.members {
+            let Some(pid) = member.profile_id.as_deref() else {
+                continue;
+            };
+            if profiles.iter().any(|p| p.meta().id == pid) {
+                continue;
+            }
+            let mut matches = profiles.iter().filter(|p| {
+                let eligible = match &group.origin {
+                    ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                        p.meta().sub_id.as_deref() == Some(sub_id.as_str())
+                    }
+                    ProxyGroupOrigin::User => true,
+                };
+                eligible
+                    && member.identity.matches_profile(p)
+                    && member_incompatibility_reason(p, &profiles, group.engine).is_none()
+            });
+            let resolved = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .map(|p| p.meta().id.clone());
+            if let Some(ref new_id) = resolved {
+                match id_remap.get(pid) {
+                    Some(prev) if prev != new_id => {
+                        ambiguous_ids.insert(pid.to_string());
+                    }
+                    _ => {
+                        id_remap.insert(pid.to_string(), new_id.clone());
+                    }
+                }
+            }
+            member.profile_id = resolved;
+        }
+    }
+    for id in ambiguous_ids {
+        id_remap.remove(&id);
+    }
+    if id_remap.is_empty() {
+        return;
+    }
+    for route in &mut state.routes {
+        for id in &mut route.profiles {
+            if let Some(next) = id_remap.get(id.as_str()) {
+                id.clone_from(next);
+            }
+        }
+        if let RouteTarget::Profile { id } = &mut route.final_target
+            && let Some(next) = id_remap.get(id.as_str())
+        {
+            id.clone_from(next);
+        }
+    }
+    for rule in state
+        .rule_blocks
+        .iter_mut()
+        .flat_map(|b| b.rules.iter_mut())
+    {
+        if let RouteTarget::Profile { id } = &mut rule.target
+            && let Some(next) = id_remap.get(id.as_str())
+        {
+            id.clone_from(next);
+        }
+    }
+    if let Some(ActiveTarget::Profile { id }) = &mut state.active_target
+        && let Some(next) = id_remap.get(id.as_str())
+    {
+        id.clone_from(next);
+    }
+    for profile in &mut state.profiles {
+        if let Some(via) = profile.meta().via.as_deref()
+            && let Some(new_via) = id_remap.get(via)
+        {
+            profile.meta_mut().via = Some(new_via.clone());
+        }
+    }
 }
 
 /// Add a backup's groups, subscriptions, resource files, profiles, blocks and
@@ -718,6 +1140,79 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         Some(profiles.get(id).cloned().unwrap_or_else(|| id.to_owned()))
     });
 
+    state.profiles.extend(
+        incoming
+            .profiles
+            .iter()
+            .filter(|p| !profiles.contains_key(&p.meta().id))
+            .cloned(),
+    );
+    for pg in &mut incoming.proxy_groups {
+        if let ProxyGroupOrigin::Subscription { sub_id, .. } = &mut pg.origin {
+            follow(&subs, sub_id);
+        }
+        match &mut pg.membership {
+            ProxyGroupMembership::Folder { folder_id, .. } => follow(&groups, folder_id),
+            ProxyGroupMembership::Subscription { sub_id, .. } => follow(&subs, sub_id),
+            ProxyGroupMembership::Explicit => {}
+        }
+        for m in &mut pg.members {
+            if m.profile_id
+                .as_ref()
+                .is_some_and(|id| state.profiles.iter().any(|p| p.meta().id == *id))
+            {
+                continue;
+            }
+            let mut retained = state.profiles.iter().filter(|p| {
+                let eligible = match &pg.origin {
+                    ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                        p.meta().sub_id.as_ref() == Some(sub_id)
+                    }
+                    ProxyGroupOrigin::User => p.meta().sub_id.is_some(),
+                };
+                eligible && m.identity.matches_profile(p)
+            });
+            m.profile_id = retained
+                .next()
+                .filter(|_| retained.next().is_none())
+                .map(|p| p.meta().id.clone());
+        }
+    }
+    let mut pg_map = matched_ids(
+        &state.proxy_groups,
+        &incoming.proxy_groups,
+        |a, b| {
+            matches!((&a.origin, &b.origin),
+                (
+                    ProxyGroupOrigin::Subscription { sub_id: s1, source_tag: t1 },
+                    ProxyGroupOrigin::Subscription { sub_id: s2, source_tag: t2 },
+                ) if s1 == s2 && t1 == t2
+            )
+        },
+        |g| &g.id,
+    );
+    let mut kept_incoming_sub_groups: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    let mut kept_incoming_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept_incoming_groups = Vec::new();
+    for group in &incoming.proxy_groups {
+        if pg_map.contains_key(&group.id) {
+            continue;
+        }
+        if let ProxyGroupOrigin::Subscription { sub_id, source_tag } = &group.origin {
+            let key = (sub_id.clone(), source_tag.clone());
+            if let Some(kept_id) = kept_incoming_sub_groups.get(&key) {
+                pg_map.insert(group.id.clone(), kept_id.clone());
+                continue;
+            }
+            kept_incoming_sub_groups.insert(key, group.id.clone());
+        }
+        if kept_incoming_ids.insert(group.id.clone()) {
+            kept_incoming_groups.push(group.clone());
+        }
+    }
+    crate::route::repoint_proxy_group_ids(&mut incoming, &|id| pg_map.get(id).cloned());
+
     state.groups.extend(
         incoming
             .groups
@@ -739,13 +1234,8 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             .filter(|a| !assets.contains_key(&a.id))
             .cloned(),
     );
-    state.profiles.extend(
-        incoming
-            .profiles
-            .iter()
-            .filter(|p| !profiles.contains_key(&p.meta().id))
-            .cloned(),
-    );
+    state.proxy_groups.extend(kept_incoming_groups);
+    repair_proxy_group_ownership(state);
     merge_routes(state, &incoming);
 }
 
@@ -986,10 +1476,15 @@ fn move_item_by_index<T>(items: &mut [T], from: usize, to: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_group::RouteTarget;
     use crate::route::PackageBlock;
     use crate::share::parse_share_link;
     use crate::state::{Group, default_app_state};
     use serde_json::{Value, json};
+
+    fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
+        super::apply_mutation(state, intent).unwrap();
+    }
 
     fn p(uri: &str) -> Profile {
         parse_share_link(uri, None).unwrap()
@@ -1554,7 +2049,7 @@ mod tests {
             id: id.into(),
             remarks: id.into(),
             enabled: true,
-            outbound_tag: "proxy".into(),
+            target: RouteTarget::Active,
             domain: None,
             ip: None,
             port: None,
@@ -1665,7 +2160,7 @@ mod tests {
         let mut s = with_block(&["r1"]);
         let pkg = RoutePackage {
             name: "Imported Route".into(),
-            final_outbound: "direct".into(),
+            final_target: RouteTarget::Direct,
             blocks: vec![
                 PackageBlock {
                     name: "B".into(),
@@ -1694,7 +2189,7 @@ mod tests {
             .find(|r| r.id == "custom-imported-id")
             .unwrap();
         assert_eq!(imported.name, "Imported Route");
-        assert_eq!(imported.final_outbound, "direct");
+        assert_eq!(imported.final_outbound(), "direct");
         assert_eq!(imported.blocks.len(), 2);
         // The first block reused existing "b1"
         assert_eq!(imported.blocks[0].block_id, "b1");
@@ -1753,7 +2248,7 @@ mod tests {
                 id: Some("x".into()),
             },
         );
-        assert_eq!(s.active_id.as_deref(), Some("x"));
+        assert_eq!(s.active_profile_id(), Some("x"));
         let mut settings = s.settings.clone();
         settings.tun_mtu = 1280;
         apply_mutation(
@@ -1770,7 +2265,7 @@ mod tests {
         let mut s = base();
         s.profiles = vec![with_id("trojan://pw@a.com:443#A", "a", "g-main")];
         let mut incoming = default_app_state();
-        incoming.active_id = Some("ghost".into());
+        incoming.set_active_profile(Some("ghost".into()));
         incoming.groups.push(Group {
             id: "gx".into(),
             name: "X".into(),
@@ -1787,7 +2282,7 @@ mod tests {
         // for the middleware to null.
         assert_eq!(s.profiles.len(), 1);
         assert!(s.groups.iter().any(|g| g.id == "gx"));
-        assert_eq!(s.active_id.as_deref(), Some("ghost"));
+        assert_eq!(s.active_profile_id(), Some("ghost"));
     }
 
     #[test]
@@ -1913,7 +2408,9 @@ mod tests {
         work.id = "work".into();
         work.profiles = vec!["a-copy".into()];
         work.groups = vec!["g-two".into()];
-        work.final_outbound = "a-copy".into();
+        work.final_target = RouteTarget::Profile {
+            id: "a-copy".into(),
+        };
         incoming.routes.push(work);
 
         merge(&mut s, incoming);
@@ -1950,7 +2447,7 @@ mod tests {
         let work = s.routes.iter().find(|r| r.id == "work").unwrap();
         assert_eq!(work.profiles, vec!["a".to_string()]);
         assert_eq!(work.groups, vec!["g2".to_string()]);
-        assert_eq!(work.final_outbound, "a");
+        assert_eq!(work.final_outbound(), "a");
     }
 
     #[test]
@@ -1966,6 +2463,208 @@ mod tests {
         assert_eq!(s.asset_files, before.asset_files);
         assert_eq!(s.profiles, before.profiles);
         assert_eq!(s.routes, before.routes);
+    }
+
+    #[test]
+    fn import_backup_merge_keeps_distinct_same_named_user_groups() {
+        use crate::enums::CoreEngine;
+
+        let current = ProxyGroup {
+            id: "current".into(),
+            name: "Shared Name".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        let imported = ProxyGroup {
+            id: "imported".into(),
+            engine: CoreEngine::SingBox,
+            ..current.clone()
+        };
+        let target = RouteTarget::ProxyGroup {
+            id: imported.id.clone(),
+        };
+        let mut s = base();
+        s.proxy_groups = vec![current.clone()];
+        let mut incoming = with_block(&["group-rule"]);
+        incoming.rule_blocks[0].rules[0].target = target.clone();
+        incoming.proxy_groups = vec![imported.clone()];
+
+        merge(&mut s, incoming);
+
+        assert_eq!(s.proxy_groups, [current, imported]);
+        assert_eq!(s.rule_blocks[0].rules[0].target, target);
+    }
+
+    #[test]
+    fn import_backup_merge_preserves_subscription_group_references_on_refresh() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{ProfileIdentity, deterministic_sub_group_id};
+        use crate::sub_apply::reconcile_subscription_proxy_groups;
+
+        let mut s = base();
+        s.subscriptions = vec![subscription(
+            "sub-curr",
+            "https://sub.example/feed",
+            Some("g2"),
+        )];
+        let uri = "trojan://pw@node1.com:443#N1";
+        let prof_curr = owned(uri, "p-curr", "g2", "sub-curr");
+        s.profiles = vec![with_id(uri, "manual", "g2"), prof_curr.clone()];
+
+        let mut incoming = with_block(&["group-rule"]);
+        incoming.subscriptions = vec![subscription(
+            "sub-backup",
+            "https://sub.example/feed",
+            Some("g2"),
+        )];
+        let id = deterministic_sub_group_id("sub-backup", "auto");
+        let target = RouteTarget::ProxyGroup { id: id.clone() };
+        incoming.rule_blocks[0].rules[0].target = target.clone();
+        incoming.routes[0].id = "imported-route".into();
+        incoming.routes[0].proxy_groups = vec![id.clone()];
+        incoming.routes[0].final_target = target.clone();
+
+        let imported_group = ProxyGroup {
+            id: id.clone(),
+            name: "Auto Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "sub-backup".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "auto".into(),
+                profile_id: Some("p-backup".into()),
+                identity: ProfileIdentity::from_profile(&prof_curr).unwrap(),
+                source_tag: Some("auto".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        incoming.proxy_groups = vec![imported_group];
+
+        merge(&mut s, incoming);
+
+        assert_eq!(s.proxy_groups.len(), 1);
+        let merged_group = &s.proxy_groups[0];
+        assert_eq!(
+            merged_group.origin,
+            ProxyGroupOrigin::Subscription {
+                sub_id: "sub-curr".into(),
+                source_tag: "auto".into(),
+            }
+        );
+        assert_eq!(
+            merged_group.members[0].profile_id.as_deref(),
+            Some("p-curr")
+        );
+
+        let active = ActiveTarget::proxy_group(&id);
+        s.active_target = Some(active.clone());
+        let mut fresh_group = merged_group.clone();
+        fresh_group.id = deterministic_sub_group_id("sub-curr", "auto");
+        fresh_group.members[0].profile_id = Some("p-fresh".into());
+        let prof_fresh = owned(uri, "p-fresh", "g2", "sub-curr");
+        s.proxy_groups = reconcile_subscription_proxy_groups(
+            &s.proxy_groups,
+            &[fresh_group],
+            "sub-curr",
+            &s.profiles,
+            std::slice::from_ref(&prof_fresh),
+        );
+        s.profiles[1] = prof_fresh;
+        crate::normalize::normalize_app_state(&mut s);
+
+        assert_eq!(s.proxy_groups.len(), 1);
+        assert_eq!(s.proxy_groups[0].id, id);
+        assert_eq!(
+            s.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("p-fresh")
+        );
+        assert_eq!(s.active_target, Some(active));
+        assert_eq!(s.rule_blocks[0].rules[0].target, target);
+        let route = s
+            .routes
+            .iter()
+            .find(|route| route.id == "imported-route")
+            .unwrap();
+        assert_eq!(route.proxy_groups, [id]);
+        assert_eq!(route.final_target, target);
+    }
+
+    #[test]
+    fn import_backup_merge_dynamic_groups_follow_folder_and_sub_remap() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let mut s = base();
+        // Base has folder "g-main" (Folder A) and sub "s1"
+        s.groups[0].name = "Folder A".into();
+        s.subscriptions = vec![subscription("s1", "https://sub.example/a", None)];
+
+        let mut incoming = base();
+        // Incoming has folder "g-backup" (Folder A) and sub "s-backup" (same URL)
+        incoming.groups[0].id = "g-backup".into();
+        incoming.groups[0].name = "Folder A".into();
+        incoming.subscriptions = vec![subscription("s-backup", "https://sub.example/a", None)];
+
+        let dyn_folder_group = ProxyGroup {
+            id: "pg-dyn-f".into(),
+            name: "Dyn Folder".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-backup".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        let dyn_sub_group = ProxyGroup {
+            id: "pg-dyn-s".into(),
+            name: "Dyn Sub".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Subscription {
+                sub_id: "s-backup".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        incoming.proxy_groups = vec![dyn_folder_group, dyn_sub_group];
+
+        merge(&mut s, incoming);
+
+        let f_group = s.proxy_groups.iter().find(|g| g.id == "pg-dyn-f").unwrap();
+        assert_eq!(
+            f_group.membership,
+            ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            }
+        );
+        let s_group = s.proxy_groups.iter().find(|g| g.id == "pg-dyn-s").unwrap();
+        assert_eq!(
+            s_group.membership,
+            ProxyGroupMembership::Subscription {
+                sub_id: "s1".into(),
+                filter: None,
+            }
+        );
     }
 
     fn import_intent(incoming: &Value, mode: &str) -> Result<MutationIntent, serde_json::Error> {
@@ -2111,7 +2810,7 @@ mod tests {
         let mut s = base();
         s.profiles = vec![with_id("trojan://pw@a.com:443#A", "a", "g-main")];
         let mut replacement = default_app_state();
-        replacement.active_id = Some("z".into());
+        replacement.set_active_profile(Some("z".into()));
         apply_mutation(
             &mut s,
             &MutationIntent::ReplaceState {
@@ -2119,7 +2818,7 @@ mod tests {
             },
         );
         assert!(s.profiles.is_empty());
-        assert_eq!(s.active_id.as_deref(), Some("z"));
+        assert_eq!(s.active_profile_id(), Some("z"));
     }
 
     fn owned_group(s: &mut AppState, id: &str, name: &str, sub: &str) {
@@ -2283,5 +2982,1126 @@ mod tests {
                 .iter()
                 .any(|r| r.id == "link-route-g-main" && r.enabled)
         );
+    }
+
+    #[test]
+    fn proxy_group_add_and_validation() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        s.profiles = vec![prof.clone()];
+        let id1 = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let valid_group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Valid Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1.clone(),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+
+        // 1. Add succeeds
+        apply_mutation(
+            &mut s,
+            &MutationIntent::AddProxyGroup {
+                group: Box::new(valid_group.clone()),
+            },
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+
+        // 2. Duplicate id rejected
+        apply_mutation(
+            &mut s,
+            &MutationIntent::AddProxyGroup {
+                group: Box::new(ProxyGroup {
+                    name: "Dup Group".into(),
+                    ..valid_group.clone()
+                }),
+            },
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+        assert_eq!(s.proxy_groups[0].name, "Valid Group");
+
+        // 3. Empty explicit name rejected with descriptive error
+        let invalid_empty_name = ProxyGroup {
+            id: "pg2".into(),
+            name: "".into(),
+            ..valid_group.clone()
+        };
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::AddProxyGroup {
+                    group: Box::new(invalid_empty_name),
+                },
+            ),
+            Err(ProxyGroupValidationError::EmptyName)
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+
+        // 4. AutoLatency with selected_member_key rejected with descriptive error
+        let invalid_auto_selected = ProxyGroup {
+            id: "pg3".into(),
+            mode: ProxyGroupMode::AutoLatency,
+            selected_member_key: Some("k1".into()),
+            ..valid_group.clone()
+        };
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::AddProxyGroup {
+                    group: Box::new(invalid_auto_selected),
+                },
+            ),
+            Err(ProxyGroupValidationError::AutoGroupHasSelectedMemberKey)
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+
+        // 5. Subscription origin with dynamic membership rejected with descriptive error
+        let invalid_sub_dynamic = ProxyGroup {
+            id: "pg4".into(),
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "tag".into(),
+            },
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            },
+            ..valid_group.clone()
+        };
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::AddProxyGroup {
+                    group: Box::new(invalid_sub_dynamic),
+                },
+            ),
+            Err(ProxyGroupValidationError::SubscriptionGroupCannotHaveDynamicMembership)
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+
+        // 6. Duplicate member identity rejected with duplicate key error
+        let invalid_dup_identity = ProxyGroup {
+            id: "pg5".into(),
+            members: vec![
+                ProxyGroupMember {
+                    key: id1.deterministic_key(),
+                    profile_id: Some("p1".into()),
+                    identity: id1.clone(),
+                    source_tag: None,
+                },
+                ProxyGroupMember {
+                    key: "different-key".into(),
+                    profile_id: Some("p1".into()),
+                    identity: id1.clone(),
+                    source_tag: None,
+                },
+            ],
+            ..valid_group
+        };
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::AddProxyGroup {
+                    group: Box::new(invalid_dup_identity),
+                },
+            ),
+            Err(ProxyGroupValidationError::DuplicateMemberKey(
+                "different-key".into()
+            ))
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+    }
+
+    #[test]
+    fn proxy_group_blank_dynamic_names_follow_the_selected_source() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        s.profiles = vec![prof.clone()];
+        s.groups[0].name = "Main folder".into();
+        s.subscriptions = vec![Subscription {
+            id: "s1".into(),
+            remarks: "My subscription".into(),
+            ..Subscription::default()
+        }];
+        let base = ProxyGroup {
+            id: "pg-dynamic".into(),
+            name: String::new(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: ProfileIdentity::from_profile(&prof).unwrap(),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+
+        let folder_group = ProxyGroup {
+            id: "pg-folder".into(),
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            },
+            ..base.clone()
+        };
+        apply_mutation(
+            &mut s,
+            &MutationIntent::AddProxyGroup {
+                group: Box::new(folder_group),
+            },
+        );
+        assert_eq!(s.proxy_groups[0].name, "Main folder");
+
+        let sub_group = ProxyGroup {
+            id: "pg-sub".into(),
+            membership: ProxyGroupMembership::Subscription {
+                sub_id: "s1".into(),
+                filter: None,
+            },
+            ..base
+        };
+        apply_mutation(
+            &mut s,
+            &MutationIntent::AddProxyGroup {
+                group: Box::new(sub_group),
+            },
+        );
+        assert_eq!(s.proxy_groups[1].name, "My subscription");
+    }
+
+    #[test]
+    fn proxy_group_update_rejects_structural_edits_on_subscription_origin() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        s.subscriptions = vec![mksub("s1", None)];
+        let prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        s.profiles = vec![prof.clone()];
+        let id1 = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let sub_group = ProxyGroup {
+            id: "sub-g1".into(),
+            name: "Sub Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "tag1".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1,
+                source_tag: Some("tag1".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![sub_group.clone()];
+
+        // 1. Structural edit (name rename) rejected on subscription-origin group
+        let mut structural_edit = sub_group.clone();
+        structural_edit.name = "Renamed By User".into();
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::UpdateProxyGroup {
+                    group: Box::new(structural_edit),
+                },
+            ),
+            Err(ProxyGroupValidationError::StructuralEditToSubscriptionGroup)
+        );
+        assert_eq!(s.proxy_groups[0].name, "Sub Group");
+
+        // 2. Selection preference change on Manual subscription group allowed
+        let mut selection_edit = sub_group.clone();
+        selection_edit.selected_member_key = Some("k1".into());
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpdateProxyGroup {
+                group: Box::new(selection_edit),
+            },
+        );
+        assert_eq!(s.proxy_groups[0].selected_member_key.as_deref(), Some("k1"));
+
+        // 3. Selection change on AutoLatency group rejected
+        s.proxy_groups[0].mode = ProxyGroupMode::AutoLatency;
+        s.proxy_groups[0].selected_member_key = None;
+        let mut auto_selection = s.proxy_groups[0].clone();
+        auto_selection.selected_member_key = Some("k1".into());
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::UpdateProxyGroup {
+                    group: Box::new(auto_selection),
+                },
+            ),
+            Err(ProxyGroupValidationError::AutoGroupHasSelectedMemberKey)
+        );
+        assert_eq!(s.proxy_groups[0].selected_member_key, None);
+    }
+
+    #[test]
+    fn proxy_group_set_members_rejects_dynamic_groups() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        s.profiles = vec![prof.clone()];
+        let id1 = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let dyn_group = ProxyGroup {
+            id: "dyn1".into(),
+            name: "Dynamic Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-main".into(),
+                filter: None,
+            },
+            members: Vec::new(),
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![dyn_group];
+
+        // Setting members directly on a dynamic group is rejected
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::SetProxyGroupMembers {
+                    id: "dyn1".into(),
+                    members: vec![ProxyGroupMember {
+                        key: "k1".into(),
+                        profile_id: Some("p1".into()),
+                        identity: id1,
+                        source_tag: None,
+                    }],
+                },
+            ),
+            Err(ProxyGroupValidationError::DynamicGroupMembersCannotBeSetDirectly)
+        );
+        assert!(s.proxy_groups[0].members.is_empty());
+    }
+
+    #[test]
+    fn proxy_group_clone_and_remove() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        s.subscriptions = vec![mksub("s1", None)];
+        let prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        s.profiles = vec![prof.clone()];
+        let id1 = ProfileIdentity::from_profile(&prof).unwrap();
+
+        let sub_group = ProxyGroup {
+            id: "sub-orig".into(),
+            name: "Provider Auto".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1,
+                source_tag: Some("auto".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![sub_group];
+
+        // Clone to user group preserves keys and engine, sets origin to User
+        apply_mutation(
+            &mut s,
+            &MutationIntent::CloneProxyGroup {
+                id: "sub-orig".into(),
+                new_id: "user-copy".into(),
+                name: "My Copy".into(),
+            },
+        );
+        assert_eq!(s.proxy_groups.len(), 2);
+        let copy = &s.proxy_groups[1];
+        assert_eq!(copy.id, "user-copy");
+        assert_eq!(copy.name, "My Copy");
+        assert_eq!(copy.origin, ProxyGroupOrigin::User);
+        assert_eq!(copy.engine, CoreEngine::SingBox);
+        assert_eq!(copy.members.len(), 1);
+        assert_eq!(copy.members[0].key, "k1");
+
+        // Remove proxy group preserves rules referencing it as dangling (fail-closed)
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveProxyGroup {
+                id: "user-copy".into(),
+            },
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+        assert_eq!(s.proxy_groups[0].id, "sub-orig");
+
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::RemoveProxyGroup {
+                    id: "sub-orig".into(),
+                },
+            ),
+            Err(ProxyGroupValidationError::StructuralEditToSubscriptionGroup)
+        );
+        assert_eq!(s.proxy_groups.len(), 1);
+        assert_eq!(s.proxy_groups[0].id, "sub-orig");
+    }
+
+    #[test]
+    fn proxy_group_members_profile_removal_and_dedup_remap() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let mut p1 = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        let mut p2 = with_id("trojan://pw@1.1.1.1:443#P1", "p2", "g-main"); // duplicate of p1
+        p1.meta_mut().id = "p1".into();
+        p2.meta_mut().id = "p2".into();
+        s.profiles = vec![p1.clone(), p2.clone()];
+
+        let id1 = ProfileIdentity::from_profile(&p1).unwrap();
+
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group 1".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k-p2".into(),
+                profile_id: Some("p2".into()),
+                identity: id1.clone(),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k-p2".into()),
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![group.clone()];
+        s.set_active_profile(Some("p1".into()));
+
+        // Dedup: p1 is active so p1 is kept, p2 is removed and remapped to p1.
+        // Group member key and selected_member_key must stay stable, profile_id remapped to "p1".
+        apply_mutation(
+            &mut s,
+            &MutationIntent::DeduplicateProfiles {
+                active_id: Some("p1".into()),
+                group_id: Some("g-main".into()),
+            },
+        );
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.profiles[0].meta().id, "p1");
+        assert_eq!(s.proxy_groups[0].members[0].key, "k-p2");
+        assert_eq!(
+            s.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            s.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k-p2")
+        );
+
+        // Remove profile: group member retains entry with profile_id=None
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveProfiles {
+                ids: vec!["p1".into()],
+            },
+        );
+        assert!(s.profiles.is_empty());
+        assert_eq!(s.proxy_groups[0].members[0].profile_id, None);
+        assert_eq!(s.proxy_groups[0].members[0].identity, id1);
+        assert_eq!(
+            s.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k-p2")
+        );
+    }
+
+    #[test]
+    fn remove_sub_removes_own_proxy_groups_and_preserves_user_groups() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        use crate::state::Subscription;
+
+        let mut s = default_app_state();
+        let mut p1 = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        p1.meta_mut().sub_id = Some("s1".into());
+        s.profiles = vec![p1.clone()];
+        let id1 = ProfileIdentity::from_profile(&p1).unwrap();
+
+        s.subscriptions = vec![
+            Subscription {
+                id: "s1".into(),
+                url: "https://s1.example".into(),
+                remarks: "Sub 1".into(),
+                enabled: true,
+                ..default_app_state()
+                    .subscriptions
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            },
+            Subscription {
+                id: "s2".into(),
+                url: "https://s2.example".into(),
+                remarks: "Sub 2".into(),
+                enabled: true,
+                ..default_app_state()
+                    .subscriptions
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            },
+        ];
+
+        // 1. Subscription-origin group belonging to s1
+        let sub1_group = ProxyGroup {
+            id: "pg-s1-auto".into(),
+            name: "Sub 1 Auto".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1.clone(),
+                source_tag: Some("auto".into()),
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        // 2. Subscription-origin group belonging to s2
+        let sub2_group = ProxyGroup {
+            id: "pg-s2-auto".into(),
+            name: "Sub 2 Auto".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s2".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        // 3. User group referencing s1 profile
+        let user_group = ProxyGroup {
+            id: "user-group".into(),
+            name: "My Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1.clone(),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+
+        // 4. Dynamic group over s1
+        let dyn_group = ProxyGroup {
+            id: "dyn-s1".into(),
+            name: "Dynamic S1".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Subscription {
+                sub_id: "s1".into(),
+                filter: None,
+            },
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1.clone(),
+                source_tag: None,
+            }],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+
+        s.proxy_groups = vec![sub1_group, sub2_group, user_group, dyn_group];
+
+        // Remove subscription s1
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveSub {
+                id: "s1".into(),
+                delete_group: false,
+            },
+        );
+
+        // s1's subscription group was removed
+        assert!(!s.proxy_groups.iter().any(|g| g.id == "pg-s1-auto"));
+        // s2's subscription group was preserved
+        assert!(s.proxy_groups.iter().any(|g| g.id == "pg-s2-auto"));
+        // user group was preserved, member profile_id set to None, identity kept
+        let ug = s
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "user-group")
+            .unwrap();
+        assert_eq!(ug.members[0].profile_id, None);
+        assert_eq!(ug.members[0].identity, id1);
+        // dynamic group over s1 has its dynamic members emptied after normalize
+        crate::normalize::normalize_proxy_groups(&mut s);
+        let dg = s.proxy_groups.iter().find(|g| g.id == "dyn-s1").unwrap();
+        assert!(dg.members.is_empty());
+    }
+
+    #[test]
+    fn move_profiles_updates_dynamic_folder_groups() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+        use crate::state::Group;
+
+        let mut s = default_app_state();
+        s.groups.push(Group {
+            id: "f1".into(),
+            name: "Folder 1".into(),
+            sub_id: None,
+        });
+        s.groups.push(Group {
+            id: "f2".into(),
+            name: "Folder 2".into(),
+            sub_id: None,
+        });
+
+        let mut p1 = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "f1");
+        let mut p2 = with_id("trojan://pw@2.2.2.2:443#P2", "p2", "f2");
+        p1.meta_mut().group_id = "f1".into();
+        p2.meta_mut().group_id = "f2".into();
+        s.profiles = vec![p1, p2];
+
+        let dyn_f1 = ProxyGroup {
+            id: "dyn-f1".into(),
+            name: "Dyn F1".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "f1".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        let dyn_f2 = ProxyGroup {
+            id: "dyn-f2".into(),
+            name: "Dyn F2".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "f2".into(),
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![dyn_f1, dyn_f2];
+
+        // Before move: dyn-f1 has p1, dyn-f2 has p2
+        crate::normalize::normalize_proxy_groups(&mut s);
+        assert_eq!(s.proxy_groups[0].members.len(), 1);
+        assert_eq!(
+            s.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("p1")
+        );
+        assert_eq!(s.proxy_groups[1].members.len(), 1);
+        assert_eq!(
+            s.proxy_groups[1].members[0].profile_id.as_deref(),
+            Some("p2")
+        );
+
+        // Move p1 to f2
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["p1".into()],
+                group_id: "f2".into(),
+            },
+        );
+
+        // Normalize re-derives dynamic members: p1 left f1 and joined f2
+        crate::normalize::normalize_proxy_groups(&mut s);
+        assert_eq!(s.proxy_groups[0].members.len(), 0);
+        assert_eq!(s.proxy_groups[1].members.len(), 2);
+    }
+
+    #[test]
+    fn clone_subscription_group_creates_explicit_user_group_and_preserves_selection() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let p1 = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        let id1 = ProfileIdentity::from_profile(&p1).unwrap();
+        s.profiles = vec![p1];
+
+        let sub_group = ProxyGroup {
+            id: "sub-orig".into(),
+            name: "Provider Selector".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1,
+                source_tag: Some("sel".into()),
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![sub_group];
+
+        apply_mutation(
+            &mut s,
+            &MutationIntent::CloneProxyGroup {
+                id: "sub-orig".into(),
+                new_id: "cloned-user".into(),
+                name: "Editable Copy".into(),
+            },
+        );
+
+        assert_eq!(s.proxy_groups.len(), 2);
+        let copy = &s.proxy_groups[1];
+        assert_eq!(copy.id, "cloned-user");
+        assert_eq!(copy.origin, ProxyGroupOrigin::User);
+        assert_eq!(copy.membership, ProxyGroupMembership::Explicit);
+        assert_eq!(copy.members.len(), 1);
+        assert_eq!(copy.members[0].key, "k1");
+        assert_eq!(copy.selected_member_key.as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn import_backup_replace_remaps_group_members_and_references_against_retained_profiles() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = base();
+        s.subscriptions = vec![subscription(
+            "s-curr",
+            "https://sub.example/feed",
+            Some("g2"),
+        )];
+        let uri = "trojan://pw@node1.com:443#N1";
+        let retained = owned(uri, "p-curr", "g2", "s-curr");
+        let mut chained = with_id("trojan://pw@exit.com:443#Exit", "p-exit", "g2");
+        chained.meta_mut().via = Some("p-backup".into());
+        s.profiles = vec![retained.clone(), chained];
+
+        let mut incoming = with_block(&["rule-1"]);
+        incoming.subscriptions = vec![subscription(
+            "s-backup",
+            "https://sub.example/feed",
+            Some("g2"),
+        )];
+        incoming.active_target = Some(ActiveTarget::profile("p-backup"));
+        incoming.routes[0].profiles = vec!["p-backup".into()];
+        incoming.routes[0].final_target = RouteTarget::Profile {
+            id: "p-backup".into(),
+        };
+        incoming.rule_blocks[0].rules[0].target = RouteTarget::Profile {
+            id: "p-backup".into(),
+        };
+        incoming.proxy_groups = vec![ProxyGroup {
+            id: "pg-sub".into(),
+            name: "Sub Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s-backup".into(),
+                source_tag: "sel".into(),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "n1".into(),
+                profile_id: Some("p-backup".into()),
+                identity: ProfileIdentity::from_profile(&retained).unwrap(),
+                source_tag: Some("n1".into()),
+            }],
+            selected_member_key: Some("n1".into()),
+            singbox_options: None,
+        }];
+
+        apply_mutation(
+            &mut s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Replace,
+            },
+        );
+
+        assert_eq!(s.profiles[0].meta().sub_id.as_deref(), Some("s-backup"));
+        assert_eq!(s.profiles[1].meta().via.as_deref(), Some("p-curr"));
+        assert_eq!(
+            s.proxy_groups[0].members[0].profile_id.as_deref(),
+            Some("p-curr")
+        );
+        assert_eq!(s.active_target, Some(ActiveTarget::profile("p-curr")));
+        assert_eq!(s.routes[0].profiles, vec!["p-curr".to_string()]);
+        assert_eq!(
+            s.routes[0].final_target,
+            RouteTarget::Profile {
+                id: "p-curr".into()
+            }
+        );
+        assert_eq!(
+            s.rule_blocks[0].rules[0].target,
+            RouteTarget::Profile {
+                id: "p-curr".into()
+            }
+        );
+    }
+
+    #[test]
+    fn import_backup_merge_deduplicates_duplicate_url_subscription_groups_and_repoints() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let mut s = base();
+        s.subscriptions = vec![subscription(
+            "s-curr",
+            "https://sub.example/feed",
+            Some("g2"),
+        )];
+
+        let mut incoming = with_block(&["rule-dup"]);
+        incoming.subscriptions = vec![
+            subscription("s-b1", "https://sub.example/feed", Some("g2")),
+            subscription("s-b2", "https://sub.example/feed", Some("g2")),
+        ];
+        incoming.proxy_groups = vec![
+            ProxyGroup {
+                id: "pg-b1".into(),
+                name: "Auto 1".into(),
+                engine: CoreEngine::SingBox,
+                origin: ProxyGroupOrigin::Subscription {
+                    sub_id: "s-b1".into(),
+                    source_tag: "auto".into(),
+                },
+                mode: ProxyGroupMode::AutoLatency,
+                membership: ProxyGroupMembership::Explicit,
+                members: vec![],
+                selected_member_key: None,
+                singbox_options: None,
+            },
+            ProxyGroup {
+                id: "pg-b2".into(),
+                name: "Auto 2".into(),
+                engine: CoreEngine::SingBox,
+                origin: ProxyGroupOrigin::Subscription {
+                    sub_id: "s-b2".into(),
+                    source_tag: "auto".into(),
+                },
+                mode: ProxyGroupMode::AutoLatency,
+                membership: ProxyGroupMembership::Explicit,
+                members: vec![],
+                selected_member_key: None,
+                singbox_options: None,
+            },
+        ];
+        incoming.rule_blocks[0].rules[0].target = RouteTarget::ProxyGroup { id: "pg-b2".into() };
+        let mut r = crate::route::default_route();
+        r.id = "r-dup".into();
+        r.proxy_groups = vec!["pg-b1".into(), "pg-b2".into()];
+        r.final_target = RouteTarget::ProxyGroup { id: "pg-b2".into() };
+        incoming.routes.push(r);
+
+        merge(&mut s, incoming);
+
+        assert_eq!(s.proxy_groups.len(), 1);
+        assert_eq!(s.proxy_groups[0].id, "pg-b1");
+        assert_eq!(
+            s.rule_blocks[0].rules[0].target,
+            RouteTarget::ProxyGroup { id: "pg-b1".into() }
+        );
+        let merged_route = s.routes.iter().find(|r| r.id == "r-dup").unwrap();
+        assert_eq!(merged_route.proxy_groups, vec!["pg-b1".to_string()]);
+        assert_eq!(
+            merged_route.final_target,
+            RouteTarget::ProxyGroup { id: "pg-b1".into() }
+        );
+    }
+
+    #[test]
+    fn lowering_group_member_limit_rejects_explicit_truncation_but_allows_dynamic_cap() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let p1 = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        let p2 = with_id("trojan://pw@2.2.2.2:443#P2", "p2", "g-main");
+        let p3 = with_id("trojan://pw@3.3.3.3:443#P3", "p3", "g-main");
+        s.profiles = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        let explicit = ProxyGroup {
+            id: "pg-explicit".into(),
+            name: "Explicit".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![
+                ProxyGroupMember {
+                    key: "k1".into(),
+                    profile_id: Some("p1".into()),
+                    identity: ProfileIdentity::from_profile(&p1).unwrap(),
+                    source_tag: None,
+                },
+                ProxyGroupMember {
+                    key: "k2".into(),
+                    profile_id: Some("p2".into()),
+                    identity: ProfileIdentity::from_profile(&p2).unwrap(),
+                    source_tag: None,
+                },
+                ProxyGroupMember {
+                    key: "k3".into(),
+                    profile_id: Some("p3".into()),
+                    identity: ProfileIdentity::from_profile(&p3).unwrap(),
+                    source_tag: None,
+                },
+            ],
+            selected_member_key: Some("k3".into()),
+            singbox_options: None,
+        };
+        s.proxy_groups = vec![explicit];
+
+        let mut lower = s.settings.clone();
+        lower.group_member_limit = 2;
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::SetSettings {
+                    settings: Box::new(lower.clone()),
+                },
+            ),
+            Err(ProxyGroupValidationError::MemberCountLimitExceeded)
+        );
+        assert_eq!(s.settings.group_member_limit(), 256);
+        assert_eq!(s.proxy_groups[0].members.len(), 3);
+        assert_eq!(s.proxy_groups[0].selected_member_key.as_deref(), Some("k3"));
+
+        // Dynamic groups can still be capped lower by lowering group_member_limit.
+        s.proxy_groups[0].membership = ProxyGroupMembership::Folder {
+            folder_id: "g-main".into(),
+            filter: None,
+        };
+        apply_mutation(
+            &mut s,
+            &MutationIntent::SetSettings {
+                settings: Box::new(lower),
+            },
+        );
+        crate::normalize::normalize_proxy_groups(&mut s);
+        assert_eq!(s.settings.group_member_limit(), 2);
+        assert_eq!(s.proxy_groups[0].members.len(), 2);
+    }
+
+    #[test]
+    fn proxy_group_mutations_propagate_descriptive_validation_errors() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        let xray_prof = with_id("trojan://pw@1.1.1.1:443#P1", "p1", "g-main");
+        let mut sb_only = parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        sb_only.meta_mut().id = "p-sb".into();
+        s.profiles = vec![xray_prof.clone(), sb_only];
+        let id1 = ProfileIdentity::from_profile(&xray_prof).unwrap();
+
+        let valid = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("p1".into()),
+                identity: id1.clone(),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            singbox_options: None,
+        };
+        apply_mutation(
+            &mut s,
+            &MutationIntent::AddProxyGroup {
+                group: Box::new(valid.clone()),
+            },
+        );
+
+        let mut bad_update = valid.clone();
+        bad_update.members[0].profile_id = Some("missing".into());
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::UpdateProxyGroup {
+                    group: Box::new(bad_update),
+                },
+            ),
+            Err(ProxyGroupValidationError::MemberProfileNotFound(
+                "missing".into()
+            ))
+        );
+
+        let sb_identity = ProfileIdentity::from_profile(&s.profiles[1]).unwrap();
+        assert_eq!(
+            super::apply_mutation(
+                &mut s,
+                &MutationIntent::SetProxyGroupMembers {
+                    id: "pg1".into(),
+                    members: vec![ProxyGroupMember {
+                        key: "k-sb".into(),
+                        profile_id: Some("p-sb".into()),
+                        identity: sb_identity,
+                        source_tag: None,
+                    }],
+                },
+            ),
+            Err(ProxyGroupValidationError::MemberEngineMismatch {
+                profile_id: "p-sb".into(),
+                group_engine: CoreEngine::Xray,
+            })
+        );
+        assert_eq!(s.proxy_groups[0].members[0].key, "k1");
+    }
+
+    #[test]
+    fn orphaned_subscription_proxy_group_is_repairable_and_deletable() {
+        use crate::enums::CoreEngine;
+        use crate::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let mut s = default_app_state();
+        s.proxy_groups = vec![ProxyGroup {
+            id: "pg-orphan".into(),
+            name: "Orphan".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "missing-sub".into(),
+                source_tag: "auto".into(),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            singbox_options: None,
+        }];
+
+        let mut edited = s.proxy_groups[0].clone();
+        edited.name = "Repaired".into();
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpdateProxyGroup {
+                group: Box::new(edited),
+            },
+        );
+        assert_eq!(s.proxy_groups[0].origin, ProxyGroupOrigin::User);
+        assert_eq!(s.proxy_groups[0].name, "Repaired");
+
+        s.proxy_groups[0].origin = ProxyGroupOrigin::Subscription {
+            sub_id: "missing-sub".into(),
+            source_tag: "auto".into(),
+        };
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveProxyGroup {
+                id: "pg-orphan".into(),
+            },
+        );
+        assert!(s.proxy_groups.is_empty());
     }
 }

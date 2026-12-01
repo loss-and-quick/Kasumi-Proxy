@@ -5,24 +5,30 @@
 //! OS-specific routing/tun/sysctl around them.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use tokio::process::Child;
 
 use kasumi_core::core_config::CoreConfig;
 use kasumi_core::data_path_state::TunSlot;
 use kasumi_core::enums::{CoreEngine, TunEngine};
 use kasumi_core::hev_config::build_hev_config;
-use kasumi_core::singbox_config::build_singbox_bridge_config;
+use kasumi_core::provider_graph::parse_duration_string;
+use kasumi_core::proxy_group::{ActiveTarget, ProxyGroupMode};
+use kasumi_core::singbox_config::{
+    apply_singbox_manual_launch_selection, build_singbox_bridge_config,
+};
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config};
+use crate::commands::{CommandError, build_config_for_target};
 use crate::fs::{exists, read_text, remove_file, write_text};
-use crate::fsjson::write_text_atomic;
-use crate::platform::Platform;
+use crate::fsjson::{ensure_private_dir, read_json, write_json_atomic, write_text_atomic};
+use crate::group_control::{ControlSession, DEFAULT_HEALTH_MAX_AGE};
+use crate::platform::{BackendPaths, Platform};
 use crate::proc::{RunOpts, pid_matches_bin, run, spawn_logged};
 
 use kasumi_log::{Area, ks_debug, ks_info, ks_warn};
@@ -98,34 +104,300 @@ pub fn orphaned_tun_rules(listing: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Build the config for `profile_id` (else the active profile), write it, and return
-/// the exact [`CoreConfig`] that was written, whose plan the platform starts — the
-/// in-memory baseline a running data path is later diffed against (the on-disk file
-/// may be tuned further after start) — and the id of the profile it was built from.
+/// Non-secret metadata describing the currently launched data path so a
+/// restarted daemon can identify the surviving core's target and group presence
+/// without rebuilding an unrelated saved target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LaunchMeta {
+    pub target: ActiveTarget,
+    pub engine: CoreEngine,
+    pub has_groups: bool,
+}
+
+pub(crate) fn launch_meta_path(paths: &BackendPaths) -> PathBuf {
+    paths.data_dir.join("launch-meta.json")
+}
+
+pub(crate) async fn write_launch_meta(paths: &BackendPaths, meta: &LaunchMeta) {
+    if let Err(e) = write_json_atomic(&launch_meta_path(paths), meta).await {
+        ks_warn!(Area::Lifecycle, "could not write launch metadata: {e}");
+    }
+}
+
+pub(crate) async fn read_launch_meta(paths: &BackendPaths) -> Option<LaunchMeta> {
+    read_json(&launch_meta_path(paths)).await
+}
+
+pub(crate) fn remove_launch_meta_sync(paths: &BackendPaths) {
+    let _ = std::fs::remove_file(launch_meta_path(paths));
+}
+
+/// Inspect the on-disk launch config for `engine` to determine whether the
+/// surviving core was launched with materialized proxy groups / control API.
+/// Returns `None` when no launch document exists or cannot be parsed.
+pub(crate) async fn launch_doc_has_groups(
+    paths: &BackendPaths,
+    engine: CoreEngine,
+) -> Option<bool> {
+    let cfg_path = match engine {
+        CoreEngine::SingBox => &paths.singbox_config,
+        CoreEngine::Xray => &paths.xray_config,
+    };
+    // Honor an explicit launch record: a daemon-launched core that recorded
+    // `has_groups == false` is never group-bearing, even if its on-disk config
+    // happens to contain an `api` object or Clash API/selector (user custom
+    // configs).
+    if let Some(meta) = read_launch_meta(paths).await
+        && meta.engine == engine
+    {
+        return Some(meta.has_groups);
+    }
+    let doc: serde_json::Value = read_json(cfg_path).await?;
+    let has_groups = match engine {
+        CoreEngine::Xray => {
+            doc.get("routing")
+                .and_then(|r| r.get("balancers"))
+                .and_then(|b| b.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|b| {
+                        b.get("tag")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.starts_with("ks-group:"))
+                    })
+                })
+                || doc
+                    .get("api")
+                    .and_then(|a| a.get("services"))
+                    .and_then(|s| s.as_array())
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("HandlerService")))
+                    && doc
+                        .get("api")
+                        .and_then(|a| a.get("tag"))
+                        .and_then(|t| t.as_str())
+                        == Some("api")
+        }
+        CoreEngine::SingBox => doc
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|ob| {
+                    matches!(
+                        ob.get("type").and_then(|t| t.as_str()),
+                        Some("selector" | "urltest")
+                    ) && ob
+                        .get("tag")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with("ks-group:"))
+                })
+            }),
+    };
+    Some(has_groups)
+}
+
+/// Loopback control port reservation held until core launch.
+#[derive(Debug)]
+pub struct PortReservation {
+    listener: Option<std::net::TcpListener>,
+    pub port: u16,
+}
+
+impl PortReservation {
+    pub fn allocate() -> std::io::Result<Self> {
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            if !crate::net::is_port_leased(port) {
+                return Ok(Self {
+                    listener: Some(listener),
+                    port,
+                });
+            }
+            held.push(listener);
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        Ok(Self {
+            listener: Some(listener),
+            port,
+        })
+    }
+
+    pub fn release(&mut self) {
+        self.listener.take();
+    }
+}
+
+/// Materialize the launch config from the deterministic semantic CoreConfig.
+/// Adds loopback control API listeners (sing-box Clash API or Xray top-level api)
+/// and narrows Xray manual balancer selectors to the initial member.
+pub fn materialize_launch_config(
+    semantic: &CoreConfig,
+    port: u16,
+    secret: Option<&str>,
+) -> serde_json::Value {
+    let mut launch = semantic.config.clone();
+    match semantic.engine() {
+        CoreEngine::SingBox => {
+            let mut clash_api = serde_json::Map::new();
+            clash_api.insert(
+                "external_controller".to_string(),
+                serde_json::json!(format!("127.0.0.1:{port}")),
+            );
+            if let Some(sec) = secret {
+                clash_api.insert("secret".to_string(), serde_json::json!(sec));
+            }
+            let mut exp = launch
+                .get("experimental")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            exp.insert(
+                "clash_api".to_string(),
+                serde_json::Value::Object(clash_api),
+            );
+            launch["experimental"] = serde_json::Value::Object(exp);
+            apply_singbox_manual_launch_selection(&mut launch, &semantic.groups);
+        }
+        CoreEngine::Xray => {
+            let mut services = vec!["RoutingService".to_string()];
+            if semantic
+                .groups
+                .values()
+                .any(|g| g.mode == ProxyGroupMode::AutoLatency)
+            {
+                services.push("ObservatoryService".to_string());
+            }
+            launch["api"] = serde_json::json!({
+                "tag": "ks-api",
+                "listen": format!("127.0.0.1:{port}"),
+                "services": services,
+            });
+
+            // Narrow each manual balancer's selector in the launch config to [initial_member tag]
+            if let Some(balancers) = launch
+                .get_mut("routing")
+                .and_then(|r| r.get_mut("balancers"))
+                .and_then(|b| b.as_array_mut())
+            {
+                for balancer in balancers {
+                    if let Some(tag) = balancer.get("tag").and_then(|t| t.as_str())
+                        && let Some(grp) = semantic.groups.values().find(|g| g.tag == tag)
+                        && grp.mode == ProxyGroupMode::Manual
+                        && let Some(init) = grp.initial_member()
+                    {
+                        balancer["selector"] = serde_json::json!(vec![init.tag.clone()]);
+                    }
+                }
+            }
+        }
+    }
+    launch
+}
+
+/// The result of resolving and writing a launch config.
+#[derive(Debug)]
+pub struct ResolvedLaunch {
+    pub semantic: CoreConfig,
+    pub target: ActiveTarget,
+    pub control_session: Option<ControlSession>,
+    pub port_reservation: Option<PortReservation>,
+}
+
+impl ResolvedLaunch {
+    pub fn profile_id(&self) -> String {
+        self.target.profile_id().unwrap_or_default().to_string()
+    }
+}
+
+/// Build the semantic config for `target` (else the active profile or proxy group),
+/// allocate and materialize the launch config if proxy groups are present, write
+/// the launch config to disk, and return `ResolvedLaunch`.
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
-    profile_id: Option<&str>,
-) -> Result<(CoreConfig, String), CommandError> {
+    target: Option<&ActiveTarget>,
+) -> Result<ResolvedLaunch, CommandError> {
     let paths = platform.paths();
+    ensure_private_dir(&paths.data_dir)
+        .await
+        .map_err(|e| CommandError(e.to_string()))?;
     let state = crate::state::read_state_shell(&paths.app_state).await;
-    let id = profile_id
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| state.as_ref().and_then(|s| s.active_id.clone()))
-        .unwrap_or_default();
-    let built = build_profile_config(platform, &id).await?;
+    let resolved_target = match target {
+        Some(t) => t.clone(),
+        None => state
+            .as_ref()
+            .and_then(|s| s.active_target.clone())
+            .ok_or_else(|| CommandError("no active profile or proxy group to start".into()))?,
+    };
+
+    let built = build_config_for_target(platform, &resolved_target).await?;
     let engine = built.engine();
     let cfg_path = match engine {
         CoreEngine::SingBox => &paths.singbox_config,
         CoreEngine::Xray => &paths.xray_config,
     };
-    let cfg_text =
+
+    let semantic_text =
         serde_json::to_string_pretty(&built.config).map_err(|e| CommandError(e.to_string()))?;
-    validate_geo_assets(platform, engine, &cfg_text)?;
+    validate_geo_assets(platform, engine, &semantic_text)?;
+
+    // Control enabled ONLY when >= 1 materialized group exists; allocate the
+    // loopback port as late as possible right before writing the launch config.
+    let (launch_value, session, reservation) = if !built.groups.is_empty() {
+        let mut max_probe_interval = state
+            .as_ref()
+            .map(|s| s.settings.group_probe_interval())
+            .unwrap_or_else(|| Duration::from_secs(180));
+        if let Some(st) = &state {
+            for gid in built.groups.keys() {
+                if let Some(pg) = st.proxy_groups.iter().find(|g| &g.id == gid)
+                    && let Some(interval) = pg
+                        .singbox_options
+                        .as_ref()
+                        .and_then(|o| o.interval.as_deref())
+                        .and_then(parse_duration_string)
+                {
+                    max_probe_interval = max_probe_interval.max(interval);
+                }
+            }
+        }
+        let health_max_age = max_probe_interval
+            .saturating_mul(3)
+            .max(DEFAULT_HEALTH_MAX_AGE);
+
+        let reservation = PortReservation::allocate()
+            .map_err(|e| CommandError(format!("could not allocate loopback control port: {e}")))?;
+        let port = reservation.port;
+        let secret = if engine == CoreEngine::SingBox {
+            Some(uuid::Uuid::new_v4().simple().to_string())
+        } else {
+            None
+        };
+        let launch = materialize_launch_config(&built, port, secret.as_deref());
+        let session = ControlSession::with_health_max_age(
+            port,
+            secret,
+            engine,
+            built.groups.clone(),
+            health_max_age,
+        );
+        (launch, Some(session), Some(reservation))
+    } else {
+        (built.config.clone(), None, None)
+    };
+
+    let cfg_text =
+        serde_json::to_string_pretty(&launch_value).map_err(|e| CommandError(e.to_string()))?;
     write_text_atomic(cfg_path, &cfg_text)
         .await
         .map_err(|e| CommandError(e.to_string()))?;
-    Ok((built, id))
+    Ok(ResolvedLaunch {
+        semantic: built,
+        target: resolved_target,
+        control_session: session,
+        port_reservation: reservation,
+    })
 }
 
 // ---------- geo assets (geodat2srs) ----------
@@ -673,7 +945,7 @@ mod tests {
         let prof = sample_vless();
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
-        state.active_id = Some(id.clone());
+        state.set_active_profile(Some(id.clone()));
         state.settings.local_socks_port = Some(11080);
         write_json_atomic(&p.paths().app_state, &state)
             .await
@@ -682,8 +954,10 @@ mod tests {
             .await
             .unwrap();
 
-        // No explicit id → uses active_id.
-        let (built, built_id) = resolve_and_write_config(&p, None).await.unwrap();
+        // No explicit target → uses active_target.
+        let resolved = resolve_and_write_config(&p, None).await.unwrap();
+        let built = &resolved.semantic;
+        let built_id = resolved.profile_id();
         assert_eq!(built_id, id);
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
@@ -819,13 +1093,13 @@ mod tests {
         let prof = sample_vless();
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
-        state.active_id = Some(id.clone());
+        state.set_active_profile(Some(id.clone()));
         state.settings.routing_mode = RoutingMode::Rules;
         let rule = RoutingRule {
             id: "r1".into(),
             remarks: "geo rule".into(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: kasumi_core::proxy_group::RouteTarget::Direct,
             domain: Some(vec!["geosite:ru".into()]),
             ip: None,
             port: None,

@@ -48,6 +48,8 @@ const vi = {
   "tray.show": "Hiển thị",
   "tray.quit": "Thoát",
   "tray.recent": "Hồ sơ gần đây",
+  "tray.modeAuto": "Tự động",
+  "tray.modeManual": "Thủ công",
   "overview.profilesCounter": "Hồ sơ",
   "overview.groupsCounter": "Nhóm",
   "overview.subsCounter": "Đăng ký",
@@ -883,6 +885,17 @@ const vi = {
     other:
       "# cài đặt thuộc về ứng dụng trong cấu hình của nhà cung cấp đã bị bỏ qua và không áp dụng",
   }),
+  "subs.warnings.groupMembersUnsupported": plural("count", {
+    one: "# thành viên nhóm tham chiếu đến outbound không hỗ trợ hoặc thẻ không xác định",
+    other: "# thành viên nhóm tham chiếu đến outbound không hỗ trợ hoặc thẻ không xác định",
+  }),
+  "subs.warnings.duplicateGroupMembers": plural("count", {
+    other: "Đã bỏ qua # thành viên nhóm trùng lặp",
+  }),
+  "subs.warnings.nestedGroupsUnsupported": plural("count", {
+    one: "# nhóm proxy lồng nhau đã bị bỏ qua",
+    other: "# nhóm proxy lồng nhau đã bị bỏ qua",
+  }),
   "subs.menu.more": "Thêm",
   "subs.menu.history": "Thay đổi từ nhà cung cấp",
   "subs.menu.historySub": plural("count", {
@@ -1224,8 +1237,17 @@ const vi = {
   "store.sub.updating": "Đang cập nhật {name}…",
   "store.sub.noneEnabled": "Không có gói đăng ký nào đang bật để cập nhật",
   "store.sub.updatedProfiles": (vars: Vars | undefined, runtime: MessageRuntime) => {
-    const { count = 0, name = "" } = vars ?? {};
-    return `${name}: ${pluralPart(Number(count), { one: "# hồ sơ", other: "# hồ sơ" }, runtime)}`;
+    const { count = 0, groups = 0, name = "" } = vars ?? {};
+    const pStr = pluralPart(Number(count), { one: "# hồ sơ", other: "# hồ sơ" }, runtime);
+    if (Number(groups) > 0) {
+      const gStr = pluralPart(
+        Number(groups),
+        { one: "# nhóm proxy", other: "# nhóm proxy" },
+        runtime,
+      );
+      return `${name}: ${pStr}, ${gStr}`;
+    }
+    return `${name}: ${pStr}`;
   },
   "store.asset.downloadFailed": (vars: Vars | undefined, runtime: MessageRuntime) => {
     const { mode = "other", name = "" } = vars ?? {};
@@ -1388,7 +1410,8 @@ const vi = {
     "Tuyến cùng các khối, dành cho Kasumi Proxy. Phần áp dụng cho ai được giữ lại ở đây.",
   "routes.share.asListHint":
     "Toàn bộ quy tắc trong một danh sách đơn giản, cho ứng dụng khác hoặc chế độ Custom.",
-  "routes.share.profilesNote": "Các quy tắc đi qua một hồ sơ được xuất thành Proxy.",
+  "routes.share.profilesNote":
+    "Mục tiêu hồ sơ được giữ trong tệp chia sẻ, nhưng chỉ dành cho thiết bị này và cần chọn lại sau khi nhập.",
   "routes.share.import": "Nhập tuyến",
   "routes.share.importLabel": "Tuyến được chia sẻ",
   "routes.share.importHint": "Dán JSON của tuyến được chia sẻ hoặc liên kết happ://routing",
@@ -1405,6 +1428,124 @@ const vi = {
   "editor.routeHint": "Hồ sơ này dùng quy tắc định tuyến nào ở chế độ quy tắc.",
   "overview.route": "Tuyến: {route}",
   "overview.routeOpen": "Mở tuyến",
+  "proxyGroups.title": "Nhóm proxy",
+  "proxyGroups.emptyTitle": "Chưa có nhóm proxy nào",
+  "proxyGroups.emptyHint":
+    "Nhóm proxy định tuyến lưu lượng qua nhiều máy chủ bằng cách chọn Thủ công hoặc Tự động theo độ trễ. Thư mục chỉ dùng để sắp xếp cấu hình.",
+  "proxyGroups.create": "Nhóm proxy mới",
+  "proxyGroups.memberCount": plural("count", { other: "# thành viên" }),
+  "proxyGroups.mode.manual": "Thủ công",
+  "proxyGroups.mode.auto": "Tự động",
+  "proxyGroups.origin.subscription": "Gói đăng ký",
+  "proxyGroups.sheet.active": "Đang hoạt động",
+  "proxyGroups.sheet.activate": "Kích hoạt nhóm",
+  "proxyGroups.sheet.edit": "Chỉnh sửa",
+  "proxyGroups.sheet.clone": "Nhân bản để chỉnh sửa",
+  "proxyGroups.sheet.cloneToEdit": "Nhân bản để chỉnh sửa",
+  "proxyGroups.sheet.delete": "Xóa nhóm",
+  "proxyGroups.sheet.members": "Thành viên",
+  "proxyGroups.sheet.subscriptionBanner":
+    "Được quản lý bởi gói đăng ký và ở chế độ chỉ đọc. Hãy nhân bản để tạo bản sao có thể chỉnh sửa.",
+  "proxyGroups.sheet.probeSummary": "Đo độ trễ mỗi {interval} giây. Tùy chỉnh trong Cài đặt.",
+  "proxyGroups.sheet.status.applying": "Đang áp dụng…",
+  "proxyGroups.sheet.status.current": "Hiện tại",
+  "proxyGroups.sheet.status.lastKnown": "Gần nhất đã biết",
+
+  "proxyGroups.sheet.status.unhealthy": "Không khả dụng",
+  "proxyGroups.sheet.memberUnavailable": "Cấu hình bị thiếu hoặc đã xóa",
+  "proxyGroups.sheet.tcpPing": "Ping TCP",
+  "proxyGroups.sheet.realPing": "Ping thực tế",
+  "proxyGroups.editor.newTitle": "Nhóm proxy mới",
+  "proxyGroups.editor.editTitle": "Chỉnh sửa nhóm proxy",
+  "proxyGroups.editor.name": "Tên nhóm",
+  "proxyGroups.editor.nameRequired": "Tên nhóm là bắt buộc",
+  "proxyGroups.editor.nameHint":
+    "Khi chọn thư mục hoặc thuê bao, tên trống sẽ được tự động điền từ nguồn đã chọn.",
+  "proxyGroups.editor.engine": "Nhân xử lý",
+  "proxyGroups.editor.mode": "Chế độ chọn",
+  "proxyGroups.editor.mode.manualSub":
+    "Người dùng tự chọn máy chủ trực tiếp mà không cần khởi động lại",
+  "proxyGroups.editor.mode.autoSub":
+    "Nhân đo độ trễ và tự động chuyển sang nút nhanh nhất còn hoạt động",
+  "proxyGroups.editor.membership": "Nguồn thành viên",
+  "proxyGroups.editor.membership.explicit": "Danh sách thủ công",
+  "proxyGroups.editor.membership.folder": "Thư mục",
+  "proxyGroups.editor.membership.subscription": "Gói đăng ký",
+  "proxyGroups.editor.membership.filter": "Bộ lọc tên (regex tùy chọn)",
+  "proxyGroups.editor.membership.filterHint":
+    "Chỉ các cấu hình có tên khớp với bộ lọc mới được thêm vào nhóm",
+  "proxyGroups.editor.members": "Thành viên",
+  "proxyGroups.editor.addMember": "Thêm thành viên",
+  "proxyGroups.editor.moveMemberUp": "Di chuyển {name} lên",
+  "proxyGroups.editor.moveMemberDown": "Di chuyển {name} xuống",
+  "proxyGroups.editor.removeMember": "Xóa {name}",
+  "proxyGroups.editor.emptyMembers": "Cần ít nhất một cấu hình thành viên",
+  "proxyGroups.editor.save": "Lưu",
+  "proxyGroups.editor.restartWarning":
+    "Thay đổi cấu trúc (nhân, chế độ, thành viên) sẽ khởi động lại nhân đang chạy",
+  "proxyGroups.editor.readOnlyNotice":
+    "Nhóm này được nhập từ gói đăng ký. Cấu trúc do nhà cung cấp quản lý và không thể chỉnh sửa trực tiếp.",
+  "proxyGroups.editor.incompatible": "Không tương thích với nhân {engine}",
+  "proxyGroups.editor.validationFailed": "Không thể kiểm tra khả năng tương thích của thành viên",
+
+  "proxyGroups.editor.coreConflict": "Yêu cầu lõi xung đột",
+  "proxyGroups.editor.singBoxUnsupported": "Không được sing-box hỗ trợ",
+  "proxyGroups.editor.customMultiOutbound":
+    "Cấu hình tùy chỉnh nhiều outbound không thể tham gia nhóm",
+  "proxyGroups.editor.forcedCoreMismatch": "Yêu cầu nhân {engine}",
+  "proxyGroups.editor.alreadyAdded": "Đã thêm rồi",
+  "proxyGroups.editor.needSub": "Vui lòng chọn một gói đăng ký",
+  "profilePicker.proxyGroups": "Nhóm proxy",
+  "profilePicker.engineMismatch": "Yêu cầu nhân {engine}",
+  "profilePicker.engineMismatchMixed":
+    "Không tương thích với mọi nhân được các tuyến đường này sử dụng",
+  "routes.scope.proxyGroups": "Nhóm proxy",
+  "proxyGroups.delete.title": "Xóa nhóm proxy?",
+  "proxyGroups.delete.body": "Bạn có chắc chắn muốn xóa “{name}”?",
+  "proxyGroups.delete.activeWarning":
+    "Nhóm proxy này hiện là đích kết nối đang hoạt động. Xóa nhóm sẽ dừng nhân đang chạy.",
+  "proxyGroups.delete.routesWarning": "Được gắn vào các tuyến: {routes}",
+  "proxyGroups.delete.rulesWarning": "Được tham chiếu bởi quy tắc định tuyến: {rules}",
+  "proxyGroups.delete.finalWarning": "Được dùng làm đích đến cuối cùng của tuyến: {routes}",
+  "profiles.delete.groupMemberWarning":
+    "Cấu hình này thuộc về các nhóm proxy: {groups}. Xóa cấu hình sẽ khiến nó không khả dụng trong các nhóm đó.",
+  "settings.proxyGroups": "Nhóm proxy",
+  "settings.groupMemberLimit": "Giới hạn thành viên nhóm",
+  "settings.groupMemberLimitSub":
+    "Số cấu hình tối đa cho mỗi nhóm proxy (thủ công và động). Không có giới hạn trên; lưu lượng đo tăng theo số thành viên.",
+  "settings.groupProbeInterval": "Khoảng thời gian đo tự động",
+  "settings.groupProbeIntervalSub":
+    "Tần suất nhóm tự động ping kiểm tra các thành viên. Đo thường xuyên sẽ tốn thêm dữ liệu nền.",
+  "settings.groupProbeInterval.custom": "Tùy chỉnh ({seconds}s)",
+  "subs.proxyGroupsCount": plural("count", { other: "# nhóm" }),
+  "proxyGroups.sheet.status.fallback": "Dự phòng",
+  "proxyGroups.sheet.status.desired": "Mong muốn",
+  "proxyGroups.sheet.status.stale": "Đã cũ",
+  "proxyGroups.sheet.status.fallbackActive": "Đã chuyển hướng dự phòng",
+  "proxyGroups.sheet.excludedHint": "Số hồ sơ không tương thích đã loại trừ: {count}",
+  "proxyGroups.sheet.memberLimitReached":
+    "Đã đạt giới hạn thành viên ({limit}). Có thể còn hồ sơ bị ẩn.",
+  "readiness.groupNotFound": "Không tìm thấy nhóm proxy",
+  "readiness.groupEmpty": "Nhóm proxy không có thành viên",
+  "readiness.groupMemberUnavailable": "Thành viên nhóm được chọn không khả dụng",
+  "readiness.groupEngineMismatch":
+    "Nhóm proxy yêu cầu {expected}, nhưng nhân đang chạy là {actual}",
+  "readiness.groupSourceNotFound": "Không tìm thấy nguồn của nhóm proxy",
+  "routes.share.proxyGroupsNote":
+    "Các quy tắc trỏ đến nhóm proxy là cục bộ trên thiết bị và cần được chọn lại khi nhập.",
+  "settings.groupProbeInterval.30s": "30 giây",
+  "settings.groupProbeInterval.1m": "1 phút",
+  "settings.groupProbeInterval.3m": "3 phút",
+  "settings.groupProbeInterval.5m": "5 phút",
+  "settings.groupProbeInterval.10m": "10 phút",
+  "proxyGroups.cloneName": "{name} (Bản sao)",
+  "proxyGroups.cloned": "Đã sao chép “{name}”",
+  "proxyGroups.cloneLimitReached": "Đã đạt giới hạn nhóm proxy ({limit})",
+
+  "proxyGroups.cloneNameTooLong": "Tên vượt quá {limit} ký tự",
+
+  "proxyGroups.editor.incompatibleMembersError":
+    "Một số thành viên không tương thích với {engine}: {names}",
 } satisfies Record<string, MessageValue>;
 
 export default vi;

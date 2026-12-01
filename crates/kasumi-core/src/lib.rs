@@ -24,6 +24,7 @@
 //! - [`request_identity`] — the identity a subscription fetch sends, built by happ-sub
 //! - [`custom_sanitize`] — provider Xray JSON reduced to an allowlist
 //! - [`custom_target`] — which outbound a provider config sends traffic to by default
+//! - [`group_compile`] — which proxy groups a config materializes, and under what native tags
 //! - [`singbox_import`] — provider sing-box JSON decomposed into typed profiles
 //! - [`import_input`] — pasted subscription URLs, `happ://` links and share links
 
@@ -40,6 +41,7 @@ pub mod custom_target;
 pub mod data_path_plan;
 pub mod data_path_state;
 pub mod enums;
+pub mod group_compile;
 pub mod hev_config;
 pub mod import_input;
 pub mod migrate;
@@ -49,6 +51,7 @@ pub mod normalize;
 pub mod outbound_bind;
 pub mod profile;
 pub mod provider_graph;
+pub mod proxy_group;
 pub mod request_identity;
 pub mod route;
 pub mod share;

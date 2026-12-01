@@ -9,15 +9,28 @@
 // `crates/kasumi-core/src/mutate.rs`.
 // ============================================================
 
-import type { Profile, Route, RouteBlockRef, RoutingRule } from "../generated/bindings";
+import type {
+  Profile,
+  Route,
+  RouteBlockRef,
+  RoutingRule_Serialize as RoutingRule,
+} from "../generated/bindings";
 import { mergeSettings } from "../store/defaults";
-import type { AppState, ChangeAction, MutationIntent, RoutingImport, Subscription } from "./bridge";
+import type {
+  AppState,
+  ChangeAction,
+  MutationIntent,
+  ProxyGroup,
+  RoutingImport,
+  Subscription,
+} from "./bridge";
 import { providerConfigsOf } from "./groups";
 import { uid } from "./profile-utils";
 import {
   DEFAULT_ROUTE_ID,
   normalizeRoutes,
   type RoutePackage,
+  routeTargetFromLegacy,
   sameBlock,
   setProfileRoute,
   upsertRoute,
@@ -196,7 +209,7 @@ function routingRules(idPrefix: string, r: RoutingImport): RoutingRule[] {
       id: `${idPrefix}-${name.toLowerCase()}`,
       remarks: name,
       enabled: true,
-      outboundTag: outbound,
+      target: routeTargetFromLegacy(outbound),
       domain: sites ? entries : null,
       ip: sites ? null : entries,
     }));
@@ -208,7 +221,7 @@ const routingFinal = (r: RoutingImport) => (r.globalProxy === false ? "direct" :
 export function routingPackage(r: RoutingImport): RoutePackage {
   return {
     name: r.name,
-    finalOutbound: routingFinal(r),
+    finalTarget: routeTargetFromLegacy(routingFinal(r)),
     blocks: [{ name: r.name, enabled: true, rules: routingRules("happ", r) }],
   };
 }
@@ -227,8 +240,9 @@ function importRouting(
     enabled,
     profiles: [],
     groups: [group],
+    proxyGroups: [],
     blocks: [{ blockId, enabled: true }],
-    finalOutbound: routingFinal(r),
+    finalTarget: routeTargetFromLegacy(routingFinal(r)),
     sourceSubId,
   };
   return {
@@ -462,7 +476,17 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       const groups = state.groups
         .filter((g) => !(dropGroup && g.id === group))
         .map((g) => (g.subId === intent.id ? { id: g.id, name: g.name } : g));
-      return removeProviderRouting({ ...state, groups, profiles, subscriptions }, intent.id);
+      const withoutSubscription = removeProviderRouting(
+        { ...state, groups, profiles, subscriptions },
+        intent.id,
+      );
+      return {
+        ...withoutSubscription,
+        proxyGroups: withoutSubscription.proxyGroups.filter(
+          (proxyGroup) =>
+            proxyGroup.origin.kind !== "subscription" || proxyGroup.origin.subId !== intent.id,
+        ),
+      };
     }
     case "resolveSubChange":
       return resolveSubChange(state, intent);
@@ -535,8 +559,9 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
         enabled: true,
         profiles: [],
         groups: [],
+        proxyGroups: [],
         blocks,
-        finalOutbound: pkg.finalOutbound,
+        finalTarget: pkg.finalTarget ?? { kind: "active" },
       };
       return { ...state, ruleBlocks, routes: [...state.routes, route] };
     }
@@ -554,7 +579,52 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
     case "setSettings":
       return { ...state, settings: intent.settings };
     case "setActive":
-      return { ...state, activeId: intent.id ?? null };
+      return { ...state, activeTarget: intent.id ? { kind: "profile", id: intent.id } : null };
+    case "setActiveTarget":
+      return { ...state, activeTarget: intent.target ?? null };
+
+    case "addProxyGroup":
+      return { ...state, proxyGroups: [...(state.proxyGroups ?? []), intent.group] };
+    case "updateProxyGroup":
+      return {
+        ...state,
+        proxyGroups: (state.proxyGroups ?? []).map((g) =>
+          g.id === intent.group.id ? intent.group : g,
+        ),
+      };
+    case "removeProxyGroup":
+      return {
+        ...state,
+        proxyGroups: (state.proxyGroups ?? []).filter((g) => g.id !== intent.id),
+      };
+    case "cloneProxyGroup": {
+      const g = (state.proxyGroups ?? []).find((x) => x.id === intent.id);
+      if (!g) return state;
+      const clone: ProxyGroup = {
+        ...g,
+        id: intent.newId,
+        name: intent.name,
+        origin: { kind: "user" },
+        membership: { kind: "explicit" },
+      };
+      return { ...state, proxyGroups: [...(state.proxyGroups ?? []), clone] };
+    }
+    case "reorderProxyGroups":
+      return { ...state, proxyGroups: moveItem(state.proxyGroups ?? [], intent.from, intent.to) };
+    case "setProxyGroupMembers":
+      return {
+        ...state,
+        proxyGroups: (state.proxyGroups ?? []).map((g) =>
+          g.id === intent.id ? { ...g, members: intent.members } : g,
+        ),
+      };
+    case "selectProxyGroupMember":
+      return {
+        ...state,
+        proxyGroups: (state.proxyGroups ?? []).map((g) =>
+          g.id === intent.id ? { ...g, selectedMemberKey: intent.memberKey ?? null } : g,
+        ),
+      };
 
     case "importBackup": {
       const incoming = intent.incoming;
@@ -584,10 +654,16 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
   }
 }
 
-/** Null a dangling active id (mirrors `FixupDanglingActiveId`). */
-function fixupActiveId(next: AppState): AppState {
-  if (next.activeId && !next.profiles.some((p) => p.meta.id === next.activeId)) {
-    return { ...next, activeId: null };
+/** Null a dangling active target (mirrors `FixupDanglingActiveId` / `fixup_active_target`). */
+function fixupActiveTarget(next: AppState): AppState {
+  if (next.activeTarget?.kind === "profile") {
+    if (!next.profiles.some((p) => p.meta.id === next.activeTarget?.id)) {
+      return { ...next, activeTarget: null };
+    }
+  } else if (next.activeTarget?.kind === "proxyGroup") {
+    if (!next.proxyGroups?.some((g) => g.id === next.activeTarget?.id)) {
+      return { ...next, activeTarget: null };
+    }
   }
   return next;
 }
@@ -595,7 +671,7 @@ function fixupActiveId(next: AppState): AppState {
 /** Apply an intent and run the write-side chain, mirroring the backend `Mutate`. */
 export function applyMutation(prev: AppState, intent: MutationIntent): AppState {
   let next = applyIntent(prev, intent);
-  next = fixupActiveId(next);
+  next = fixupActiveTarget(next);
   next = normalizeRoutes(next, uid);
   return next;
 }

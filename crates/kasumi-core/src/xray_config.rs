@@ -16,9 +16,11 @@ use crate::custom_sanitize::drop_pinned_allow_insecure;
 use crate::custom_target::Target;
 use crate::enums::CoreEngine;
 use crate::enums::{Fingerprint, HeaderType, Security};
+use crate::group_compile::{CompiledGroup, CompiledGroups, CoreRoot, GroupBuildError};
 use crate::mixins::{PinKind, Transport};
 use crate::profile::{CustomOrigin, Profile, WG_DEFAULT_LOCAL_ADDRESS};
 use crate::provider_graph::{ActiveOutbounds, compile_custom_profile};
+use crate::proxy_group::{ProxyGroupMode, native_hop_tag, native_route_target_tag};
 use crate::state::{
     AdvancedSettings, DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_SOCKS_PORT, DEFAULT_REMOTE_DNS,
     FAKEIP_INET4_RANGE, RoutingRule, force_socks_port,
@@ -608,7 +610,11 @@ pub fn xray_rule_has_condition(rule: &Map<String, Value>) -> bool {
 
 /// `None` when the rule names domains or IPs but every entry is blank or a `#`
 /// comment: left with its port or network alone it would match far more.
-fn build_rule_object(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Option<Value> {
+fn build_rule_object(
+    rule: &RoutingRule,
+    resolve: &dyn Fn(&str) -> String,
+    balancer: &dyn Fn(&str) -> Option<String>,
+) -> Option<Value> {
     let mut m = Map::new();
     m.insert("type".into(), "field".into());
     for (key, list) in [("domain", &rule.domain), ("ip", &rule.ip)] {
@@ -648,7 +654,14 @@ fn build_rule_object(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Op
     {
         m.insert("sourceIP".into(), json!(source));
     }
-    m.insert("outboundTag".into(), resolve(&rule.outbound_tag).into());
+    match balancer(&rule.outbound_tag()) {
+        Some(tag) => {
+            m.insert("balancerTag".into(), tag.into());
+        }
+        None => {
+            m.insert("outboundTag".into(), resolve(&rule.outbound_tag()).into());
+        }
+    }
     Some(Value::Object(m))
 }
 
@@ -658,25 +671,29 @@ struct ProfileOutbounds {
 }
 
 fn build_profile_outbounds(
-    active: &Profile,
+    active: Option<&str>,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
+    stable_tags: bool,
 ) -> ProfileOutbounds {
     let mut resolved = std::collections::HashMap::new();
     let mut outbounds = Vec::new();
+    let mut emitted = HashSet::new();
     if s.routing_mode == crate::state::RoutingMode::Rules {
         let mut referenced: Vec<String> = Vec::new();
         for r in routing_rules {
+            let tag = r.outbound_tag();
             if r.enabled
-                && !SPECIAL_OUTBOUND_TAGS.contains(&r.outbound_tag.as_str())
-                && !referenced.contains(&r.outbound_tag)
+                && !SPECIAL_OUTBOUND_TAGS.contains(&tag.as_str())
+                && !tag.starts_with("group:")
+                && !referenced.contains(&tag)
             {
-                referenced.push(r.outbound_tag.clone());
+                referenced.push(tag);
             }
         }
         for id in referenced {
-            if id == active.meta().id {
+            if active == Some(id.as_str()) {
                 resolved.insert(id, "proxy".to_string());
                 continue;
             }
@@ -686,11 +703,37 @@ fn build_profile_outbounds(
                 {
                     match build_outbound(profile, s) {
                         Some(mut ob) => {
-                            if let Some(obj) = ob.as_object_mut() {
-                                obj.insert("tag".into(), id.clone().into());
+                            let tag = if stable_tags {
+                                let mut chain_outbounds = vec![ob.clone()];
+                                let mut current = profile;
+                                let mut visited = std::collections::HashSet::new();
+                                visited.insert(profile.meta().id.clone());
+                                while let Some(via_id) = current.meta().via.clone() {
+                                    if !visited.insert(via_id.clone()) {
+                                        break;
+                                    }
+                                    match profiles.iter().find(|p| p.meta().id == via_id) {
+                                        Some(hop) => {
+                                            if let Some(mut hop_ob) = build_outbound(hop, s) {
+                                                hop_ob.as_object_mut().map(|o| o.remove("tag"));
+                                                chain_outbounds.push(hop_ob);
+                                                current = hop;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                native_route_target_tag(&chain_outbounds)
+                            } else {
+                                id.clone()
+                            };
+                            ob["tag"] = tag.clone().into();
+                            resolved.insert(id, tag.clone());
+                            if emitted.insert(tag) {
+                                outbounds.push(ob);
                             }
-                            outbounds.push(ob);
-                            resolved.insert(id.clone(), id);
                         }
                         None => {
                             resolved.insert(id, "proxy".to_string());
@@ -724,10 +767,6 @@ fn set_dialer_proxy(ob: &mut Value, via: &str) {
     sockopt["dialerProxy"] = via.into();
 }
 
-/// Chain the outbound built for `p` to its hops ([`chain_hops`]): `ob` dials
-/// through the first hop, each hop through the next, and every hop not yet in the
-/// config is appended to `outbounds`, tagged by its profile id like the routing
-/// targets (`emitted` holds the tags already present).
 fn attach_chain(
     p: &Profile,
     ob: &mut Value,
@@ -735,17 +774,36 @@ fn attach_chain(
     profiles: &[Profile],
     outbounds: &mut Vec<Value>,
     emitted: &mut HashSet<String>,
+    stable_tags: bool,
 ) -> Result<(), String> {
     let hops = chain_hops(p, profiles)?;
     let Some(first) = hops.first() else {
         return Ok(());
     };
-    set_dialer_proxy(ob, &first.meta().id);
-    for (i, hop) in hops.iter().enumerate() {
-        let tag = &hop.meta().id;
-        if !emitted.insert(tag.clone()) {
-            continue;
+    if !stable_tags {
+        set_dialer_proxy(ob, &first.meta().id);
+        for (i, hop) in hops.iter().enumerate() {
+            let tag = &hop.meta().id;
+            if !emitted.insert(tag.clone()) {
+                continue;
+            }
+            let mut hop_ob = build_outbound(hop, s).ok_or_else(|| {
+                format!(
+                    "proxy chain hop \"{}\": {}",
+                    hop.meta().remarks,
+                    xray_refusal(hop)
+                )
+            })?;
+            hop_ob["tag"] = tag.as_str().into();
+            if let Some(next) = hops.get(i + 1) {
+                set_dialer_proxy(&mut hop_ob, &next.meta().id);
+            }
+            outbounds.push(hop_ob);
         }
+        return Ok(());
+    }
+    let mut next: Option<String> = None;
+    for hop in hops.iter().rev() {
         let mut hop_ob = build_outbound(hop, s).ok_or_else(|| {
             format!(
                 "proxy chain hop \"{}\": {}",
@@ -753,11 +811,18 @@ fn attach_chain(
                 xray_refusal(hop)
             )
         })?;
-        hop_ob["tag"] = tag.as_str().into();
-        if let Some(next) = hops.get(i + 1) {
-            set_dialer_proxy(&mut hop_ob, &next.meta().id);
+        if let Some(next) = &next {
+            set_dialer_proxy(&mut hop_ob, next);
         }
-        outbounds.push(hop_ob);
+        let tag = native_hop_tag(&hop_ob);
+        hop_ob["tag"] = tag.clone().into();
+        if emitted.insert(tag.clone()) {
+            outbounds.push(hop_ob);
+        }
+        next = Some(tag);
+    }
+    if let Some(first) = next {
+        set_dialer_proxy(ob, &first);
     }
     Ok(())
 }
@@ -807,12 +872,14 @@ fn build_dns(s: &AdvancedSettings) -> Value {
 }
 
 /// `provider_rules` (internal context and loopback rules) precede user rules so
-/// internal transitions stay inside the provider connection graph.
+/// internal transitions stay inside the provider connection graph. A rule that
+/// targets a proxy group gets a `balancerTag`; everything else an `outboundTag`.
 fn build_routing(
     s: &AdvancedSettings,
     dns_outbound_tag: &str,
     routing_rules: &[RoutingRule],
     resolve: &dyn Fn(&str) -> String,
+    balancer: &dyn Fn(&str) -> Option<String>,
     provider_rules: &[Value],
 ) -> Value {
     let domain_strategy = wire(&s.domain_strategy);
@@ -836,7 +903,7 @@ fn build_routing(
             routing_rules
                 .iter()
                 .filter(|r| r.enabled && r.package_name.as_ref().is_none_or(Vec::is_empty))
-                .filter_map(|r| build_rule_object(r, resolve))
+                .filter_map(|r| build_rule_object(r, resolve, balancer))
                 .filter(|r| r.as_object().is_some_and(xray_rule_has_condition)),
         );
         rules.push(final_rule);
@@ -878,14 +945,39 @@ pub enum BuildKind {
     Probe,
 }
 
-/// Build the full Xray config object from a profile + settings.
+/// Build the full Xray config object for an active profile in a state with no
+/// proxy groups. See [`build_xray_config_from`] for a root group and for the
+/// groups a routing rule names.
 pub fn build_xray_config(
     p: &Profile,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
 ) -> Result<Value, String> {
-    build_config(p, s, routing_rules, profiles, BuildKind::Runtime).map(|(config, _)| config)
+    build_config(
+        CoreRoot::Profile(p),
+        s,
+        routing_rules,
+        profiles,
+        BuildKind::Runtime,
+        &CompiledGroups::default(),
+    )
+    .map(|(config, _)| config)
+}
+
+/// Build the full Xray config for `root` — the active profile or the active
+/// proxy group — with the groups of `groups` ([`compile_groups`]) materialized
+/// into it as balancers. A group a routing rule names is a `balancerTag` rule
+/// target; the root group is what `proxy` leads to (see [`group_entry`]).
+pub fn build_xray_config_from(
+    root: CoreRoot<'_>,
+    groups: &CompiledGroups,
+    s: &AdvancedSettings,
+    routing_rules: &[RoutingRule],
+    profiles: &[Profile],
+) -> Result<Value, String> {
+    build_config(root, s, routing_rules, profiles, BuildKind::Runtime, groups)
+        .map(|(config, _)| config)
 }
 
 /// Build the config a probe's test core runs: Kasumi's inbounds on the leased
@@ -898,56 +990,217 @@ pub fn build_xray_probe_config(
     s: &AdvancedSettings,
     profiles: &[Profile],
 ) -> Result<ProbeConfig, String> {
-    let (config, target) = build_config(p, s, &[], profiles, BuildKind::Probe)?;
+    let (config, target) = build_config(
+        CoreRoot::Profile(p),
+        s,
+        &[],
+        profiles,
+        BuildKind::Probe,
+        &CompiledGroups::default(),
+    )?;
     Ok(ProbeConfig { config, target })
 }
 
+/// The virtual inbound the `proxy` loopback of a group root re-enters routing
+/// through; its one rule targets the root group's balancer.
+const PROXY_SELECT: &str = "proxy-select";
+
+/// Xray has no group outbound, so an active group links at `proxy` the way a
+/// provider config's balancer does: `proxy` is a loopback into the virtual inbound
+/// `proxy-select`, whose rule targets the root group's balancer. Everything that
+/// names `proxy` — the force inbound, DNS via proxy, the final route — keeps
+/// doing so, and nothing else in the config needs to know the group is there.
+fn group_entry(root: &CompiledGroup) -> ActiveOutbounds {
+    ActiveOutbounds {
+        outbounds: vec![json!({
+            "tag": "proxy", "protocol": "loopback", "settings": { "inboundTag": PROXY_SELECT },
+        })],
+        rules: vec![json!({
+            "type": "field", "inboundTag": [PROXY_SELECT], "network": "tcp,udp",
+            "balancerTag": root.tag,
+        })],
+        balancers: Vec::new(),
+        target: Target::Balancer {
+            tag: root.tag.clone(),
+            members: root.members.iter().map(|m| m.tag.clone()).collect(),
+        },
+        // The group balancers and observatory join the config's in `build_config`,
+        // where a profile root gets them the same way.
+        observatory: None,
+        burst_observatory: None,
+    }
+}
+
+/// One balancer per group, naming its members by their exact full tags. Manual
+/// is `roundRobin` over every member with no `fallbackTag`: a fallback there
+/// would make xray filter the members by health and demand an observatory, and
+/// the per-start materialization narrows the selector to the desired member
+/// instead. Auto-latency is `leastPing` with an explicit fallback to the first
+/// member, so an all-unhealthy group still sends traffic through a proxy member
+/// rather than to the config's first outbound.
+fn group_balancers(groups: &CompiledGroups) -> Vec<Value> {
+    groups
+        .groups
+        .iter()
+        .map(|g| {
+            let selector: Vec<&str> = g.members.iter().map(|m| m.tag.as_str()).collect();
+            let mut balancer = json!({
+                "tag": g.tag, "selector": selector,
+                "strategy": { "type": if g.mode == ProxyGroupMode::AutoLatency { "leastPing" } else { "roundRobin" } },
+            });
+            if g.mode == ProxyGroupMode::AutoLatency {
+                balancer["fallbackTag"] = g.members[0].tag.clone().into();
+            }
+            balancer
+        })
+        .collect()
+}
+
+fn group_observatory(
+    groups: &CompiledGroups,
+    s: &AdvancedSettings,
+) -> Result<Option<Value>, String> {
+    let subjects: Vec<&str> = groups.auto_members().map(|m| m.tag.as_str()).collect();
+    if subjects.is_empty() {
+        return Ok(None);
+    }
+    let group_id = groups
+        .groups
+        .iter()
+        .find(|g| g.mode == ProxyGroupMode::AutoLatency)
+        .map(|g| g.id.as_str())
+        .unwrap_or_default();
+    if !crate::provider_graph::validate_probe_url(s.group_probe_url()) {
+        return Err(GroupBuildError::InvalidProbeUrl {
+            group_id: group_id.into(),
+        }
+        .to_string());
+    }
+    Ok(Some(json!({
+        "subjectSelector": subjects,
+        "probeURL": s.group_probe_url(),
+        "probeInterval": format!("{}s", s.group_probe_interval().as_secs()),
+        "enableConcurrency": true,
+    })))
+}
+
+fn xray_group_nodes(
+    groups: &CompiledGroups,
+    s: &AdvancedSettings,
+    emitted: &mut HashSet<String>,
+) -> Result<Vec<Value>, String> {
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut nodes: HashSet<String> = HashSet::new();
+    for group in &groups.groups {
+        for member in &group.members {
+            let mut next: Option<String> = None;
+            for hop in member.chain.iter().rev() {
+                let mut hop_ob = build_outbound(hop, s).ok_or_else(|| {
+                    format!(
+                        "proxy chain hop \"{}\": {}",
+                        hop.meta().remarks,
+                        xray_refusal(hop)
+                    )
+                })?;
+                if let Some(next) = &next {
+                    set_dialer_proxy(&mut hop_ob, next);
+                }
+                let tag = native_hop_tag(&hop_ob);
+                hop_ob["tag"] = tag.clone().into();
+                nodes.insert(tag.clone());
+                if emitted.insert(tag.clone()) {
+                    outbounds.push(hop_ob);
+                }
+                next = Some(tag);
+            }
+            let mut ob =
+                build_outbound(&member.profile, s).ok_or_else(|| xray_refusal(&member.profile))?;
+            ob["tag"] = member.tag.clone().into();
+            if let Some(first) = next {
+                set_dialer_proxy(&mut ob, &first);
+            }
+            nodes.insert(member.tag.clone());
+            emitted.insert(member.tag.clone());
+            outbounds.push(ob);
+        }
+    }
+    if nodes.len() > crate::group_compile::MAX_MATERIALIZED_NODES {
+        return Err(crate::group_compile::GroupBuildError::NodeLimitExceeded {
+            count: nodes.len(),
+        }
+        .to_string());
+    }
+    Ok(outbounds)
+}
+
 fn build_config(
-    p: &Profile,
+    root: CoreRoot<'_>,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
     kind: BuildKind,
+    groups: &CompiledGroups,
 ) -> Result<(Value, Target), String> {
-    if let Profile::Custom(_) = p
-        && let Some(c) = core_conflict(p)
-    {
-        return Err(c.to_string());
-    }
-    let provider = match (p, kind) {
-        // A user's own config runs as written: nothing it says may be rewritten.
-        (Profile::Custom(c), BuildKind::Runtime) if c.origin == CustomOrigin::User => {
-            return match parse_json_safe(&c.raw) {
-                Some(mut v @ Value::Object(_)) => {
-                    // Runs as written, but for the key xray refuses that a pin makes moot.
-                    drop_pinned_allow_insecure(&mut v, "", &mut Vec::new());
-                    Ok((v, Target::Outbound("proxy".into())))
+    let (provider, active) = match root {
+        CoreRoot::Group(g) => (group_entry(g), None),
+        CoreRoot::Profile(p) => {
+            if let Profile::Custom(_) = p
+                && let Some(c) = core_conflict(p)
+            {
+                return Err(c.to_string());
+            }
+            let provider = match (p, kind) {
+                // A user's own config runs as written: nothing it says may be rewritten.
+                (Profile::Custom(c), BuildKind::Runtime) if c.origin == CustomOrigin::User => {
+                    return match parse_json_safe(&c.raw) {
+                        Some(mut v @ Value::Object(_)) => {
+                            // Runs as written, but for the key xray refuses that a pin makes moot.
+                            drop_pinned_allow_insecure(&mut v, "", &mut Vec::new());
+                            Ok((v, Target::Outbound("proxy".into())))
+                        }
+                        _ => Err("custom profile contains invalid JSON".to_string()),
+                    };
                 }
-                _ => Err("custom profile contains invalid JSON".to_string()),
+                // Sanitised on every build, not only at import: stored state can be edited.
+                (Profile::Custom(c), _) => compile_custom_profile(c, profiles, kind)?,
+                _ => ActiveOutbounds {
+                    outbounds: vec![build_outbound(p, s).ok_or_else(|| xray_refusal(p))?],
+                    rules: Vec::new(),
+                    balancers: Vec::new(),
+                    target: Target::Outbound("proxy".into()),
+                    observatory: None,
+                    burst_observatory: None,
+                },
             };
+            if groups.has_auto()
+                && (provider.observatory.is_some() || provider.burst_observatory.is_some())
+            {
+                return Err(GroupBuildError::ProviderObservatoryConflict.to_string());
+            }
+            (provider, Some(p))
         }
-        // Sanitised on every build, not only at import: stored state can be edited.
-        (Profile::Custom(c), _) => compile_custom_profile(c, profiles, kind)?,
-        _ => ActiveOutbounds {
-            outbounds: vec![build_outbound(p, s).ok_or_else(|| xray_refusal(p))?],
-            rules: Vec::new(),
-            balancers: Vec::new(),
-            target: Target::Outbound("proxy".into()),
-            observatory: None,
-            burst_observatory: None,
-        },
     };
-    let po = build_profile_outbounds(p, s, routing_rules, profiles);
+    let stable_tags = !groups.groups.is_empty();
+    let po = build_profile_outbounds(
+        active.map(|p| p.meta().id.as_str()),
+        s,
+        routing_rules,
+        profiles,
+        stable_tags,
+    );
     let resolve = |tag: &str| -> String {
         if SPECIAL_OUTBOUND_TAGS.contains(&tag) {
-            tag.to_string()
-        } else {
-            po.resolved
-                .get(tag)
-                .cloned()
-                .unwrap_or_else(|| "proxy".into())
+            return tag.to_string();
         }
+        if let Some(tag) = groups.tag_of(tag) {
+            return tag.to_string();
+        }
+        po.resolved
+            .get(tag)
+            .cloned()
+            .unwrap_or_else(|| "proxy".into())
     };
+    let balancer = |tag: &str| groups.tag_of(tag).map(str::to_string);
 
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
     let http_port = s.local_http_port.unwrap_or(DEFAULT_LOCAL_HTTP_PORT);
@@ -1006,28 +1259,64 @@ fn build_config(
     let ActiveOutbounds {
         outbounds: mut head,
         rules: provider_rules,
-        balancers,
+        mut balancers,
         target,
         observatory,
         burst_observatory,
     } = provider;
+    // Every group's balancer joins the config's, and the one observatory covers
+    // every auto-latency group (a provider's own observatory was refused above
+    // when an auto-latency group would need it).
+    balancers.extend(group_balancers(groups));
+    let observatory = match observatory {
+        Some(observatory) => Some(observatory),
+        None => group_observatory(groups, s)?,
+    };
     let mut targets = po.outbounds.clone();
     let mut hops: Vec<Value> = Vec::new();
-    let mut emitted: HashSet<String> = targets
+    let mut emitted: HashSet<String> = head
         .iter()
+        .chain(&targets)
         .filter_map(|o| o["tag"].as_str().map(str::to_string))
         .collect();
-    for entry in chain_entries(&head, &target)? {
-        attach_chain(p, &mut head[entry], s, profiles, &mut hops, &mut emitted)?;
+    if let Some(p) = active {
+        for entry in chain_entries(&head, &target)? {
+            attach_chain(
+                p,
+                &mut head[entry],
+                s,
+                profiles,
+                &mut hops,
+                &mut emitted,
+                stable_tags,
+            )?;
+        }
     }
-    for target in &mut targets {
-        let id = target["tag"].as_str().unwrap_or_default().to_string();
-        if let Some(tp) = profiles.iter().find(|x| x.meta().id == id) {
-            attach_chain(tp, target, s, profiles, &mut hops, &mut emitted)?;
+    for (id, tag) in &po.resolved {
+        if tag == "proxy" {
+            continue;
+        }
+        let Some(target) = targets
+            .iter_mut()
+            .find(|target| target["tag"] == tag.as_str())
+        else {
+            continue;
+        };
+        if let Some(tp) = profiles.iter().find(|x| &x.meta().id == id) {
+            attach_chain(
+                tp,
+                target,
+                s,
+                profiles,
+                &mut hops,
+                &mut emitted,
+                stable_tags,
+            )?;
         }
     }
 
     let mut outbounds = head;
+    outbounds.extend(xray_group_nodes(groups, s, &mut emitted)?);
     outbounds.extend(targets);
     outbounds.extend(hops);
     outbounds.push(json!({ "protocol": "freedom", "tag": "direct" }));
@@ -1038,6 +1327,7 @@ fn build_config(
         dns_outbound_tag,
         routing_rules,
         &resolve,
+        &balancer,
         &provider_rules,
     );
     if !balancers.is_empty() {
@@ -1163,6 +1453,7 @@ pub fn hijack_inbound_dns(cfg: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_group::RouteTarget;
 
     /// A real 64-hex certificate digest: xray rejects a pin that isn't one, so a
     /// short fixture would test a config the core would refuse to load.
@@ -1228,7 +1519,6 @@ mod tests {
             by_tag("mid")["streamSettings"]["sockopt"]["dialerProxy"],
             "entry"
         );
-        // The entry hop connects directly (no stream settings of its own to carry).
         assert!(
             by_tag("entry")["streamSettings"]["sockopt"]
                 .get("dialerProxy")
@@ -1479,7 +1769,7 @@ mod tests {
             id: "r".into(),
             remarks: "r".into(),
             enabled: true,
-            outbound_tag: outbound.into(),
+            target: RouteTarget::from_legacy_tag(outbound),
             domain: None,
             ip: None,
             port: None,
@@ -1758,7 +2048,7 @@ mod tests {
             id: "g".into(),
             remarks: "ru".into(),
             enabled: true,
-            outbound_tag: "direct".into(),
+            target: RouteTarget::Direct,
             domain: None,
             ip: Some(vec!["geoip:ru".into()]),
             port: None,
@@ -2016,7 +2306,7 @@ mod tests {
         };
         let user_rule = RoutingRule {
             domain: Some(vec!["example.com".into()]),
-            outbound_tag: "proxy".into(),
+            target: RouteTarget::Active,
             ..source_rule("proxy")
         };
         let cfg = build_xray_config(&p, &s, &[user_rule], &[]).unwrap();
