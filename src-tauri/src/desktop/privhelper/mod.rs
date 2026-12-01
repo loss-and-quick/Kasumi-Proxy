@@ -78,26 +78,298 @@ pub(crate) async fn acquire_runtime_lock(
     }
 }
 
-/// Reap an already-finished active connection task before admitting a new client.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) async fn reap_finished_active<T>(
-    active: &mut Option<(tokio::task::JoinHandle<()>, T)>,
+pub(crate) async fn teardown(platform: &std::sync::Arc<dyn kasumi_backend::platform::Platform>) {
+    let _ = platform
+        .stop_data_path(kasumi_backend::platform::StopDataPath {
+            keep_service_state: false,
+        })
+        .await;
+}
+
+/// Answer a refused GUI's first request with who owns the data-path, then hang up.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) async fn refuse<S>(stream: S, owner: Option<u32>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    let Ok(Ok(Some(line))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line()).await
+    else {
+        return;
+    };
+    let id = serde_json::from_str::<proto::WireRequest>(&line)
+        .map(|w| w.id)
+        .ok()
+        .or_else(|| proto::extract_request_id(&line));
+    let reply = proto::WireReply {
+        id,
+        reply: proto::PrivReply::OtherSession { owner },
+    };
+    if let Ok(mut buf) = serde_json::to_vec(&reply) {
+        buf.push(b'\n');
+        let _ = write.write_all(&buf).await;
+        let _ = write.flush().await;
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+async fn finish_disconnected_conn(
+    active: &mut Option<server::ActiveConn>,
+    shutdown: &tokio::sync::Notify,
+    platform: &std::sync::Arc<dyn kasumi_backend::platform::Platform>,
+    finish_timeout: std::time::Duration,
 ) -> bool {
-    if active.as_ref().is_some_and(|(task, _)| task.is_finished()) {
-        if let Some((task, _)) = active.take() {
-            let _ = task.await;
+    use kasumi_log::{Area, ks_warn};
+
+    let shut_down = if let Some(conn) = active.as_ref() {
+        tokio::select! {
+            _ = conn.wait_finished() => false,
+            _ = shutdown.notified() => true,
+            _ = tokio::time::sleep(finish_timeout) => {
+                ks_warn!(
+                    Area::Helper,
+                    "timed out waiting for disconnected client task; aborting"
+                );
+                false
+            }
         }
-        true
     } else {
         false
+    };
+    if let Some(conn) = active.take() {
+        if conn.is_finished() {
+            conn.finish().await;
+        } else {
+            conn.abort_and_wait().await;
+        }
     }
+    if shut_down {
+        return true;
+    }
+    teardown(platform).await;
+    false
+}
+
+/// Serve one GUI connection at a time over an accepted stream, coordinating
+/// overlapping disconnects and reconnects before admitting or refusing a client.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) async fn serve_pipe_with<S, F, Fut>(
+    platform: std::sync::Arc<dyn kasumi_backend::platform::Platform>,
+    shutdown: std::sync::Arc<tokio::sync::Notify>,
+    owner: Option<u32>,
+    disconnect_grace: std::time::Duration,
+    finish_timeout: std::time::Duration,
+    mut accept: F,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(S, Option<u32>)>>,
+{
+    use kasumi_log::{Area, ks_warn};
+
+    let srv = server::Server::new(platform.clone(), None);
+    let mut active: Option<server::ActiveConn> = None;
+    // A GUI that started the service but died before connecting must not leave it
+    // owned forever.
+    let first_client = tokio::time::sleep(std::time::Duration::from_secs(60));
+    tokio::pin!(first_client);
+    let mut served_any = false;
+
+    loop {
+        if active.as_ref().is_some_and(server::ActiveConn::is_finished) {
+            if let Some(conn) = active.take() {
+                conn.finish().await;
+            }
+            teardown(&platform).await;
+            if owner.is_some() {
+                break;
+            }
+            continue;
+        }
+
+        let accept_fut = accept();
+        tokio::pin!(accept_fut);
+
+        let accepted = tokio::select! {
+            res = &mut accept_fut => Some(res?),
+            _ = shutdown.notified() => None,
+            _ = async {
+                if let Some(conn) = active.as_ref() {
+                    conn.wait_disconnected_or_finished().await;
+                }
+            }, if active.is_some() => {
+                let shut_down =
+                    finish_disconnected_conn(&mut active, &shutdown, &platform, finish_timeout)
+                        .await;
+                if shut_down || owner.is_some() {
+                    break;
+                }
+                continue;
+            }
+            _ = &mut first_client, if owner.is_some() && !served_any => {
+                ks_warn!(Area::Helper, "no GUI connected within 60s; exiting");
+                break;
+            }
+        };
+        let Some((stream, client)) = accepted else {
+            break;
+        };
+
+        if let Some(conn) = active.as_ref() {
+            if owner.is_some() && client != owner {
+                if let session::Admission::Refuse { owner } =
+                    session::admit(owner, client, Some(conn.session))
+                {
+                    ks_warn!(
+                        Area::Helper,
+                        "refusing a GUI in session {client:?}: the data-path is held"
+                    );
+                    tokio::spawn(refuse(stream, owner));
+                }
+                continue;
+            }
+            let disconnected = tokio::select! {
+                res = conn.wait_disconnect_or_grace(disconnect_grace) => Some(res),
+                _ = shutdown.notified() => None,
+            };
+            let Some(disconnected) = disconnected else {
+                break;
+            };
+            if disconnected {
+                let shut_down =
+                    finish_disconnected_conn(&mut active, &shutdown, &platform, finish_timeout)
+                        .await;
+                if shut_down || owner.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let serving = active.as_ref().map(|conn| conn.session);
+        match session::admit(owner, client, serving) {
+            session::Admission::Serve => {
+                served_any = true;
+                let (read, write) = tokio::io::split(stream);
+                active = Some(server::spawn_active_conn(
+                    srv.clone(),
+                    Box::new(read),
+                    Box::new(write),
+                    client,
+                ));
+            }
+            session::Admission::Refuse { owner } => {
+                ks_warn!(
+                    Area::Helper,
+                    "refusing a GUI in session {client:?}: the data-path is held"
+                );
+                tokio::spawn(refuse(stream, owner));
+            }
+        }
+    }
+
+    if let Some(conn) = active {
+        conn.abort_and_wait().await;
+    }
+    teardown(&platform).await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{acquire_runtime_lock, reap_finished_active};
+    use async_trait::async_trait;
+    use kasumi_backend::net::ProxyStatus;
+    use kasumi_backend::platform::{
+        BackendPaths, Engine, Platform, PlatformCapabilities, StopDataPath,
+    };
+    use kasumi_core::contract::ServiceState as DataPathState;
+    use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
+    use kasumi_core::enums::CoreEngine;
+    use kasumi_core::state::AdvancedSettings;
+    use tokio::sync::{Mutex, Notify, mpsc};
+
+    use super::client::PersistentClient;
+    use super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest};
+    use super::{acquire_runtime_lock, serve_pipe_with};
+
+    #[derive(Default)]
+    struct StubPlatform {
+        stops: AtomicUsize,
+        start_entered: Option<Arc<Notify>>,
+        release_start: Option<Arc<Notify>>,
+    }
+
+    #[async_trait]
+    impl Platform for StubPlatform {
+        fn paths(&self) -> &BackendPaths {
+            unimplemented!()
+        }
+        fn host_traits(&self) -> HostTraits {
+            unimplemented!()
+        }
+        async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+            if let Some(entered) = &self.start_entered {
+                entered.notify_one();
+            }
+            if let Some(release) = &self.release_start {
+                release.notified().await;
+            }
+            Ok(())
+        }
+        async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn service_state(&self) -> anyhow::Result<DataPathState> {
+            unimplemented!()
+        }
+        async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+            unimplemented!()
+        }
+        fn core_path(&self, _engine: Engine) -> std::path::PathBuf {
+            unimplemented!()
+        }
+        async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+            unimplemented!()
+        }
+    }
+
+    fn test_plan() -> DataPathPlan {
+        let host = HostTraits {
+            proxy_modes: true,
+            app_routing: AppRouting::PerProcess,
+        };
+        DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host)
+    }
+
+    fn duplex_client(stream: tokio::io::DuplexStream, label: &str) -> PersistentClient {
+        let (read, write) = tokio::io::split(stream);
+        PersistentClient::new(Box::new(read), Box::new(write), label.to_owned())
+    }
+
+    async fn run_loop(
+        service: impl Future<Output = anyhow::Result<()>>,
+        clients: impl Future<Output = ()>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(service, async {
+                clients.await;
+                Ok(())
+            })
+        })
+        .await
+        .expect("serve_pipe_with timed out")
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn second_runtime_lock_waits_until_first_is_dropped() {
@@ -123,21 +395,340 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reap_finished_active_clears_only_finished_tasks() {
-        let running = tokio::spawn(std::future::pending::<()>());
-        let mut active = Some((running, 1u32));
-        assert!(!reap_finished_active(&mut active).await);
-        assert!(active.is_some());
-        if let Some((task, _)) = active.take() {
-            task.abort();
-        }
+    async fn overlap_disconnect_and_reconnect_with_no_owner_serves_reconnecting_client() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start.clone()),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let accept_rx = Arc::new(Mutex::new(accept_rx));
 
-        let finished = tokio::spawn(async {});
-        while !finished.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        let mut active = Some((finished, 2u32));
-        assert!(reap_finished_active(&mut active).await);
-        assert!(active.is_none());
+        let service = serve_pipe_with(
+            platform,
+            shutdown.clone(),
+            None,
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            || {
+                let rx = accept_rx.clone();
+                async move {
+                    rx.lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
+                }
+            },
+        );
+
+        let clients = async {
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s1, Some(2))).unwrap();
+            let c1 = duplex_client(c1_stream, "duplex-1");
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            {
+                let start_fut = c1.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(c1);
+
+            let (s2, c2_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s2, Some(2))).unwrap();
+            let c2 = duplex_client(c2_stream, "duplex-2");
+            let ping2 = tokio::spawn(async move {
+                let res = c2.call_raw(PrivRequest::Ping).await;
+                (c2, res)
+            });
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(stub.stops.load(Ordering::SeqCst), 0);
+            release_start.notify_one();
+
+            let (c2, res) = ping2.await.unwrap();
+            assert_eq!(
+                res.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+            drop(c2);
+            shutdown.notify_one();
+        };
+
+        run_loop(service, clients).await;
+    }
+
+    #[tokio::test]
+    async fn overlap_disconnect_and_reconnect_with_owner_exits_without_other_session() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start.clone()),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let accept_rx = Arc::new(Mutex::new(accept_rx));
+
+        let service = serve_pipe_with(
+            platform,
+            shutdown,
+            Some(2),
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            || {
+                let rx = accept_rx.clone();
+                async move {
+                    rx.lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
+                }
+            },
+        );
+
+        let clients = async {
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s1, Some(2))).unwrap();
+            let c1 = duplex_client(c1_stream, "duplex-1");
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            {
+                let start_fut = c1.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(c1);
+
+            let (s2, c2_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s2, Some(2))).unwrap();
+            let c2 = duplex_client(c2_stream, "duplex-2");
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_start.notify_one();
+
+            let res = c2.call_raw(PrivRequest::Ping).await;
+            assert!(
+                !matches!(res, Ok(PrivReply::OtherSession { .. })),
+                "overlapping owner reconnect must not receive OtherSession: {res:?}"
+            );
+            assert!(res.is_err(), "expected closed stream, got {res:?}");
+        };
+
+        run_loop(service, clients).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn active_first_connection_refuses_second_connection_with_other_session() {
+        let stub = Arc::new(StubPlatform::default());
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let accept_rx = Arc::new(Mutex::new(accept_rx));
+
+        let service = serve_pipe_with(
+            platform,
+            shutdown,
+            Some(2),
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            || {
+                let rx = accept_rx.clone();
+                async move {
+                    rx.lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
+                }
+            },
+        );
+
+        let clients = async {
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s1, Some(2))).unwrap();
+            let c1 = duplex_client(c1_stream, "duplex-1");
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            let (s2a, c2a_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s2a, Some(2))).unwrap();
+            let c2a = duplex_client(c2a_stream, "duplex-2a");
+            assert_eq!(
+                c2a.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::OtherSession { owner: Some(2) }
+            );
+
+            let (s2b, c2b_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s2b, Some(3))).unwrap();
+            let c2b = duplex_client(c2b_stream, "duplex-2b");
+            assert_eq!(
+                c2b.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::OtherSession { owner: Some(2) }
+            );
+
+            drop(c1);
+        };
+
+        run_loop(service, clients).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_hung_disconnected_task_and_runs_teardown() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let accept_rx = Arc::new(Mutex::new(accept_rx));
+
+        let service = serve_pipe_with(
+            platform,
+            shutdown.clone(),
+            Some(2),
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            || {
+                let rx = accept_rx.clone();
+                async move {
+                    rx.lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
+                }
+            },
+        );
+
+        let clients = async {
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s1, Some(2))).unwrap();
+            let c1 = duplex_client(c1_stream, "duplex-1");
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            {
+                let start_fut = c1.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(c1);
+
+            let (s2, c2_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s2, Some(2))).unwrap();
+            let c2 = duplex_client(c2_stream, "duplex-2");
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shutdown.notify_one();
+
+            let res = c2.call_raw(PrivRequest::Ping).await;
+            assert!(res.is_err(), "expected closed stream on shutdown: {res:?}");
+        };
+
+        run_loop(service, clients).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_without_reconnect_aborts_hung_task_after_timeout_and_runs_teardown() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let accept_rx = Arc::new(Mutex::new(accept_rx));
+
+        let service = serve_pipe_with(
+            platform,
+            shutdown,
+            Some(2),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            || {
+                let rx = accept_rx.clone();
+                async move {
+                    rx.lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
+                }
+            },
+        );
+
+        let clients = async {
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            accept_tx.send((s1, Some(2))).unwrap();
+            let c1 = duplex_client(c1_stream, "duplex-1");
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            {
+                let start_fut = c1.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(c1);
+        };
+
+        run_loop(service, clients).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
     }
 }

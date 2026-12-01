@@ -30,7 +30,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use kasumi_backend::platform::{Platform, StopDataPath};
+use kasumi_backend::platform::Platform;
 
 use super::server::{Server, serve_conn};
 use crate::desktop::DesktopPlatform;
@@ -200,6 +200,9 @@ fn bind_pipe(
     .context("create named pipe instance")
 }
 
+const DISCONNECT_GRACE: Duration = Duration::from_millis(250);
+const DISCONNECT_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Serve the GUI over the named pipe `name` until the service is stopped. One client (the
 /// GUI's single held-open connection) at a time; when it disconnects the data-path
 /// is torn down, mirroring the Linux helper exiting with the GUI.
@@ -217,72 +220,25 @@ async fn serve_pipe(
     name: &str,
 ) -> anyhow::Result<()> {
     let security = PipeSecurity::new()?;
-    let srv = Server::new(platform.clone(), None);
     let mut first = true;
-    // The connection being served, and its session.
-    let mut active: Option<(tokio::task::JoinHandle<()>, Option<u32>)> = None;
-    // A GUI that started the service but died before connecting must not leave it
-    // owned forever.
-    let first_client = tokio::time::sleep(Duration::from_secs(60));
-    tokio::pin!(first_client);
-    let mut served_any = false;
-    loop {
-        let server = bind_pipe(name, &security, first)?;
-        first = false;
-
-        tokio::select! {
-            res = server.connect() => res.context("await pipe client")?,
-            _ = shutdown.notified() => break,
-            _ = async { active.as_mut().map(|(task, _)| task).unwrap().await }, if active.is_some() => {
-                active = None;
-                // GUI gone → tear the data-path down so a crashed GUI can't leave it up.
-                teardown(&platform).await;
-                if owner.is_some() {
-                    break;
-                }
-                continue;
+    super::serve_pipe_with(
+        platform,
+        shutdown,
+        owner,
+        DISCONNECT_GRACE,
+        DISCONNECT_FINISH_TIMEOUT,
+        || {
+            let bound = bind_pipe(name, &security, first);
+            first = false;
+            async move {
+                let server = bound?;
+                server.connect().await.context("await pipe client")?;
+                let client = client_session(&server);
+                Ok((server, client))
             }
-            _ = &mut first_client, if owner.is_some() && !served_any => {
-                ks_warn!(Area::Helper, "no GUI connected within 60s; exiting");
-                break;
-            }
-        }
-
-        if super::reap_finished_active(&mut active).await {
-            teardown(&platform).await;
-            if owner.is_some() {
-                break;
-            }
-        }
-
-        let client = client_session(&server);
-        let serving = active.as_ref().map(|(_, session)| *session);
-        match super::session::admit(owner, client, serving) {
-            super::session::Admission::Serve => {
-                served_any = true;
-                let (read, write) = tokio::io::split(server);
-                let task = tokio::spawn(serve_conn(srv.clone(), Box::new(read), Box::new(write)));
-                let task = tokio::spawn(async move {
-                    if let Ok(Err(e)) = task.await {
-                        ks_warn!(Area::Helper, "connection ended: {e}");
-                    }
-                });
-                active = Some((task, client));
-            }
-            super::session::Admission::Refuse { owner } => {
-                ks_warn!(
-                    Area::Helper,
-                    "refusing a GUI in session {client:?}: the data-path is held"
-                );
-                tokio::spawn(refuse(server, owner));
-            }
-        }
-    }
-    if let Some((task, _)) = active {
-        task.abort();
-    }
-    teardown(&platform).await;
-    Ok(())
+        },
+    )
+    .await
 }
 
 /// Windows session of the process at the other end of `pipe`.
@@ -304,38 +260,6 @@ pub(crate) fn own_session() -> Option<u32> {
     // SAFETY: plain out-parameter call.
     let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
     (ok != 0).then_some(session)
-}
-
-/// Answer the refused GUI's first request with who owns the data-path, then hang up.
-async fn refuse(pipe: tokio::net::windows::named_pipe::NamedPipeServer, owner: Option<u32>) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = tokio::io::split(pipe);
-    let mut lines = BufReader::new(read).lines();
-    let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
-    else {
-        return;
-    };
-    let id = serde_json::from_str::<super::proto::WireRequest>(&line)
-        .map(|w| w.id)
-        .ok()
-        .or_else(|| super::proto::extract_request_id(&line));
-    let reply = super::proto::WireReply {
-        id,
-        reply: super::proto::PrivReply::OtherSession { owner },
-    };
-    if let Ok(mut buf) = serde_json::to_vec(&reply) {
-        buf.push(b'\n');
-        let _ = write.write_all(&buf).await;
-        let _ = write.flush().await;
-    }
-}
-
-async fn teardown(platform: &Arc<dyn Platform>) {
-    let _ = platform
-        .stop_data_path(StopDataPath {
-            keep_service_state: false,
-        })
-        .await;
 }
 
 const TRANSIENT_LOCK_TIMEOUT: Duration = Duration::from_secs(25);
@@ -364,7 +288,7 @@ async fn serve_transient(platform: Arc<dyn Platform>, pipe_name: &str) -> anyhow
     if let Err(e) = serve_conn(srv, Box::new(read), Box::new(write)).await {
         ks_warn!(Area::Helper, "connection ended: {e}");
     }
-    teardown(&platform).await;
+    super::teardown(&platform).await;
     drop(runtime_lock);
     Ok(())
 }
@@ -502,16 +426,20 @@ mod tests {
     use kasumi_backend::net::ProxyStatus;
     use kasumi_backend::platform::{BackendPaths, Engine, PlatformCapabilities, StopDataPath};
     use kasumi_core::contract::ServiceState as DataPathState;
-    use kasumi_core::data_path_plan::{DataPathPlan, HostTraits};
+    use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
+    use kasumi_core::enums::CoreEngine;
+    use kasumi_core::state::AdvancedSettings;
 
     use super::super::client::Client;
     use super::super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest};
     use super::*;
 
-    /// Counts teardowns; nothing else is reached from the pipe loop.
+    /// Counts teardowns and optionally pauses `start_data_path` to test overlap races.
     #[derive(Default)]
     struct StubPlatform {
         stops: AtomicUsize,
+        start_entered: Option<Arc<Notify>>,
+        release_start: Option<Arc<Notify>>,
     }
 
     #[async_trait]
@@ -523,6 +451,12 @@ mod tests {
             unimplemented!()
         }
         async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+            if let Some(entered) = &self.start_entered {
+                entered.notify_one();
+            }
+            if let Some(release) = &self.release_start {
+                release.notified().await;
+            }
             Ok(())
         }
         async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
@@ -541,6 +475,14 @@ mod tests {
         async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
             unimplemented!()
         }
+    }
+
+    fn test_plan() -> DataPathPlan {
+        let host = HostTraits {
+            proxy_modes: true,
+            app_routing: AppRouting::PerProcess,
+        };
+        DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host)
     }
 
     /// Pipe names are machine-wide, so each test binds its own: apart from an
@@ -625,5 +567,132 @@ mod tests {
             stop.notify_one();
         };
         run(serve_pipe(platform, stop.clone(), Some(other), &name), guis).await;
+    }
+
+    #[tokio::test]
+    async fn active_first_connection_refuses_second_connection_with_other_session() {
+        let name = pipe_name("active-refusal");
+        let stub = Arc::new(StubPlatform::default());
+        let platform: Arc<dyn Platform> = stub.clone();
+        let mine = own_session().expect("session of the test process");
+        let guis = async {
+            let first = connect(&name).await;
+            assert_eq!(
+                first.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            let second = connect(&name).await;
+            assert_eq!(
+                second.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::OtherSession { owner: Some(mine) }
+            );
+            drop(first);
+        };
+        let shutdown = Arc::new(Notify::new());
+        run(serve_pipe(platform, shutdown, Some(mine), &name), guis).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn overlap_disconnect_and_reconnect_with_no_owner_serves_reconnecting_client() {
+        let name = pipe_name("overlap-no-owner");
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start.clone()),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let guis = async {
+            let first = connect(&name).await;
+            assert_eq!(
+                first.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            {
+                let start_fut = first.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(first);
+
+            let second = connect(&name).await;
+            let ping2 = tokio::spawn(async move {
+                let res = second.call_raw(PrivRequest::Ping).await;
+                (second, res)
+            });
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_start.notify_one();
+
+            let (second, res) = ping2.await.unwrap();
+            assert_eq!(
+                res.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+            drop(second);
+            shutdown.notify_one();
+        };
+        run(serve_pipe(platform, shutdown.clone(), None, &name), guis).await;
+    }
+
+    #[tokio::test]
+    async fn overlap_disconnect_and_reconnect_with_owner_closes_without_other_session() {
+        let name = pipe_name("overlap-owner");
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start.clone()),
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let mine = own_session().expect("session of the test process");
+        let shutdown = Arc::new(Notify::new());
+        let guis = async {
+            let first = connect(&name).await;
+            assert_eq!(
+                first.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            {
+                let start_fut = first.call_raw(PrivRequest::StartDataPath { plan: test_plan() });
+                tokio::pin!(start_fut);
+                tokio::select! {
+                    res = &mut start_fut => panic!("StartDataPath should block: {res:?}"),
+                    _ = start_entered.notified() => {}
+                }
+            }
+            drop(first);
+
+            let second = connect(&name).await;
+            let ping2 = tokio::spawn(async move { second.call_raw(PrivRequest::Ping).await });
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_start.notify_one();
+
+            let res = ping2.await.unwrap();
+            assert!(
+                !matches!(res, Ok(PrivReply::OtherSession { .. })),
+                "overlapping owner reconnect must not receive OtherSession: {res:?}"
+            );
+            assert!(res.is_err(), "expected closed pipe, got {res:?}");
+        };
+        run(serve_pipe(platform, shutdown, Some(mine), &name), guis).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
     }
 }

@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(any(target_os = "windows", test))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -365,45 +367,248 @@ pub(crate) async fn serve_conn(
         if line.trim().is_empty() {
             continue;
         }
-        let wire_reply = match serde_json::from_str::<WireRequest>(&line) {
-            Ok(wire) => {
-                ks_debug!(Area::Helper, "request {}: {:?}", wire.id, wire.req);
-                let reply = server
-                    .dispatch_request(wire.client_id, Some(wire.id), wire.req)
-                    .await;
-                WireReply {
-                    id: Some(wire.id),
-                    reply,
-                }
-            }
-            Err(_) if is_legacy_ping(&line) => {
-                ks_debug!(Area::Helper, "legacy ping without id");
-                WireReply {
-                    id: None,
-                    reply: PrivReply::Pong {
-                        protocol: Some(PROTOCOL_VERSION),
-                    },
-                }
-            }
-            Err(e) => {
-                ks_warn!(Area::Helper, "malformed request: {e}");
-                WireReply {
-                    id: extract_request_id(&line),
-                    reply: PrivReply::Err {
-                        message: format!("malformed request: {e}"),
-                    },
-                }
-            }
-        };
-        if let PrivReply::Err { message } = &wire_reply.reply {
-            ks_warn!(Area::Helper, "reply error: {message}");
-        }
-        let mut buf = serde_json::to_vec(&wire_reply)?;
-        buf.push(b'\n');
-        write.write_all(&buf).await?;
-        write.flush().await?;
+        handle_line(&server, &line, &mut write).await?;
     }
     Ok(())
+}
+
+async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> anyhow::Result<()> {
+    let wire_reply = match serde_json::from_str::<WireRequest>(line) {
+        Ok(wire) => {
+            ks_debug!(Area::Helper, "request {}: {:?}", wire.id, wire.req);
+            let reply = server
+                .dispatch_request(wire.client_id, Some(wire.id), wire.req)
+                .await;
+            WireReply {
+                id: Some(wire.id),
+                reply,
+            }
+        }
+        Err(_) if is_legacy_ping(line) => {
+            ks_debug!(Area::Helper, "legacy ping without id");
+            WireReply {
+                id: None,
+                reply: PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                },
+            }
+        }
+        Err(e) => {
+            ks_warn!(Area::Helper, "malformed request: {e}");
+            WireReply {
+                id: extract_request_id(line),
+                reply: PrivReply::Err {
+                    message: format!("malformed request: {e}"),
+                },
+            }
+        }
+    };
+    if let PrivReply::Err { message } = &wire_reply.reply {
+        ks_warn!(Area::Helper, "reply error: {message}");
+    }
+    let mut buf = serde_json::to_vec(&wire_reply)?;
+    buf.push(b'\n');
+    write.write_all(&buf).await?;
+    write.flush().await?;
+    Ok(())
+}
+
+/// Active single-client connection whose read EOF is observed independently of
+/// in-flight request dispatch so overlapping reconnects can coordinate teardown.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct ActiveConn {
+    task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) session: Option<u32>,
+    disconnected: Arc<AtomicBool>,
+    disconnect_notify: Arc<tokio::sync::Notify>,
+    finished: Arc<AtomicBool>,
+    finish_notify: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for ActiveConn {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ActiveConn {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+            || self
+                .task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+
+    fn is_disconnected_or_finished(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire) || self.is_finished()
+    }
+
+    pub(crate) async fn wait_finished(&self) {
+        let notified = self.finish_notify.notified();
+        tokio::pin!(notified);
+        loop {
+            notified.as_mut().enable();
+            if self.is_finished() {
+                return;
+            }
+            notified.as_mut().await;
+            notified.set(self.finish_notify.notified());
+        }
+    }
+
+    pub(crate) async fn wait_disconnected_or_finished(&self) {
+        let disc = self.disconnect_notify.notified();
+        let fin = self.finish_notify.notified();
+        tokio::pin!(disc);
+        tokio::pin!(fin);
+        loop {
+            disc.as_mut().enable();
+            fin.as_mut().enable();
+            if self.is_disconnected_or_finished() {
+                return;
+            }
+            tokio::select! {
+                _ = disc.as_mut() => {
+                    disc.set(self.disconnect_notify.notified());
+                }
+                _ = fin.as_mut() => {
+                    fin.set(self.finish_notify.notified());
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn wait_disconnect_or_grace(&self, grace: Duration) -> bool {
+        let disc = self.disconnect_notify.notified();
+        let fin = self.finish_notify.notified();
+        let sleep = tokio::time::sleep(grace);
+        tokio::pin!(disc);
+        tokio::pin!(fin);
+        tokio::pin!(sleep);
+        loop {
+            disc.as_mut().enable();
+            fin.as_mut().enable();
+            if self.is_disconnected_or_finished() {
+                return true;
+            }
+            tokio::select! {
+                _ = disc.as_mut() => {
+                    disc.set(self.disconnect_notify.notified());
+                }
+                _ = fin.as_mut() => {
+                    fin.set(self.finish_notify.notified());
+                }
+                _ = &mut sleep => {
+                    return self.is_disconnected_or_finished();
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    pub(crate) async fn abort_and_wait(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn spawn_active_conn(
+    server: Arc<Server>,
+    read: BoxRead,
+    mut write: BoxWrite,
+    session: Option<u32>,
+) -> ActiveConn {
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let finish_notify = Arc::new(tokio::sync::Notify::new());
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<anyhow::Result<String>>(16);
+    let reader_disconnected = disconnected.clone();
+    let reader_notify = disconnect_notify.clone();
+    let reader_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    if line_tx.send(Ok(line)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    reader_disconnected.store(true, Ordering::Release);
+                    reader_notify.notify_waiters();
+                    let _ = line_tx.send(Err(e.into())).await;
+                    break;
+                }
+            }
+        }
+        reader_disconnected.store(true, Ordering::Release);
+        reader_notify.notify_waiters();
+    });
+
+    let task_finished = finished.clone();
+    let task_notify = finish_notify.clone();
+    let task = tokio::spawn(async move {
+        struct FinishGuard {
+            reader: tokio::task::JoinHandle<()>,
+            finished: Arc<AtomicBool>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.reader.abort();
+                self.finished.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+            }
+        }
+        let _guard = FinishGuard {
+            reader: reader_task,
+            finished: task_finished,
+            notify: task_notify,
+        };
+
+        while let Some(item) = line_rx.recv().await {
+            match item {
+                Ok(line) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = handle_line(&server, &line, &mut write).await {
+                        ks_warn!(Area::Helper, "connection ended: {e}");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    ks_warn!(Area::Helper, "connection ended: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
+    ActiveConn {
+        task: Some(task),
+        session,
+        disconnected,
+        disconnect_notify,
+        finished,
+        finish_notify,
+    }
 }
 
 fn is_legacy_ping(line: &str) -> bool {
