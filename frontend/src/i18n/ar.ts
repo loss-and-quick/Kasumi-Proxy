@@ -506,7 +506,6 @@ const ar = {
   "groups.picker.newNamed": "مجموعة جديدة «{name}»",
   "groups.picker.nameLabel": "اسم المجموعة الجديدة",
   "groups.picker.namePh": "اسم المجموعة",
-  "groups.picker.reuse": "«{name}» موجودة بالفعل وسيتم استخدامها",
   "groups.picker.willCreate": "تُنشأ المجموعة عند الحفظ",
   "groups.picker.needName": "أدخل اسمًا للمجموعة الجديدة",
   "subs.edit.remarksHint": "اختياري: افتراضيًا اسم المضيف من الرابط",

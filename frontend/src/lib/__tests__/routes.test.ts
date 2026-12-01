@@ -1,16 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { buildRouteGraph } from "../../features/routes/graph";
-import type { Profile, Route, RoutingRule } from "../../generated/bindings";
+import type { Route, RoutingRule } from "../../generated/bindings";
 import {
   catchAllBlockIndex,
   DEFAULT_ROUTE_ID,
   exportRoutePackage,
   flattenRoute,
   newRoute,
-  normalizeRoutes,
   parseRoutePackage,
   type RuleBlock,
-  routeFor,
   setProfileRoute,
 } from "../routes";
 
@@ -29,23 +27,7 @@ const route = (id: string, blocks: string[], fields: Partial<Route> = {}): Route
   ...fields,
 });
 
-const profile = (id: string, groupId: string) =>
-  ({ meta: { id, groupId, remarks: id } }) as unknown as Profile;
-
 describe("routes", () => {
-  it("a profile's own route beats its group's, which beats the default", () => {
-    const routes = [
-      route(DEFAULT_ROUTE_ID, []),
-      route("team", [], { groups: ["g2"] }),
-      route("mine", [], { profiles: ["c"] }),
-    ];
-    expect(routeFor(routes, profile("a", "g-main"))?.id).toBe(DEFAULT_ROUTE_ID);
-    expect(routeFor(routes, profile("b", "g2"))?.id).toBe("team");
-    expect(routeFor(routes, profile("c", "g2"))?.id).toBe("mine");
-    routes[2].enabled = false;
-    expect(routeFor(routes, profile("c", "g2"))?.id).toBe("team");
-  });
-
   it("finds the block after which nothing is reached", () => {
     // The backend's answer: "rest" in block "all" matches everything.
     const catchAll = { all: ["rest"] };
@@ -58,22 +40,6 @@ describe("routes", () => {
     expect(catchAllBlockIndex(off, catchAll)).toBe(-1);
   });
 
-  it("normalizing folds a flat rule list into the default route and drops what is gone", () => {
-    const state = {
-      routes: [route("work", ["gone", "b"], { profiles: ["p", "deleted"] })],
-      ruleBlocks: [{ id: "b", name: "B", rules: [] }],
-      routingRules: [rule("old")],
-      profiles: [profile("p", "g-main")],
-      groups: [{ id: "g-main" }],
-    };
-    const next = normalizeRoutes(state, () => "folded");
-    expect(next.routes.map((r) => r.id)).toEqual([DEFAULT_ROUTE_ID, "work"]);
-    expect(next.routes[0].blocks).toEqual([{ blockId: "folded", enabled: true }]);
-    expect(next.routes[1].blocks).toEqual([{ blockId: "b", enabled: true }]);
-    expect(next.routes[1].profiles).toEqual(["p"]);
-    expect(next.routingRules).toBeUndefined();
-  });
-
   it("a profile pinned to the default route leaves its group's route", () => {
     const routes = setProfileRoute(
       [route(DEFAULT_ROUTE_ID, []), route("team", [], { groups: ["g2"], profiles: ["b"] })],
@@ -81,15 +47,6 @@ describe("routes", () => {
       DEFAULT_ROUTE_ID,
     );
     expect(routes.map((r) => r.profiles)).toEqual([["b"], []]);
-    expect(routeFor(routes, profile("b", "g2"))?.id).toBe(DEFAULT_ROUTE_ID);
-    expect(routeFor(routes, profile("c", "g2"))?.id).toBe("team");
-    const state = {
-      routes,
-      ruleBlocks: [],
-      profiles: [profile("b", "g2")],
-      groups: [{ id: "g2" }],
-    };
-    expect(normalizeRoutes(state, () => "x").routes[0].profiles).toEqual(["b"]);
     expect(setProfileRoute(routes, "b", null)[0].profiles).toEqual([]);
   });
 

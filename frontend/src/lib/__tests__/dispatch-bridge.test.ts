@@ -586,3 +586,31 @@ describe("dispatch-bridge share link building", () => {
     );
   });
 });
+
+describe("dispatch-bridge route assignments and subscription ownership", () => {
+  it("dispatches resolveRoutes and returns route assignments", async () => {
+    const assignments = {
+      p1: { routeId: "route-default", reason: "default" as const },
+      p2: { routeId: "r-work", reason: "profile" as const },
+    };
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "routeAssignments", value: assignments }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    expect(await bridge.resolveRoutes()).toEqual(assignments);
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "resolveRoutes" });
+  });
+
+  it("dispatches subOwnership and returns ownership info", async () => {
+    const info = {
+      emptyOwnedGroup: { id: "gs", name: "Sub", subId: "s1" },
+      providerConfigCount: 2,
+    };
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "subOwnership", value: info }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+    expect(await bridge.subOwnership("s1")).toEqual(info);
+    expect(dispatch).toHaveBeenCalledWith({ cmd: "subOwnership", subId: "s1" });
+  });
+});

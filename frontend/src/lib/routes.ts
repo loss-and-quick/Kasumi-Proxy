@@ -1,13 +1,12 @@
 // ============================================================
 // src/lib/routes.ts
 // Rule blocks and routes as the UI reads them. Rust (`kasumi_core::route`) owns
-// the model and resolves what a profile runs with; these helpers answer the
-// same questions for display (which route a profile is on, where a route's
-// rules stop being reachable) and back the mock bridge's copy of the reducer.
+// the model and resolves what a profile runs with; these helpers answer display
+// questions (where a route's rules stop being reachable, sharing packages) and
+// back the mock bridge's copy of the reducer.
 // ============================================================
 
 import type {
-  Profile,
   Route,
   RouteBlockRef,
   RoutePackage_Serialize,
@@ -43,34 +42,6 @@ export function newRoute(id: string, name: string): Route {
     blocks: [],
     finalOutbound: PROXY_OUTBOUND,
   };
-}
-
-/**
- * Mirrors `route_for`: the route listing the profile (the default route too,
- * which pins it there), else its group's, else the default.
- */
-export function routeFor(
-  routes: Route[],
-  profile: Pick<Profile, "meta"> | undefined,
-): Route | undefined {
-  const fallback = routes.find(isDefaultRoute);
-  if (!profile) return fallback;
-  const live = routes.filter(routeEnabled);
-  return (
-    live.find((r) => routeProfiles(r).includes(profile.meta.id)) ??
-    live.find((r) => routeGroups(r).includes(profile.meta.groupId)) ??
-    fallback
-  );
-}
-
-/** How a profile came to its route: listed itself, through its group, or neither. */
-export function routeReason(
-  route: Route | undefined,
-  profile: Pick<Profile, "meta">,
-): "profile" | "group" | "default" {
-  if (!route) return "default";
-  if (routeProfiles(route).includes(profile.meta.id)) return "profile";
-  return isDefaultRoute(route) ? "default" : "group";
 }
 
 /** The routes a block sits in. */
@@ -125,63 +96,6 @@ export function setProfileRoute(
     if (r.id === routeId) profiles.push(profileId);
     return { ...r, profiles };
   });
-}
-
-/**
- * Mirrors `normalize_routes` for the mock bridge: a legacy flat rule list
- * becomes a block of the default route, the default route comes first, and no
- * route names a missing block, profile or group, or one another route took.
- */
-export function normalizeRoutes<
-  S extends {
-    routes: Route[];
-    ruleBlocks: RuleBlock[];
-    routingRules?: RoutingRule[];
-    profiles: Profile[];
-    groups: { id: string }[];
-  },
->(state: S, newBlockId: () => string): S {
-  let routes = [...state.routes];
-  let ruleBlocks = [...state.ruleBlocks];
-  if (!routes.some(isDefaultRoute)) routes.unshift(newRoute(DEFAULT_ROUTE_ID, "Default"));
-  routes.sort((a, b) => Number(isDefaultRoute(b)) - Number(isDefaultRoute(a)));
-  if (state.routingRules?.length) {
-    const id = newBlockId();
-    ruleBlocks = [...ruleBlocks, { id, name: "My rules", rules: state.routingRules }];
-    routes[0] = {
-      ...routes[0],
-      blocks: [...routeBlocks(routes[0]), { blockId: id, enabled: true }],
-    };
-  }
-  const blocks = new Set(ruleBlocks.map((b) => b.id));
-  const profiles = new Set(state.profiles.map((p) => p.meta.id));
-  const groups = new Set(state.groups.map((g) => g.id));
-  const takenProfiles = new Set<string>();
-  const takenGroups = new Set<string>();
-  routes = routes.map((r) => {
-    const seen = new Set<string>();
-    const refs = routeBlocks(r).filter(
-      (b) => blocks.has(b.blockId) && !seen.has(b.blockId) && seen.add(b.blockId),
-    );
-    const keep = (ids: string[], live: Set<string>, taken: Set<string>) =>
-      ids.filter((id) => live.has(id) && !taken.has(id) && taken.add(id));
-    if (isDefaultRoute(r)) {
-      return {
-        ...r,
-        blocks: refs,
-        profiles: keep(routeProfiles(r), profiles, takenProfiles),
-        groups: [],
-        enabled: true,
-      };
-    }
-    return {
-      ...r,
-      blocks: refs,
-      profiles: keep(routeProfiles(r), profiles, takenProfiles),
-      groups: keep(routeGroups(r), groups, takenGroups),
-    };
-  });
-  return { ...state, routes, ruleBlocks, routingRules: undefined };
 }
 
 /** Same name and the same rules (ids aside): importing it again reuses the block. */

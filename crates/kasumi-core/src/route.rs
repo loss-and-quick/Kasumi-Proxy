@@ -14,7 +14,7 @@
 //! never ambiguous: the route listing the profile, else the one listing its
 //! group, else the default.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -260,6 +260,23 @@ pub fn default_route() -> Route {
     }
 }
 
+/// How a profile came to its route: listed itself, through its group, or the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RouteReason {
+    Profile,
+    Group,
+    Default,
+}
+
+/// The route a profile runs with and why it was chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteAssignment {
+    pub route_id: String,
+    pub reason: RouteReason,
+}
+
 /// The route `profile` runs with: the enabled route listing it (the default
 /// route too, which pins it there), else the one listing its group, else the
 /// default. `None` only when state has no routes at all (before
@@ -271,6 +288,30 @@ pub fn route_for<'a>(state: &'a AppState, profile: &Profile) -> Option<&'a Route
         .find(|r| r.profiles.contains(&meta.id))
         .or_else(|| live().find(|r| r.groups.contains(&meta.group_id)))
         .or_else(|| state.routes.iter().find(|r| r.id == DEFAULT_ROUTE_ID))
+}
+
+/// Resolve the active route and assignment reason for every profile in `state`.
+pub fn resolve_route_assignments(state: &AppState) -> HashMap<String, RouteAssignment> {
+    let mut out = HashMap::with_capacity(state.profiles.len());
+    for profile in &state.profiles {
+        if let Some(route) = route_for(state, profile) {
+            let reason = if route.profiles.contains(&profile.meta().id) {
+                RouteReason::Profile
+            } else if route.id == DEFAULT_ROUTE_ID {
+                RouteReason::Default
+            } else {
+                RouteReason::Group
+            };
+            out.insert(
+                profile.meta().id.clone(),
+                RouteAssignment {
+                    route_id: route.id.clone(),
+                    reason,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// The flat rule list `profile` runs with: the rules of its route's enabled
@@ -1114,5 +1155,58 @@ mod tests {
         assert!(parse_routing_rules_json("[]").is_empty());
         assert!(parse_routing_rules_json("not json").is_empty());
         assert!(parse_routing_rules_json(r#"[{"foo": "bar"}]"#).is_empty());
+    }
+
+    #[test]
+    fn resolve_route_assignments_reports_route_and_reason() {
+        let mut s = state();
+        let mut by_group = route("team", &["ads"]);
+        by_group.groups = vec!["g2".into()];
+        let mut by_profile = route("work", &["work"]);
+        by_profile.profiles = vec!["c".into()];
+        s.routes.extend([by_group, by_profile]);
+        s.profiles.push(profile("d", "g2"));
+        set_profile_route(&mut s, "d", Some(DEFAULT_ROUTE_ID));
+
+        let assignments = resolve_route_assignments(&s);
+        assert_eq!(
+            assignments.get("a"),
+            Some(&RouteAssignment {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                reason: RouteReason::Default,
+            })
+        );
+        assert_eq!(
+            assignments.get("b"),
+            Some(&RouteAssignment {
+                route_id: "team".into(),
+                reason: RouteReason::Group,
+            })
+        );
+        assert_eq!(
+            assignments.get("c"),
+            Some(&RouteAssignment {
+                route_id: "work".into(),
+                reason: RouteReason::Profile,
+            })
+        );
+        assert_eq!(
+            assignments.get("d"),
+            Some(&RouteAssignment {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                reason: RouteReason::Profile,
+            })
+        );
+
+        // Disabling the profile's route falls back to its group's route.
+        s.routes[2].enabled = false;
+        let assignments = resolve_route_assignments(&s);
+        assert_eq!(
+            assignments.get("c"),
+            Some(&RouteAssignment {
+                route_id: "team".into(),
+                reason: RouteReason::Group,
+            })
+        );
     }
 }

@@ -559,7 +559,7 @@ pub fn offer_provider_configs(sub: &mut Subscription, now: &str) -> bool {
 }
 
 /// The full Xray configs `sub` imported that withdrawing the permission removes.
-fn provider_configs_of<'a>(
+pub fn provider_configs_of<'a>(
     profiles: &'a [Profile],
     sub: &'a Subscription,
 ) -> impl Iterator<Item = &'a Profile> {

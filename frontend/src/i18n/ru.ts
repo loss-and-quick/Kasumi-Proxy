@@ -502,7 +502,6 @@ const ru = {
   "groups.picker.newNamed": "Новая группа «{name}»",
   "groups.picker.nameLabel": "Название новой группы",
   "groups.picker.namePh": "Название группы",
-  "groups.picker.reuse": "Группа «{name}» уже есть — будет использована она",
   "groups.picker.willCreate": "Группа создастся при сохранении",
   "groups.picker.needName": "Назовите новую группу",
   "subs.edit.remarksHint": "Необязательно: по умолчанию — хост из ссылки",

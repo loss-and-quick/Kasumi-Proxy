@@ -22,7 +22,7 @@ use crate::route::{
     set_profile_route, unique_block_id, unique_route_id, upsert_route,
 };
 use crate::state::{
-    AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, RoutingRule, Subscription,
+    AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
 };
 use crate::sub_apply::{
     deduplicate_profiles_scoped, migrate_profiles_to_new_group, remove_profiles_by_sub_id,
@@ -86,6 +86,16 @@ pub enum MutationIntent {
     /// the subscription's renames and can be removed along with it.
     #[serde(rename_all = "camelCase")]
     AddGroup {
+        id: String,
+        name: String,
+        #[serde(default)]
+        sub_id: Option<String>,
+    },
+    /// Reuse an existing group matching `name` (trimmed, case-insensitive), or
+    /// create a new one with `id`, trimmed `name`, and optional `sub_id`. An empty
+    /// trimmed name is a no-op.
+    #[serde(rename_all = "camelCase")]
+    EnsureGroup {
         id: String,
         name: String,
         #[serde(default)]
@@ -367,9 +377,28 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         }
 
         MutationIntent::AddGroup { id, name, sub_id } => {
-            state.groups.push(crate::state::Group {
+            state.groups.push(Group {
                 id: id.clone(),
                 name: name.clone(),
+                sub_id: sub_id.clone(),
+            });
+        }
+        MutationIntent::EnsureGroup { id, name, sub_id } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let key = trimmed.to_lowercase();
+            if state
+                .groups
+                .iter()
+                .any(|g| g.name.trim().to_lowercase() == key)
+            {
+                return;
+            }
+            state.groups.push(Group {
+                id: id.clone(),
+                name: trimmed.to_string(),
                 sub_id: sub_id.clone(),
             });
         }
@@ -808,6 +837,41 @@ pub fn owned_group_is_empty(state: &AppState, sub_id: &str, group: &str) -> bool
             .subscriptions
             .iter()
             .any(|s| s.id != sub_id && s.group_id.as_deref() == Some(group))
+}
+
+/// The group made for `sub_id` if removing `sub_id` would leave it empty (no
+/// other profiles and no other subscription fetching into it).
+pub fn owned_group_left_empty(state: &AppState, sub_id: &str) -> Option<Group> {
+    let sub = state.subscriptions.iter().find(|s| s.id == sub_id)?;
+    let group_id = sub.group_id.as_deref()?;
+    if group_id == BASE_GROUP_ID {
+        return None;
+    }
+    let group = state
+        .groups
+        .iter()
+        .find(|g| g.id == group_id && g.sub_id.as_deref() == Some(sub_id))?;
+    let has_other_profiles = state.profiles.iter().any(|p| {
+        p.meta().group_id == group_id && !crate::sub_apply::owned_by_sub(p, sub_id, Some(group_id))
+    });
+    let shared_with_sub = state
+        .subscriptions
+        .iter()
+        .any(|s| s.id != sub_id && s.group_id.as_deref() == Some(group_id));
+    if has_other_profiles || shared_with_sub {
+        None
+    } else {
+        Some(group.clone())
+    }
+}
+
+/// Number of provider-imported custom configs owned by `sub_id` in its group.
+pub fn provider_configs_count(state: &AppState, sub_id: &str) -> u32 {
+    let Some(sub) = state.subscriptions.iter().find(|s| s.id == sub_id) else {
+        return 0;
+    };
+    u32::try_from(crate::sub_changes::provider_configs_of(&state.profiles, sub).count())
+        .unwrap_or(u32::MAX)
 }
 
 /// A group made for a subscription carries its name until the user renames the
@@ -2283,5 +2347,84 @@ mod tests {
                 .iter()
                 .any(|r| r.id == "link-route-g-main" && r.enabled)
         );
+    }
+
+    #[test]
+    fn ensure_group_trims_reuses_case_insensitively_and_skips_empty() {
+        let mut s = base();
+        apply_mutation(
+            &mut s,
+            &MutationIntent::EnsureGroup {
+                id: "g-prov".into(),
+                name: "  Provider  ".into(),
+                sub_id: Some("s1".into()),
+            },
+        );
+        assert_eq!(s.groups.len(), 3);
+        assert_eq!(s.groups[2].id, "g-prov");
+        assert_eq!(s.groups[2].name, "Provider");
+        assert_eq!(s.groups[2].sub_id.as_deref(), Some("s1"));
+
+        // Case-insensitive match reuses existing group without creating a duplicate.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::EnsureGroup {
+                id: "g-dup".into(),
+                name: " provider ".into(),
+                sub_id: Some("s2".into()),
+            },
+        );
+        assert_eq!(s.groups.len(), 3);
+        assert!(!s.groups.iter().any(|g| g.id == "g-dup"));
+
+        // Empty / whitespace-only name is a no-op.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::EnsureGroup {
+                id: "g-empty".into(),
+                name: "   ".into(),
+                sub_id: None,
+            },
+        );
+        assert_eq!(s.groups.len(), 3);
+    }
+
+    #[test]
+    fn owned_group_left_empty_and_provider_configs_count_helpers() {
+        let mut s = base();
+        owned_group(&mut s, "gs", "Sub", "s1");
+        s.subscriptions = vec![mksub("s1", Some("gs"))];
+        s.profiles = vec![owned("trojan://pw@a.com:443#A", "a", "gs", "s1")];
+        assert_eq!(
+            owned_group_left_empty(&s, "s1").map(|g| g.id),
+            Some("gs".into())
+        );
+
+        // A manual profile in the group keeps it non-empty.
+        s.profiles
+            .push(with_id("trojan://pw@b.com:443#B", "b", "gs"));
+        assert_eq!(owned_group_left_empty(&s, "s1"), None);
+
+        // Another subscription sharing the group keeps it non-empty.
+        s.profiles.pop();
+        s.subscriptions.push(mksub("s2", Some("gs")));
+        assert_eq!(owned_group_left_empty(&s, "s1"), None);
+
+        // Provider configs count only counts provider custom configs in the sub's group.
+        s.subscriptions.pop();
+        let custom = |id: &str, group: &str, origin: &str| -> Profile {
+            serde_json::from_value(json!({
+                "protocol": "custom",
+                "meta": { "id": id, "remarks": id, "groupId": group, "subId": "s1" },
+                "raw": "{}",
+                "origin": origin,
+            }))
+            .unwrap()
+        };
+        s.profiles.push(custom("c1", "gs", "provider"));
+        s.profiles.push(custom("c2", "g-main", "provider"));
+        s.profiles.push(custom("c3", "gs", "user"));
+        assert_eq!(provider_configs_count(&s, "s1"), 1);
+        assert_eq!(provider_configs_count(&s, "missing"), 0);
     }
 }

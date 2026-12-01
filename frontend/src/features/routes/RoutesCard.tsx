@@ -28,7 +28,6 @@ import {
   routeBlocks,
   routeEnabled,
   routeFinal,
-  routeFor,
   routesUsing,
 } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
@@ -69,6 +68,9 @@ export function RoutesCard() {
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
   const activeId = useAppStore((s) => s.activeId);
+  const activeRouteId = useAppStore((s) =>
+    activeId ? s.routeAssignments[activeId]?.routeId : undefined,
+  );
   const selectedId = useRoutesView((s) => s.routeId);
   const setRouteId = useRoutesView((s) => s.setRouteId);
   const fallbackText = useTargetFallbackText();
@@ -84,7 +86,7 @@ export function RoutesCard() {
   if (!route) return null;
 
   const active = profiles.find((p) => p.meta.id === activeId);
-  const activeRoute = routeFor(routes, active);
+  const activeRoute = activeRouteId ? routes.find((r) => r.id === activeRouteId) : undefined;
   const refs = routeBlocks(route);
   const deadFrom = catchAllBlockIndex(route, catchAllRules);
   const finalReachable = deadFrom < 0;

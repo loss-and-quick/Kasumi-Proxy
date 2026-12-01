@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -25,12 +25,7 @@ import {
 } from "../../lib/add-input";
 import type { Subscription, SubscriptionUrlSecurity } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
-import {
-  BASE_GROUP_ID,
-  type GroupChoice,
-  groupChoiceReady,
-  providerConfigsOf,
-} from "../../lib/groups";
+import { BASE_GROUP_ID, type GroupChoice, groupChoiceReady } from "../../lib/groups";
 import { errorMessage } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { SubIdentitySection } from "./SubIdentitySection";
@@ -52,12 +47,12 @@ export function SubEditSheet({
 }) {
   const t = useT();
   const groups = useAppStore((s) => s.groups);
-  const profiles = useAppStore((s) => s.profiles);
   const identityDefaults = useAppStore((s) => s.settings.requestIdentity);
   const [d, setD] = useState<Subscription | null>(null);
   const [group, setGroup] = useState<GroupChoice>({ newName: "" });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const sessionRef = useRef(0);
   // Whether the saved URL is an encrypted link (`null` while the backend checks),
   // and the address behind it once the user asks to see it.
   const [encrypted, setEncrypted] = useState<boolean | null>(false);
@@ -111,23 +106,25 @@ export function SubEditSheet({
   }, [open, sub]);
 
   useEffect(() => {
+    sessionRef.current += 1;
     if (!open) return;
     setErrors({});
     setSaving(false);
     if (sub) {
       setD({ ...sub });
       setGroup({ id: sub.groupId ?? BASE_GROUP_ID });
-      return;
-    }
-    if (draft) {
+    } else if (draft) {
       setD({ ...draft.sub });
       setGroup(draft.group);
-      return;
+    } else {
+      // A new subscription gets a group of its own, named after it, unless the
+      // user picks an existing one.
+      setGroup({ newName: "" });
+      setD(makeSubscription({ url: "" }, NEW_SUB_DEFAULTS));
     }
-    // A new subscription gets a group of its own, named after it, unless the
-    // user picks an existing one.
-    setGroup({ newName: "" });
-    setD(makeSubscription({ url: "" }, NEW_SUB_DEFAULTS));
+    return () => {
+      sessionRef.current += 1;
+    };
   }, [open, sub, draft]);
 
   // A typed `happ://` or `incy://` address is read by the backend before it can name anything.
@@ -233,7 +230,18 @@ export function SubEditSheet({
     !(d.pendingChanges ?? []).some((p) => p.action.kind === "allowProviderConfigs");
   // Saving the withdrawal removes the configs the provider already sent.
   const withdrawConfigs = async () => {
-    const count = sub ? providerConfigsOf(profiles, sub).length : 0;
+    const session = sessionRef.current;
+    let count = 0;
+    if (sub) {
+      try {
+        count = (await bridge.subOwnership(sub.id)).providerConfigCount;
+      } catch (e) {
+        if (session !== sessionRef.current) return;
+        notify(errorMessage(e));
+        return;
+      }
+      if (session !== sessionRef.current) return;
+    }
     const ok =
       count === 0 ||
       (await confirm({
@@ -242,6 +250,7 @@ export function SubEditSheet({
         body: t("subs.edit.withdrawConfigsBody", { count }),
         confirmLabel: t("subs.edit.stopUsing"),
       }));
+    if (session !== sessionRef.current) return;
     if (ok) set("allowProviderConfigs", false);
   };
   const reveal = async () => {

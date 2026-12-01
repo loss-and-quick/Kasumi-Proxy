@@ -30,7 +30,12 @@ import {
   SHARE_LINK_SCHEMES,
 } from "../generated/defaults";
 import { ProfileSchema } from "../generated/schemas";
-import { applyMutation, routingPackage } from "./apply-mutation";
+import {
+  applyMutation,
+  resolveRouteAssignments,
+  routingPackage,
+  subOwnership,
+} from "./apply-mutation";
 import type {
   AppState,
   Bridge,
@@ -621,6 +626,14 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   // `catchAllRules`).
   async catchAllRules(rules) {
     return rules.map(() => false);
+  },
+
+  async resolveRoutes() {
+    return resolveRouteAssignments(state);
+  },
+
+  async subOwnership(subId: string) {
+    return subOwnership(state, subId);
   },
 
   async validateProfile(profile: Profile): Promise<ProfileFieldIssue[]> {

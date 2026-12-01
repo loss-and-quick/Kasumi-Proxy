@@ -118,4 +118,38 @@ describe("mockBridge", () => {
       "shadowtls share links do not support TLS pinning",
     );
   });
+
+  it("resolves route assignments and subscription ownership from mock state", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const next = await mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-prov",
+        name: "  Provider  ",
+        subId: "s-test",
+      });
+      expect(next.groups.some((g) => g.id === "g-prov" && g.name === "Provider")).toBe(true);
+
+      const reused = await mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-dup",
+        name: "provider",
+        subId: "s-other",
+      });
+      expect(reused.groups.some((g) => g.id === "g-dup")).toBe(false);
+
+      const assignments = await mockBridge.resolveRoutes();
+      for (const p of reused.profiles) {
+        expect(assignments[p.meta.id]).toBeDefined();
+      }
+
+      const ownership = await mockBridge.subOwnership("missing-sub");
+      expect(ownership).toEqual({ emptyOwnedGroup: null, providerConfigCount: 0 });
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 });

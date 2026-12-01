@@ -9,29 +9,158 @@
 // `crates/kasumi-core/src/mutate.rs`.
 // ============================================================
 
-import type { Profile, Route, RouteBlockRef, RoutingRule } from "../generated/bindings";
+import type {
+  Group,
+  Profile,
+  Route,
+  RouteAssignment,
+  RouteBlockRef,
+  RouteReason,
+  RoutingRule,
+  RuleBlock_Serialize,
+  SubOwnershipInfo,
+} from "../generated/bindings";
+import { EMPTY_PROFILES, EMPTY_TRANSPORTS, NEW_SUB_DEFAULTS } from "../generated/defaults";
 import { mergeSettings } from "../store/defaults";
 import type { AppState, ChangeAction, MutationIntent, RoutingImport, Subscription } from "./bridge";
-import { providerConfigsOf } from "./groups";
-import { uid } from "./profile-utils";
+import { profileAddress, profilePort, uid } from "./profile-utils";
 import {
   DEFAULT_ROUTE_ID,
-  normalizeRoutes,
+  isDefaultRoute,
+  newRoute,
+  PROXY_OUTBOUND,
   type RoutePackage,
-  sameBlock,
+  routeBlocks,
+  routeGroups,
+  routeProfiles,
   setProfileRoute,
   upsertRoute,
 } from "./routes";
 
 const BASE_GROUP_ID = "g-main";
+const LEGACY_BLOCK_ID = "block-main";
+const LEGACY_BLOCK_NAME = "My rules";
+
+const DEFAULT_TLS = "tls" in EMPTY_PROFILES.trojan ? EMPTY_PROFILES.trojan.tls : undefined;
+const OFF_TLS = "tls" in EMPTY_PROFILES.shadowsocks ? EMPTY_PROFILES.shadowsocks.tls : undefined;
+
+function definedOnly<T extends Record<string, unknown>>(obj: T | undefined): Partial<T> {
+  if (!obj) return {};
+  const out: Partial<T> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+  }
+  return out;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? "null" : canonicalJson(v))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${canonicalJson(v)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+export function normalizeProfile(p: Profile): Profile {
+  const base = EMPTY_PROFILES[p.protocol];
+  const out: Record<string, unknown> = {
+    ...(base as Record<string, unknown>),
+    ...definedOnly(p as Record<string, unknown>),
+  };
+  out.meta = {
+    id: p.meta.id,
+    remarks: p.meta.remarks,
+    groupId: p.meta.groupId,
+    subId: p.meta.subId ?? null,
+    coreType: p.meta.coreType ?? null,
+    via: p.meta.via ?? null,
+  };
+  if ("endpoint" in base && base.endpoint) {
+    const ep = "endpoint" in p ? p.endpoint : undefined;
+    out.endpoint = { ...base.endpoint, ...definedOnly(ep) };
+  }
+  if ("tls" in base && base.tls) {
+    const tlsBase = p.protocol === "shadowsocks" ? OFF_TLS : DEFAULT_TLS;
+    const tls = "tls" in p ? p.tls : undefined;
+    out.tls = { ...tlsBase, ...definedOnly(tls) };
+  }
+  if ("transport" in base && base.transport) {
+    const rawT = "transport" in p ? p.transport : undefined;
+    const kind = rawT?.kind ?? "tcp";
+    out.transport = {
+      ...EMPTY_TRANSPORTS[kind],
+      ...definedOnly(rawT as Record<string, unknown> | undefined),
+    };
+  }
+  return out as Profile;
+}
 
 function dedupKey(p: Profile): string {
-  // Narrow across the protocol union by key presence (mirrors profile-utils'
-  // accessors) instead of casting the shape open: uuid protocols first, then the
-  // password ones, else no secret.
-  const secret = "uuid" in p ? p.uuid : "password" in p ? (p.password ?? "") : "";
-  const ep = "endpoint" in p ? p.endpoint : undefined;
-  return `${p.protocol}|${ep?.address ?? ""}|${ep?.port ?? "null"}|${secret}`;
+  const norm = normalizeProfile(p);
+  const { meta: _meta, ...rest } = norm;
+  return canonicalJson({ ...rest, meta: {} });
+}
+
+function forgetRealityPick(v: unknown): void {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) {
+    for (const item of v) forgetRealityPick(item);
+    return;
+  }
+  const obj = v as Record<string, unknown>;
+  const reality = obj.realitySettings;
+  if (reality && typeof reality === "object" && !Array.isArray(reality)) {
+    const r = reality as Record<string, unknown>;
+    delete r.serverName;
+    delete r.shortId;
+  }
+  for (const val of Object.values(obj)) forgetRealityPick(val);
+}
+
+function providerOutboundsIdentity(raw: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const outbounds = (parsed as Record<string, unknown>).outbounds;
+  if (!Array.isArray(outbounds)) return null;
+  const cloned = outbounds.map((ob) => {
+    const copy = JSON.parse(JSON.stringify(ob)) as unknown;
+    if (copy && typeof copy === "object" && !Array.isArray(copy)) {
+      delete (copy as Record<string, unknown>).tag;
+    }
+    forgetRealityPick(copy);
+    return copy;
+  });
+  return canonicalJson(cloned);
+}
+
+function sameProfileIdentity(a: Profile, b: Profile): boolean {
+  const aProv = a.protocol === "custom" && a.origin === "provider";
+  const bProv = b.protocol === "custom" && b.origin === "provider";
+  if (aProv || bProv) {
+    if (!aProv || !bProv) return false;
+    const ia = providerOutboundsIdentity(a.raw ?? "");
+    const ib = providerOutboundsIdentity(b.raw ?? "");
+    return ia !== null && ia === ib;
+  }
+  return (
+    a.protocol === b.protocol &&
+    profileAddress(a) === profileAddress(b) &&
+    profilePort(a) === profilePort(b) &&
+    a.meta.remarks === b.meta.remarks
+  );
 }
 
 /** Mirrors `owned_group_is_empty`: the group was made for `subId` and nothing
@@ -43,6 +172,78 @@ export function ownedGroupIsEmpty(state: AppState, subId: string, group: string)
     !state.profiles.some((p) => p.meta.groupId === group) &&
     !state.subscriptions.some((s) => s.id !== subId && s.groupId === group)
   );
+}
+
+/** Mirrors `owned_group_left_empty`: the group made for `subId` if removing
+ *  `subId` would leave it empty. */
+export function ownedGroupLeftEmpty(
+  state: Pick<AppState, "groups" | "profiles" | "subscriptions">,
+  subId: string,
+): Group | null {
+  const sub = state.subscriptions.find((s) => s.id === subId);
+  const group = state.groups.find((g) => g.id === sub?.groupId && g.subId === subId);
+  if (!group || group.id === BASE_GROUP_ID) return null;
+  const othersInGroup = state.profiles.some(
+    (p) => p.meta.groupId === group.id && p.meta.subId !== subId,
+  );
+  const sharedWithSub = state.subscriptions.some((s) => s.id !== subId && s.groupId === group.id);
+  return othersInGroup || sharedWithSub ? null : group;
+}
+
+/** Mirrors `provider_configs_of`: provider-imported custom configs owned by `sub`
+ *  in its group. */
+export function providerConfigsOf(
+  profiles: Profile[],
+  sub: Pick<Subscription, "id" | "groupId">,
+): Profile[] {
+  return profiles.filter(
+    (p) =>
+      p.protocol === "custom" &&
+      p.origin === "provider" &&
+      p.meta.subId === sub.id &&
+      (sub.groupId == null || p.meta.groupId === sub.groupId),
+  );
+}
+
+/** Mirrors `Command::SubOwnership`. */
+export function subOwnership(
+  state: Pick<AppState, "groups" | "profiles" | "subscriptions">,
+  subId: string,
+): SubOwnershipInfo {
+  const sub = state.subscriptions.find((s) => s.id === subId);
+  return {
+    emptyOwnedGroup: ownedGroupLeftEmpty(state, subId),
+    providerConfigCount: sub ? providerConfigsOf(state.profiles, sub).length : 0,
+  };
+}
+
+function routeFor(routes: Route[], profile: Profile): Route | undefined {
+  const fallback = routes.find(isDefaultRoute);
+  const live = routes.filter((r) => r.enabled ?? true);
+  return (
+    live.find((r) => routeProfiles(r).includes(profile.meta.id)) ??
+    live.find((r) => routeGroups(r).includes(profile.meta.groupId)) ??
+    fallback
+  );
+}
+
+function routeReason(route: Route, profile: Profile): RouteReason {
+  if (routeProfiles(route).includes(profile.meta.id)) return "profile";
+  return isDefaultRoute(route) ? "default" : "group";
+}
+
+/** Mirrors `resolve_route_assignments`. */
+export function resolveRouteAssignments(
+  state: Pick<AppState, "profiles" | "routes">,
+): Record<string, RouteAssignment> {
+  const out: Record<string, RouteAssignment> = {};
+  for (const p of state.profiles) {
+    const route = routeFor(state.routes, p);
+    if (route) {
+      out[p.meta.id] = { routeId: route.id, reason: routeReason(route, p) };
+    }
+  }
+  return out;
 }
 
 /** Drop duplicate endpoints within scope, always keeping the active one. */
@@ -77,6 +278,109 @@ function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
   return next;
 }
 
+function uniqueId(taken: Set<string>, base: string): string {
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
+function ensureDefaultRoute(routes: Route[]): Route[] {
+  const idx = routes.findIndex(isDefaultRoute);
+  if (idx === 0) return routes;
+  if (idx > 0) {
+    const next = [...routes];
+    const [def] = next.splice(idx, 1);
+    return [def, ...next];
+  }
+  return [newRoute(DEFAULT_ROUTE_ID, "Default"), ...routes];
+}
+
+function foldLegacyRules<
+  S extends {
+    routes: Route[];
+    ruleBlocks: RuleBlock_Serialize[];
+    routingRules?: RoutingRule[];
+  },
+>(state: S): S {
+  if (!state.routingRules?.length) return state;
+  const routes = ensureDefaultRoute(state.routes);
+  const id = uniqueId(new Set(state.ruleBlocks.map((b) => b.id)), LEGACY_BLOCK_ID);
+  const ruleBlocks = [
+    ...state.ruleBlocks,
+    { id, name: LEGACY_BLOCK_NAME, rules: state.routingRules },
+  ];
+  routes[0] = {
+    ...routes[0],
+    blocks: [...routeBlocks(routes[0]), { blockId: id, enabled: true }],
+  };
+  return { ...state, routes, ruleBlocks, routingRules: undefined };
+}
+
+/**
+ * Mirrors `normalize_routes` for the mock bridge: a legacy flat rule list
+ * becomes a block of the default route, the default route comes first, and no
+ * route names a missing block, profile or group, or one another route took.
+ */
+export function normalizeRoutes<
+  S extends {
+    routes: Route[];
+    ruleBlocks: RuleBlock_Serialize[];
+    routingRules?: RoutingRule[];
+    profiles: Profile[];
+    groups: { id: string }[];
+  },
+>(state: S): S {
+  const folded = foldLegacyRules(state);
+  let routes = ensureDefaultRoute(folded.routes);
+  const ruleBlocks = folded.ruleBlocks;
+  const blocks = new Set(ruleBlocks.map((b) => b.id));
+  const profiles = new Set(state.profiles.map((p) => p.meta.id));
+  const groups = new Set(state.groups.map((g) => g.id));
+  const takenProfiles = new Set<string>();
+  const takenGroups = new Set<string>();
+  routes = routes.map((r) => {
+    const seen = new Set<string>();
+    const refs = routeBlocks(r)
+      .filter((b) => blocks.has(b.blockId) && !seen.has(b.blockId) && seen.add(b.blockId))
+      .map((b) => ({ blockId: b.blockId, enabled: b.enabled ?? true }));
+    const keep = (ids: string[], live: Set<string>, taken: Set<string>) =>
+      ids.filter((id) => live.has(id) && !taken.has(id) && taken.add(id));
+    const base: Route = {
+      id: r.id,
+      name: r.name,
+      enabled: isDefaultRoute(r) ? true : (r.enabled ?? true),
+      profiles: keep(routeProfiles(r), profiles, takenProfiles),
+      groups: isDefaultRoute(r) ? [] : keep(routeGroups(r), groups, takenGroups),
+      blocks: refs,
+      finalOutbound: r.finalOutbound || PROXY_OUTBOUND,
+      sourceSubId: r.sourceSubId ?? null,
+    };
+    return base;
+  });
+  return { ...folded, routes, ruleBlocks, routingRules: undefined };
+}
+
+function sameRuleBlock(a: RuleBlock_Serialize, b: { name: string; rules: RoutingRule[] }): boolean {
+  if (a.name !== b.name || a.rules.length !== b.rules.length) return false;
+  const normRule = (r: RoutingRule) => ({
+    remarks: r.remarks ?? "",
+    enabled: r.enabled ?? true,
+    outboundTag: r.outboundTag ?? "",
+    domain: r.domain ?? null,
+    ip: r.ip ?? null,
+    port: r.port ?? null,
+    network: r.network ?? null,
+    protocol: r.protocol ?? null,
+    process: r.process ?? null,
+    packageName: r.packageName ?? null,
+    sourceIp: r.sourceIp ?? null,
+  });
+  return a.rules.every(
+    (r, i) => canonicalJson(normRule(r)) === canonicalJson(normRule(b.rules[i])),
+  );
+}
+
 function editBlock(
   state: AppState,
   blockId: string,
@@ -92,20 +396,178 @@ function editBlock(
 
 /** Mirrors `merge_routes`: the backup's blocks and routes join the current ones. */
 function mergeRoutes(state: AppState, raw: AppState): Pick<AppState, "ruleBlocks" | "routes"> {
-  const incoming = normalizeRoutes(raw, uid);
+  const incoming = foldLegacyRules(raw);
   const blockIds = new Set(state.ruleBlocks.map((b) => b.id));
-  const routeIds = new Set(state.routes.map((r) => r.id));
-  const routes = state.routes.map((r) => {
-    const theirs = incoming.routes.find((x) => x.id === r.id);
-    return r.id === DEFAULT_ROUTE_ID && theirs
-      ? { ...r, blocks: [...(r.blocks ?? []), ...(theirs.blocks ?? [])] }
-      : r;
-  });
+  const ruleBlocks = [
+    ...state.ruleBlocks,
+    ...incoming.ruleBlocks.filter((b) => !blockIds.has(b.id)),
+  ];
+  let routes = [...state.routes];
+  for (const route of incoming.routes) {
+    if (route.id === DEFAULT_ROUTE_ID) {
+      const idx = routes.findIndex((r) => r.id === DEFAULT_ROUTE_ID);
+      if (idx >= 0) {
+        routes[idx] = {
+          ...routes[idx],
+          blocks: [...(routes[idx].blocks ?? []), ...(route.blocks ?? [])],
+        };
+      } else {
+        routes = [route, ...routes];
+      }
+    } else if (!routes.some((r) => r.id === route.id)) {
+      routes.push(route);
+    }
+  }
+  return { ruleBlocks, routes };
+}
+
+function matchedIds<T>(
+  current: T[],
+  incoming: T[],
+  same: (a: T, b: T) => boolean,
+  idOf: (item: T) => string,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const item of incoming) {
+    const itemId = idOf(item);
+    const kept =
+      current.find((old) => idOf(old) === itemId) ?? current.find((old) => same(old, item));
+    if (kept) map.set(itemId, idOf(kept));
+  }
+  return map;
+}
+
+function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
+  const incoming = foldLegacyRules(rawIncoming);
+  const groupsMap = matchedIds(
+    state.groups,
+    incoming.groups,
+    (a, b) => a.id === b.id || a.name === b.name,
+    (g) => g.id,
+  );
+  const subsMap = matchedIds(
+    state.subscriptions,
+    incoming.subscriptions,
+    (a, b) => a.id === b.id || (a.url !== "" && a.url === b.url),
+    (s) => s.id,
+  );
+  const assetsMap = matchedIds(
+    state.assetFiles,
+    incoming.assetFiles,
+    (a, b) => a.id === b.id || (a.url !== "" && a.url === b.url),
+    (a) => a.id,
+  );
+  const profilesMap = matchedIds(
+    state.profiles,
+    incoming.profiles,
+    (a, b) => a.meta.id === b.meta.id || sameProfileIdentity(a, b),
+    (p) => p.meta.id,
+  );
+  const follow = (map: Map<string, string>, id: string) => map.get(id) ?? id;
+  const followOpt = (map: Map<string, string>, id: string | null | undefined) =>
+    id != null ? follow(map, id) : id;
+
+  const repointedGroups = incoming.groups.map((g) => ({
+    ...g,
+    ...(g.subId != null ? { subId: follow(subsMap, g.subId) } : {}),
+  }));
+  const repointedSubs = incoming.subscriptions.map((s) => ({
+    ...s,
+    groupId: followOpt(groupsMap, s.groupId),
+  }));
+  const repointedProfiles = incoming.profiles.map((p) => ({
+    ...p,
+    meta: {
+      ...p.meta,
+      groupId: follow(groupsMap, p.meta.groupId),
+      subId: followOpt(subsMap, p.meta.subId),
+      via: followOpt(profilesMap, p.meta.via),
+    },
+  }));
+  const repointedRoutes = incoming.routes.map((r) => ({
+    ...r,
+    groups: (r.groups ?? []).map((g) => follow(groupsMap, g)),
+    sourceSubId: followOpt(subsMap, r.sourceSubId),
+    profiles: (r.profiles ?? []).map((id) => follow(profilesMap, id)),
+    finalOutbound: follow(profilesMap, r.finalOutbound || PROXY_OUTBOUND),
+  }));
+  const repointedBlocks = incoming.ruleBlocks.map((b) => ({
+    ...b,
+    ...(b.sourceSubId != null ? { sourceSubId: follow(subsMap, b.sourceSubId) } : {}),
+    rules: b.rules.map((rule) => ({
+      ...rule,
+      outboundTag: follow(profilesMap, rule.outboundTag),
+    })),
+  }));
+
+  const repointedIncoming: AppState = {
+    ...incoming,
+    groups: repointedGroups,
+    subscriptions: repointedSubs,
+    profiles: repointedProfiles,
+    routes: repointedRoutes,
+    ruleBlocks: repointedBlocks,
+  };
+
   return {
-    ruleBlocks: [...state.ruleBlocks, ...incoming.ruleBlocks.filter((b) => !blockIds.has(b.id))],
-    routes: [...routes, ...incoming.routes.filter((r) => !routeIds.has(r.id))],
+    ...state,
+    groups: [...state.groups, ...repointedGroups.filter((g) => !groupsMap.has(g.id))],
+    subscriptions: [...state.subscriptions, ...repointedSubs.filter((s) => !subsMap.has(s.id))],
+    assetFiles: [...state.assetFiles, ...incoming.assetFiles.filter((a) => !assetsMap.has(a.id))],
+    profiles: [...state.profiles, ...repointedProfiles.filter((p) => !profilesMap.has(p.meta.id))],
+    ...mergeRoutes(state, repointedIncoming),
+    settings: mergeSettings(incoming.settings),
   };
 }
+
+function normalizeSub(s: Subscription): Subscription {
+  return {
+    ...s,
+    groupId: s.groupId ?? null,
+    autoUpdate: s.autoUpdate ?? NEW_SUB_DEFAULTS.autoUpdate,
+    interval: s.interval ?? NEW_SUB_DEFAULTS.interval,
+    updateMode: s.updateMode ?? "auto",
+    lastError: s.lastError ?? null,
+    prevProfile: s.prevProfile ?? null,
+    nextProfile: s.nextProfile ?? null,
+    provider: s.provider ?? null,
+    manualTitle: s.manualTitle ?? false,
+    providerIntervalHours: s.providerIntervalHours ?? null,
+    intervalOverride: s.intervalOverride ?? false,
+    requestTimeoutSecs: s.requestTimeoutSecs ?? null,
+    bodyEncrypted: s.bodyEncrypted ?? false,
+    warnings: s.warnings ?? [],
+    lastErrorKind: s.lastErrorKind ?? null,
+    request: s.request ?? {},
+    client: s.client ?? "happ",
+    pendingChanges: s.pendingChanges ?? [],
+    decisions: s.decisions ?? [],
+    audit: s.audit ?? [],
+    fallbackUrl: s.fallbackUrl ?? null,
+    insecureByProvider: s.insecureByProvider ?? false,
+    allowProviderConfigs: s.allowProviderConfigs ?? false,
+  };
+}
+
+const SUB_USER_KEYS: (keyof Subscription)[] = [
+  "remarks",
+  "url",
+  "enabled",
+  "groupId",
+  "autoUpdate",
+  "interval",
+  "allowInsecure",
+  "userAgent",
+  "filter",
+  "updateMode",
+  "manualTitle",
+  "intervalOverride",
+  "request",
+  "client",
+  "fallbackUrl",
+  "insecureByProvider",
+  "allowProviderConfigs",
+];
 
 /** Mirrors `merge_sub_edit`: fetch results and provider proposals stay as stored,
  *  and with `original` so does every setting the edit left as it was. */
@@ -116,9 +578,12 @@ function mergeSubEdit(
 ): Subscription {
   const edited: Subscription = { ...next };
   if (original) {
-    for (const key of Object.keys(next) as (keyof Subscription)[]) {
-      if (JSON.stringify(next[key]) === JSON.stringify(original[key]))
+    const normNext = normalizeSub(next);
+    const normOrig = normalizeSub(original);
+    for (const key of SUB_USER_KEYS) {
+      if (canonicalJson(normNext[key]) === canonicalJson(normOrig[key])) {
         Object.assign(edited, { [key]: stored[key] });
+      }
     }
   }
   return {
@@ -144,6 +609,7 @@ type ResolveIntent = Extract<MutationIntent, { kind: "resolveSubChange" }>;
 
 const AUDIT_MAX = 50;
 const DECISIONS_MAX = 100;
+const SUMMARY_MAX = 200;
 
 /** Mirrors `remove_provider_routing`: drop what a subscription's routing imported. */
 function removeProviderRouting(state: AppState, subId: string): AppState {
@@ -213,27 +679,36 @@ export function routingPackage(r: RoutingImport): RoutePackage {
   };
 }
 
-/** Mirrors `import_routing`: one block and one route per target. */
+/** Mirrors `import_routing`: one block (when rules exist) and one route per target. */
 function importRouting(
   state: AppState,
   { blockId, routeId, group, sourceSubId }: RoutingTarget,
   r: RoutingImport,
   enabled: boolean,
 ): AppState {
-  const block = { id: blockId, name: r.name, rules: routingRules(blockId, r), sourceSubId };
-  const route = {
+  const rules = routingRules(blockId, r);
+  const hasRules = rules.length > 0;
+  const ruleBlocks = hasRules
+    ? upsertById(state.ruleBlocks, {
+        id: blockId,
+        name: r.name,
+        rules,
+        ...(sourceSubId != null ? { sourceSubId } : {}),
+      })
+    : state.ruleBlocks.filter((b) => b.id !== blockId);
+  const route: Route = {
     id: routeId,
     name: r.name,
     enabled,
     profiles: [],
     groups: [group],
-    blocks: [{ blockId, enabled: true }],
+    blocks: hasRules ? [{ blockId, enabled: true }] : [],
     finalOutbound: routingFinal(r),
     sourceSubId,
   };
   return {
     ...state,
-    ruleBlocks: upsertById(state.ruleBlocks, block),
+    ruleBlocks,
     routes: upsertRoute(state.routes, route),
   };
 }
@@ -311,7 +786,7 @@ function resolveSubChange(state: AppState, intent: ResolveIntent): AppState {
           at: intent.at,
           key: change.key,
           outcome: accepted ? ("accepted" as const) : ("rejected" as const),
-          summary: change.value,
+          summary: [...change.value].slice(0, SUMMARY_MAX).join(""),
         },
         ...(sub.audit ?? []),
       ].slice(0, AUDIT_MAX),
@@ -326,11 +801,17 @@ function resolveSubChange(state: AppState, intent: ResolveIntent): AppState {
 function applyIntent(state: AppState, intent: MutationIntent): AppState {
   switch (intent.kind) {
     case "upsertProfile": {
-      const p = intent.profile as Profile;
-      const i = state.profiles.findIndex((x) => x.meta.id === p.meta.id);
-      const profiles =
-        i >= 0 ? state.profiles.map((x, j) => (j === i ? p : x)) : [p, ...state.profiles];
-      return { ...state, profiles };
+      const incoming = intent.profile as Profile;
+      const i = state.profiles.findIndex((x) => x.meta.id === incoming.meta.id);
+      if (i >= 0) {
+        const prev = state.profiles[i];
+        const next =
+          prev.protocol === "custom" && prev.origin === "provider" && incoming.protocol === "custom"
+            ? { ...incoming, origin: "provider" as const }
+            : incoming;
+        return { ...state, profiles: state.profiles.map((x, j) => (j === i ? next : x)) };
+      }
+      return { ...state, profiles: [incoming, ...state.profiles] };
     }
     case "removeProfiles": {
       const ids = new Set(intent.ids);
@@ -374,9 +855,30 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
         ...state,
         groups: [
           ...state.groups,
-          { id: intent.id, name: intent.name, ...(intent.subId ? { subId: intent.subId } : {}) },
+          {
+            id: intent.id,
+            name: intent.name,
+            ...(intent.subId != null ? { subId: intent.subId } : {}),
+          },
         ],
       };
+    case "ensureGroup": {
+      const trimmed = intent.name.trim();
+      if (!trimmed) return state;
+      const key = trimmed.toLowerCase();
+      if (state.groups.some((g) => g.name.trim().toLowerCase() === key)) return state;
+      return {
+        ...state,
+        groups: [
+          ...state.groups,
+          {
+            id: intent.id,
+            name: trimmed,
+            ...(intent.subId != null ? { subId: intent.subId } : {}),
+          },
+        ],
+      };
+    }
     case "renameGroup":
       return {
         ...state,
@@ -467,14 +969,25 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
     case "resolveSubChange":
       return resolveSubChange(state, intent);
     case "withdrawProviderConfigs": {
-      // The mock picks no successor for a removed active config: the
-      // dangling-active fixup unsets it.
       const sub = state.subscriptions.find((s) => s.id === intent.subId);
       if (!sub) return state;
-      const gone = new Set(providerConfigsOf(state.profiles, sub));
+      const gone = new Set(providerConfigsOf(state.profiles, sub).map((p) => p.meta.id));
+      let activeId = state.activeId;
+      if (activeId && gone.has(activeId)) {
+        const old = state.profiles.find((p) => p.meta.id === activeId);
+        const left = state.profiles.filter(
+          (p) => p.meta.subId === intent.subId && !gone.has(p.meta.id),
+        );
+        const replacement = old
+          ? (left.find((p) => sameProfileIdentity(p, old)) ??
+            left.find((p) => p.protocol === old.protocol && p.meta.remarks === old.meta.remarks))
+          : undefined;
+        activeId = replacement?.meta.id ?? null;
+      }
       return {
         ...state,
-        profiles: state.profiles.filter((p) => !gone.has(p)),
+        activeId,
+        profiles: state.profiles.filter((p) => !gone.has(p.meta.id)),
         subscriptions: upsertById(state.subscriptions, { ...sub, allowProviderConfigs: false }),
       };
     }
@@ -511,15 +1024,23 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return importRouting(state, linkTarget(intent.groupId), intent.routing, intent.activate);
     case "importRoutePackage": {
       const pkg = intent.package;
-      const routeId = intent.id || uid();
+      const takenRoutes = new Set(state.routes.map((r) => r.id));
+      const given = intent.id?.trim();
+      const routeId = given
+        ? takenRoutes.has(given)
+          ? uniqueId(takenRoutes, given)
+          : given
+        : uniqueId(takenRoutes, "route");
       const ruleBlocks = [...state.ruleBlocks];
+      const takenBlocks = new Set(ruleBlocks.map((b) => b.id));
       const blocks: RouteBlockRef[] = [];
       for (const incoming of pkg.blocks) {
-        const same = ruleBlocks.find((b) => !b.sourceSubId && sameBlock(b, incoming));
+        const same = ruleBlocks.find((b) => !b.sourceSubId && sameRuleBlock(b, incoming));
         if (same) {
           blocks.push({ blockId: same.id, enabled: incoming.enabled });
         } else {
-          const blockId = uid();
+          const blockId = uniqueId(takenBlocks, "block");
+          takenBlocks.add(blockId);
           ruleBlocks.push({
             id: blockId,
             name: incoming.name,
@@ -537,6 +1058,7 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
         groups: [],
         blocks,
         finalOutbound: pkg.finalOutbound,
+        sourceSubId: null,
       };
       return { ...state, ruleBlocks, routes: [...state.routes, route] };
     }
@@ -557,7 +1079,7 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return { ...state, activeId: intent.id ?? null };
 
     case "importBackup": {
-      const incoming = intent.incoming;
+      const { schemaVersion: _sv, ...incoming } = intent.incoming;
       if (intent.mode === "replace") {
         // Current profiles stay; the backup's are added unless one shares an id.
         const known = new Set(state.profiles.map((p) => p.meta.id));
@@ -567,18 +1089,12 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
           settings: mergeSettings(incoming.settings),
         };
       }
-      return {
-        ...state,
-        profiles: [...state.profiles, ...incoming.profiles],
-        groups: [...state.groups, ...incoming.groups],
-        subscriptions: [...state.subscriptions, ...incoming.subscriptions],
-        ...mergeRoutes(state, incoming),
-        assetFiles: [...state.assetFiles, ...incoming.assetFiles],
-        settings: mergeSettings(incoming.settings),
-      };
+      return mergeBackup(state, incoming);
     }
-    case "replaceState":
-      return intent.state;
+    case "replaceState": {
+      const { schemaVersion: _sv, ...rest } = intent.state;
+      return rest;
+    }
     default:
       return state;
   }
@@ -596,6 +1112,8 @@ function fixupActiveId(next: AppState): AppState {
 export function applyMutation(prev: AppState, intent: MutationIntent): AppState {
   let next = applyIntent(prev, intent);
   next = fixupActiveId(next);
-  next = normalizeRoutes(next, uid);
+  next = normalizeRoutes(next);
   return next;
 }
+
+export { uid };

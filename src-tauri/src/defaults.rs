@@ -6,7 +6,8 @@
 //! exactly like `bindings.ts` / `schemas.ts`.
 
 use kasumi_core::core::{default_core_for, tun_by_core_options};
-use kasumi_core::enums::{TunEngine, editor_option_lists, tun_knobs};
+use kasumi_core::enums::{Network, TunEngine, editor_option_lists, tun_knobs};
+use kasumi_core::mixins::Transport;
 use kasumi_core::profile::{Protocol, empty_profile};
 use kasumi_core::state;
 use strum::IntoEnumIterator;
@@ -85,12 +86,35 @@ pub fn render() -> String {
     }
     let empties_json =
         serde_json::to_string_pretty(&serde_json::Value::Object(empties)).expect("pretty empties");
-    out.push_str(
-        "/** Per-protocol blank profile templates; `meta.id`/`meta.groupId` are filled per draft. */\n",
-    );
+    out.push_str("/** Per-protocol blank profile templates; `meta.id`/`meta.groupId` are filled per draft. */\n");
     out.push_str("export const EMPTY_PROFILES = ");
     out.push_str(&empties_json);
     out.push_str(" as unknown as Record<Protocol, Profile>;\n\n");
+
+    let mut transports = serde_json::Map::new();
+    for net in Network::iter() {
+        let t = match net {
+            Network::Tcp => Transport::Tcp(Default::default()),
+            Network::Ws => Transport::Ws(Default::default()),
+            Network::Grpc => Transport::Grpc(Default::default()),
+            Network::H2 => Transport::H2(Default::default()),
+            Network::Httpupgrade => Transport::Httpupgrade(Default::default()),
+            Network::Xhttp => Transport::Xhttp(Default::default()),
+            Network::Kcp => Transport::Kcp(Default::default()),
+            Network::Quic => Transport::Quic(Default::default()),
+        };
+        let v = serde_json::to_value(&t).expect("serialize transport");
+        let kind = v["kind"].as_str().expect("transport kind").to_string();
+        transports.insert(kind, v);
+    }
+    let transports_json = serde_json::to_string_pretty(&serde_json::Value::Object(transports))
+        .expect("pretty transports");
+    out.push_str(
+        "/** Per-network default transport templates, single-sourced from Rust `Transport`. */\n",
+    );
+    out.push_str("export const EMPTY_TRANSPORTS = ");
+    out.push_str(&transports_json);
+    out.push_str(" as unknown as Record<Transport[\"kind\"], Transport>;\n\n");
 
     // The default advanced settings (serde defaults of `AdvancedSettings`). The
     // frontend's runtime/seed/test settings build on this so a new field is typed

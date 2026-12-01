@@ -344,6 +344,16 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return r.kind === "flags" ? r.value : wrongKind(r, "flags");
     },
 
+    async resolveRoutes() {
+      const r = await dispatch({ cmd: "resolveRoutes" });
+      return r.kind === "routeAssignments" ? r.value : wrongKind(r, "routeAssignments");
+    },
+
+    async subOwnership(subId) {
+      const r = await dispatch({ cmd: "subOwnership", subId });
+      return r.kind === "subOwnership" ? r.value : wrongKind(r, "subOwnership");
+    },
+
     async validateProfile(profile) {
       const r = await dispatch({ cmd: "validateProfile", profile });
       return r.kind === "profileIssues" ? r.value : wrongKind(r, "profileIssues");

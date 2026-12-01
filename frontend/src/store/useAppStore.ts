@@ -20,6 +20,7 @@ import type {
   MutationIntent,
   ReadinessReport,
   ResourceUpdateMode,
+  RouteAssignment,
   RoutingImport,
   RoutingRule,
   ServiceStatus,
@@ -28,16 +29,10 @@ import type {
 } from "../lib/bridge";
 import { isServiceUp } from "../lib/bridge";
 import { bridge } from "../lib/bridge-provider";
-import { BASE_GROUP_ID, type GroupChoice, groupNamed } from "../lib/groups";
+import { BASE_GROUP_ID, type GroupChoice } from "../lib/groups";
 import { showNativeToast } from "../lib/ksu-webui";
 import { errorStack, logError, logWarn } from "../lib/logger";
-import {
-  type CatchAllRules,
-  newRoute,
-  type RoutePackage,
-  routeBlocks,
-  routeFor,
-} from "../lib/routes";
+import { type CatchAllRules, newRoute, type RoutePackage, routeBlocks } from "../lib/routes";
 import { uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
@@ -82,6 +77,8 @@ interface Store extends AppState {
   catchAllRules: CatchAllRules;
   // Whether the first catch-all rule in each block is redundant (repeating proxy fallback).
   redundantCatchAll: Record<string, boolean>;
+  // Active route and assignment reason per profile id, resolved by the backend.
+  routeAssignments: Record<string, RouteAssignment>;
   readinessReport: ReadinessReport | null;
   readinessChecking: boolean;
   readinessFailed: boolean;
@@ -279,17 +276,25 @@ export const useAppStore = create<Store>((set, get) => {
     "reorderRoutingRules",
     "importRoutingRules",
   ]);
-  const routingEditTouchesRunningPath = (intent: MutationIntent): boolean => {
-    const { routes, profiles, activeId } = get();
-    const active = profiles.find((p) => p.meta.id === activeId);
-    const activeRoute = active ? routeFor(routes, active) : null;
-    if (!activeRoute) return false;
-    const uses = (blockId: string) => routeBlocks(activeRoute).some((r) => r.blockId === blockId);
+  const routingEditTouchesRunningPath = (
+    intent: MutationIntent,
+    prevRouteId: string | undefined,
+    prevActiveRoute: Route | undefined,
+  ): boolean => {
+    const { routes, activeId, routeAssignments } = get();
+    const nextRouteId = activeId ? routeAssignments[activeId]?.routeId : undefined;
+    if (prevRouteId && nextRouteId && prevRouteId !== nextRouteId) return true;
+    const activeRouteId = nextRouteId ?? prevRouteId;
+    const activeRoute = activeRouteId ? routes.find((r) => r.id === activeRouteId) : undefined;
+    if (!activeRoute && !prevActiveRoute) return false;
+    const uses = (blockId: string) =>
+      (activeRoute ? routeBlocks(activeRoute).some((r) => r.blockId === blockId) : false) ||
+      (prevActiveRoute ? routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId) : false);
     switch (intent.kind) {
       case "upsertRoute":
-        return intent.route.id === activeRoute.id;
+        return intent.route.id === activeRouteId || intent.route.id === prevRouteId;
       case "removeRoute":
-        return intent.id === activeRoute.id;
+        return intent.id === activeRouteId || intent.id === prevRouteId;
       case "setProfileRoute":
         return intent.profileId === activeId;
       case "upsertRuleBlock":
@@ -305,22 +310,31 @@ export const useAppStore = create<Store>((set, get) => {
         return true;
     }
   };
-  const mutate = (intent: MutationIntent) =>
-    bridge
+  const mutateState = (intent: MutationIntent): Promise<AppState> => {
+    const prevActiveId = get().activeId;
+    const prevRouteId = prevActiveId ? get().routeAssignments[prevActiveId]?.routeId : undefined;
+    const prevActiveRoute = prevRouteId
+      ? get().routes.find((r) => r.id === prevRouteId)
+      : undefined;
+    return bridge
       .mutate(intent)
-      .then((next) => {
+      .then(async (next) => {
         applyState(next);
-        if (
-          ROUTING_KINDS.has(intent.kind) &&
-          isServiceUp(get().service.state) &&
-          !routingEditTouchesRunningPath(intent)
-        )
-          get().notify(translateCurrent("store.routingEditNoRestart"));
+        if (ROUTING_KINDS.has(intent.kind) && isServiceUp(get().service.state)) {
+          await routeAssignmentsPromise;
+          if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute)) {
+            get().notify(translateCurrent("store.routingEditNoRestart"));
+          }
+        }
+        return next;
       })
       .catch((e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
         throw new ReportedError(e);
       });
+  };
+  const mutate = (intent: MutationIntent): Promise<void> =>
+    mutateState(intent).then(() => undefined);
   // Settings edits are merged and written in order. Each write sends the whole
   // settings block, built from the store, which only updates once the backend
   // answers; two edits in a row (or in one tick) would otherwise each start from
@@ -543,6 +557,7 @@ export const useAppStore = create<Store>((set, get) => {
     coreResolutions: {},
     catchAllRules: {},
     redundantCatchAll: {},
+    routeAssignments: {},
     readinessReport: null,
     readinessChecking: false,
     readinessFailed: false,
@@ -983,8 +998,13 @@ export const useAppStore = create<Store>((set, get) => {
       if ("id" in choice) return choice.id;
       const name = choice.newName.trim() || fallbackName.trim();
       if (!name) return BASE_GROUP_ID;
-      const existing = groupNamed(get().groups, name);
-      return existing ? existing.id : get().addGroup(name, subId);
+      const id = uid();
+      const next = await mutateState({ kind: "ensureGroup", id, name, subId: subId ?? null });
+      const key = name.toLowerCase();
+      return (
+        next.groups.find((g) => g.id === id || g.name.trim().toLowerCase() === key)?.id ??
+        BASE_GROUP_ID
+      );
     },
     renameGroup(id, name) {
       return mutate({ kind: "renameGroup", id, name });
@@ -1268,9 +1288,40 @@ export const useAppStore = create<Store>((set, get) => {
   };
 });
 
+let routeAssignmentsSeq = 0;
+let routeAssignmentsPromise: Promise<void> = Promise.resolve();
+
+const refreshRouteAssignments = (): Promise<void> => {
+  const seq = ++routeAssignmentsSeq;
+  const p = bridge
+    .resolveRoutes()
+    .then((assignments) => {
+      if (seq !== routeAssignmentsSeq) return;
+      const routeAssignments: Record<string, RouteAssignment> = {};
+      for (const [id, a] of Object.entries(assignments)) {
+        if (a) routeAssignments[id] = a;
+      }
+      useAppStore.setState({ routeAssignments });
+    })
+    .catch((e: unknown) => {
+      logError("route assignments not loaded", {}, errorStack(e));
+      if (seq === routeAssignmentsSeq) useAppStore.setState({ routeAssignments: {} });
+    });
+  routeAssignmentsPromise = p;
+  return p;
+};
+
 // Every path that replaces the rule blocks (a mutation, hydrate, a subscription
 // refresh) re-asks the backend which rules catch everything and whether they are redundant.
 useAppStore.subscribe((state, prev) => {
+  if (
+    state.routes !== prev.routes ||
+    state.profiles !== prev.profiles ||
+    state.groups !== prev.groups ||
+    (state.hydrated && !prev.hydrated)
+  ) {
+    void refreshRouteAssignments();
+  }
   if (state.ruleBlocks === prev.ruleBlocks) return;
   const blocks = state.ruleBlocks;
   bridge

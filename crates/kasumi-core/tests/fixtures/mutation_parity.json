@@ -1,0 +1,1707 @@
+{
+  "cases": [
+    {
+      "name": "deduplicateProfiles keeps distinct profiles across all 13 protocols and collapses exact duplicates",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-vless-1", "remarks": "VLESS 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "flow": "xtls-rprx-vision"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-vless-2", "remarks": "VLESS 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "flow": ""
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-vless-dup", "remarks": "VLESS Dup", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "flow": "xtls-rprx-vision"
+          },
+          {
+            "protocol": "vmess",
+            "meta": { "id": "p-vmess", "remarks": "VMess", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-trojan", "remarks": "Trojan", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "shadowsocks",
+            "meta": { "id": "p-ss-1", "remarks": "SS 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1",
+            "method": "aes-256-gcm"
+          },
+          {
+            "protocol": "shadowsocks",
+            "meta": { "id": "p-ss-2", "remarks": "SS 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1",
+            "method": "chacha20-poly1305"
+          },
+          {
+            "protocol": "socks",
+            "meta": { "id": "p-socks", "remarks": "Socks", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 1080 },
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "protocol": "http",
+            "meta": { "id": "p-http", "remarks": "HTTP", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 8080 },
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "protocol": "wireguard",
+            "meta": { "id": "p-wg-1", "remarks": "WG 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 51820 },
+            "secretKey": "sk1",
+            "peerPublicKey": "pk1"
+          },
+          {
+            "protocol": "wireguard",
+            "meta": { "id": "p-wg-2", "remarks": "WG 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 51820 },
+            "secretKey": "sk1",
+            "peerPublicKey": "pk2"
+          },
+          {
+            "protocol": "hysteria2",
+            "meta": { "id": "p-hy2", "remarks": "Hy2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "tuic",
+            "meta": { "id": "p-tuic-1", "remarks": "TUIC 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "password": "pw1"
+          },
+          {
+            "protocol": "tuic",
+            "meta": { "id": "p-tuic-2", "remarks": "TUIC 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "password": "pw2"
+          },
+          {
+            "protocol": "anytls",
+            "meta": { "id": "p-anytls", "remarks": "AnyTLS", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "naive",
+            "meta": { "id": "p-naive", "remarks": "Naive", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "username": "u",
+            "password": "pw1"
+          },
+          {
+            "protocol": "shadowtls",
+            "meta": { "id": "p-stls", "remarks": "ShadowTLS", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "version": 3,
+            "password": "pw1"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "p-custom-1", "remarks": "Custom 1", "groupId": "g-main" },
+            "raw": "{\"outbounds\":[{\"tag\":\"a\"}]}",
+            "origin": "user"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "p-custom-2", "remarks": "Custom 2", "groupId": "g-main" },
+            "raw": "{\"outbounds\":[{\"tag\":\"b\"}]}",
+            "origin": "user"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "p-custom-dup", "remarks": "Custom Dup", "groupId": "g-main" },
+            "raw": "{\"outbounds\":[{\"tag\":\"a\"}]}",
+            "origin": "user"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "deduplicateProfiles",
+        "activeId": null,
+        "groupId": null
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-vless-1", "remarks": "VLESS 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "flow": "xtls-rprx-vision"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-vless-2", "remarks": "VLESS 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "flow": ""
+          },
+          {
+            "protocol": "vmess",
+            "meta": { "id": "p-vmess", "remarks": "VMess", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-trojan", "remarks": "Trojan", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "shadowsocks",
+            "meta": { "id": "p-ss-1", "remarks": "SS 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1",
+            "method": "aes-256-gcm"
+          },
+          {
+            "protocol": "shadowsocks",
+            "meta": { "id": "p-ss-2", "remarks": "SS 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1",
+            "method": "chacha20-poly1305"
+          },
+          {
+            "protocol": "socks",
+            "meta": { "id": "p-socks", "remarks": "Socks", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 1080 },
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "protocol": "http",
+            "meta": { "id": "p-http", "remarks": "HTTP", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 8080 },
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "protocol": "wireguard",
+            "meta": { "id": "p-wg-1", "remarks": "WG 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 51820 },
+            "secretKey": "sk1",
+            "peerPublicKey": "pk1"
+          },
+          {
+            "protocol": "wireguard",
+            "meta": { "id": "p-wg-2", "remarks": "WG 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 51820 },
+            "secretKey": "sk1",
+            "peerPublicKey": "pk2"
+          },
+          {
+            "protocol": "hysteria2",
+            "meta": { "id": "p-hy2", "remarks": "Hy2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "tuic",
+            "meta": { "id": "p-tuic-1", "remarks": "TUIC 1", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "password": "pw1"
+          },
+          {
+            "protocol": "tuic",
+            "meta": { "id": "p-tuic-2", "remarks": "TUIC 2", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "uuid": "u1",
+            "password": "pw2"
+          },
+          {
+            "protocol": "anytls",
+            "meta": { "id": "p-anytls", "remarks": "AnyTLS", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "password": "pw1"
+          },
+          {
+            "protocol": "naive",
+            "meta": { "id": "p-naive", "remarks": "Naive", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "username": "u",
+            "password": "pw1"
+          },
+          {
+            "protocol": "shadowtls",
+            "meta": { "id": "p-stls", "remarks": "ShadowTLS", "groupId": "g-main" },
+            "endpoint": { "address": "1.1.1.1", "port": 443 },
+            "version": 3,
+            "password": "pw1"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "p-custom-1", "remarks": "Custom 1", "groupId": "g-main" },
+            "raw": "{\"outbounds\":[{\"tag\":\"a\"}]}",
+            "origin": "user"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "p-custom-2", "remarks": "Custom 2", "groupId": "g-main" },
+            "raw": "{\"outbounds\":[{\"tag\":\"b\"}]}",
+            "origin": "user"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deduplicateProfiles distinguishes transport and tls variants on the same endpoint",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-tcp", "remarks": "TCP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "tcp" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-ws", "remarks": "WS", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "ws", "path": "/ws" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-ws-dup", "remarks": "WS Dup", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "ws", "path": "/ws", "host": "", "earlyData": 0 },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-grpc", "remarks": "gRPC", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "grpc", "serviceName": "svc" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-h2", "remarks": "H2", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "h2", "path": "/h2" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-httpupgrade", "remarks": "HTTPUpgrade", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "httpupgrade", "path": "/up" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-xhttp", "remarks": "XHTTP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "xhttp", "path": "/x" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-kcp", "remarks": "KCP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "kcp", "seed": "s" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-quic", "remarks": "QUIC", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "quic", "headerType": "srtp" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-reality", "remarks": "Reality", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "tcp" },
+            "tls": { "security": "reality", "sni": "cdn.example", "publicKey": "pk" }
+          }
+        ]
+      },
+      "intent": {
+        "kind": "deduplicateProfiles",
+        "activeId": null,
+        "groupId": null
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-tcp", "remarks": "TCP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "tcp" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-ws", "remarks": "WS", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "ws", "path": "/ws" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-grpc", "remarks": "gRPC", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "grpc", "serviceName": "svc" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-h2", "remarks": "H2", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "h2", "path": "/h2" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-httpupgrade", "remarks": "HTTPUpgrade", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "httpupgrade", "path": "/up" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-xhttp", "remarks": "XHTTP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "xhttp", "path": "/x" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-kcp", "remarks": "KCP", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "kcp", "seed": "s" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-quic", "remarks": "QUIC", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "quic", "headerType": "srtp" },
+            "tls": { "security": "tls", "sni": "cdn.example" }
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "t-reality", "remarks": "Reality", "groupId": "g-main" },
+            "endpoint": { "address": "cdn.example", "port": 443 },
+            "uuid": "u1",
+            "transport": { "kind": "tcp" },
+            "tls": { "security": "reality", "sni": "cdn.example", "publicKey": "pk" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "deduplicateProfiles retains active duplicate and respects group scope",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-other", "name": "Other" }
+        ],
+        "activeId": "p2",
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p1", "remarks": "First", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p2", "remarks": "Active", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p3", "remarks": "Other 1", "groupId": "g-other" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p4", "remarks": "Other 2", "groupId": "g-other" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "deduplicateProfiles",
+        "activeId": "p2",
+        "groupId": "g-main"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-other", "name": "Other" }
+        ],
+        "activeId": "p2",
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p2", "remarks": "Active", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p3", "remarks": "Other 1", "groupId": "g-other" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p4", "remarks": "Other 2", "groupId": "g-other" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      }
+    },
+    {
+      "name": "removeSub with deleteGroup true removes empty owned group and owned profiles",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ],
+        "activeId": "p1"
+      },
+      "expectedSubOwnership": {
+        "subId": "s1",
+        "expected": {
+          "emptyOwnedGroup": { "id": "gs", "name": "Sub", "subId": "s1" },
+          "providerConfigCount": 0
+        }
+      },
+      "intent": {
+        "kind": "removeSub",
+        "id": "s1",
+        "deleteGroup": true
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "subscriptions": [],
+        "profiles": [],
+        "activeId": null
+      }
+    },
+    {
+      "name": "removeSub with deleteGroup false keeps empty owned group and clears subId",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "removeSub",
+        "id": "s1",
+        "deleteGroup": false
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub" }
+        ],
+        "subscriptions": [],
+        "profiles": []
+      }
+    },
+    {
+      "name": "removeSub preserves moved profile and keeps group when manual profile remains",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 2
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-owned", "remarks": "Owned", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-moved", "remarks": "Moved", "groupId": "g-main", "subId": "s1" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-manual", "remarks": "Manual", "groupId": "gs", "subId": null },
+            "endpoint": { "address": "c.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "expectedSubOwnership": {
+        "subId": "s1",
+        "expected": {
+          "emptyOwnedGroup": null,
+          "providerConfigCount": 0
+        }
+      },
+      "intent": {
+        "kind": "removeSub",
+        "id": "s1",
+        "deleteGroup": true
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub" }
+        ],
+        "subscriptions": [],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-moved", "remarks": "Moved", "groupId": "g-main", "subId": "s1" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-manual", "remarks": "Manual", "groupId": "gs", "subId": null },
+            "endpoint": { "address": "c.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      }
+    },
+    {
+      "name": "removeSub keeps owned group shared with another subscription",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Shared", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub 1",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          },
+          {
+            "id": "s2",
+            "remarks": "Sub 2",
+            "url": "https://sub.example/2",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "expectedSubOwnership": {
+        "subId": "s1",
+        "expected": {
+          "emptyOwnedGroup": null,
+          "providerConfigCount": 0
+        }
+      },
+      "intent": {
+        "kind": "removeSub",
+        "id": "s1",
+        "deleteGroup": true
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Shared" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s2",
+            "remarks": "Sub 2",
+            "url": "https://sub.example/2",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
+        ],
+        "profiles": []
+      }
+    },
+    {
+      "name": "withdrawProviderConfigs removes only provider custom configs in sub group and clears activeId when no copy exists",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 3,
+            "allowProviderConfigs": true
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-prov", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+            "raw": "{\"outbounds\":[{\"tag\":\"p\",\"protocol\":\"vless\"}]}",
+            "origin": "provider"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-user", "remarks": "User", "groupId": "gs", "subId": "s1" },
+            "raw": "{\"outbounds\":[]}",
+            "origin": "user"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "v1", "remarks": "V1", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": "c-prov"
+      },
+      "expectedSubOwnership": {
+        "subId": "s1",
+        "expected": {
+          "emptyOwnedGroup": { "id": "gs", "name": "Sub", "subId": "s1" },
+          "providerConfigCount": 1
+        }
+      },
+      "intent": {
+        "kind": "withdrawProviderConfigs",
+        "subId": "s1"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 3,
+            "allowProviderConfigs": false
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-user", "remarks": "User", "groupId": "gs", "subId": "s1" },
+            "raw": "{\"outbounds\":[]}",
+            "origin": "user"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "v1", "remarks": "V1", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": null
+      }
+    },
+    {
+      "name": "withdrawProviderConfigs moves activeId to surviving moved copy with matching outbounds identity",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 2,
+            "allowProviderConfigs": true
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-prov", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+            "raw": "{\"outbounds\":[{\"tag\":\"old\",\"streamSettings\":{\"realitySettings\":{\"serverName\":\"a.com\",\"shortId\":\"11\"}}}]}",
+            "origin": "provider"
+          },
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-moved", "remarks": "Moved", "groupId": "g-main", "subId": "s1" },
+            "raw": "{\"outbounds\":[{\"tag\":\"new\",\"streamSettings\":{\"realitySettings\":{\"serverName\":\"b.com\",\"shortId\":\"22\"}}}]}",
+            "origin": "provider"
+          }
+        ],
+        "activeId": "c-prov"
+      },
+      "intent": {
+        "kind": "withdrawProviderConfigs",
+        "subId": "s1"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 2,
+            "allowProviderConfigs": false
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "custom",
+            "meta": { "id": "c-moved", "remarks": "Moved", "groupId": "g-main", "subId": "s1" },
+            "raw": "{\"outbounds\":[{\"tag\":\"new\",\"streamSettings\":{\"realitySettings\":{\"serverName\":\"b.com\",\"shortId\":\"22\"}}}]}",
+            "origin": "provider"
+          }
+        ],
+        "activeId": "c-moved"
+      }
+    },
+    {
+      "name": "ensureGroup creates new group with trimmed name and subId",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }]
+      },
+      "intent": {
+        "kind": "ensureGroup",
+        "id": "g-prov",
+        "name": "  Provider  ",
+        "subId": "s1"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ]
+      }
+    },
+    {
+      "name": "ensureGroup reuses existing group case-insensitively without creating duplicate",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ]
+      },
+      "intent": {
+        "kind": "ensureGroup",
+        "id": "g-dup",
+        "name": "  provider ",
+        "subId": "s2"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ]
+      }
+    },
+    {
+      "name": "ensureGroup ignores empty or whitespace-only name",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }]
+      },
+      "intent": {
+        "kind": "ensureGroup",
+        "id": "g-empty",
+        "name": "   ",
+        "subId": null
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }]
+      }
+    },
+    {
+      "name": "upsertSub migrates owned profiles from old group to new group while preserving manually moved profiles",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-old", "name": "Old", "subId": "s1" },
+          { "id": "g-new", "name": "New" },
+          { "id": "g-manual", "name": "Manual" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Old",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-old",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "2026-01-01T00:00:00Z",
+            "count": 2
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-stay", "remarks": "Stay", "groupId": "g-old", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-moved", "remarks": "Moved", "groupId": "g-manual", "subId": "s1" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "uuid": "u2"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-other", "remarks": "Other", "groupId": "g-old", "subId": "s2" },
+            "endpoint": { "address": "c.example", "port": 443 },
+            "uuid": "u3"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "Old",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "g-new",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": null
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-old", "name": "Old", "subId": "s1" },
+          { "id": "g-new", "name": "New" },
+          { "id": "g-manual", "name": "Manual" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Old",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-new",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "2026-01-01T00:00:00Z",
+            "count": 2
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-stay", "remarks": "Stay", "groupId": "g-new", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-moved", "remarks": "Moved", "groupId": "g-manual", "subId": "s1" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "uuid": "u2"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-other", "remarks": "Other", "groupId": "g-old", "subId": "s2" },
+            "endpoint": { "address": "c.example", "port": 443 },
+            "uuid": "u3"
+          }
+        ]
+      }
+    },
+    {
+      "name": "upsertSub first group assignment pulls all subscription profiles and renames owned group",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-new", "name": "Old Title", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Old Title",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": null,
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g-main", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "New Title",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "g-new",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": null
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-new", "name": "New Title", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "New Title",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-new",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g-new", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "setProfileRoute moves profile between routes and pinning to default route keeps it in default",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Team" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g2" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p2", "remarks": "P2", "groupId": "g2" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "uuid": "u2"
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "r-team",
+            "name": "Team",
+            "enabled": true,
+            "profiles": ["p1"],
+            "groups": ["g2"],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setProfileRoute",
+        "profileId": "p1",
+        "routeId": "route-default"
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Team" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g2" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p2", "remarks": "P2", "groupId": "g2" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "uuid": "u2"
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": ["p1"],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "r-team",
+            "name": "Team",
+            "enabled": true,
+            "profiles": [],
+            "groups": ["g2"],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "expectedRouteAssignments": {
+        "p1": { "routeId": "route-default", "reason": "profile" },
+        "p2": { "routeId": "r-team", "reason": "group" }
+      }
+    },
+    {
+      "name": "upsertRoute steals listed profiles and groups and normalizes dangling refs and default route order",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Team" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "ruleBlocks": [{ "id": "b1", "name": "B1", "rules": [] }],
+        "routes": [
+          {
+            "id": "r-old",
+            "name": "Old",
+            "enabled": true,
+            "profiles": ["p1"],
+            "groups": ["g2"],
+            "blocks": [{ "blockId": "b1", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": false,
+            "profiles": [],
+            "groups": ["g2"],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertRoute",
+        "route": {
+          "id": "r-new",
+          "name": "New",
+          "enabled": true,
+          "profiles": ["p1", "missing-p"],
+          "groups": ["g2", "missing-g"],
+          "blocks": [
+            { "blockId": "b1", "enabled": true },
+            { "blockId": "b1", "enabled": false },
+            { "blockId": "missing-b", "enabled": true }
+          ],
+          "finalOutbound": "direct",
+          "sourceSubId": null
+        }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Team" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "ruleBlocks": [{ "id": "b1", "name": "B1", "rules": [] }],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "r-old",
+            "name": "Old",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "b1", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "r-new",
+            "name": "New",
+            "enabled": true,
+            "profiles": ["p1"],
+            "groups": ["g2"],
+            "blocks": [{ "blockId": "b1", "enabled": true }],
+            "finalOutbound": "direct",
+            "sourceSubId": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "importBackup merge folds legacy rules, deduplicates matching items, repoints refs, and normalizes routes",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Node", "groupId": "g-main" },
+            "endpoint": { "address": "1.2.3.4", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "ruleBlocks": [{ "id": "b-cur", "name": "Cur", "rules": [] }],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "b-cur", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "merge",
+        "incoming": {
+          "groups": [
+            { "id": "g-dup", "name": "Main" },
+            { "id": "g-extra", "name": "Extra" }
+          ],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-dup", "remarks": "Node", "groupId": "g-dup" },
+              "endpoint": { "address": "1.2.3.4", "port": 443 },
+              "uuid": "u1"
+            },
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-new", "remarks": "New", "groupId": "g-extra", "via": "p-dup" },
+              "endpoint": { "address": "5.6.7.8", "port": 443 },
+              "uuid": "u2"
+            }
+          ],
+          "routingRules": [
+            {
+              "id": "legacy-1",
+              "remarks": "Legacy",
+              "enabled": true,
+              "outboundTag": "p-dup",
+              "domain": ["example.com"]
+            }
+          ],
+          "ruleBlocks": [],
+          "routes": [],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null,
+          "schemaVersion": 5
+        }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-extra", "name": "Extra" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Node", "groupId": "g-main" },
+            "endpoint": { "address": "1.2.3.4", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-new", "remarks": "New", "groupId": "g-extra", "via": "p-cur" },
+            "endpoint": { "address": "5.6.7.8", "port": 443 },
+            "uuid": "u2"
+          }
+        ],
+        "ruleBlocks": [
+          { "id": "b-cur", "name": "Cur", "rules": [] },
+          {
+            "id": "block-main",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "legacy-1",
+                "remarks": "Legacy",
+                "enabled": true,
+                "outboundTag": "p-cur",
+                "domain": ["example.com"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [
+              { "blockId": "b-cur", "enabled": true },
+              { "blockId": "block-main", "enabled": true }
+            ],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "importBackup replace keeps current profiles, adopts backup routes, nulls dangling activeId, and normalizes routes",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Cur", "groupId": "g-main" },
+            "endpoint": { "address": "1.2.3.4", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": "p-cur"
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "replace",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-bak", "remarks": "Bak", "groupId": "g-main" },
+              "endpoint": { "address": "9.9.9.9", "port": 443 },
+              "uuid": "u9"
+            }
+          ],
+          "ruleBlocks": [{ "id": "b-bak", "name": "Bak", "rules": [] }],
+          "routes": [
+            {
+              "id": "r-bak",
+              "name": "Bak Route",
+              "enabled": true,
+              "profiles": ["p-bak", "p-gone"],
+              "groups": [],
+              "blocks": [{ "blockId": "b-bak", "enabled": true }],
+              "finalOutbound": "direct",
+              "sourceSubId": null
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": "p-gone",
+          "schemaVersion": 5
+        }
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Cur", "groupId": "g-main" },
+            "endpoint": { "address": "1.2.3.4", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-bak", "remarks": "Bak", "groupId": "g-main" },
+            "endpoint": { "address": "9.9.9.9", "port": 443 },
+            "uuid": "u9"
+          }
+        ],
+        "ruleBlocks": [{ "id": "b-bak", "name": "Bak", "rules": [] }],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          },
+          {
+            "id": "r-bak",
+            "name": "Bak Route",
+            "enabled": true,
+            "profiles": ["p-bak"],
+            "groups": [],
+            "blocks": [{ "blockId": "b-bak", "enabled": true }],
+            "finalOutbound": "direct",
+            "sourceSubId": null
+          }
+        ],
+        "activeId": null
+      }
+    },
+    {
+      "name": "removeSub with deleteGroup true never deletes base group g-main",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main", "subId": "s1" }],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g-main", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "expectedSubOwnership": {
+        "subId": "s1",
+        "expected": {
+          "emptyOwnedGroup": null,
+          "providerConfigCount": 0
+        }
+      },
+      "intent": {
+        "kind": "removeSub",
+        "id": "s1",
+        "deleteGroup": true
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "subscriptions": [],
+        "profiles": []
+      }
+    },
+    {
+      "name": "upsertSub with original preserves unedited settings changed by concurrent fetch",
+      "state": {
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider Title",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": true,
+            "interval": 120,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "2026-01-02T00:00:00Z",
+            "count": 5
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "Old Title",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "g-main",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "DE",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": {
+          "id": "s1",
+          "remarks": "Old Title",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "g-main",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        }
+      },
+      "expected": {
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider Title",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": true,
+            "interval": 120,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "DE",
+            "lastUpdated": "2026-01-02T00:00:00Z",
+            "count": 5
+          }
+        ]
+      }
+    }
+  ]
+}

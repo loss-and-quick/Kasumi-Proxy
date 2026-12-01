@@ -21,7 +21,6 @@ import { isServiceUp } from "../../lib/bridge";
 import { coreConflictText } from "../../lib/core-conflict";
 import { formatRate, formatUptime } from "../../lib/format";
 import { profileEndpointLabel } from "../../lib/profile-utils";
-import { routeFor } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { askRemoveUnreachable } from "../profiles/confirmations";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
@@ -83,6 +82,9 @@ export default function Overview({
 
   const active = profiles.find((p) => p.meta.id === activeId);
   const routes = useAppStore((s) => s.routes);
+  const activeRouteId = useAppStore((s) =>
+    activeId ? s.routeAssignments[activeId]?.routeId : undefined,
+  );
   const readinessReport = useAppStore((s) => s.readinessReport);
   const readinessChecking = useAppStore((s) => s.readinessChecking);
   const readinessFailed = useAppStore((s) => s.readinessFailed);
@@ -107,7 +109,9 @@ export default function Overview({
 
   // Only worth a line when rules are on and there is more than one route to be on.
   const activeRoute =
-    settings.routingMode === "rules" && routes.length > 1 ? routeFor(routes, active) : undefined;
+    settings.routingMode === "rules" && routes.length > 1 && activeRouteId
+      ? routes.find((r) => r.id === activeRouteId)
+      : undefined;
   const enabledSubs = subs.filter((s) => s.enabled).length;
   const connected = service.state === "connected";
   const noInternet = service.state === "noInternet";

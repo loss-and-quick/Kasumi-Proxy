@@ -425,7 +425,6 @@ const hi = {
   "groups.picker.newNamed": "नया समूह “{name}”",
   "groups.picker.nameLabel": "नए समूह का नाम",
   "groups.picker.namePh": "समूह का नाम",
-  "groups.picker.reuse": "“{name}” पहले से मौजूद है, वही इस्तेमाल होगा",
   "groups.picker.willCreate": "सहेजने पर समूह बनेगा",
   "groups.picker.needName": "नए समूह का नाम दें",
   "subs.edit.remarksHint": "वैकल्पिक: डिफ़ॉल्ट रूप से URL का होस्ट",

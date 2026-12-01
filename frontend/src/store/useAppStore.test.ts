@@ -20,7 +20,12 @@ type BridgeMock = {
 };
 
 import { SCHEMA_VERSION } from "../generated/defaults";
-import { applyMutation, routingPackage } from "../lib/apply-mutation";
+import {
+  applyMutation,
+  resolveRouteAssignments,
+  routingPackage,
+  subOwnership,
+} from "../lib/apply-mutation";
 import { DEFAULT_ROUTE_ID, exportRoutePackage, newRoute, parseRoutePackage } from "../lib/routes";
 import { uid } from "../lib/utils";
 import { EMPTY_SETTINGS } from "./defaults";
@@ -206,6 +211,11 @@ function createBridgeMock(): BridgeMock {
     catchAllRules: vi.fn(async (rules: RoutingRule[]) =>
       rules.map((r) => r.enabled && r.port === "1-65535"),
     ),
+    resolveRoutes: vi.fn<Bridge["resolveRoutes"]>(async () => ({})),
+    subOwnership: vi.fn<Bridge["subOwnership"]>(async () => ({
+      emptyOwnedGroup: null,
+      providerConfigCount: 0,
+    })),
     validateAssetDraft: vi.fn<Bridge["validateAssetDraft"]>(async () => []),
     analyzeRuleBlocks: vi.fn<Bridge["analyzeRuleBlocks"]>(async (blocks) =>
       blocks.map((b) => ({
@@ -296,6 +306,17 @@ beforeEach(async () => {
     return applyMutation(prev, intent);
   };
   bridge.mutate.mockImplementation(emulate);
+  bridge.resolveRoutes.mockImplementation(async () => {
+    const s = useAppStore.getState();
+    return resolveRouteAssignments({ profiles: s.profiles, routes: s.routes });
+  });
+  bridge.subOwnership.mockImplementation(async (subId) => {
+    const s = useAppStore.getState();
+    return subOwnership(
+      { groups: s.groups, profiles: s.profiles, subscriptions: s.subscriptions },
+      subId,
+    );
+  });
   // The restore command applies the same intent and reports nothing left out.
   bridge.importBackup.mockImplementation(async (incoming, mode) => ({
     state: {
@@ -1528,5 +1549,145 @@ describe("useAppStore", () => {
       lastError: "socket closed",
       lastErrorKind: null,
     });
+  });
+
+  it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "g-prov", name: "Provider" },
+        ],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+
+    const reusedId = await useAppStore.getState().resolveGroup({ newName: "  provider  " }, "");
+    expect(reusedId).toBe("g-prov");
+    expect(bridge.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "ensureGroup", name: "provider" }),
+    );
+
+    const createdId = await useAppStore.getState().resolveGroup({ newName: "Work" }, "", "s1");
+    expect(createdId).not.toBe("g-main");
+    expect(useAppStore.getState().groups.find((g) => g.id === createdId)).toMatchObject({
+      name: "Work",
+      subId: "s1",
+    });
+
+    const fallbackId = await useAppStore.getState().resolveGroup({ newName: "   " }, "");
+    expect(fallbackId).toBe("g-main");
+  });
+
+  it("refreshes routeAssignments and uses them for routingEditTouchesRunningPath", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bUsed = { id: "b-used", name: "Used", rules: [] };
+    const bOther = { id: "b-other", name: "Other", rules: [] };
+    const rDefault = {
+      ...newRoute(DEFAULT_ROUTE_ID, "Default"),
+      blocks: [{ blockId: "b-used", enabled: true }],
+    };
+    const rWork = {
+      ...newRoute("r-work", "Work"),
+      blocks: [{ blockId: "b-other", enabled: true }],
+    };
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        activeId: "p1",
+        ruleBlocks: [bUsed, bOther],
+        routes: [rDefault, rWork],
+      }),
+    );
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    useAppStore.setState({ toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed");
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+      "The running profile's route is untouched — no restart needed",
+    ]);
+
+    useAppStore.setState({ toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-used", "Used Renamed");
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Switching the active profile's route touches the running path (no "untouched" toast).
+    await useAppStore.getState().setProfileRoute("p1", "r-work");
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-work",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
+  it("removeSub deletes empty owned group only when deleteGroup is true", async () => {
+    const sub = makeSub({ id: "s1", remarks: "Sub", groupId: "gs" });
+    const ownedGroup = { id: "gs", name: "Sub", subId: "s1" };
+    const p1 = makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } });
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+        subscriptions: [sub],
+        profiles: [p1],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    expect(await bridge.subOwnership("s1")).toEqual({
+      emptyOwnedGroup: ownedGroup,
+      providerConfigCount: 0,
+    });
+
+    await useAppStore.getState().removeSub("s1", false);
+    expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main", "gs"]);
+    expect(useAppStore.getState().groups[1].subId).toBeUndefined();
+
+    // Re-hydrate and delete with deleteGroup: true.
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+        subscriptions: [sub],
+        profiles: [p1],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    await useAppStore.getState().removeSub("s1", true);
+    expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main"]);
+  });
+
+  it("saveSubscription withdraws provider configs when allowProviderConfigs is turned off", async () => {
+    const sub = makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: true });
+    const prov = {
+      ...emptyProfile("custom", "gs"),
+      origin: "provider" as const,
+      raw: '{"outbounds":[]}',
+      meta: { id: "c1", remarks: "Prov", groupId: "gs", subId: "s1", coreType: null, via: null },
+    };
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "gs", name: "Sub", subId: "s1" },
+        ],
+        subscriptions: [sub],
+        profiles: [prov],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    expect(await bridge.subOwnership("s1")).toMatchObject({ providerConfigCount: 1 });
+
+    await useAppStore
+      .getState()
+      .saveSubscription({ ...sub, allowProviderConfigs: false }, { id: "gs" }, sub);
+
+    expect(bridge.mutate).toHaveBeenCalledWith({ kind: "withdrawProviderConfigs", subId: "s1" });
+    expect(useAppStore.getState().profiles).toEqual([]);
+    expect(useAppStore.getState().subscriptions[0].allowProviderConfigs).toBe(false);
   });
 });

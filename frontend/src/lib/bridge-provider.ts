@@ -176,6 +176,12 @@ export const bridge: Bridge = {
   async catchAllRules(rules) {
     return (await loadBridge()).catchAllRules(rules);
   },
+  async resolveRoutes() {
+    return (await loadBridge()).resolveRoutes();
+  },
+  async subOwnership(subId) {
+    return (await loadBridge()).subOwnership(subId);
+  },
   async validateProfile(profile) {
     return (await loadBridge()).validateProfile(profile);
   },

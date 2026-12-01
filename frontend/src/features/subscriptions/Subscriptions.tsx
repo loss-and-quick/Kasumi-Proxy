@@ -2,15 +2,15 @@
 // features/subscriptions/Subscriptions.tsx
 // Manage remote profile sources.
 // ============================================================
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { AppBar, Btn, Card, Dialog, Icon, IconBtn, Sheet, SheetAction } from "../../components";
 import type { SubWarning } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { SubDraft } from "../../lib/add-input";
-import type { Subscription } from "../../lib/bridge";
+import type { Group, Subscription } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
-import { BASE_GROUP_ID, type GroupChoice, ownedGroupLeftEmpty } from "../../lib/groups";
-import { wasReported } from "../../store/errors";
+import { BASE_GROUP_ID, type GroupChoice } from "../../lib/groups";
+import { errorMessage, wasReported } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import { copyText } from "../profiles/clipboard";
@@ -35,6 +35,7 @@ export default function Subscriptions({
 }) {
   const subs = useAppStore((s) => s.subscriptions);
   const groups = useAppStore((s) => s.groups);
+  const profiles = useAppStore((s) => s.profiles);
   const notify = useAppStore((s) => s.notify);
   const upsertSub = useAppStore((s) => s.upsertSub);
   const saveSubscription = useAppStore((s) => s.saveSubscription);
@@ -52,11 +53,45 @@ export default function Subscriptions({
   const [confirmDel, setConfirmDel] = useState<Subscription | null>(null);
   const [delGroupToo, setDelGroupToo] = useState(true);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
-  const profiles = useAppStore((s) => s.profiles);
   // The group made for the subscription being deleted, when it would be left empty.
-  const groupLeftEmpty = confirmDel
-    ? ownedGroupLeftEmpty({ groups, profiles, subscriptions: subs }, confirmDel.id)
-    : undefined;
+  const [groupLeftEmpty, setGroupLeftEmpty] = useState<Group | null>(null);
+  const [ownershipLoading, setOwnershipLoading] = useState(false);
+  const [ownershipError, setOwnershipError] = useState<string | null>(null);
+  const confirmDelId = confirmDel?.id ?? null;
+  useEffect(() => {
+    void profiles;
+    void groups;
+    void subs;
+    if (!confirmDelId) {
+      setGroupLeftEmpty(null);
+      setOwnershipLoading(false);
+      setOwnershipError(null);
+      return;
+    }
+    let alive = true;
+    setGroupLeftEmpty(null);
+    setOwnershipLoading(true);
+    setOwnershipError(null);
+    bridge
+      .subOwnership(confirmDelId)
+      .then((info) => {
+        if (alive) {
+          setGroupLeftEmpty(info.emptyOwnedGroup);
+          setOwnershipError(null);
+          setOwnershipLoading(false);
+        }
+      })
+      .catch((e: unknown) => {
+        if (alive) {
+          setGroupLeftEmpty(null);
+          setOwnershipError(errorMessage(e));
+          setOwnershipLoading(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [confirmDelId, profiles, groups, subs]);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [exportOpen, setExportOpen] = useState(false);
   const [warningsOf, setWarningsOf] = useState<SubWarning[] | null>(null);
@@ -281,6 +316,9 @@ export default function Subscriptions({
               onClick={() => {
                 setMenuOf(null);
                 setDelGroupToo(true);
+                setGroupLeftEmpty(null);
+                setOwnershipError(null);
+                setOwnershipLoading(true);
                 setConfirmDel(menuSub);
               }}
             />
@@ -301,6 +339,7 @@ export default function Subscriptions({
             </Btn>
             <Btn
               variant="error"
+              disabled={ownershipLoading}
               onClick={() => {
                 if (confirmDel) void removeSub(confirmDel.id, !!groupLeftEmpty && delGroupToo);
                 setConfirmDel(null);
@@ -315,6 +354,11 @@ export default function Subscriptions({
         {t("subs.confirmDel.prefix")}{" "}
         <b style={{ color: "var(--on-surface)" }}>{confirmDel?.remarks}</b>?{" "}
         {t("subs.confirmDel.body")}
+        {ownershipError && (
+          <div className="hint" style={{ marginTop: 10, color: "var(--error)" }}>
+            {ownershipError}
+          </div>
+        )}
         {groupLeftEmpty && (
           <label style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
             <input

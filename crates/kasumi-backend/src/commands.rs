@@ -37,13 +37,14 @@ use kasumi_core::profile::{
 };
 use kasumi_core::request_identity::{IdentityInput, ResolvedIdentity};
 use kasumi_core::route::{
-    BlockCatchAllReport, Route, RoutePackage, RouteSharePayload, RuleBlock, analyze_rule_block,
-    build_route_share, parse_route_package, parse_routing_rules_json,
+    BlockCatchAllReport, Route, RouteAssignment, RoutePackage, RouteSharePayload, RuleBlock,
+    analyze_rule_block, build_route_share, parse_route_package, parse_routing_rules_json,
+    resolve_route_assignments,
 };
 use kasumi_core::share::{export_share_link, parse_share_links};
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
 use kasumi_core::state::{
-    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule,
+    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, Group, PortCollision, RoutingRule,
     default_app_state,
 };
 use kasumi_core::sub_changes::consented_keys;
@@ -244,6 +245,13 @@ pub enum Command {
     CatchAllRules {
         rules: Vec<RoutingRule>,
     },
+    /// Resolve the active route and assignment reason for every stored profile.
+    ResolveRoutes,
+    /// Ownership details for a subscription (empty owned group and provider config count).
+    #[serde(rename_all = "camelCase")]
+    SubOwnership {
+        sub_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     Ping {
         profile_id: String,
@@ -363,6 +371,17 @@ pub enum Response {
     FilterRegexValid(bool),
     SubscriptionUrlSecurity(kasumi_core::sub_policy::SubscriptionUrlSecurity),
     TlsCert(Box<TlsCertInfo>),
+    RouteAssignments(std::collections::HashMap<String, RouteAssignment>),
+    SubOwnership(SubOwnershipInfo),
+}
+
+/// Ownership details for a subscription: whether deleting it would leave its
+/// owned group empty, and how many provider-imported custom configs it owns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SubOwnershipInfo {
+    pub empty_owned_group: Option<Group>,
+    pub provider_config_count: u32,
 }
 
 /// A restored backup: the new state and how many of its profiles were left out.
@@ -862,6 +881,25 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         Command::CatchAllRules { rules } => Ok(Response::Flags(
             rules.iter().map(matches_every_connection).collect(),
         )),
+
+        Command::ResolveRoutes => {
+            let state = crate::state::read_app_state(platform)
+                .await
+                .unwrap_or_else(default_app_state);
+            Ok(Response::RouteAssignments(resolve_route_assignments(
+                &state,
+            )))
+        }
+
+        Command::SubOwnership { sub_id } => {
+            let state = crate::state::read_app_state(platform)
+                .await
+                .unwrap_or_else(default_app_state);
+            Ok(Response::SubOwnership(SubOwnershipInfo {
+                empty_owned_group: kasumi_core::mutate::owned_group_left_empty(&state, &sub_id),
+                provider_config_count: kasumi_core::mutate::provider_configs_count(&state, &sub_id),
+            }))
+        }
 
         Command::ResolveCores { profiles } => {
             let settings = crate::state::read_state_shell(&paths.app_state)
@@ -2415,5 +2453,70 @@ mod tests {
         assert_eq!(info.sha256_hex.len(), 64);
         assert_eq!(info.sha256_base64.len(), 44);
         assert!(info.subject.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn resolve_routes_and_sub_ownership_commands_dispatch() {
+        use kasumi_core::route::{DEFAULT_ROUTE_ID, RouteReason};
+        use kasumi_core::state::Subscription;
+
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.groups.push(Group {
+            id: "gs".into(),
+            name: "Sub".into(),
+            sub_id: Some("s1".into()),
+        });
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            group_id: Some("gs".into()),
+            ..Default::default()
+        });
+        let mut prof = vless();
+        prof.meta_mut().id = "p1".into();
+        prof.meta_mut().group_id = "gs".into();
+        prof.meta_mut().sub_id = Some("s1".into());
+        let custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "C1", "groupId": "gs", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        state.routes.push(Route {
+            id: "r-sub".into(),
+            name: "Sub Route".into(),
+            groups: vec!["gs".into()],
+            ..kasumi_core::route::default_route()
+        });
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        write_json_atomic(&p.paths().profiles, &vec![prof, custom])
+            .await
+            .unwrap();
+
+        let Response::RouteAssignments(assignments) =
+            dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert_eq!(assignments["p1"].route_id, "r-sub");
+        assert_eq!(assignments["p1"].reason, RouteReason::Group);
+        assert_ne!(assignments["c1"].route_id, DEFAULT_ROUTE_ID);
+
+        let Response::SubOwnership(info) = dispatch(
+            &p,
+            Command::SubOwnership {
+                sub_id: "s1".into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected SubOwnership response");
+        };
+        assert_eq!(info.empty_owned_group.map(|g| g.id), Some("gs".into()));
+        assert_eq!(info.provider_config_count, 1);
     }
 }
