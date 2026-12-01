@@ -532,37 +532,32 @@ impl Platform for DesktopPlatform {
             "stopping data-path (keep_state={})",
             opts.keep_service_state
         );
-        // The external tun helper this data-path used (None for a native sing-box
-        // tun).
         // Stop the core first, gracefully: a sing-box auto_route core removes its
         // own routes + tun on terminate. Then tear down the manual routing (no-op
         // for a native sing-box — no route-state file) and the external tun helper.
         kill_if_running(
             read_pidfile(&self.p.pidfile).await,
-            None,
+            &self.p.core_bins(),
             &self.p.pidfile,
             true,
         )
-        .await;
+        .await?;
         routing::clear_external_tun_routing(&self.p.route_state_file).await;
         // Fallback: a native sing-box core that didn't exit cleanly (crash / SIGKILL)
         // leaves its auto_route ip-rules/tables behind; sweep them so they don't
         // wedge the next bring-up. No-op for external-tun cores (no rules at those
         // priorities).
         routing::clear_singbox_autoroute(&self.p.tun_iface_file, &self.p.tun2_iface_file).await;
-        // Kill the tun helper only if the pidfile's pid still belongs to a known
-        // helper binary. A stale pidfile from an unclean external-tun exit whose pid
-        // was recycled by an unrelated process must never be signalled — the
-        // data-path runs privileged, so an unguarded kill could take down an
-        // arbitrary process as root. (The old always-`Some(tun2socks_bin)` guard was
-        // lost when the marker-based helper resolution went in.) Stop it gracefully:
-        // a sidecar sing-box tears its tun down only on a clean exit.
-        let helper_pid = read_pidfile(&self.p.tun2socks_pidfile).await;
-        if helper_pid > 0 && pid_matches_any(helper_pid, &self.p.helper_bins()).await {
-            kill_if_running(helper_pid, None, &self.p.tun2socks_pidfile, true).await;
-        } else {
-            remove_file(&self.p.tun2socks_pidfile).await;
-        }
+        // Stop the tun helper gracefully too: a sidecar sing-box tears its tun down
+        // only on a clean exit. Passing `helper_bins()` verifies identity and start
+        // time inside `kill_if_running` so a recycled PID is never signalled.
+        kill_if_running(
+            read_pidfile(&self.p.tun2socks_pidfile).await,
+            &self.p.helper_bins(),
+            &self.p.tun2socks_pidfile,
+            true,
+        )
+        .await?;
         // Drop the pre-document `tun-engine` marker if an old version left one.
         remove_file(&format!("{}/tun-engine", self.p.run_dir)).await;
         remove_file(&self.p.tun_iface_file).await;

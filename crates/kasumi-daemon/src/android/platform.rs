@@ -358,11 +358,11 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
         });
         kill_if_running(
             read_pidfile(force.pidfile).await,
-            Some(force.bin),
+            &[force.bin.to_owned()],
             force.pidfile,
             true,
         )
-        .await;
+        .await?;
         remove_file(force.iface_file).await;
     }
     let iface_of = |slot: TunSlot| {
@@ -687,7 +687,7 @@ impl Platform for AndroidPlatform {
         // Stop the core first, gracefully: a sing-box auto_route core removes its own
         // ip rules + tun on shutdown. Doing this before clear_routing_rules (which
         // would delete the tun out from under it) lets that self-cleanup run.
-        kill_if_running(read_pidfile(PIDFILE).await, None, PIDFILE, true).await;
+        kill_if_running(read_pidfile(PIDFILE).await, &core_bins(), PIDFILE, true).await?;
         clear_routing_rules(&rs).await;
         remove_file(TUN_IFACE_FILE).await;
         remove_file(TUN2_IFACE_FILE).await;
@@ -698,18 +698,18 @@ impl Platform for AndroidPlatform {
         let helper_bin = running_helper_bin().await;
         kill_if_running(
             read_pidfile(TUN2SOCKS_PIDFILE).await,
-            Some(helper_bin),
+            &[helper_bin.to_owned()],
             TUN2SOCKS_PIDFILE,
             true,
         )
-        .await;
+        .await?;
         kill_if_running(
             read_pidfile(TUN2SOCKS2_PIDFILE).await,
-            Some(helper_bin),
+            &[helper_bin.to_owned()],
             TUN2SOCKS2_PIDFILE,
             true,
         )
-        .await;
+        .await?;
         // And sweep what a helper that died before it could clean up left behind.
         clear_orphaned_tun_rules().await;
         // Drop the pre-document `tun-engine` marker if an old version left one.

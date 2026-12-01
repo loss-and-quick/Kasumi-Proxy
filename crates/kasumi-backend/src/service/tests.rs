@@ -90,6 +90,9 @@ impl Platform for RecordingPlatform {
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {
         self.log(&format!("os_proxy:{mode:?}"));
     }
+    async fn clear_os_proxy(&self) {
+        self.log("clear_os_proxy");
+    }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
         *self.started.lock().unwrap() = Some(plan.clone());
@@ -480,6 +483,47 @@ async fn a_failed_stop_keeps_the_geo_flag() {
     svc.dispatch(Command::Start { profile_id: None })
         .await
         .unwrap();
+    assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn failed_stop_preserves_running_config_and_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(svc.running_config.lock().unwrap().is_some());
+    assert!(pending_restart(&svc).await);
+
+    platform.calls.lock().unwrap().clear();
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "clear_os_proxy")
+    );
+    assert!(svc.running_config.lock().unwrap().is_some());
+    assert!(pending_restart(&svc).await);
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    // The baseline is still intact, so reverting the edit clears pending_restart
+    // and re-applying it raises pending_restart again.
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(!pending_restart(&svc).await);
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(svc.running_config.lock().unwrap().is_none());
     assert!(!pending_restart(&svc).await);
 }
 

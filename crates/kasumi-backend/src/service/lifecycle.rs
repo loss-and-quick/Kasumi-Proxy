@@ -97,13 +97,13 @@ impl Service {
             LifecycleCmd::Stop => {
                 // A stopped core must never leave the OS pointed at a dead port.
                 self.platform.clear_os_proxy().await;
-                self.note_data_path_stopped();
                 self.platform
                     .stop_data_path(StopDataPath::default())
                     .await
                     .map_err(|e| e.to_string())?;
-                // Only once it is down: a core a failed stop left running still has
-                // the old geo data.
+                // Only once the data path is down: drop the running-config baseline
+                // and clear the stale-assets flag.
+                self.note_data_path_stopped();
                 self.assets_stale.store(false, Ordering::SeqCst);
                 Ok(())
             }

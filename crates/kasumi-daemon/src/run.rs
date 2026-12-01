@@ -76,10 +76,28 @@ const COOKIE_STORE: &str = "cookie_store";
 /// back up; then run the idempotent data-path teardown to sweep any TUN/iptables/
 /// routes left behind even if the daemon was already gone.
 async fn run_stop(platform: Arc<dyn Platform>) {
+    kasumi_log::init(&LogConfig::default());
     let pid = read_pidfile(DAEMON_PIDFILE).await;
-    kill_if_running(pid, None, DAEMON_PIDFILE, true).await;
-    let _ = platform.stop_data_path(StopDataPath::default()).await;
-    print_response(Response::Ok);
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/data/adb/kasumi-proxy/bin/kasumi-proxy".to_owned());
+    let mut err = None;
+    if let Err(e) = kill_if_running(pid, &[exe], DAEMON_PIDFILE, true).await {
+        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop daemon pid {pid}: {e}");
+        err = Some(e.to_string());
+    }
+    if let Err(e) = platform.stop_data_path(StopDataPath::default()).await {
+        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop data path: {e}");
+        err.get_or_insert_with(|| e.to_string());
+    }
+    match err {
+        Some(msg) => {
+            print_error(&msg);
+            std::process::exit(1);
+        }
+        None => print_response(Response::Ok),
+    }
 }
 
 async fn wait_for_signal() {
