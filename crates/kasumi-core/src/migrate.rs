@@ -29,6 +29,7 @@ const MIGRATIONS: &[MigrationStep] = &[
     migrate_v1_to_v2,
     migrate_v2_to_v3,
     migrate_v3_to_v4,
+    migrate_v4_to_v5,
 ];
 
 /// The schema version the current code writes (the length of the ladder).
@@ -179,6 +180,15 @@ fn migrate_v3_to_v4(v: &mut Value) {
         {
             tls.insert("security".into(), Value::from("none"));
         }
+    }
+}
+
+/// v4 → v5: sing-box 1.15 drops gVisor from official builds and deprecates
+/// `tun.stack` in favour of sing-tun's built-in TCP/IP stack. Drop the
+/// obsolete `singboxStack` setting so persisted state matches the schema.
+fn migrate_v4_to_v5(v: &mut Value) {
+    if let Some(settings) = v.get_mut("settings").and_then(Value::as_object_mut) {
+        settings.remove("singboxStack");
     }
 }
 
@@ -607,8 +617,8 @@ mod tests {
             }]
         });
         migrate_app_state(&mut doc);
-        assert_eq!(SCHEMA_VERSION, 4);
-        assert_eq!(doc["schemaVersion"], json!(4));
+        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(doc["schemaVersion"], json!(5));
         assert_eq!(doc["profiles"][0]["transport"]["kind"], "ws");
         assert!(doc["profiles"][0]["meta"].is_object());
 
@@ -630,7 +640,7 @@ mod tests {
             { "id": "c", "remarks": "", "url": "https://sub.example.org/s/3" },
         ]));
         migrate_app_state(&mut doc);
-        assert_eq!(doc["schemaVersion"], json!(4));
+        assert_eq!(doc["schemaVersion"], json!(5));
         let manual: Vec<&Value> = doc["subscriptions"]
             .as_array()
             .unwrap()
@@ -843,6 +853,20 @@ mod tests {
             "no migration step should have run"
         );
         assert_eq!(doc["profiles"][0]["network"], "ws");
+    }
+
+    #[test]
+    fn v4_to_v5_drops_obsolete_singbox_stack() {
+        for legacy in ["gvisor", "mixed", "system", "auto"] {
+            let mut doc = json!({
+                "schemaVersion": 4,
+                "settings": { "singboxStack": legacy, "tunMtu": 9000 },
+            });
+            migrate_app_state(&mut doc);
+            assert_eq!(doc["schemaVersion"], json!(5));
+            assert!(doc["settings"].get("singboxStack").is_none(), "{legacy}");
+            assert_eq!(doc["settings"]["tunMtu"], json!(9000));
+        }
     }
 
     #[test]

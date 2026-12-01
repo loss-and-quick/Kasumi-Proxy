@@ -46,9 +46,6 @@ pub enum TunEngine {
 /// honours and nothing it would silently ignore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::EnumIter)]
 pub enum TunKnob {
-    /// sing-box TUN network stack (gvisor / system / mixed).
-    #[serde(rename = "singboxStack")]
-    SingboxStack,
     #[serde(rename = "tunConnectTimeoutMs")]
     ConnectTimeout,
     #[serde(rename = "tunTcpRwTimeoutMs")]
@@ -73,9 +70,6 @@ pub enum TunKnobKind {
 impl TunKnob {
     pub fn kind(self) -> TunKnobKind {
         match self {
-            TunKnob::SingboxStack => TunKnobKind::Choice {
-                options: wire_values::<crate::state::SingboxStack>(),
-            },
             TunKnob::ConnectTimeout
             | TunKnob::TcpRwTimeout
             | TunKnob::UdpRwTimeout
@@ -87,13 +81,14 @@ impl TunKnob {
 
 /// The engine-specific settings each TUN engine consumes, beyond the ones every
 /// engine shares (MTU, excluded addresses, strict routing). Must match what the
-/// engine's config builder actually reads: `singbox_tun_inbound` takes the stack,
-/// `build_tun2socks_config` the UDP timeout and TCP buffer, `build_hev_config`
-/// all five tuning knobs. Exhaustive match, so a new engine has to declare its own.
+/// engine's config builder actually reads: `singbox_tun_inbound` uses sing-tun's
+/// built-in TCP/IP stack with no extra knobs, `build_tun2socks_config` reads the
+/// UDP timeout and TCP buffer, `build_hev_config` all five tuning knobs.
+/// Exhaustive match, so a new engine has to declare its own.
 pub fn tun_knobs(tun: TunEngine) -> &'static [TunKnob] {
     use TunKnob::*;
     match tun {
-        TunEngine::SingboxTun => &[SingboxStack],
+        TunEngine::SingboxTun => &[],
         TunEngine::Tun2socks => &[UdpRwTimeout, TcpBufferSize],
         TunEngine::Hev => &[
             ConnectTimeout,
@@ -422,7 +417,7 @@ mod tests {
 
     #[test]
     fn tun_knobs_per_engine() {
-        assert_eq!(tun_knobs(TunEngine::SingboxTun), &[TunKnob::SingboxStack]);
+        assert!(tun_knobs(TunEngine::SingboxTun).is_empty());
         assert_eq!(
             tun_knobs(TunEngine::Tun2socks),
             &[TunKnob::UdpRwTimeout, TunKnob::TcpBufferSize]
@@ -432,10 +427,6 @@ mod tests {
 
     #[test]
     fn tun_knob_kinds() {
-        assert_eq!(
-            serde_json::to_value(TunKnob::SingboxStack.kind()).unwrap(),
-            serde_json::json!({ "kind": "choice", "options": ["gvisor", "system", "mixed"] })
-        );
         assert_eq!(
             serde_json::to_value(TunKnob::TcpBufferSize.kind()).unwrap(),
             serde_json::json!({ "kind": "number" })

@@ -379,29 +379,6 @@ pub enum SingboxDomainStrategy {
     Ipv6Only,
 }
 
-/// sing-box tun network stack: `gvisor` terminates everything in userspace,
-/// `system` hands TCP and UDP to the kernel stack, `mixed` takes TCP from the
-/// kernel and UDP from gVisor (see [[singbox-gvisor-stack]]).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Default,
-    strum::EnumIter,
-    specta::Type,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum SingboxStack {
-    #[default]
-    Gvisor,
-    System,
-    Mixed,
-}
-
 /// How sing-box fragments the TLS handshake when `fragment` is on (xray splits
 /// by `fragment_packets`/`length`/`delay` instead). `record` splits the
 /// ClientHello into several TLS records; `segment` sends it as several TCP
@@ -489,7 +466,6 @@ pub struct AdvancedSettings {
     /// hotspot, USB, Bluetooth) through the proxy. Off, tethered clients go out
     /// directly as they always did. Takes effect live, without a restart.
     pub proxy_tethering: bool,
-    pub singbox_stack: SingboxStack,
     pub dns_via_proxy: bool,
     pub fake_dns: bool,
     pub prefer_ipv6: bool,
@@ -608,7 +584,6 @@ impl Default for AdvancedSettings {
             domain_strategy4_singbox: SingboxDomainStrategy::PreferIpv4,
             strict_route: false,
             proxy_tethering: false,
-            singbox_stack: SingboxStack::Gvisor,
             dns_via_proxy: true,
             fake_dns: false,
             prefer_ipv6: false,
@@ -913,7 +888,7 @@ mod tests {
         assert_eq!(v["domainSniffing"], true);
         assert_eq!(v["domainStrategy"], "IPIfNonMatch");
         assert_eq!(v["domainStrategy4Singbox"], "prefer_ipv4");
-        assert_eq!(v["singboxStack"], "gvisor");
+        assert!(v.get("singboxStack").is_none());
         assert_eq!(v["muxConcurrency"], 8);
         assert_eq!(v["fragmentPackets"], "tlshello");
         assert_eq!(v["logRotateMaxKb"], 512);
@@ -952,6 +927,15 @@ mod tests {
         let m: RoutingMode = serde_json::from_str("\"bypass-lan\"").unwrap();
         assert_eq!(m, RoutingMode::Global);
         assert_eq!(serde_json::to_string(&m).unwrap(), "\"global\"");
+    }
+
+    #[test]
+    fn legacy_singbox_stack_field_is_ignored_on_deserialize() {
+        for legacy in ["gvisor", "mixed", "system", "auto"] {
+            let raw = format!(r#"{{"singboxStack":"{legacy}"}}"#);
+            let s: AdvancedSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(s, AdvancedSettings::default(), "{legacy}");
+        }
     }
 
     #[test]

@@ -495,7 +495,6 @@ const en = {
   "settings.routeOnly": "Route only",
   "settings.routeOnlySub": "Use sniffed domain for routing, not connection",
   "settings.strictRoute": "Strict routing (kill-switch)",
-  "settings.singboxStack": "sing-box TUN stack",
   "settings.strictRouteSub": "Force every app through the tunnel with no leaks.",
   "settings.proxyTethering": "Proxy hotspot & tethering traffic",
   "settings.proxyTetheringSub":

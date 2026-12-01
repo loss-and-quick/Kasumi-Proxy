@@ -172,7 +172,7 @@ mod tests {
     use kasumi_core::contract::RunState;
     use kasumi_core::data_path_plan::{AppRouting, HostTraits};
     use kasumi_core::enums::TunEngine;
-    use kasumi_core::state::{AdvancedSettings, ProxyMode, SingboxStack};
+    use kasumi_core::state::{AdvancedSettings, ProxyMode};
 
     #[test]
     fn pong_carries_the_protocol_version() {
@@ -252,7 +252,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(SingboxStack::Gvisor),
         };
         DataPathPlan::resolve(engine, &s, host)
     }

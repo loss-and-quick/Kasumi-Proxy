@@ -27,7 +27,7 @@ use kasumi_core::data_path_plan::{
     AppRouting, DataPathPlan, ExternalTun, HostTraits, LocalPorts, TunPlan,
 };
 use kasumi_core::data_path_state::{DataPathState, HelperSlot, TunSlot};
-use kasumi_core::enums::{CoreEngine, TunEngine, wire_value};
+use kasumi_core::enums::{CoreEngine, TunEngine};
 use kasumi_core::profile::Protocol;
 use kasumi_core::request_identity::{AndroidBuild, DeviceFacts};
 use kasumi_core::singbox_config::{SINGBOX_FORCE_TABLE, SINGBOX_MAIN_TABLE};
@@ -51,12 +51,10 @@ use super::tether_offload::{hw_offload_bypass, restore_hw_offload};
 use super::tethering::{TetherPath, start_tether_watcher, stop_tether_watcher};
 use super::{run_out, silent, ssaid};
 
-/// Every start runs a tun, apps are routed by uid, and the sidecar takes the stack
-/// the settings name.
+/// Every start runs a tun and apps are routed by uid.
 const HOST: HostTraits = HostTraits {
     proxy_modes: false,
     app_routing: AppRouting::PerUid,
-    pinned_singbox_stack: None,
 };
 
 pub struct AndroidPlatform {
@@ -305,7 +303,6 @@ async fn bring_up_tun_helper(
     spec: &HelperSpec,
     iface: &str,
     socks_port: u16,
-    stack: &str,
     opts: &TunOptions,
 ) -> anyhow::Result<()> {
     let log = format!("{DATADIR}/{}", spec.log);
@@ -317,7 +314,6 @@ async fn bring_up_tun_helper(
         socks_port,
         log_path: Path::new(&log),
         cfg_path: Path::new(spec.cfg),
-        stack,
         opts,
     };
     let child = spawn_tun_engine(helper.engine, &spawn)
@@ -341,7 +337,6 @@ async fn bring_up_tun_helper(
 /// bridged to the core, plus per-app routing. A native sing-box tun needs none of
 /// this — it auto_routes its own tun.
 async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow::Result<()> {
-    let stack = wire_value(&ext.stack);
     let mut ifaces = Vec::new();
     for h in plan.helpers() {
         let spec = helper_spec(h);
@@ -352,7 +347,7 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
         let pid = read_pidfile(spec.pidfile).await;
         if !(pid > 0 && pid_matches_bin(pid, spec.bin).await) {
             let target = helper_target(h.slot, &plan.ports);
-            bring_up_tun_helper(h, &spec, &iface, target, &stack, &ext.opts).await?;
+            bring_up_tun_helper(h, &spec, &iface, target, &ext.opts).await?;
         }
         ifaces.push((h.slot, iface));
     }
@@ -865,11 +860,9 @@ impl Platform for AndroidPlatform {
             return;
         }
         // Android specifics the neutral builder must not assume, so they live here:
-        // - The sing-box "system" stack can't grab tun connections in this
-        //   root-binary data-path without sing-box's own nftables output redirect,
-        //   which only catches network-bound sockets when strict_route is on.
-        //   "mixed" runs TCP on that same system stack, so it needs both too.
-        //   (gvisor needs neither.)
+        // - Strip any legacy `stack` field from `tun` inbounds so sing-box 1.15+
+        //   always uses sing-tun's built-in TCP/IP stack without deprecation
+        //   warnings or missing-gVisor errors.
         // - Root (uid 0) must bypass the tun: the daemon and the core itself run as
         //   root, and this per-uid policy model spares root instead of marking
         //   sockets. Prepended to every capture-all tun (one with an `include_uid`
@@ -880,12 +873,8 @@ impl Platform for AndroidPlatform {
                 if ib.get("type").and_then(Value::as_str) != Some("tun") {
                     continue;
                 }
-                if matches!(
-                    ib.get("stack").and_then(Value::as_str),
-                    Some("system" | "mixed")
-                ) {
-                    ib["auto_redirect"] = Value::Bool(true);
-                    ib["strict_route"] = Value::Bool(true);
+                if let Some(obj) = ib.as_object_mut() {
+                    obj.remove("stack");
                 }
                 if ib.get("include_uid").is_none() {
                     let mut uids = ib
@@ -1140,12 +1129,12 @@ mod tests {
     #[test]
     fn tune_config_excludes_root_from_capture_all_tuns() {
         let platform = AndroidPlatform::new();
-        // A neutral build: gvisor main tun with app-filter bypass uids, plus a
-        // force tun with an include_uid allowlist.
+        // A neutral build: default built-in stack (no `stack` field) main tun with
+        // app-filter bypass uids, plus a force tun with an include_uid allowlist.
         let mut cfg = serde_json::json!({ "inbounds": [
-            { "type": "tun", "tag": "tun-in", "stack": "gvisor",
+            { "type": "tun", "tag": "tun-in",
               "exclude_uid": [10001] },
-            { "type": "tun", "tag": "tun-force", "stack": "gvisor",
+            { "type": "tun", "tag": "tun-force",
               "include_uid": [10002] },
             { "type": "mixed", "tag": "socks-in" },
         ] });
@@ -1167,20 +1156,21 @@ mod tests {
 
         // A capture-all tun without any app filter still gets the root exclusion.
         let mut cfg = serde_json::json!({ "inbounds": [
-            { "type": "tun", "tag": "tun-in", "stack": "gvisor" },
+            { "type": "tun", "tag": "tun-in" },
         ] });
         platform.tune_config(CoreEngine::SingBox, &mut cfg);
         assert_eq!(cfg["inbounds"][0]["exclude_uid"], serde_json::json!([0]));
+        assert!(cfg["inbounds"][0].get("auto_redirect").is_none());
 
-        // The system and mixed stacks (kernel TCP) additionally need sing-box's own
-        // output redirect.
-        for stack in ["system", "mixed"] {
+        // Legacy `stack` values are stripped so sing-box 1.15+ uses sing-tun's
+        // built-in TCP/IP stack without deprecation warnings.
+        for stack in ["gvisor", "mixed", "system"] {
             let mut cfg = serde_json::json!({ "inbounds": [
                 { "type": "tun", "tag": "tun-in", "stack": stack },
             ] });
             platform.tune_config(CoreEngine::SingBox, &mut cfg);
-            assert_eq!(cfg["inbounds"][0]["auto_redirect"], true, "{stack}");
-            assert_eq!(cfg["inbounds"][0]["strict_route"], true, "{stack}");
+            assert!(cfg["inbounds"][0].get("stack").is_none(), "{stack}");
+            assert!(cfg["inbounds"][0].get("auto_redirect").is_none(), "{stack}");
             assert_eq!(cfg["inbounds"][0]["exclude_uid"], serde_json::json!([0]));
         }
 

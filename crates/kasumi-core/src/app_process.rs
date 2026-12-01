@@ -27,7 +27,6 @@ pub fn sees_processes(engine: CoreEngine, s: &AdvancedSettings) -> bool {
     let host = HostTraits {
         proxy_modes: true,
         app_routing: AppRouting::PerProcess,
-        pinned_singbox_stack: None,
     };
     DataPathPlan::resolve(engine, s, host).sees_processes()
 }

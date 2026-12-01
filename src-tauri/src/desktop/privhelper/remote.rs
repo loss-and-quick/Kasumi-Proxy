@@ -348,7 +348,7 @@ impl Drop for RemoteTestCore {
 mod tests {
     use kasumi_core::data_path_plan::AppRouting;
     use kasumi_core::enums::CoreEngine;
-    use kasumi_core::state::{AdvancedSettings, ProxyMode, SingboxStack};
+    use kasumi_core::state::{AdvancedSettings, ProxyMode};
 
     use super::*;
 
@@ -371,7 +371,6 @@ mod tests {
         let host = HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: Some(SingboxStack::Gvisor),
         };
         let plan = |engine, mode| {
             let s = AdvancedSettings {

@@ -112,7 +112,6 @@ mod tests {
     const HOST: HostTraits = HostTraits {
         proxy_modes: true,
         app_routing: AppRouting::PerProcess,
-        pinned_singbox_stack: None,
     };
 
     fn with_mode(c: &CoreConfig, mode: ProxyMode) -> CoreConfig {
@@ -353,12 +352,11 @@ mod tests {
     #[test]
     fn the_routing_in_front_of_a_helper_counts_as_change() {
         use crate::data_path_plan::AppRouting;
-        use crate::state::{AppFilterMode, SingboxStack};
+        use crate::state::AppFilterMode;
 
         let android = HostTraits {
             proxy_modes: false,
             app_routing: AppRouting::PerUid,
-            pinned_singbox_stack: None,
         };
         let p = parse_share_link("vless://u@e.x:443?type=tcp&security=tls&sni=s", None).unwrap();
         let build = |s: &AdvancedSettings, host| {
@@ -380,7 +378,6 @@ mod tests {
                     .insert("org.bank:10300".into(), AppFilterMode::Bypass);
             },
             |s: &mut AdvancedSettings| s.strict_route = true,
-            |s: &mut AdvancedSettings| s.singbox_stack = SingboxStack::System,
         ] {
             let mut s2 = s.clone();
             edit(&mut s2);

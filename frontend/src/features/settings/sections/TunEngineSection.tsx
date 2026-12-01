@@ -40,19 +40,11 @@ const ENGINE_LABEL: Record<TunEngine, string> = {
 // edited, comes from Rust (`TUN_KNOBS_BY_ENGINE`); this only names them. A field
 // without a label here still renders, under its raw name.
 const KNOB_LABEL: Partial<Record<keyof AdvancedSettings_Serialize, DictKey>> = {
-  singboxStack: "settings.singboxStack",
   tunConnectTimeoutMs: "settings.tunConnectTimeout",
   tunTcpRwTimeoutMs: "settings.tunTcpRwTimeout",
   tunUdpRwTimeoutMs: "settings.tunUdpRwTimeout",
   tunTcpBufferSize: "settings.tunTcpBuffer",
   tunUdpRecvBufferSize: "settings.tunUdpRecvBuffer",
-};
-
-// Display names for choice values that are proper names; others show as-is.
-const OPTION_LABEL: Record<string, string> = {
-  gvisor: "gVisor",
-  system: "System",
-  mixed: "Mixed",
 };
 
 // Every engine any core can use, in first-seen order (the settings list order).
@@ -218,7 +210,7 @@ function TunKnobRow({
           ariaLabel={label}
           value={String(current ?? "")}
           onChange={write}
-          options={spec.options.map((o) => ({ value: o, label: OPTION_LABEL[o] ?? o }))}
+          options={spec.options.map((o) => ({ value: o, label: o }))}
         />
       ) : (
         <NumberInput

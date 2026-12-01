@@ -85,7 +85,6 @@ impl Platform for RecordingPlatform {
         HostTraits {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
-            pinned_singbox_stack: None,
         }
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {

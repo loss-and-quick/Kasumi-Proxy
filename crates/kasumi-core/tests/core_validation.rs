@@ -46,7 +46,7 @@ use kasumi_core::share::parse_share_link;
 use kasumi_core::singbox_config::{SINGBOX_ESCAPE_MARK, apply_singbox_cache_file};
 use kasumi_core::state::{
     AdvancedSettings, DomainStrategy, LogLevel, MuxXudp443, ProxyMode, RoutingMode, RoutingRule,
-    SingboxFragment, SingboxStack, force_socks_port,
+    SingboxFragment, force_socks_port,
 };
 use kasumi_core::sub_ingest::{IngestInput, ingest};
 use kasumi_core::xray_config::{
@@ -1078,25 +1078,6 @@ fn settings_variants() -> Vec<(&'static str, AdvancedSettings, Vec<RoutingRule>,
             vec![],
             false,
         ),
-        // Non-default sing-box tun stacks (gvisor is the default, swept above).
-        (
-            "stack-system",
-            AdvancedSettings {
-                singbox_stack: SingboxStack::System,
-                ..Default::default()
-            },
-            vec![],
-            false,
-        ),
-        (
-            "stack-mixed",
-            AdvancedSettings {
-                singbox_stack: SingboxStack::Mixed,
-                ..Default::default()
-            },
-            vec![],
-            false,
-        ),
         // Every sing-box TLS fragment method (xray ignores the choice).
         (
             "fragment-record",
@@ -1149,12 +1130,14 @@ fn settings_variants() -> Vec<(&'static str, AdvancedSettings, Vec<RoutingRule>,
             vec![],
             true,
         ),
-        // TUN exclude CIDRs (docker bridge networks) — sing-box emits
-        // `route_exclude_address` on the tun inbound; both cores must accept it.
+        // TUN exclude CIDRs and bare IPs (normalized to /32 and /128) — sing-box
+        // emits `route_exclude_address` on the tun inbound; both cores must accept it.
         (
             "tun-exclude",
             AdvancedSettings {
-                tun_exclude_addresses: Some("172.17.0.0/16, 172.18.0.0/16".into()),
+                tun_exclude_addresses: Some(
+                    "192.168.1.1, 2001:db8::1, 172.17.0.0/16, 172.18.0.0/16".into(),
+                ),
                 ..Default::default()
             },
             vec![],
@@ -1274,7 +1257,6 @@ fn find_asset_dir() -> PathBuf {
 const HOST: HostTraits = HostTraits {
     proxy_modes: true,
     app_routing: AppRouting::PerProcess,
-    pinned_singbox_stack: None,
 };
 
 fn build_config(

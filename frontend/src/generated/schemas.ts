@@ -4,10 +4,6 @@ export const TunEngineSchema = z.union([z.literal("hev"), z.literal("singbox-tun
 export type TunEngine = z.infer<typeof TunEngineSchema>;
 
 
-export const SingboxStackSchema = z.union([z.literal("gvisor"), z.literal("mixed"), z.literal("system")]);
-export type SingboxStack = z.infer<typeof SingboxStackSchema>;
-
-
 export const SingboxFragmentSchema = z.union([z.literal("both"), z.literal("record"), z.literal("segment")]);
 export type SingboxFragment = z.infer<typeof SingboxFragmentSchema>;
 
@@ -80,7 +76,6 @@ export const AdvancedSettings_SerializeSchema = z.object({
 	domainStrategy4Singbox: SingboxDomainStrategySchema,
 	strictRoute: z.boolean(),
 	proxyTethering: z.boolean(),
-	singboxStack: SingboxStackSchema,
 	dnsViaProxy: z.boolean(),
 	fakeDns: z.boolean(),
 	preferIpv6: z.boolean(),
@@ -164,7 +159,6 @@ export const AdvancedSettings_DeserializeSchema = z.object({
 	domainStrategy4Singbox: SingboxDomainStrategySchema.optional(),
 	strictRoute: z.boolean().optional(),
 	proxyTethering: z.boolean().optional(),
-	singboxStack: SingboxStackSchema.optional(),
 	dnsViaProxy: z.boolean().optional(),
 	fakeDns: z.boolean().optional(),
 	preferIpv6: z.boolean().optional(),
