@@ -19,7 +19,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use kasumi_backend::platform::{Platform, StopDataPath, TestCore};
 use kasumi_log::{Area, ks_debug, ks_warn};
 
-use super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest};
+use super::proto::{
+    PROTOCOL_VERSION, PrivReply, PrivRequest, WireReply, WireRequest, extract_request_id,
+};
 use super::transport::{BoxRead, BoxWrite};
 
 /// Generous vs the longest single test (~18 s): a core still registered this long
@@ -316,27 +318,184 @@ pub(crate) async fn serve_conn(
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<PrivRequest>(&line) {
-            Ok(req) => {
-                ks_debug!(Area::Helper, "request: {req:?}");
-                server.dispatch(req).await
+        let wire_reply = match serde_json::from_str::<WireRequest>(&line) {
+            Ok(wire) => {
+                ks_debug!(Area::Helper, "request {}: {:?}", wire.id, wire.req);
+                let reply = server.dispatch(wire.req).await;
+                WireReply {
+                    id: Some(wire.id),
+                    reply,
+                }
+            }
+            Err(_) if is_legacy_ping(&line) => {
+                ks_debug!(Area::Helper, "legacy ping without id");
+                WireReply {
+                    id: None,
+                    reply: PrivReply::Pong {
+                        protocol: Some(PROTOCOL_VERSION),
+                    },
+                }
             }
             Err(e) => {
                 ks_warn!(Area::Helper, "malformed request: {e}");
-                PrivReply::Err {
-                    message: format!("malformed request: {e}"),
+                WireReply {
+                    id: extract_request_id(&line),
+                    reply: PrivReply::Err {
+                        message: format!("malformed request: {e}"),
+                    },
                 }
             }
         };
-        if let PrivReply::Err { message } = &reply {
+        if let PrivReply::Err { message } = &wire_reply.reply {
             ks_warn!(Area::Helper, "reply error: {message}");
         }
-        let mut buf = serde_json::to_vec(&reply)?;
+        let mut buf = serde_json::to_vec(&wire_reply)?;
         buf.push(b'\n');
         write.write_all(&buf).await?;
         write.flush().await?;
     }
     Ok(())
+}
+
+fn is_legacy_ping(line: &str) -> bool {
+    matches!(
+        serde_json::from_str::<PrivRequest>(line),
+        Ok(PrivRequest::Ping)
+    ) && serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .is_some_and(|v| v.get("id").is_none())
+}
+
+#[cfg(test)]
+mod serve_conn_tests {
+    use async_trait::async_trait;
+    use kasumi_backend::net::ProxyStatus;
+    use kasumi_backend::platform::{BackendPaths, Engine, PlatformCapabilities, StopDataPath};
+    use kasumi_core::contract::ServiceState;
+    use kasumi_core::data_path_plan::{DataPathPlan, HostTraits};
+
+    use super::*;
+
+    struct DummyPlatform;
+
+    #[async_trait]
+    impl Platform for DummyPlatform {
+        fn paths(&self) -> &BackendPaths {
+            unimplemented!()
+        }
+        fn host_traits(&self) -> HostTraits {
+            unimplemented!()
+        }
+        async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn service_state(&self) -> anyhow::Result<ServiceState> {
+            unimplemented!()
+        }
+        async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+            unimplemented!()
+        }
+        fn core_path(&self, _engine: Engine) -> std::path::PathBuf {
+            unimplemented!()
+        }
+        async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_conn_echoes_id_and_preserves_id_on_malformed_requests() {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (srv_read, srv_write) = tokio::io::split(server_stream);
+        let (cli_read, mut cli_write) = tokio::io::split(client_stream);
+
+        let server = Server::new(Arc::new(DummyPlatform), None);
+        let task = tokio::spawn(serve_conn(server, Box::new(srv_read), Box::new(srv_write)));
+
+        let mut lines = BufReader::new(cli_read).lines();
+
+        cli_write
+            .write_all(b"{\"id\":11,\"op\":\"ping\"}\n")
+            .await
+            .unwrap();
+        cli_write
+            .write_all(b"{\"id\":12,\"op\":\"unknown_op\"}\n")
+            .await
+            .unwrap();
+        cli_write.write_all(b"{not json\n").await.unwrap();
+        cli_write.flush().await.unwrap();
+        cli_write.shutdown().await.unwrap();
+
+        let r1: WireReply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            r1,
+            WireReply {
+                id: Some(11),
+                reply: PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                },
+            }
+        );
+
+        let r2: WireReply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2.id, Some(12));
+        assert!(matches!(r2.reply, PrivReply::Err { .. }));
+
+        let r3: WireReply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3.id, None);
+        assert!(matches!(r3.reply, PrivReply::Err { .. }));
+
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_conn_answers_legacy_ping_without_id_and_rejects_other_idless_requests() {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (srv_read, srv_write) = tokio::io::split(server_stream);
+        let (cli_read, mut cli_write) = tokio::io::split(client_stream);
+
+        let server = Server::new(Arc::new(DummyPlatform), None);
+        let task = tokio::spawn(serve_conn(server, Box::new(srv_read), Box::new(srv_write)));
+
+        let mut lines = BufReader::new(cli_read).lines();
+
+        cli_write.write_all(b"{\"op\":\"ping\"}\n").await.unwrap();
+        cli_write
+            .write_all(b"{\"op\":\"boot_init\"}\n")
+            .await
+            .unwrap();
+        cli_write.flush().await.unwrap();
+        cli_write.shutdown().await.unwrap();
+
+        let raw_ping = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            raw_ping,
+            format!(r#"{{"reply":"pong","protocol":{PROTOCOL_VERSION}}}"#)
+        );
+        let ping_reply: WireReply = serde_json::from_str(&raw_ping).unwrap();
+        assert_eq!(
+            ping_reply,
+            WireReply {
+                id: None,
+                reply: PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                },
+            }
+        );
+
+        let boot_reply: WireReply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(boot_reply.id, None);
+        assert!(matches!(boot_reply.reply, PrivReply::Err { .. }));
+
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

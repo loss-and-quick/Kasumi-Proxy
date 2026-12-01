@@ -11,8 +11,9 @@
 //! never has to read what root wrote (no shared-ownership/permission dance).
 //!
 //! Framing is one JSON object per line (newline-delimited): the GUI writes a
-//! [`PrivRequest`], the helper writes exactly one [`PrivReply`], correlated
-//! positionally over the connection.
+//! [`WireRequest`] carrying a monotonic `id`, and the helper writes a
+//! [`WireReply`] echoing that `id` so cancelled calls cannot desynchronize
+//! subsequent replies.
 //!
 //! [`Platform`]: kasumi_backend::platform::Platform
 
@@ -26,7 +27,34 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
+
+/// Wire envelope for a request sent from the GUI to the helper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub req: PrivRequest,
+}
+
+/// Wire envelope for a reply sent from the helper to the GUI.
+/// `id` is `None` only for legacy pre-handshake replies or malformed requests
+/// whose JSON lacked a valid `u64` `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub reply: PrivReply,
+}
+
+/// Extract a numeric `"id"` field from a raw JSON line when full `WireRequest`
+/// deserialization fails, so error replies still correlate with the caller's ID.
+pub(crate) fn extract_request_id(line: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("id").and_then(serde_json::Value::as_u64))
+}
 
 /// A privileged operation the GUI asks the helper to perform. Mirrors the
 /// privilege-needing methods of `Platform`.
@@ -256,9 +284,8 @@ mod tests {
         DataPathPlan::resolve(engine, &s, host)
     }
 
-    #[test]
-    fn requests_round_trip() {
-        for r in [
+    fn all_requests() -> Vec<PrivRequest> {
+        vec![
             PrivRequest::Ping,
             PrivRequest::BootInit,
             PrivRequest::StartDataPath {
@@ -288,17 +315,23 @@ mod tests {
                 port: 443,
                 timeout_ms: 3000,
             },
-        ] {
-            req_roundtrip(&r);
-        }
+            PrivRequest::ProbeTlsCert {
+                host: "p.example".into(),
+                port: 443,
+                sni: Some("p.example".into()),
+                alpn: vec!["h2".into(), "http/1.1".into()],
+                insecure: true,
+                disable_sni: false,
+            },
+        ]
     }
 
-    #[test]
-    fn replies_round_trip() {
-        for r in [
+    fn all_replies() -> Vec<PrivReply> {
+        vec![
             PrivReply::Pong {
                 protocol: Some(PROTOCOL_VERSION),
             },
+            PrivReply::Pong { protocol: None },
             PrivReply::Ok,
             PrivReply::State(ServiceState {
                 state: RunState::Connecting,
@@ -315,20 +348,123 @@ mod tests {
                 http_port: 10809,
                 force_port: Some(10810),
             },
+            PrivReply::Proxy {
+                running: false,
+                socks_port: 10808,
+                http_port: 10809,
+                force_port: None,
+            },
             PrivReply::Healthy {
                 healthy: Some(false),
             },
             PrivReply::TestCoreSpawned { handle: 7 },
             PrivReply::Latency { ms: Some(12) },
             PrivReply::Latency { ms: None },
+            PrivReply::TlsCert {
+                cert: Some(Box::new(kasumi_backend::commands::TlsCertInfo {
+                    sha256_hex: "abcd".into(),
+                    sha256_base64: "q80=".into(),
+                    subject: "CN=example".into(),
+                    issuer: "CN=issuer".into(),
+                    valid_until: Some("2030-01-01T00:00:00Z".into()),
+                })),
+            },
+            PrivReply::TlsCert { cert: None },
             PrivReply::Err {
                 message: "boom".into(),
             },
             PrivReply::OtherSession { owner: Some(2) },
             PrivReply::OtherSession { owner: None },
-        ] {
+        ]
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        for r in all_requests() {
+            req_roundtrip(&r);
+        }
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        for r in all_replies() {
             reply_roundtrip(&r);
         }
+    }
+
+    #[test]
+    fn wire_requests_round_trip() {
+        for (idx, req) in all_requests().into_iter().enumerate() {
+            let wire = WireRequest {
+                id: (idx as u64) + 1,
+                req,
+            };
+            let line = serde_json::to_string(&wire).unwrap();
+            assert!(!line.contains('\n'), "framing assumes single-line JSON");
+            assert_eq!(serde_json::from_str::<WireRequest>(&line).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn wire_replies_round_trip() {
+        for (idx, reply) in all_replies().into_iter().enumerate() {
+            for id in [Some((idx as u64) + 1), None] {
+                let wire = WireReply {
+                    id,
+                    reply: reply.clone(),
+                };
+                let line = serde_json::to_string(&wire).unwrap();
+                assert!(!line.contains('\n'), "framing assumes single-line JSON");
+                assert_eq!(serde_json::from_str::<WireReply>(&line).unwrap(), wire);
+            }
+        }
+    }
+
+    #[test]
+    fn wire_reply_deserializes_legacy_pong_without_id() {
+        let bare: WireReply = serde_json::from_str(r#"{"reply":"pong"}"#).unwrap();
+        assert_eq!(
+            bare,
+            WireReply {
+                id: None,
+                reply: PrivReply::Pong { protocol: None },
+            }
+        );
+
+        let v5: WireReply = serde_json::from_str(r#"{"reply":"pong","protocol":5}"#).unwrap();
+        assert_eq!(
+            v5,
+            WireReply {
+                id: None,
+                reply: PrivReply::Pong { protocol: Some(5) },
+            }
+        );
+    }
+
+    #[test]
+    fn wire_reply_serializes_id_only_when_present() {
+        let with_id = serde_json::to_string(&WireReply {
+            id: Some(42),
+            reply: PrivReply::Ok,
+        })
+        .unwrap();
+        assert_eq!(with_id, r#"{"id":42,"reply":"ok"}"#);
+
+        let without_id = serde_json::to_string(&WireReply {
+            id: None,
+            reply: PrivReply::Ok,
+        })
+        .unwrap();
+        assert_eq!(without_id, r#"{"reply":"ok"}"#);
+    }
+
+    #[test]
+    fn extract_request_id_handles_valid_and_malformed_lines() {
+        assert_eq!(extract_request_id(r#"{"id":7,"op":"unknown_op"}"#), Some(7));
+        assert_eq!(extract_request_id(r#"{"op":"ping"}"#), None);
+        assert_eq!(extract_request_id(r#"{"id":"7","op":"ping"}"#), None);
+        assert_eq!(extract_request_id(r#"{"id":-1,"op":"ping"}"#), None);
+        assert_eq!(extract_request_id("{not json"), None);
     }
 
     /// The tag keys (`op` / `reply`) are distinct so a reply can't be misread as a

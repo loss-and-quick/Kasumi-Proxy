@@ -304,13 +304,21 @@ async fn refuse(pipe: tokio::net::windows::named_pipe::NamedPipeServer, owner: O
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (read, mut write) = tokio::io::split(pipe);
     let mut lines = BufReader::new(read).lines();
-    let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+    let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
     else {
         return;
     };
-    if let Ok(mut line) = serde_json::to_vec(&super::proto::PrivReply::OtherSession { owner }) {
-        line.push(b'\n');
-        let _ = write.write_all(&line).await;
+    let id = serde_json::from_str::<super::proto::WireRequest>(&line)
+        .map(|w| w.id)
+        .ok()
+        .or_else(|| super::proto::extract_request_id(&line));
+    let reply = super::proto::WireReply {
+        id,
+        reply: super::proto::PrivReply::OtherSession { owner },
+    };
+    if let Ok(mut buf) = serde_json::to_vec(&reply) {
+        buf.push(b'\n');
+        let _ = write.write_all(&buf).await;
         let _ = write.flush().await;
     }
 }
