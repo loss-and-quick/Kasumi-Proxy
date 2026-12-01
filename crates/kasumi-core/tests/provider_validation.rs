@@ -438,20 +438,329 @@ fn rule_tag_is_kept_as_rule_metadata() {
 }
 
 #[test]
-fn unknown_rule_condition_keys_are_still_rejected() {
-    let cfg = json!({
+fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
+    let webhook_cfg = json!({
         "outbounds": [server("node-a")],
         "routing": {
             "rules": [
-                { "type": "field", "sourceTag": ["x"], "outboundTag": "node-a" }
+                {
+                    "type": "field",
+                    "webhook": { "url": "https://example.org/hook" },
+                    "outboundTag": "node-a"
+                }
             ]
         }
     });
-    let err = sanitize_provider_xray(&cfg).unwrap_err();
-    assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "unsupported rule field"),
-        "expected rejection of unknown rule key, got: {err:?}"
+    let err = sanitize_provider_xray(&webhook_cfg).unwrap_err();
+    assert_eq!(
+        err,
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].webhook".into(),
+            reason: "unsupported rule field",
+        }
     );
+
+    for (bad_key, bad_val, expected_canon) in [
+        ("Domain", json!(["example.com"]), "domain"),
+        ("OutboundTag", json!("node-a"), "outboundTag"),
+        ("RuleTag", json!("ctx"), "ruleTag"),
+        ("\u{017f}ourceIP", json!(["10.0.0.0/8"]), "sourceIP"),
+        ("networ\u{212a}", json!("tcp"), "network"),
+        (
+            "Webhook",
+            json!({ "url": "https://example.org/hook" }),
+            "webhook",
+        ),
+    ] {
+        let mut rule = serde_json::Map::new();
+        rule.insert("type".into(), "field".into());
+        rule.insert(bad_key.into(), bad_val);
+        if bad_key != "OutboundTag" {
+            rule.insert("outboundTag".into(), "node-a".into());
+        }
+        let cfg = json!({
+            "outbounds": [server("node-a")],
+            "routing": { "rules": [Value::Object(rule)] }
+        });
+        let err = sanitize_provider_xray(&cfg).unwrap_err();
+        assert_eq!(
+            err,
+            SanitizeError::Incompatible {
+                path: format!("routing.rules[0].{expected_canon}"),
+                reason: "non-canonical schema field alias",
+            },
+            "non-canonical rule key {bad_key} must be rejected"
+        );
+    }
+
+    // Direct ProviderFragment::build still rejects unstripped unknown rule keys.
+    let direct_err = ProviderFragment::build(
+        vec![server("node-a")],
+        Some(&json!({
+            "rules": [{ "type": "field", "sourceTag": ["x"], "outboundTag": "node-a" }]
+        })),
+        None,
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(
+        direct_err,
+        SanitizeError::Incompatible {
+            path: "routing.rules[0].sourceTag".into(),
+            reason: "unsupported rule field",
+        }
+    );
+}
+
+#[test]
+fn inert_rule_metadata_keys_are_stripped_with_warning_and_idempotent() {
+    let cfg = json!({
+        "outbounds": [
+            loopback(Some("lb-entry"), "v-context"),
+            server("exit"),
+            server("fallback")
+        ],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "tag": "ctx-label",
+                    "remarks": "context route",
+                    "inboundTag": ["v-context"],
+                    "network": "tcp,udp",
+                    "outboundTag": "exit"
+                },
+                {
+                    "type": "field",
+                    "tag": "ads-block",
+                    "comment": "external rule",
+                    "domain": ["geosite:category-ads"],
+                    "outboundTag": "fallback"
+                },
+                {
+                    "tag": "default-entry",
+                    "id": 42,
+                    "enabled": true,
+                    "network": "tcp,udp",
+                    "outboundTag": "lb-entry"
+                }
+            ]
+        }
+    });
+
+    let sanitized = sanitize_provider_xray(&cfg).expect("inert rule keys must be stripped");
+    assert!(sanitized.dropped.contains(&"routing.rules[0]".to_string()));
+    assert!(sanitized.dropped.contains(&"routing.rules[1]".to_string()));
+    assert!(sanitized.dropped.contains(&"routing.rules[2]".to_string()));
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("lb-entry".into())
+    );
+    assert_eq!(sanitized.fragment.contexts.len(), 1);
+
+    let persisted = sanitized.into_provider_json();
+    let rules = persisted["routing"]["rules"].as_array().unwrap();
+    assert!(rules[0].get("tag").is_none());
+    assert!(rules[0].get("remarks").is_none());
+    assert!(rules[1].get("tag").is_none());
+    assert!(rules[1].get("comment").is_none());
+    assert!(rules[2].get("tag").is_none());
+    assert!(rules[2].get("id").is_none());
+    assert!(rules[2].get("enabled").is_none());
+
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize succeeds");
+    assert_eq!(resanitized.dropped, vec!["routing.rules[1]".to_string()]);
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+
+    let rendered = resanitized
+        .fragment
+        .render(&persisted.to_string())
+        .expect("render succeeds");
+    assert_eq!(rendered.outbounds[0]["tag"], "proxy");
+    assert!(matches!(
+        rendered.target,
+        Target::Outbound(ref t) if t.starts_with("ks-provider:") && t.ends_with(":o:00000000:")
+    ));
+    assert_eq!(rendered.rules.len(), 2);
+}
+
+#[test]
+fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejected() {
+    let cfg = json!({
+        "outbounds": [server("node-a"), server("node-b")],
+        "observatory": {
+            "tag": "obs-label",
+            "comment": "ignored by xray",
+            "subjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204",
+            "probeInterval": "10s"
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("inert observatory keys stripped");
+    assert!(sanitized.dropped.contains(&"observatory".to_string()));
+    let persisted = sanitized.into_provider_json();
+    assert!(persisted["observatory"].get("tag").is_none());
+    assert!(persisted["observatory"].get("comment").is_none());
+    let again = sanitize_provider_xray(&persisted).expect("re-sanitize succeeds");
+    assert!(again.dropped.is_empty());
+
+    let burst_cfg = json!({
+        "outbounds": [server("node-a")],
+        "burstObservatory": {
+            "comment": "outer label",
+            "subjectSelector": ["node-"],
+            "pingConfig": {
+                "comment": "inner label",
+                "destination": "https://example.org/generate_204",
+                "interval": "10s",
+                "timeout": "2s",
+                "sampling": 1
+            }
+        }
+    });
+    let burst_sanitized =
+        sanitize_provider_xray(&burst_cfg).expect("inert burstObservatory keys stripped");
+    assert!(
+        burst_sanitized
+            .dropped
+            .contains(&"burstObservatory".to_string())
+    );
+    assert!(
+        burst_sanitized
+            .dropped
+            .contains(&"burstObservatory.pingConfig".to_string())
+    );
+    let burst_persisted = burst_sanitized.into_provider_json();
+    assert!(burst_persisted["burstObservatory"].get("comment").is_none());
+    assert!(
+        burst_persisted["burstObservatory"]["pingConfig"]
+            .get("comment")
+            .is_none()
+    );
+    let burst_again = sanitize_provider_xray(&burst_persisted).expect("re-sanitize succeeds");
+    assert!(burst_again.dropped.is_empty());
+
+    // Non-canonical casing of real observatory / pingConfig keys is still rejected.
+    let bad_obs = json!({
+        "outbounds": [server("node-a")],
+        "observatory": {
+            "SubjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204"
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&bad_obs).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "observatory.subjectSelector".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let bad_ping = json!({
+        "outbounds": [server("node-a")],
+        "burstObservatory": {
+            "subjectSelector": ["node-"],
+            "pingConfig": {
+                "Destination": "https://example.org/generate_204",
+                "interval": "10s",
+                "timeout": "2s",
+                "sampling": 1
+            }
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&bad_ping).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "burstObservatory.pingConfig.destination".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    // Conflicting probeURL and probeUrl spellings cannot bypass probe URL validation.
+    let conflicting_obs = json!({
+        "outbounds": [server("node-a")],
+        "observatory": {
+            "subjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204",
+            "probeUrl": "http://127.0.0.1/"
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&conflicting_obs).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "observatory.probeUrl".into(),
+            reason: "conflicting probeURL and probeUrl fields",
+        }
+    );
+
+    // Unicode simple-case-folding aliases (Go encoding/json) are rejected across
+    // observatory, balancers, outbounds, and streamSettings, while unrelated
+    // non-canonical inert metadata still strips cleanly.
+    let unicode_obs = json!({
+        "outbounds": [server("node-a")],
+        "observatory": {
+            "\u{017f}ubjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204"
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_obs).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "observatory.subjectSelector".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let unicode_balancer = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "balancers": [{
+                "tag": "bal",
+                "\u{017f}elector": ["node-"]
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "bal" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_balancer).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.balancers[0].selector".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let unicode_stream = json!({
+        "outbounds": [{
+            "tag": "node-a",
+            "protocol": "vless",
+            "settings": { "vnext": [{ "address": "example.com", "port": 443, "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }] }] },
+            "streamSettings": {
+                "\u{017f}ockopt": { "mark": 255 }
+            }
+        }]
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unicode_stream).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "outbounds[0].streamSettings.sockopt".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+
+    let inert_unicode_meta = json!({
+        "outbounds": [server("node-a")],
+        "routing": {
+            "rules": [{
+                "type": "field",
+                "\u{017f}omeInertNote": "ignored",
+                "domain": ["example.com"],
+                "outboundTag": "node-a"
+            }]
+        }
+    });
+    let inert_ok = sanitize_provider_xray(&inert_unicode_meta).expect("inert non-alias key strips");
+    assert!(inert_ok.dropped.contains(&"routing.rules[0]".to_string()));
 }
 
 #[test]
@@ -659,7 +968,24 @@ fn omission_diagnostics_do_not_copy_unknown_metadata_keys() {
     let marker = "private-metadata-marker";
     let mut outbound = server("exit");
     outbound["streamSettings"][marker] = json!({ "masterKeyLog": "unused-output.log" });
-    let sanitized = sanitize_provider_xray(&json!({ "outbounds": [outbound] })).unwrap();
+    let cfg = json!({
+        "outbounds": [outbound],
+        "routing": {
+            "rules": [{
+                "type": "field",
+                marker: "rule-secret",
+                "network": "tcp,udp",
+                "outboundTag": "exit"
+            }]
+        },
+        "observatory": {
+            marker: "obs-secret",
+            "subjectSelector": ["exit"],
+            "probeURL": "https://example.org/generate_204",
+            "probeInterval": "10s"
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).unwrap();
     assert!(sanitized.dropped.iter().all(|path| !path.contains(marker)));
 }
 

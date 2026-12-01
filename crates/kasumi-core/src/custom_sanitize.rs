@@ -10,8 +10,13 @@ use std::fmt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::provider_graph::{ProviderFragment, validate_stream_security};
+use crate::provider_graph::{
+    ALLOWED_BURST_OBSERVATORY_KEYS, ALLOWED_OBSERVATORY_KEYS, ALLOWED_PING_CONFIG_KEYS,
+    BALANCER_KEYS, ProviderFragment, RULE_METADATA_KEYS, UNSUPPORTED_XRAY_RULE_KEYS,
+    validate_stream_security,
+};
 use crate::sub_ingest::limits;
+use crate::xray_config::XRAY_RULE_CONDITIONS;
 
 /// Outbound protocols a provider config may use.
 const PROTOCOLS: [&str; 12] = [
@@ -183,30 +188,18 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
         return Err(SanitizeError::NoProxyOutbound);
     }
 
-    let routing = top.get("routing");
+    let routing = sanitize_routing(top.get("routing"), &mut dropped)?;
     let remarks = top
         .get("remarks")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let observatory = top.get("observatory");
-    let mut burst_observatory = top.get("burstObservatory").cloned();
-    if let Some(Value::Object(bo)) = &mut burst_observatory
-        && let Some(Value::Object(pc)) = bo.get_mut("pingConfig")
-    {
-        // Direct reachability diagnostics belong to Kasumi. `tag` is an inert
-        // provider label: Xray's HealthPingConfig has no such field.
-        for field in ["connectivity", "tag"] {
-            let path = format!("burstObservatory.pingConfig.{field}");
-            if pc.remove(field).is_some() && !dropped.contains(&path) {
-                dropped.push(path);
-            }
-        }
-    }
+    let observatory = sanitize_observatory(top.get("observatory"), &mut dropped)?;
+    let burst_observatory = sanitize_burst_observatory(top.get("burstObservatory"), &mut dropped)?;
 
     let fragment = ProviderFragment::build(
         outbounds,
-        routing,
-        observatory,
+        routing.as_ref(),
+        observatory.as_ref(),
         burst_observatory.as_ref(),
         &ingress_tags,
     )?;
@@ -233,14 +226,209 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
 
     Ok(SanitizedXray {
         outbounds: sanitized_outbounds,
-        routing: routing.cloned(),
+        routing,
         remarks,
-        observatory: observatory.cloned(),
+        observatory,
         burst_observatory,
         ingress_tags,
         dropped,
         fragment,
     })
+}
+
+fn push_dropped(dropped: &mut Vec<String>, path: impl Into<String>) {
+    let path = path.into();
+    if !dropped.contains(&path) {
+        dropped.push(path);
+    }
+}
+
+fn fold_simple_ascii(c: char) -> char {
+    match c {
+        '\u{017F}' => 's',
+        '\u{212A}' => 'k',
+        _ => c.to_ascii_lowercase(),
+    }
+}
+
+/// Match Go `encoding/json`'s `unicode.SimpleFold` against ASCII schema keys:
+/// `ſ` (U+017F) folds to `s` and `K` (U+212A) folds to `k`, the only non-ASCII
+/// code points in Unicode simple case folding that map to ASCII letters.
+pub(crate) fn eq_ignore_simple_case(a: &str, b: &str) -> bool {
+    let mut ac = a.chars();
+    let mut bc = b.chars();
+    loop {
+        match (ac.next(), bc.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x != y && fold_simple_ascii(x) != fold_simple_ascii(y) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn ends_with_simple_case(haystack: &str, suffix: &str) -> bool {
+    let suffix_len = suffix.chars().count();
+    let hay_len = haystack.chars().count();
+    let Some(skip) = hay_len.checked_sub(suffix_len) else {
+        return false;
+    };
+    let tail: String = haystack.chars().skip(skip).collect();
+    eq_ignore_simple_case(&tail, suffix)
+}
+
+fn reject_non_canonical_keys(
+    obj: &Map<String, Value>,
+    canonical_keys: &[&str],
+    base_path: &str,
+) -> Result<(), SanitizeError> {
+    for k in obj.keys() {
+        if !canonical_keys.contains(&k.as_str())
+            && let Some(&canon) = canonical_keys.iter().find(|c| eq_ignore_simple_case(c, k))
+        {
+            return Err(SanitizeError::Incompatible {
+                path: format!("{base_path}.{canon}"),
+                reason: "non-canonical schema field alias",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_routing(
+    routing: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = routing else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(r_obj) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+
+    reject_non_canonical_keys(r_obj, &["rules", "balancers"], "routing")?;
+
+    if let Some(Value::Array(balancers)) = r_obj.get_mut("balancers") {
+        for (i, b) in balancers.iter_mut().enumerate() {
+            let Some(b_obj) = b.as_object_mut() else {
+                continue;
+            };
+            let b_path = format!("routing.balancers[{i}]");
+            reject_non_canonical_keys(b_obj, &BALANCER_KEYS, &b_path)?;
+            if let Some(Value::Object(strat)) = b_obj.get_mut("strategy") {
+                reject_non_canonical_keys(
+                    strat,
+                    &["type", "settings"],
+                    &format!("{b_path}.strategy"),
+                )?;
+                if let Some(Value::Object(settings)) = strat.get_mut("settings") {
+                    reject_non_canonical_keys(
+                        settings,
+                        &["costs"],
+                        &format!("{b_path}.strategy.settings"),
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(rules)) = r_obj.get_mut("rules") {
+        for (i, rule) in rules.iter_mut().enumerate() {
+            let Some(rule_obj) = rule.as_object_mut() else {
+                continue;
+            };
+            let rule_path = format!("routing.rules[{i}]");
+            for k in rule_obj.keys() {
+                let is_exact = RULE_METADATA_KEYS.contains(&k.as_str())
+                    || XRAY_RULE_CONDITIONS.contains(&k.as_str())
+                    || UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str());
+                if !is_exact
+                    && let Some(&canon) = RULE_METADATA_KEYS
+                        .iter()
+                        .chain(XRAY_RULE_CONDITIONS.iter())
+                        .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
+                        .find(|c| eq_ignore_simple_case(c, k))
+                {
+                    return Err(SanitizeError::Incompatible {
+                        path: format!("{rule_path}.{canon}"),
+                        reason: "non-canonical schema field alias",
+                    });
+                }
+            }
+            let before = rule_obj.len();
+            rule_obj.retain(|k, _| {
+                RULE_METADATA_KEYS.contains(&k.as_str())
+                    || XRAY_RULE_CONDITIONS.contains(&k.as_str())
+                    || UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str())
+            });
+            if rule_obj.len() != before {
+                push_dropped(dropped, rule_path);
+            }
+        }
+    }
+
+    Ok(Some(cloned))
+}
+
+fn sanitize_observatory(
+    observatory: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = observatory else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(obj) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+    reject_non_canonical_keys(obj, &ALLOWED_OBSERVATORY_KEYS, "observatory")?;
+    let before = obj.len();
+    obj.retain(|k, _| ALLOWED_OBSERVATORY_KEYS.contains(&k.as_str()));
+    if obj.len() != before {
+        push_dropped(dropped, "observatory");
+    }
+    Ok(Some(cloned))
+}
+
+fn sanitize_burst_observatory(
+    burst_observatory: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Result<Option<Value>, SanitizeError> {
+    let Some(raw) = burst_observatory else {
+        return Ok(None);
+    };
+    let mut cloned = raw.clone();
+    let Some(bo) = cloned.as_object_mut() else {
+        return Ok(Some(cloned));
+    };
+    reject_non_canonical_keys(bo, &ALLOWED_BURST_OBSERVATORY_KEYS, "burstObservatory")?;
+    let before = bo.len();
+    bo.retain(|k, _| ALLOWED_BURST_OBSERVATORY_KEYS.contains(&k.as_str()));
+    if bo.len() != before {
+        push_dropped(dropped, "burstObservatory");
+    }
+
+    if let Some(Value::Object(pc)) = bo.get_mut("pingConfig") {
+        reject_non_canonical_keys(pc, &ALLOWED_PING_CONFIG_KEYS, "burstObservatory.pingConfig")?;
+        // Direct reachability diagnostics belong to Kasumi. `tag` is an inert
+        // provider label: Xray's HealthPingConfig has no such field.
+        for field in ["connectivity", "tag"] {
+            if pc.remove(field).is_some() {
+                push_dropped(dropped, format!("burstObservatory.pingConfig.{field}"));
+            }
+        }
+        let before_pc = pc.len();
+        pc.retain(|k, _| ALLOWED_PING_CONFIG_KEYS.contains(&k.as_str()));
+        if pc.len() != before_pc {
+            push_dropped(dropped, "burstObservatory.pingConfig");
+        }
+    }
+
+    Ok(Some(cloned))
 }
 
 /// True for an outbound that carries no traffic to a proxy server.
@@ -338,7 +526,8 @@ fn sanitize_outbound(
     if let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) {
         for key in keys.keys() {
             let known = ["tag", "transportLayer"];
-            if known.iter().any(|c| c.eq_ignore_ascii_case(key)) && !known.contains(&key.as_str()) {
+            if known.iter().any(|c| eq_ignore_simple_case(c, key)) && !known.contains(&key.as_str())
+            {
                 return Err(SanitizeError::Incompatible {
                     path: format!("{path}.proxySettings.{key}"),
                     reason: "non-canonical schema field alias",
@@ -349,7 +538,7 @@ fn sanitize_outbound(
 
     let mut out = Map::new();
     for (k, val) in obj {
-        let canonical = OUTBOUND_KEYS.iter().find(|c| c.eq_ignore_ascii_case(k));
+        let canonical = OUTBOUND_KEYS.iter().find(|c| eq_ignore_simple_case(c, k));
         if let Some(&canon) = canonical {
             if k != canon {
                 return Err(SanitizeError::Incompatible {
@@ -407,7 +596,7 @@ pub(crate) fn drop_pinned_allow_insecure(v: &mut Value, path: &str, dropped: &mu
     match v {
         Value::Object(m) => {
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 let child_path = if k == "tlsSettings" {
@@ -449,7 +638,7 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             m.retain(|k, _| {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     return true;
                 }
                 let keep = !FILE_KEYS.contains(&k.as_str());
@@ -462,7 +651,7 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
                 keep
             });
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 let child_path = if is_sockopt_key(k) {
@@ -506,5 +695,5 @@ fn strip_host_files(v: &mut Value, path: &str, dropped: &mut Vec<String>) {
 }
 
 fn is_sockopt_key(k: &str) -> bool {
-    k.to_ascii_lowercase().ends_with("sockopt")
+    ends_with_simple_case(k, "sockopt")
 }

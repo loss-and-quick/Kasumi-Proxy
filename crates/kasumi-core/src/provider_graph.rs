@@ -90,7 +90,13 @@ pub const DEFAULT_BURST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Rule keys that carry no condition: the rule's dispatch target, the legacy
 /// `type` label Xray ignores, and its observability label. Everything else a provider may
 /// write on a rule is a condition from Xray's own list.
-const RULE_METADATA_KEYS: [&str; 4] = ["type", "ruleTag", "outboundTag", "balancerTag"];
+pub(crate) const RULE_METADATA_KEYS: [&str; 4] = ["type", "ruleTag", "outboundTag", "balancerTag"];
+
+/// Real Xray `RawFieldRule` fields (`infra/conf/router.go`) that Kasumi does not
+/// support and must reject rather than strip as inert metadata.
+pub(crate) const UNSUPPORTED_XRAY_RULE_KEYS: [&str; 1] = ["webhook"];
+
+pub(crate) const BALANCER_KEYS: [&str; 4] = ["tag", "selector", "strategy", "fallbackTag"];
 
 /// These select a context or its TCP/UDP coverage, rather than external
 /// policy. `port` is classified by its coverage below.
@@ -286,18 +292,19 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
     match v {
         Value::Object(m) => {
             for (k, child) in m {
-                if k.eq_ignore_ascii_case("headers") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 for canonical in ["dialerProxy", "sockopt", "tlsSettings"] {
-                    if k.eq_ignore_ascii_case(canonical) && k != canonical {
+                    if crate::custom_sanitize::eq_ignore_simple_case(k, canonical) && k != canonical
+                    {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.{canonical}"),
                             reason: "non-canonical schema field alias",
                         });
                     }
                 }
-                if k.eq_ignore_ascii_case("certificateFile") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "certificateFile") {
                     if k != "certificateFile" {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.certificateFile"),
@@ -309,7 +316,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                         reason: "local certificate files are unsupported",
                     });
                 }
-                if k.eq_ignore_ascii_case("keyFile") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "keyFile") {
                     if k != "keyFile" {
                         return Err(SanitizeError::Incompatible {
                             path: format!("{base_path}.keyFile"),
@@ -321,19 +328,25 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                         reason: "local certificate files are unsupported",
                     });
                 }
-                if k.eq_ignore_ascii_case("masterKeyLog") && k != "masterKeyLog" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "masterKeyLog")
+                    && k != "masterKeyLog"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.masterKeyLog"),
                         reason: "non-canonical schema field alias",
                     });
                 }
-                if k.eq_ignore_ascii_case("allowInsecure") && k != "allowInsecure" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "allowInsecure")
+                    && k != "allowInsecure"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.allowInsecure"),
                         reason: "non-canonical schema field alias",
                     });
                 }
-                if k.eq_ignore_ascii_case("pinnedPeerCertSha256") && k != "pinnedPeerCertSha256" {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "pinnedPeerCertSha256")
+                    && k != "pinnedPeerCertSha256"
+                {
                     return Err(SanitizeError::Incompatible {
                         path: format!("{base_path}.pinnedPeerCertSha256"),
                         reason: "non-canonical schema field alias",
@@ -894,6 +907,12 @@ impl ProviderFragment {
                         reason: "unsupported observatory key",
                     });
                 }
+            }
+            if obj.contains_key("probeURL") && obj.contains_key("probeUrl") {
+                return Err(SanitizeError::Incompatible {
+                    path: format!("{path}.probeUrl"),
+                    reason: "conflicting probeURL and probeUrl fields",
+                });
             }
             let probe_url = obj
                 .get("probeURL")
@@ -1921,7 +1940,7 @@ fn retarget_dialers(v: &mut Value, renames: &BTreeMap<String, String>) {
     match v {
         Value::Object(m) => {
             for (k, child) in m.iter_mut() {
-                if k.eq_ignore_ascii_case("headers") {
+                if crate::custom_sanitize::eq_ignore_simple_case(k, "headers") {
                     continue;
                 }
                 if k == "dialerProxy" {
