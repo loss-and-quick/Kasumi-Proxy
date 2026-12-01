@@ -200,8 +200,110 @@ fn bind_pipe(
     .context("create named pipe instance")
 }
 
-const DISCONNECT_GRACE: Duration = Duration::from_millis(250);
 const DISCONNECT_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct GuardedRead {
+    inner: tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeServer>,
+    handle: Arc<std::sync::Mutex<Option<isize>>>,
+}
+
+impl Drop for GuardedRead {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.handle.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for GuardedRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+struct GuardedWrite {
+    inner: tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>,
+    handle: Arc<std::sync::Mutex<Option<isize>>>,
+}
+
+impl Drop for GuardedWrite {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.handle.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for GuardedWrite {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+fn pipe_peer_closed(handle: &std::sync::Mutex<Option<isize>>) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE,
+    };
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let Ok(guard) = handle.lock() else {
+        return true;
+    };
+    let Some(raw) = *guard else {
+        return true;
+    };
+    // SAFETY: `raw` stays open while `guard` is held because both pipe halves
+    // clear `*guard = None` under this mutex before dropping.
+    let ok = unsafe {
+        PeekNamedPipe(
+            raw as HANDLE,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return false;
+    }
+    let err = unsafe { GetLastError() };
+    matches!(err, ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+}
 
 /// Serve the GUI over the named pipe `name` until the service is stopped. One client (the
 /// GUI's single held-open connection) at a time; when it disconnects the data-path
@@ -219,25 +321,39 @@ async fn serve_pipe(
     owner: Option<u32>,
     name: &str,
 ) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
     let security = PipeSecurity::new()?;
     let mut first = true;
-    super::serve_pipe_with(
-        platform,
-        shutdown,
-        owner,
-        DISCONNECT_GRACE,
-        DISCONNECT_FINISH_TIMEOUT,
-        || {
-            let bound = bind_pipe(name, &security, first);
-            first = false;
-            async move {
-                let server = bound?;
-                server.connect().await.context("await pipe client")?;
-                let client = client_session(&server);
-                Ok((server, client))
-            }
-        },
-    )
+    super::serve_pipe_with(platform, shutdown, owner, DISCONNECT_FINISH_TIMEOUT, || {
+        let bound = bind_pipe(name, &security, first);
+        first = false;
+        async move {
+            let server = bound?;
+            server.connect().await.context("await pipe client")?;
+            let client = client_session(&server);
+            let handle = Arc::new(std::sync::Mutex::new(Some(server.as_raw_handle() as isize)));
+            let probe_handle = handle.clone();
+            let peer_closed: super::server::PeerClosedProbe =
+                Arc::new(move || pipe_peer_closed(&probe_handle));
+            let (read, write) = tokio::io::split(server);
+            let stream = tokio::io::join(
+                GuardedRead {
+                    inner: read,
+                    handle: handle.clone(),
+                },
+                GuardedWrite {
+                    inner: write,
+                    handle,
+                },
+            );
+            Ok(super::AcceptedClient {
+                stream,
+                session: client,
+                peer_closed,
+            })
+        }
+    })
     .await
 }
 
@@ -420,7 +536,7 @@ fn grant_user_control() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use kasumi_backend::net::ProxyStatus;
@@ -624,6 +740,7 @@ mod tests {
                 }
             }
             drop(first);
+            tokio::task::yield_now().await;
 
             let second = connect(&name).await;
             let ping2 = tokio::spawn(async move {
@@ -631,7 +748,7 @@ mod tests {
                 (second, res)
             });
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             release_start.notify_one();
 
             let (second, res) = ping2.await.unwrap();
@@ -678,11 +795,12 @@ mod tests {
                 }
             }
             drop(first);
+            tokio::task::yield_now().await;
 
             let second = connect(&name).await;
             let ping2 = tokio::spawn(async move { second.call_raw(PrivRequest::Ping).await });
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             release_start.notify_one();
 
             let res = ping2.await.unwrap();
@@ -694,121 +812,5 @@ mod tests {
         };
         run(serve_pipe(platform, shutdown, Some(mine), &name), guis).await;
         assert!(stub.stops.load(Ordering::SeqCst) >= 1);
-    }
-
-    #[tokio::test]
-    async fn delayed_disconnect_beyond_grace_with_no_owner_admits_reconnecting_client() {
-        let name = pipe_name("delayed-no-owner");
-        let stub = Arc::new(StubPlatform::default());
-        let platform: Arc<dyn Platform> = stub.clone();
-        let shutdown = Arc::new(Notify::new());
-        let guis = async {
-            let first = connect(&name).await;
-            assert_eq!(
-                first.call_raw(PrivRequest::Ping).await.unwrap(),
-                PrivReply::Pong {
-                    protocol: Some(PROTOCOL_VERSION),
-                }
-            );
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                drop(first);
-            });
-
-            let attempts = AtomicUsize::new(0);
-            let second = super::super::connect_with_overlap_retry(
-                super::super::OVERLAP_RETRY_WINDOW,
-                super::super::OVERLAP_RETRY_INTERVAL,
-                || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    super::super::connect::connect_and_ping(&name)
-                },
-            )
-            .await
-            .unwrap();
-
-            assert!(attempts.load(Ordering::SeqCst) >= 2);
-            assert_eq!(
-                second.call_raw(PrivRequest::Ping).await.unwrap(),
-                PrivReply::Pong {
-                    protocol: Some(PROTOCOL_VERSION),
-                }
-            );
-            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
-            drop(second);
-            shutdown.notify_one();
-        };
-        run(serve_pipe(platform, shutdown.clone(), None, &name), guis).await;
-    }
-
-    #[tokio::test]
-    async fn delayed_disconnect_beyond_grace_with_owner_restarts_and_admits_reconnecting_client() {
-        let name = pipe_name("delayed-owner");
-        let stub1 = Arc::new(StubPlatform::default());
-        let stub2 = Arc::new(StubPlatform::default());
-        let platform1: Arc<dyn Platform> = stub1.clone();
-        let platform2: Arc<dyn Platform> = stub2.clone();
-        let mine = own_session().expect("session of the test process");
-        let shutdown1 = Arc::new(Notify::new());
-        let shutdown2 = Arc::new(Notify::new());
-        let server1_done = Arc::new(AtomicBool::new(false));
-        let start_server2 = Arc::new(Notify::new());
-
-        let servers = async {
-            serve_pipe(platform1, shutdown1, Some(mine), &name).await?;
-            server1_done.store(true, Ordering::Release);
-            start_server2.notified().await;
-            serve_pipe(platform2, shutdown2, Some(mine), &name).await
-        };
-
-        let guis = async {
-            let first = connect(&name).await;
-            assert_eq!(
-                first.call_raw(PrivRequest::Ping).await.unwrap(),
-                PrivReply::Pong {
-                    protocol: Some(PROTOCOL_VERSION),
-                }
-            );
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                drop(first);
-            });
-
-            let started2 = AtomicBool::new(false);
-            let attempts = AtomicUsize::new(0);
-            let second = super::super::connect_installed_with(
-                std::time::Instant::now() + Duration::from_secs(10),
-                super::super::OVERLAP_RETRY_WINDOW,
-                super::super::OVERLAP_RETRY_INTERVAL,
-                || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    super::super::connect::connect_and_ping(&name)
-                },
-                || {
-                    if server1_done.load(Ordering::Acquire)
-                        && !started2.swap(true, Ordering::AcqRel)
-                    {
-                        start_server2.notify_one();
-                    }
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap();
-
-            assert!(attempts.load(Ordering::SeqCst) >= 2);
-            assert!(started2.load(Ordering::Acquire));
-            assert!(stub1.stops.load(Ordering::SeqCst) >= 1);
-            assert_eq!(
-                second.call_raw(PrivRequest::Ping).await.unwrap(),
-                PrivReply::Pong {
-                    protocol: Some(PROTOCOL_VERSION),
-                }
-            );
-            drop(second);
-        };
-
-        run(servers, guis).await;
-        assert!(stub2.stops.load(Ordering::SeqCst) >= 1);
     }
 }

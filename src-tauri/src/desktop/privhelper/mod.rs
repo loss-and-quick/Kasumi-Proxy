@@ -78,116 +78,11 @@ pub(crate) async fn acquire_runtime_lock(
     }
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) const OVERLAP_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-#[cfg(target_os = "windows")]
-pub(crate) const OVERLAP_RETRY_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(150);
-
-/// The service holds the data-path for another GUI (see [`session`]).
 #[cfg(any(target_os = "windows", test))]
-#[derive(Debug)]
-pub(crate) struct OtherSession {
-    pub(crate) owner: Option<u32>,
-    pub(crate) mine: Option<u32>,
-    pub(crate) message: String,
-}
-
-#[cfg(any(target_os = "windows", test))]
-impl OtherSession {
-    pub(crate) fn new(owner: Option<u32>, mine: Option<u32>) -> Self {
-        Self {
-            owner,
-            mine,
-            message: session::refusal_message(owner, mine),
-        }
-    }
-
-    pub(crate) fn is_same_session(&self) -> bool {
-        self.owner.is_none() || self.owner == self.mine
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-impl std::fmt::Display for OtherSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-impl std::error::Error for OtherSession {}
-
-/// Retry `connect_once` within `overlap_window` when the helper reports a
-/// same-session `OtherSession` (which can happen if the previous client's EOF
-/// arrives slightly after the server's disconnect grace period). Different-session
-/// refusals and non-`OtherSession` errors return immediately.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) async fn connect_with_overlap_retry<T, F, Fut>(
-    overlap_window: std::time::Duration,
-    retry_interval: std::time::Duration,
-    mut connect_once: F,
-) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<T>>,
-{
-    let deadline = std::time::Instant::now() + overlap_window;
-    loop {
-        match connect_once().await {
-            Ok(client) => return Ok(client),
-            Err(e)
-                if e.downcast_ref::<OtherSession>()
-                    .is_some_and(OtherSession::is_same_session) =>
-            {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Err(e);
-                }
-                tokio::time::sleep(retry_interval.min(deadline - now)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Connect to an installed service, retrying transient same-session `OtherSession`
-/// overlaps and demand-starting the service once a previous instance exits.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) async fn connect_installed_with<T, C, CFut, S>(
-    deadline: std::time::Instant,
-    overlap_window: std::time::Duration,
-    retry_interval: std::time::Duration,
-    mut connect_once: C,
-    mut start_if_stopped: S,
-) -> anyhow::Result<T>
-where
-    C: FnMut() -> CFut,
-    CFut: std::future::Future<Output = anyhow::Result<T>>,
-    S: FnMut() -> anyhow::Result<()>,
-{
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let mut last_err = match connect_with_overlap_retry(
-            overlap_window.min(remaining),
-            retry_interval,
-            &mut connect_once,
-        )
-        .await
-        {
-            Ok(client) => return Ok(client),
-            Err(e) if e.is::<OtherSession>() => return Err(e),
-            Err(e) => format!("{e:#}"),
-        };
-        if let Err(e) = start_if_stopped() {
-            last_err = format!("{e:#}");
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            anyhow::bail!("{last_err}");
-        }
-        tokio::time::sleep(retry_interval.min(deadline - now)).await;
-    }
+pub(crate) struct AcceptedClient<S> {
+    pub(crate) stream: S,
+    pub(crate) session: Option<u32>,
+    pub(crate) peer_closed: server::PeerClosedProbe,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -273,14 +168,13 @@ pub(crate) async fn serve_pipe_with<S, F, Fut>(
     platform: std::sync::Arc<dyn kasumi_backend::platform::Platform>,
     shutdown: std::sync::Arc<tokio::sync::Notify>,
     owner: Option<u32>,
-    disconnect_grace: std::time::Duration,
     finish_timeout: std::time::Duration,
     mut accept: F,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<(S, Option<u32>)>>,
+    Fut: std::future::Future<Output = anyhow::Result<AcceptedClient<S>>>,
 {
     use kasumi_log::{Area, ks_warn};
 
@@ -328,7 +222,12 @@ where
                 break;
             }
         };
-        let Some((stream, client)) = accepted else {
+        let Some(AcceptedClient {
+            stream,
+            session: client,
+            peer_closed,
+        }) = accepted
+        else {
             break;
         };
 
@@ -345,14 +244,7 @@ where
                 }
                 continue;
             }
-            let disconnected = tokio::select! {
-                res = conn.wait_disconnect_or_grace(disconnect_grace) => Some(res),
-                _ = shutdown.notified() => None,
-            };
-            let Some(disconnected) = disconnected else {
-                break;
-            };
-            if disconnected {
+            if conn.is_disconnected_or_finished() || conn.is_peer_closed() {
                 let shut_down =
                     finish_disconnected_conn(&mut active, &shutdown, &platform, finish_timeout)
                         .await;
@@ -372,6 +264,7 @@ where
                     Box::new(read),
                     Box::new(write),
                     client,
+                    peer_closed,
                 ));
             }
             session::Admission::Refuse { owner } => {
@@ -394,9 +287,11 @@ where
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use kasumi_backend::net::ProxyStatus;
@@ -407,14 +302,12 @@ mod tests {
     use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
     use kasumi_core::enums::CoreEngine;
     use kasumi_core::state::AdvancedSettings;
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
     use tokio::sync::{Mutex, Notify, mpsc};
 
     use super::client::PersistentClient;
-    use super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest, check_handshake};
-    use super::{
-        OtherSession, acquire_runtime_lock, connect_installed_with, connect_with_overlap_retry,
-        serve_pipe_with,
-    };
+    use super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest, WireRequest};
+    use super::{AcceptedClient, acquire_runtime_lock, serve_pipe_with};
 
     #[derive(Default)]
     struct StubPlatform {
@@ -466,31 +359,127 @@ mod tests {
         DataPathPlan::resolve(CoreEngine::SingBox, &AdvancedSettings::default(), host)
     }
 
+    struct TrackedDuplex {
+        inner: tokio::io::DuplexStream,
+        closed: Arc<AtomicBool>,
+        closed_notify: Arc<Notify>,
+    }
+
+    impl Drop for TrackedDuplex {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Release);
+            self.closed_notify.notify_one();
+        }
+    }
+
+    impl AsyncRead for TrackedDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TrackedDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct DelayedEofRead {
+        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        eof_blocked: Arc<Notify>,
+        eof_release: Arc<Notify>,
+        waiting: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        released: bool,
+    }
+
+    impl AsyncRead for DelayedEofRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.released {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.waiting.as_mut() {
+                return match fut.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.waiting = None;
+                        self.released = true;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+            let before = buf.filled().len();
+            match Pin::new(&mut self.inner).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    let mut fut = Box::pin(self.eof_release.clone().notified_owned());
+                    self.eof_blocked.notify_one();
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            self.released = true;
+                            Poll::Ready(Ok(()))
+                        }
+                        Poll::Pending => {
+                            self.waiting = Some(fut);
+                            Poll::Pending
+                        }
+                    }
+                }
+                other => other,
+            }
+        }
+    }
+
     fn duplex_client(stream: tokio::io::DuplexStream, label: &str) -> PersistentClient {
         let (read, write) = tokio::io::split(stream);
         PersistentClient::new(Box::new(read), Box::new(write), label.to_owned())
     }
 
-    async fn connect_and_ping_duplex(
-        accept_tx: &mpsc::UnboundedSender<(tokio::io::DuplexStream, Option<u32>)>,
-        client_session: Option<u32>,
+    fn tracked_duplex_pair(
+        session: Option<u32>,
         label: &str,
-    ) -> anyhow::Result<PersistentClient> {
+    ) -> (
+        AcceptedClient<tokio::io::DuplexStream>,
+        PersistentClient,
+        Arc<Notify>,
+    ) {
         let (server_stream, client_stream) = tokio::io::duplex(4096);
-        accept_tx
-            .send((server_stream, client_session))
-            .map_err(|_| anyhow::anyhow!("acceptor closed"))?;
-        let client = duplex_client(client_stream, label);
-        let reply = client.call_raw(PrivRequest::Ping).await?;
-        match reply {
-            PrivReply::OtherSession { owner } => {
-                Err(OtherSession::new(owner, client_session).into())
-            }
-            _ => {
-                check_handshake(&reply)?;
-                Ok(client)
-            }
-        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(Notify::new());
+        let probe_closed = closed.clone();
+        let (read, write) = tokio::io::split(TrackedDuplex {
+            inner: client_stream,
+            closed,
+            closed_notify: closed_notify.clone(),
+        });
+        let client = PersistentClient::new(Box::new(read), Box::new(write), label.to_owned());
+        let accepted = AcceptedClient {
+            stream: server_stream,
+            session,
+            peer_closed: Arc::new(move || probe_closed.load(Ordering::Acquire)),
+        };
+        (accepted, client, closed_notify)
     }
 
     async fn run_loop(
@@ -549,9 +538,8 @@ mod tests {
             platform,
             shutdown.clone(),
             None,
-            Duration::from_millis(250),
             Duration::from_secs(10),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -564,9 +552,8 @@ mod tests {
         );
 
         let clients = async {
-            let (s1, c1_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s1, Some(2))).unwrap();
-            let c1 = duplex_client(c1_stream, "duplex-1");
+            let (a1, c1, c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+            accept_tx.send(a1).unwrap();
             assert_eq!(
                 c1.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -583,16 +570,16 @@ mod tests {
                 }
             }
             drop(c1);
+            c1_closed.notified().await;
 
-            let (s2, c2_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s2, Some(2))).unwrap();
-            let c2 = duplex_client(c2_stream, "duplex-2");
+            let (a2, c2, _c2_closed) = tracked_duplex_pair(Some(2), "duplex-2");
+            accept_tx.send(a2).unwrap();
             let ping2 = tokio::spawn(async move {
                 let res = c2.call_raw(PrivRequest::Ping).await;
                 (c2, res)
             });
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             assert_eq!(stub.stops.load(Ordering::SeqCst), 0);
             release_start.notify_one();
 
@@ -629,9 +616,8 @@ mod tests {
             platform,
             shutdown,
             Some(2),
-            Duration::from_millis(250),
             Duration::from_secs(10),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -644,9 +630,8 @@ mod tests {
         );
 
         let clients = async {
-            let (s1, c1_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s1, Some(2))).unwrap();
-            let c1 = duplex_client(c1_stream, "duplex-1");
+            let (a1, c1, c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+            accept_tx.send(a1).unwrap();
             assert_eq!(
                 c1.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -663,12 +648,12 @@ mod tests {
                 }
             }
             drop(c1);
+            c1_closed.notified().await;
 
-            let (s2, c2_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s2, Some(2))).unwrap();
-            let c2 = duplex_client(c2_stream, "duplex-2");
+            let (a2, c2, _c2_closed) = tracked_duplex_pair(Some(2), "duplex-2");
+            accept_tx.send(a2).unwrap();
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             release_start.notify_one();
 
             let res = c2.call_raw(PrivRequest::Ping).await;
@@ -695,9 +680,8 @@ mod tests {
             platform,
             shutdown,
             Some(2),
-            Duration::from_millis(50),
             Duration::from_secs(10),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -710,9 +694,8 @@ mod tests {
         );
 
         let clients = async {
-            let (s1, c1_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s1, Some(2))).unwrap();
-            let c1 = duplex_client(c1_stream, "duplex-1");
+            let (a1, c1, _c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+            accept_tx.send(a1).unwrap();
             assert_eq!(
                 c1.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -720,17 +703,15 @@ mod tests {
                 }
             );
 
-            let (s2a, c2a_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s2a, Some(2))).unwrap();
-            let c2a = duplex_client(c2a_stream, "duplex-2a");
+            let (a2a, c2a, _c2a_closed) = tracked_duplex_pair(Some(2), "duplex-2a");
+            accept_tx.send(a2a).unwrap();
             assert_eq!(
                 c2a.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::OtherSession { owner: Some(2) }
             );
 
-            let (s2b, c2b_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s2b, Some(3))).unwrap();
-            let c2b = duplex_client(c2b_stream, "duplex-2b");
+            let (a2b, c2b, _c2b_closed) = tracked_duplex_pair(Some(3), "duplex-2b");
+            accept_tx.send(a2b).unwrap();
             assert_eq!(
                 c2b.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::OtherSession { owner: Some(2) }
@@ -761,9 +742,8 @@ mod tests {
             platform,
             shutdown.clone(),
             Some(2),
-            Duration::from_millis(250),
             Duration::from_secs(10),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -776,9 +756,8 @@ mod tests {
         );
 
         let clients = async {
-            let (s1, c1_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s1, Some(2))).unwrap();
-            let c1 = duplex_client(c1_stream, "duplex-1");
+            let (a1, c1, c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+            accept_tx.send(a1).unwrap();
             assert_eq!(
                 c1.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -795,12 +774,12 @@ mod tests {
                 }
             }
             drop(c1);
+            c1_closed.notified().await;
 
-            let (s2, c2_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s2, Some(2))).unwrap();
-            let c2 = duplex_client(c2_stream, "duplex-2");
+            let (a2, c2, _c2_closed) = tracked_duplex_pair(Some(2), "duplex-2");
+            accept_tx.send(a2).unwrap();
 
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             shutdown.notify_one();
 
             let res = c2.call_raw(PrivRequest::Ping).await;
@@ -830,8 +809,7 @@ mod tests {
             shutdown,
             Some(2),
             Duration::from_millis(50),
-            Duration::from_millis(50),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -844,9 +822,8 @@ mod tests {
         );
 
         let clients = async {
-            let (s1, c1_stream) = tokio::io::duplex(4096);
-            accept_tx.send((s1, Some(2))).unwrap();
-            let c1 = duplex_client(c1_stream, "duplex-1");
+            let (a1, c1, _c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+            accept_tx.send(a1).unwrap();
             assert_eq!(
                 c1.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -870,7 +847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_disconnect_beyond_grace_with_no_owner_admits_reconnecting_client() {
+    async fn delayed_eof_after_peer_close_finishes_and_admits_without_other_session() {
         let stub = Arc::new(StubPlatform::default());
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -881,9 +858,8 @@ mod tests {
             platform,
             shutdown.clone(),
             None,
-            Duration::from_millis(30),
             Duration::from_secs(10),
-            || {
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -896,31 +872,67 @@ mod tests {
         );
 
         let clients = async {
-            let c1 = connect_and_ping_duplex(&accept_tx, Some(2), "duplex-1")
-                .await
+            let (s1, c1_stream) = tokio::io::duplex(4096);
+            let (s1_read, s1_write) = tokio::io::split(s1);
+            let eof_blocked = Arc::new(Notify::new());
+            let eof_release = Arc::new(Notify::new());
+            let peer_closed = Arc::new(AtomicBool::new(false));
+            let probe_checked = Arc::new(Notify::new());
+            let probe_flag = peer_closed.clone();
+            let probe_notify = probe_checked.clone();
+            let delayed_s1 = tokio::io::join(
+                Box::new(DelayedEofRead {
+                    inner: s1_read,
+                    eof_blocked: eof_blocked.clone(),
+                    eof_release: eof_release.clone(),
+                    waiting: None,
+                    released: false,
+                }) as Box<dyn AsyncRead + Unpin + Send>,
+                s1_write,
+            );
+            let (c1_read, c1_write) = tokio::io::split(c1_stream);
+            let c1 =
+                PersistentClient::new(Box::new(c1_read), Box::new(c1_write), "duplex-1".to_owned());
+            accept_tx
+                .send(AcceptedClient {
+                    stream: delayed_s1,
+                    session: Some(2),
+                    peer_closed: Arc::new(move || {
+                        let closed = probe_flag.load(Ordering::Acquire);
+                        probe_notify.notify_one();
+                        closed
+                    }),
+                })
                 .unwrap();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                drop(c1);
-            });
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
 
-            let attempts = AtomicUsize::new(0);
-            let c2 =
-                connect_with_overlap_retry(
-                    Duration::from_secs(2),
-                    Duration::from_millis(40),
-                    || {
-                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = accept_tx.clone();
-                        async move {
-                            connect_and_ping_duplex(&tx, Some(2), &format!("duplex-2-{n}")).await
-                        }
-                    },
-                )
-                .await
+            peer_closed.store(true, Ordering::Release);
+            drop(c1);
+            eof_blocked.notified().await;
+
+            let (s2, c2_stream) = tokio::io::duplex(4096);
+            let (s2_read, s2_write) = tokio::io::split(s2);
+            let c2 = duplex_client(c2_stream, "duplex-2");
+            accept_tx
+                .send(AcceptedClient {
+                    stream: tokio::io::join(
+                        Box::new(s2_read) as Box<dyn AsyncRead + Unpin + Send>,
+                        s2_write,
+                    ),
+                    session: Some(2),
+                    peer_closed: Arc::new(|| false),
+                })
                 .unwrap();
 
-            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            probe_checked.notified().await;
+            assert_eq!(stub.stops.load(Ordering::SeqCst), 0);
+            eof_release.notify_one();
+
             assert_eq!(
                 c2.call_raw(PrivRequest::Ping).await.unwrap(),
                 PrivReply::Pong {
@@ -936,117 +948,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_disconnect_beyond_grace_with_owner_restarts_and_admits_reconnecting_client() {
-        let stub1 = Arc::new(StubPlatform::default());
-        let stub2 = Arc::new(StubPlatform::default());
-        let platform1: Arc<dyn Platform> = stub1.clone();
-        let platform2: Arc<dyn Platform> = stub2.clone();
-        let shutdown1 = Arc::new(Notify::new());
-        let shutdown2 = Arc::new(Notify::new());
-        let (accept_tx1, accept_rx1) = mpsc::unbounded_channel();
-        let accept_rx1 = Arc::new(Mutex::new(accept_rx1));
-        let (accept_tx2, accept_rx2) = mpsc::unbounded_channel();
-        let accept_rx2 = Arc::new(Mutex::new(accept_rx2));
-        let server1_done = Arc::new(AtomicBool::new(false));
-        let start_server2 = Arc::new(Notify::new());
-
-        let servers = async {
-            serve_pipe_with(
-                platform1,
-                shutdown1,
-                Some(2),
-                Duration::from_millis(30),
-                Duration::from_secs(10),
-                move || {
-                    let rx = accept_rx1.clone();
-                    async move {
-                        rx.lock()
-                            .await
-                            .recv()
-                            .await
-                            .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
-                    }
-                },
-            )
-            .await?;
-            server1_done.store(true, Ordering::Release);
-            start_server2.notified().await;
-            serve_pipe_with(
-                platform2,
-                shutdown2,
-                Some(2),
-                Duration::from_millis(30),
-                Duration::from_secs(10),
-                move || {
-                    let rx = accept_rx2.clone();
-                    async move {
-                        rx.lock()
-                            .await
-                            .recv()
-                            .await
-                            .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
-                    }
-                },
-            )
-            .await
-        };
-
-        let clients = async {
-            let c1 = connect_and_ping_duplex(&accept_tx1, Some(2), "duplex-1")
-                .await
-                .unwrap();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                drop(c1);
-            });
-
-            let current_tx = std::sync::Mutex::new(accept_tx1);
-            let started2 = AtomicBool::new(false);
-            let attempts = AtomicUsize::new(0);
-            let c2 =
-                connect_installed_with(
-                    Instant::now() + Duration::from_secs(5),
-                    Duration::from_secs(2),
-                    Duration::from_millis(40),
-                    || {
-                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = current_tx.lock().unwrap().clone();
-                        async move {
-                            connect_and_ping_duplex(&tx, Some(2), &format!("duplex-2-{n}")).await
-                        }
-                    },
-                    || {
-                        if server1_done.load(Ordering::Acquire)
-                            && !started2.swap(true, Ordering::AcqRel)
-                        {
-                            *current_tx.lock().unwrap() = accept_tx2.clone();
-                            start_server2.notify_one();
-                        }
-                        Ok(())
-                    },
-                )
-                .await
-                .unwrap();
-
-            assert!(attempts.load(Ordering::SeqCst) >= 2);
-            assert!(started2.load(Ordering::Acquire));
-            assert!(stub1.stops.load(Ordering::SeqCst) >= 1);
-            assert_eq!(
-                c2.call_raw(PrivRequest::Ping).await.unwrap(),
-                PrivReply::Pong {
-                    protocol: Some(PROTOCOL_VERSION),
-                }
-            );
-            drop(c2);
-        };
-
-        run_loop(servers, clients).await;
-        assert!(stub2.stops.load(Ordering::SeqCst) >= 1);
-    }
-
-    #[tokio::test]
-    async fn genuinely_active_first_connection_fails_with_other_session_after_overlap_window() {
-        let stub = Arc::new(StubPlatform::default());
+    async fn queued_line_flood_during_hung_rpc_still_triggers_finish_timeout_and_teardown() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stops: AtomicUsize::new(0),
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start),
+        });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
@@ -1056,9 +965,8 @@ mod tests {
             platform,
             shutdown,
             Some(2),
-            Duration::from_millis(30),
-            Duration::from_secs(10),
-            || {
+            Duration::from_millis(50),
+            move || {
                 let rx = accept_rx.clone();
                 async move {
                     rx.lock()
@@ -1071,102 +979,38 @@ mod tests {
         );
 
         let clients = async {
-            let c1 = connect_and_ping_duplex(&accept_tx, Some(2), "duplex-1")
-                .await
+            let (s1, mut c1_stream) = tokio::io::duplex(16384);
+            accept_tx
+                .send(AcceptedClient {
+                    stream: s1,
+                    session: Some(2),
+                    peer_closed: Arc::new(|| false),
+                })
                 .unwrap();
 
-            let attempts = AtomicUsize::new(0);
-            let starts = AtomicUsize::new(0);
-            let started_at = Instant::now();
-            let err =
-                match connect_installed_with(
-                    Instant::now() + Duration::from_secs(5),
-                    Duration::from_millis(150),
-                    Duration::from_millis(30),
-                    || {
-                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = accept_tx.clone();
-                        async move {
-                            connect_and_ping_duplex(&tx, Some(2), &format!("duplex-2-{n}")).await
-                        }
-                    },
-                    || {
-                        starts.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    },
-                )
-                .await
-                {
-                    Ok(_) => panic!("expected OtherSession refusal"),
-                    Err(e) => e,
-                };
+            let mut start_line = serde_json::to_vec(&WireRequest {
+                id: 1,
+                client_id: Some(1),
+                req: PrivRequest::StartDataPath { plan: test_plan() },
+            })
+            .unwrap();
+            start_line.push(b'\n');
+            c1_stream.write_all(&start_line).await.unwrap();
+            c1_stream.flush().await.unwrap();
+            start_entered.notified().await;
 
-            assert!(err.is::<OtherSession>(), "unexpected error: {err:#}");
-            assert!(attempts.load(Ordering::SeqCst) >= 2);
-            assert_eq!(starts.load(Ordering::SeqCst), 0);
-            assert!(started_at.elapsed() >= Duration::from_millis(150));
-            drop(c1);
-        };
-
-        run_loop(service, clients).await;
-        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
-    }
-
-    #[tokio::test]
-    async fn different_session_other_session_fails_immediately_without_overlap_retry() {
-        let stub = Arc::new(StubPlatform::default());
-        let platform: Arc<dyn Platform> = stub.clone();
-        let shutdown = Arc::new(Notify::new());
-        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let accept_rx = Arc::new(Mutex::new(accept_rx));
-
-        let service = serve_pipe_with(
-            platform,
-            shutdown,
-            Some(2),
-            Duration::from_millis(30),
-            Duration::from_secs(10),
-            || {
-                let rx = accept_rx.clone();
-                async move {
-                    rx.lock()
-                        .await
-                        .recv()
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("acceptor closed"))
-                }
-            },
-        );
-
-        let clients = async {
-            let c1 = connect_and_ping_duplex(&accept_tx, Some(2), "duplex-1")
-                .await
+            for id in 2..=21 {
+                let mut ping_line = serde_json::to_vec(&WireRequest {
+                    id,
+                    client_id: Some(1),
+                    req: PrivRequest::Ping,
+                })
                 .unwrap();
-
-            let attempts = AtomicUsize::new(0);
-            let started_at = Instant::now();
-            let err =
-                match connect_with_overlap_retry(
-                    Duration::from_secs(5),
-                    Duration::from_millis(50),
-                    || {
-                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = accept_tx.clone();
-                        async move {
-                            connect_and_ping_duplex(&tx, Some(3), &format!("duplex-2-{n}")).await
-                        }
-                    },
-                )
-                .await
-                {
-                    Ok(_) => panic!("expected immediate OtherSession refusal"),
-                    Err(e) => e,
-                };
-
-            assert!(err.is::<OtherSession>(), "unexpected error: {err:#}");
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
-            assert!(started_at.elapsed() < Duration::from_millis(500));
-            drop(c1);
+                ping_line.push(b'\n');
+                c1_stream.write_all(&ping_line).await.unwrap();
+            }
+            c1_stream.flush().await.unwrap();
+            drop(c1_stream);
         };
 
         run_loop(service, clients).await;

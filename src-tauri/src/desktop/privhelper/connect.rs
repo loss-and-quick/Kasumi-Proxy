@@ -22,10 +22,10 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use crate::desktop::paths::{DesktopPaths, path_args};
 use kasumi_log::{Area, ks_debug, ks_info, ks_warn};
 
-use super::OtherSession;
 use super::client::Client;
 use super::proto::{HelperOutdated, PrivReply, PrivRequest, check_handshake};
 use super::service::{ARG_SESSION, PIPE_NAME, SERVICE_NAME, own_session, wide};
+use super::session::refusal_message;
 
 /// Path of the helper exe shipped beside the GUI (`KASUMI_HELPER_BIN` overrides for
 /// dev). It is both the service binary and the install/uninstall entry point.
@@ -68,13 +68,7 @@ async fn connect_service_inner(
     }
 
     // Fast path: a previous session left the service up — just connect.
-    match super::connect_with_overlap_retry(
-        super::OVERLAP_RETRY_WINDOW,
-        super::OVERLAP_RETRY_INTERVAL,
-        || connect_and_ping(PIPE_NAME),
-    )
-    .await
-    {
+    match connect_and_ping(PIPE_NAME).await {
         Ok(client) => {
             ks_info!(Area::Helper, "reusing already-running data-path service");
             return Ok(client);
@@ -115,21 +109,21 @@ async fn connect_service_inner(
 /// service exits once its GUI is gone, so a GUI started right after the previous one
 /// quit can find it still tearing down; it is started again once it has stopped.
 async fn connect_installed(paths: &DesktopPaths) -> anyhow::Result<Client> {
-    super::connect_installed_with(
-        Instant::now() + Duration::from_secs(60),
-        super::OVERLAP_RETRY_WINDOW,
-        super::OVERLAP_RETRY_INTERVAL,
-        || connect_and_ping(PIPE_NAME),
-        || start_if_stopped(paths),
-    )
-    .await
-    .map_err(|e| {
-        if e.is::<OtherSession>() {
-            e
-        } else {
-            anyhow::anyhow!("the data-path service did not answer on {PIPE_NAME}: {e:#}")
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut last_err = match connect_and_ping(PIPE_NAME).await {
+            Ok(client) => return Ok(client),
+            Err(e) if e.is::<OtherSession>() => return Err(e),
+            Err(e) => format!("{e:#}"),
+        };
+        if let Err(e) = start_if_stopped(paths) {
+            last_err = format!("{e:#}");
         }
-    })
+        if Instant::now() >= deadline {
+            anyhow::bail!("the data-path service did not answer on {PIPE_NAME}: {last_err}");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 static TRANSIENT_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -234,12 +228,26 @@ fn stop_service() -> anyhow::Result<()> {
     .context("service did not stop")
 }
 
+/// The service holds the data-path for another GUI (see [`super::session`]).
+#[derive(Debug)]
+struct OtherSession(String);
+
+impl std::fmt::Display for OtherSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OtherSession {}
+
 /// Open `pipe` and confirm the helper with a `Ping`.
-pub(super) async fn connect_and_ping(pipe: &str) -> anyhow::Result<Client> {
+async fn connect_and_ping(pipe: &str) -> anyhow::Result<Client> {
     let client = Client::connect(pipe).await?;
     let reply = client.call_raw(PrivRequest::Ping).await?;
     match reply {
-        PrivReply::OtherSession { owner } => Err(OtherSession::new(owner, own_session()).into()),
+        PrivReply::OtherSession { owner } => {
+            Err(OtherSession(refusal_message(owner, own_session())).into())
+        }
         _ => {
             check_handshake(&reply)?;
             Ok(client)
@@ -252,14 +260,7 @@ async fn connect_with_retry(pipe: &str) -> anyhow::Result<Client> {
     let deadline = Instant::now() + Duration::from_secs(35);
     let mut last_err = String::from("no attempt completed");
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match super::connect_with_overlap_retry(
-            super::OVERLAP_RETRY_WINDOW.min(remaining),
-            super::OVERLAP_RETRY_INTERVAL,
-            || connect_and_ping(pipe),
-        )
-        .await
-        {
+        match connect_and_ping(pipe).await {
             Ok(client) => return Ok(client),
             Err(e) if e.is::<HelperOutdated>() || e.is::<OtherSession>() => return Err(e),
             Err(e) => {
@@ -273,7 +274,7 @@ async fn connect_with_retry(pipe: &str) -> anyhow::Result<Client> {
         if Instant::now() >= deadline {
             anyhow::bail!("helper bound {pipe} but the GUI could not reach it: {last_err}");
         }
-        tokio::time::sleep(super::OVERLAP_RETRY_INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 

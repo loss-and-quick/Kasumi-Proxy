@@ -413,6 +413,9 @@ async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> 
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) type PeerClosedProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Active single-client connection whose read EOF is observed independently of
 /// in-flight request dispatch so overlapping reconnects can coordinate teardown.
 #[cfg(any(target_os = "windows", test))]
@@ -423,6 +426,7 @@ pub(crate) struct ActiveConn {
     disconnect_notify: Arc<tokio::sync::Notify>,
     finished: Arc<AtomicBool>,
     finish_notify: Arc<tokio::sync::Notify>,
+    peer_closed: PeerClosedProbe,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -444,8 +448,12 @@ impl ActiveConn {
                 .is_some_and(tokio::task::JoinHandle::is_finished)
     }
 
-    fn is_disconnected_or_finished(&self) -> bool {
+    pub(crate) fn is_disconnected_or_finished(&self) -> bool {
         self.disconnected.load(Ordering::Acquire) || self.is_finished()
+    }
+
+    pub(crate) fn is_peer_closed(&self) -> bool {
+        (self.peer_closed)()
     }
 
     pub(crate) async fn wait_finished(&self) {
@@ -483,33 +491,6 @@ impl ActiveConn {
         }
     }
 
-    pub(crate) async fn wait_disconnect_or_grace(&self, grace: Duration) -> bool {
-        let disc = self.disconnect_notify.notified();
-        let fin = self.finish_notify.notified();
-        let sleep = tokio::time::sleep(grace);
-        tokio::pin!(disc);
-        tokio::pin!(fin);
-        tokio::pin!(sleep);
-        loop {
-            disc.as_mut().enable();
-            fin.as_mut().enable();
-            if self.is_disconnected_or_finished() {
-                return true;
-            }
-            tokio::select! {
-                _ = disc.as_mut() => {
-                    disc.set(self.disconnect_notify.notified());
-                }
-                _ = fin.as_mut() => {
-                    fin.set(self.finish_notify.notified());
-                }
-                _ = &mut sleep => {
-                    return self.is_disconnected_or_finished();
-                }
-            }
-        }
-    }
-
     pub(crate) async fn finish(mut self) {
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -530,6 +511,7 @@ pub(crate) fn spawn_active_conn(
     read: BoxRead,
     mut write: BoxWrite,
     session: Option<u32>,
+    peer_closed: PeerClosedProbe,
 ) -> ActiveConn {
     let disconnected = Arc::new(AtomicBool::new(false));
     let disconnect_notify = Arc::new(tokio::sync::Notify::new());
@@ -543,16 +525,22 @@ pub(crate) fn spawn_active_conn(
         let mut lines = BufReader::new(read).lines();
         loop {
             match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if line_tx.send(Ok(line)).await.is_err() {
+                Ok(Some(line)) => match line_tx.try_send(Ok(line)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        ks_warn!(
+                            Area::Helper,
+                            "client exceeded queued request limit; closing connection"
+                        );
                         break;
                     }
-                }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                },
                 Ok(None) => break,
                 Err(e) => {
                     reader_disconnected.store(true, Ordering::Release);
                     reader_notify.notify_waiters();
-                    let _ = line_tx.send(Err(e.into())).await;
+                    let _ = line_tx.try_send(Err(e.into()));
                     break;
                 }
             }
@@ -608,6 +596,7 @@ pub(crate) fn spawn_active_conn(
         disconnect_notify,
         finished,
         finish_notify,
+        peer_closed,
     }
 }
 
