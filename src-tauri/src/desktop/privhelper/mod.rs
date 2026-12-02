@@ -181,6 +181,7 @@ where
     let srv = server::Server::new(platform.clone(), None);
     let mut active: Option<server::ActiveConn> = None;
     let mut pending_accept: Option<std::pin::Pin<Box<Fut>>> = None;
+    let mut accept_err = None;
     // A GUI that started the service but died before connecting must not leave it
     // owned forever.
     let first_client = tokio::time::sleep(std::time::Duration::from_secs(60));
@@ -204,7 +205,13 @@ where
         let accepted = tokio::select! {
             res = accept_fut.as_mut() => {
                 pending_accept = None;
-                Some(res?)
+                match res {
+                    Ok(client) => Some(client),
+                    Err(e) => {
+                        accept_err = Some(e);
+                        None
+                    }
+                }
             }
             _ = shutdown.notified() => None,
             _ = async {
@@ -284,7 +291,10 @@ where
         conn.abort_and_wait().await;
     }
     teardown(&platform).await;
-    Ok(())
+    match accept_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -393,8 +403,10 @@ mod tests {
         stops: AtomicUsize,
         start_entered: Option<Arc<Notify>>,
         release_start: Option<Arc<Notify>>,
+        start_dropped: Option<Arc<AtomicBool>>,
         stop_entered: Option<Arc<Notify>>,
         release_stop: Option<Arc<Notify>>,
+        stop_saw_aborted_task: Option<Arc<AtomicBool>>,
     }
 
     #[async_trait]
@@ -406,6 +418,15 @@ mod tests {
             unimplemented!()
         }
         async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+            struct DropFlag(Option<Arc<AtomicBool>>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    if let Some(flag) = &self.0 {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            let _guard = DropFlag(self.start_dropped.clone());
             if let Some(entered) = &self.start_entered {
                 entered.notify_one();
             }
@@ -415,6 +436,9 @@ mod tests {
             Ok(())
         }
         async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+            if let (Some(dropped), Some(saw)) = (&self.start_dropped, &self.stop_saw_aborted_task) {
+                saw.store(dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
             let n = self.stops.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 if let Some(entered) = &self.stop_entered {
@@ -1217,5 +1241,77 @@ mod tests {
 
         run_loop(service, clients).await;
         assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn accept_error_while_connection_active_aborts_conn_and_runs_teardown() {
+        let start_entered = Arc::new(Notify::new());
+        let release_start = Arc::new(Notify::new());
+        let start_dropped = Arc::new(AtomicBool::new(false));
+        let stop_saw_aborted_task = Arc::new(AtomicBool::new(false));
+        let stub = Arc::new(StubPlatform {
+            start_entered: Some(start_entered.clone()),
+            release_start: Some(release_start),
+            start_dropped: Some(start_dropped.clone()),
+            stop_saw_aborted_task: Some(stop_saw_aborted_task.clone()),
+            ..Default::default()
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let fail_accept = Arc::new(Notify::new());
+        let accept_calls = Arc::new(AtomicUsize::new(0));
+        let (accepted1, c1, _c1_closed) = tracked_duplex_pair(Some(2), "duplex-1");
+        let first_accepted = Arc::new(std::sync::Mutex::new(Some(accepted1)));
+
+        let fail_accept_srv = fail_accept.clone();
+        let accept_calls_srv = accept_calls.clone();
+        let service = serve_pipe_with(
+            platform,
+            shutdown,
+            Some(2),
+            Duration::from_secs(10),
+            move || {
+                let n = accept_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let first = first_accepted.clone();
+                let fail = fail_accept_srv.clone();
+                async move {
+                    if n == 0 {
+                        Ok(first.lock().unwrap().take().unwrap())
+                    } else {
+                        fail.notified().await;
+                        Err(anyhow::anyhow!("accept failed"))
+                    }
+                }
+            },
+        );
+
+        let clients = async {
+            let start_call = tokio::spawn(async move {
+                let res = c1
+                    .call_raw(PrivRequest::StartDataPath { plan: test_plan() })
+                    .await;
+                (c1, res)
+            });
+            start_entered.notified().await;
+            fail_accept.notify_one();
+
+            let (_c1, start_res) = start_call.await.unwrap();
+            assert!(
+                start_res.is_err(),
+                "expected aborted active connection to fail in-flight call, got {start_res:?}"
+            );
+        };
+
+        let (service_res, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(service, clients)
+        })
+        .await
+        .expect("serve_pipe_with timed out");
+
+        let err = service_res.expect_err("expected accept error to propagate");
+        assert!(err.to_string().contains("accept failed"), "got {err:#}");
+        assert!(start_dropped.load(Ordering::SeqCst));
+        assert!(stop_saw_aborted_task.load(Ordering::SeqCst));
+        assert_eq!(stub.stops.load(Ordering::SeqCst), 1);
     }
 }
