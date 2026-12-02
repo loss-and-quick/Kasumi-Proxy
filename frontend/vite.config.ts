@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import { buildWasm, wasmPath } from "./scripts/build-wasm";
 import { readModuleVersion } from "./scripts/module-version";
 
@@ -28,6 +28,7 @@ function stubMockBridgePlugin(): Plugin {
       if (id !== MOCK_STUB_ID) return null;
       return `export const mockBridge = new Proxy({}, {
   get(_target, prop) {
+    if (prop === "then") return undefined;
     return () => Promise.reject(new Error("mockBridge." + String(prop) + " is disabled in production builds"));
   },
 });`;
@@ -39,8 +40,8 @@ function kasumiWasmPlugin(): Plugin {
   return {
     name: "kasumi-wasm",
     configureServer(server) {
-      // One build per dev-server process: cargo never misses a change, the flag only
-      // keeps every request from shelling out to it.
+      // Build once per dev-server process: cargo is incremental, and keeping the flag
+      // avoids shelling out on every request (restart Vite after editing Rust).
       let built = false;
       server.middlewares.use((req, res, next) => {
         const pathname = req.url?.split("?")[0];
@@ -70,10 +71,12 @@ function kasumiWasmPlugin(): Plugin {
   };
 }
 
-export default defineConfig(({ command }) => {
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, __dirname, "");
+  const bridgeMode = process.env.VITE_BRIDGE_MODE ?? env.VITE_BRIDGE_MODE;
   // A dev server always runs the mock bridge (that is what it is for); a build opts in
   // with VITE_BRIDGE_MODE=mock.
-  const isMockMode = command === "serve" || process.env.VITE_BRIDGE_MODE === "mock";
+  const isMockMode = command === "serve" || bridgeMode === "mock";
   return {
     // Inject the release version from module.prop at build time (see module-version.ts).
     define: {

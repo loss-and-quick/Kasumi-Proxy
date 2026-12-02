@@ -1,15 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveCargoWasmPath } from "./wasm-path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
 
-export function wasmPath(): string {
-  const targetDir = process.env.CARGO_TARGET_DIR
-    ? resolve(repoRoot, process.env.CARGO_TARGET_DIR)
-    : resolve(repoRoot, "target");
-  return resolve(targetDir, "wasm32-unknown-unknown/release/kasumi_wasm.wasm");
+export function wasmPath(root = repoRoot, env: NodeJS.ProcessEnv = process.env): string {
+  return resolveCargoWasmPath(root, env, { execFileSync, resolve });
 }
 
 export function buildWasm(): void {

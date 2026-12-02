@@ -1,3 +1,4 @@
+import { resolveCargoWasmPath } from "../../scripts/wasm-path";
 import type {
   AdvancedSettings_Serialize as AdvancedSettings,
   AppState_Serialize,
@@ -51,16 +52,15 @@ let wasmPromise: Promise<KasumiWasmExports> | null = null;
 async function readWasmBytes(): Promise<BufferSource> {
   const isNode = typeof process !== "undefined" && Boolean(process.versions?.node);
   if (isNode) {
-    const [{ readFile }, { dirname, resolve }, { fileURLToPath }] = await Promise.all([
-      import(/* @vite-ignore */ "node:fs/promises"),
-      import(/* @vite-ignore */ "node:path"),
-      import(/* @vite-ignore */ "node:url"),
-    ]);
+    const [{ execFileSync }, { readFile }, { dirname, resolve }, { fileURLToPath }] =
+      await Promise.all([
+        import(/* @vite-ignore */ "node:child_process"),
+        import(/* @vite-ignore */ "node:fs/promises"),
+        import(/* @vite-ignore */ "node:path"),
+        import(/* @vite-ignore */ "node:url"),
+      ]);
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-    const targetDir = process.env.CARGO_TARGET_DIR
-      ? resolve(repoRoot, process.env.CARGO_TARGET_DIR)
-      : resolve(repoRoot, "target");
-    const wasmFile = resolve(targetDir, "wasm32-unknown-unknown/release/kasumi_wasm.wasm");
+    const wasmFile = resolveCargoWasmPath(repoRoot, process.env, { execFileSync, resolve });
     return readFile(wasmFile);
   }
 

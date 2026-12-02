@@ -78,6 +78,7 @@ let serviceState: ServiceStatus = {
 
 /** Tail of the queue of state transitions waiting to run. */
 let pending: Promise<unknown> = Promise.resolve();
+let uptimeTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Run one read-modify-write of `state` after every earlier one. A transition reads
@@ -114,6 +115,10 @@ function simPing(): number {
 
 /** Start the simulated service for `profileId`. Runs inside the transition queue. */
 async function simStart(profileId: string): Promise<ServiceStatus> {
+  if (uptimeTimer) {
+    clearInterval(uptimeTimer);
+    uptimeTimer = null;
+  }
   state.activeId = profileId;
   serviceState = {
     ...serviceState,
@@ -130,7 +135,7 @@ async function simStart(profileId: string): Promise<ServiceStatus> {
     uptimeSec: 0,
     latencyMs: simPing(),
   };
-  setInterval(() => {
+  uptimeTimer = setInterval(() => {
     serviceState.uptimeSec++;
     serviceState.uploadBytes += Math.floor(Math.random() * 100);
     serviceState.downloadBytes += Math.floor(Math.random() * 500);
@@ -140,17 +145,44 @@ async function simStart(profileId: string): Promise<ServiceStatus> {
 
 /** Stop the simulated service. Runs inside the transition queue. */
 async function simStop(): Promise<ServiceStatus> {
-  state.activeId = null;
+  if (uptimeTimer) {
+    clearInterval(uptimeTimer);
+    uptimeTimer = null;
+  }
   serviceState = {
     ...serviceState,
     state: "stopped",
     activeId: null,
+    pendingRestart: false,
     uploadBytes: 0,
     downloadBytes: 0,
     uptimeSec: 0,
     latencyMs: null,
   };
   return cloneServiceStatus();
+}
+
+function viaChain(profileId: string, profiles: readonly Profile[]): string[] {
+  const byId = new Map<string, Profile>();
+  for (const p of profiles) {
+    if (!byId.has(p.meta.id)) byId.set(p.meta.id, p);
+  }
+  const chain: string[] = [];
+  const seen = new Set<string>([profileId]);
+  let cur = byId.get(profileId);
+  while (cur?.meta.via) {
+    const hopId = cur.meta.via;
+    if (seen.has(hopId)) break;
+    seen.add(hopId);
+    const hop = byId.get(hopId);
+    if (!hop) {
+      chain.push(`missing:${hopId}`);
+      break;
+    }
+    chain.push(JSON.stringify(hop));
+    cur = hop;
+  }
+  return chain;
 }
 
 /** Simulate a subscription fetch: return a few nested profiles */
@@ -190,7 +222,7 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      const activeId = state.activeId;
+      const activeId = state.activeId ?? serviceState.activeId;
       await simStop();
       return activeId ? simStart(activeId) : cloneServiceStatus();
     });
@@ -325,7 +357,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
 
   mutate(intent) {
     return serialized(async () => {
-      state = await wasm.applyMutation(state, intent);
+      state = await wasm.applyMutation(state, intent, false);
       if (intent.kind === "setSettings" && serviceState.state === "connected") {
         serviceState = { ...serviceState, pendingRestart: true };
       }
@@ -342,6 +374,9 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return serialized(async () => {
       const sub = state.subscriptions.find((x) => x.id === subId);
       if (!sub) throw new Error(`subscription not found: ${subId}`);
+      const prevActiveId = state.activeId;
+      const runningId = serviceState.activeId;
+      const prevProfiles = state.profiles;
       await new Promise((r) => setTimeout(r, 800));
       state = await wasm.applySubscriptionProfiles(
         state,
@@ -349,6 +384,24 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
         simFetchSub(sub.url),
         new Date().toISOString(),
       );
+      if (serviceState.state !== "stopped" && runningId) {
+        const stillExists = state.profiles.some((p) => p.meta.id === runningId);
+        if (!stillExists) {
+          if (state.activeId && runningId === prevActiveId) {
+            await simStop();
+            await simStart(state.activeId);
+          } else {
+            await simStop();
+          }
+        } else {
+          const prevChain = viaChain(runningId, prevProfiles);
+          const nextChain = viaChain(runningId, state.profiles);
+          if (JSON.stringify(prevChain) !== JSON.stringify(nextChain)) {
+            await simStop();
+            await simStart(runningId);
+          }
+        }
+      }
       return snapshot();
     });
   },
@@ -526,7 +579,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
 
   importBackup(backup, mode) {
     return serialized(async () => {
-      const restored = await wasm.importBackup(state, backup, mode);
+      const restored = await wasm.importBackup(state, backup, mode, false);
       state = restored.state;
       return restored;
     });
