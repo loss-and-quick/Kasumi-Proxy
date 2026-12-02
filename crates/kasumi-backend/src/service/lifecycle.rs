@@ -164,12 +164,25 @@ impl Service {
         let Some(running) = self.running_config.lock().unwrap().clone() else {
             return;
         };
+        let running_missing = !state
+            .profiles
+            .iter()
+            .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
+            if !self.pending_restart.swap(true, Ordering::SeqCst) {
+                self.emit_status().await;
+            }
             return;
         };
-        // A state that can't build (e.g. the active profile was just removed) says
-        // nothing about the running path — leave the flag as it is.
+        // A state that can't build (e.g. the active profile was just removed or
+        // switched to an unbuildable fallback) still leaves the running core stale
+        // when the running profile is gone or no longer active.
         let Ok(next_cfg) = commands::build_profile_config(&*self.platform, active_id).await else {
+            if (running_missing || active_id != running.profile_id)
+                && !self.pending_restart.swap(true, Ordering::SeqCst)
+            {
+                self.emit_status().await;
+            }
             return;
         };
         let effect = mutation_effect(&running.config, &next_cfg);

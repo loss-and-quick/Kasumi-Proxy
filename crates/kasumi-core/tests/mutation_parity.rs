@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use kasumi_core::mutate::{
     MutationIntent, apply_mutation, owned_group_left_empty, provider_configs_count,
+    validate_mutation,
 };
 use kasumi_core::route::{RouteAssignment, normalize_routes, resolve_route_assignments};
 use kasumi_core::state::{AppState, Group, default_app_state, fixup_active_id};
@@ -28,7 +29,10 @@ struct ParityCase {
     name: String,
     state: Value,
     intent: MutationIntent,
-    expected: Value,
+    #[serde(default)]
+    expected: Option<Value>,
+    #[serde(default)]
+    expected_error: Option<String>,
     #[serde(default)]
     expected_sub_ownership: Option<SubOwnershipCheck>,
     #[serde(default)]
@@ -84,11 +88,29 @@ fn mutation_parity_corpus() {
             );
         }
 
+        if let Some(expected_err) = &case.expected_error {
+            let err = validate_mutation(&actual, &case.intent)
+                .err()
+                .unwrap_or_else(|| panic!("expected validation error in case: {}", case.name));
+            assert!(
+                err.contains(expected_err),
+                "error mismatch in case {}: got {err:?}, expected substring {expected_err:?}",
+                case.name
+            );
+            continue;
+        }
+        validate_mutation(&actual, &case.intent)
+            .unwrap_or_else(|e| panic!("unexpected validation error in case {}: {e}", case.name));
+
         apply_mutation(&mut actual, &case.intent);
         fixup_active_id(&mut actual);
         normalize_routes(&mut actual);
 
-        let expected = build_state(&case.expected);
+        let expected = build_state(
+            case.expected
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing expected state in case: {}", case.name)),
+        );
         assert_eq!(actual, expected, "state mismatch in case: {}", case.name);
 
         if let Some(expected_routes) = &case.expected_route_assignments {

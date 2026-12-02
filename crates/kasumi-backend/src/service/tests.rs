@@ -1144,3 +1144,129 @@ async fn state_reads_wait_for_in_flight_state_write_lock() {
     assert!(resolve_routes.await.unwrap().is_ok());
     assert!(sub_ownership.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restart() {
+    use kasumi_core::mutate::MutationIntent;
+    use kasumi_core::profile::Profile;
+    use kasumi_core::state::{Group, Subscription};
+
+    let valid_provider_raw = serde_json::json!({
+        "outbounds": [{
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "srv.example",
+                    "port": 443,
+                    "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }]
+                }]
+            }
+        }]
+    })
+    .to_string();
+
+    let make_sub = || Subscription {
+        id: "s1".into(),
+        remarks: "Sub".into(),
+        url: "https://sub.example/1".into(),
+        group_id: Some("gs".into()),
+        allow_provider_configs: true,
+        ..Default::default()
+    };
+    let make_provider = |raw: &str| -> Profile {
+        serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+            "raw": raw,
+            "origin": "provider",
+        }))
+        .unwrap()
+    };
+
+    // Case 1: withdrawing allow_provider_configs removes the running provider config and
+    // leaves active_id = None -> pending_restart must flip to true.
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = default_app_state();
+    state.groups.push(Group {
+        id: "gs".into(),
+        name: "Sub".into(),
+        sub_id: Some("s1".into()),
+    });
+    state.subscriptions.push(make_sub());
+    state.profiles.push(make_provider(&valid_provider_raw));
+    state.active_id = Some("c1".into());
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    let mut edited = make_sub();
+    edited.allow_provider_configs = false;
+    let Response::State(after) = svc
+        .dispatch(Command::Mutate {
+            intent: Box::new(MutationIntent::UpsertSub {
+                subscription: Box::new(edited.clone()),
+                original: Some(Box::new(make_sub())),
+                create_group: None,
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(after.active_id, None);
+    assert!(after.profiles.is_empty());
+    assert!(pending_restart(&svc).await);
+
+    // Case 2: withdrawing allow_provider_configs moves active_id to a fallback profile
+    // that fails to build -> pending_restart must still flip to true.
+    let (platform2, _d2) = RecordingPlatform::new();
+    let mut state2 = default_app_state();
+    state2.groups.push(Group {
+        id: "gs".into(),
+        name: "Sub".into(),
+        sub_id: Some("s1".into()),
+    });
+    state2.subscriptions.push(make_sub());
+    let unbuildable_fallback: Profile = serde_json::from_value(serde_json::json!({
+        "protocol": "custom",
+        "meta": { "id": "fallback", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+        "raw": "{not valid json",
+        "origin": "user",
+    }))
+    .unwrap();
+    state2.profiles = vec![make_provider(&valid_provider_raw), unbuildable_fallback];
+    state2.active_id = Some("c1".into());
+    crate::state::write_app_state(&*platform2, &state2)
+        .await
+        .unwrap();
+
+    let svc2 = Service::new(platform2.clone() as Arc<dyn Platform>).await;
+    svc2.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc2).await);
+
+    let Response::State(after2) = svc2
+        .dispatch(Command::Mutate {
+            intent: Box::new(MutationIntent::UpsertSub {
+                subscription: Box::new(edited),
+                original: Some(Box::new(make_sub())),
+                create_group: None,
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(after2.active_id.as_deref(), Some("fallback"));
+    assert!(pending_restart(&svc2).await);
+}

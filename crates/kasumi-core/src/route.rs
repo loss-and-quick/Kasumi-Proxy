@@ -277,17 +277,39 @@ pub struct RouteAssignment {
     pub reason: RouteReason,
 }
 
+/// The route `profile` runs with and why it was selected: the enabled route
+/// listing it (the default route too, which pins it there), else the one
+/// listing its group, else the default. `None` only when state has no routes at
+/// all (before [`normalize_routes`] ran).
+pub fn route_for_with_reason<'a>(
+    state: &'a AppState,
+    profile: &Profile,
+) -> Option<(&'a Route, RouteReason)> {
+    let meta = profile.meta();
+    let live = || state.routes.iter().filter(|r| r.enabled);
+    live()
+        .find(|r| r.profiles.contains(&meta.id))
+        .map(|r| (r, RouteReason::Profile))
+        .or_else(|| {
+            live()
+                .find(|r| r.groups.contains(&meta.group_id))
+                .map(|r| (r, RouteReason::Group))
+        })
+        .or_else(|| {
+            state
+                .routes
+                .iter()
+                .find(|r| r.id == DEFAULT_ROUTE_ID)
+                .map(|r| (r, RouteReason::Default))
+        })
+}
+
 /// The route `profile` runs with: the enabled route listing it (the default
 /// route too, which pins it there), else the one listing its group, else the
 /// default. `None` only when state has no routes at all (before
 /// [`normalize_routes`] ran).
 pub fn route_for<'a>(state: &'a AppState, profile: &Profile) -> Option<&'a Route> {
-    let meta = profile.meta();
-    let live = || state.routes.iter().filter(|r| r.enabled);
-    live()
-        .find(|r| r.profiles.contains(&meta.id))
-        .or_else(|| live().find(|r| r.groups.contains(&meta.group_id)))
-        .or_else(|| state.routes.iter().find(|r| r.id == DEFAULT_ROUTE_ID))
+    route_for_with_reason(state, profile).map(|(r, _)| r)
 }
 
 /// Resolve the active route and assignment reason for every profile in `state`.
@@ -298,14 +320,7 @@ pub fn resolve_route_assignments(state: &AppState) -> HashMap<String, RouteAssig
         if !seen.insert(profile.meta().id.as_str()) {
             continue;
         }
-        if let Some(route) = route_for(state, profile) {
-            let reason = if route.profiles.contains(&profile.meta().id) {
-                RouteReason::Profile
-            } else if route.id == DEFAULT_ROUTE_ID {
-                RouteReason::Default
-            } else {
-                RouteReason::Group
-            };
+        if let Some((route, reason)) = route_for_with_reason(state, profile) {
             out.insert(
                 profile.meta().id.clone(),
                 RouteAssignment {
@@ -441,8 +456,9 @@ pub fn fold_legacy_rules_avoiding(
 
 /// If `existing_blocks` already contains a user-owned block with the same name
 /// and rules as the newly folded block `folded_id` (and it is not disabled on
-/// `existing_routes`'s default route), rewrite `folded_id` and any route block
-/// refs pointing to it to reuse that existing block's ID.
+/// either `existing_routes`'s or `state.routes`'s default route), rewrite
+/// `folded_id` and any route block refs pointing to it to reuse that existing
+/// block's ID.
 pub fn reuse_equivalent_folded_block(
     state: &mut AppState,
     folded_id: &str,
@@ -452,8 +468,8 @@ pub fn reuse_equivalent_folded_block(
     let Some(folded) = state.rule_blocks.iter().find(|b| b.id == folded_id) else {
         return;
     };
-    let disabled_on_default = |block_id: &str| {
-        existing_routes
+    let disabled_on_default = |routes: &[Route], block_id: &str| {
+        routes
             .iter()
             .find(|r| r.id == DEFAULT_ROUTE_ID)
             .is_some_and(|r| {
@@ -466,7 +482,8 @@ pub fn reuse_equivalent_folded_block(
         b.source_sub_id.is_none()
             && b.name == folded.name
             && b.rules == folded.rules
-            && !disabled_on_default(&b.id)
+            && !disabled_on_default(existing_routes, &b.id)
+            && !disabled_on_default(&state.routes, &b.id)
     }) else {
         return;
     };
@@ -1309,5 +1326,33 @@ mod tests {
 
         let assignments = resolve_route_assignments(&s);
         assert!(!assignments.contains_key("dup"));
+    }
+
+    #[test]
+    fn route_for_with_reason_distinguishes_disabled_default_fallback_from_pin() {
+        let mut s = state();
+        s.routes[0].profiles = vec!["a".into()];
+        s.routes[0].enabled = false;
+
+        // Unnormalized state with a disabled default route falls back to Default, not Profile.
+        let assignments = resolve_route_assignments(&s);
+        assert_eq!(
+            assignments.get("a"),
+            Some(&RouteAssignment {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                reason: RouteReason::Default,
+            })
+        );
+
+        // Enabling the default route makes the explicit pin report Profile.
+        s.routes[0].enabled = true;
+        let assignments = resolve_route_assignments(&s);
+        assert_eq!(
+            assignments.get("a"),
+            Some(&RouteAssignment {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                reason: RouteReason::Profile,
+            })
+        );
     }
 }
