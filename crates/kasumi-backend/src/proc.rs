@@ -1264,7 +1264,7 @@ mod imp {
                     remove_pidfile(pidfile).await?;
                     return Ok(());
                 }
-                ExeCheck::Gone => match read_proc_stat(pid).await? {
+                ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
                     // A zombie leader's executable cannot be checked either; only the
                     // pidfd below decides whether the whole process is gone.
                     ProcStat::ZombieLeader { starttime } if starttime == expected_launch_id => {}
@@ -1328,10 +1328,11 @@ mod imp {
         Ok(())
     }
 
-    pub async fn handle_legacy_pid_only(
+    pub(super) async fn handle_legacy_pid_only_with_opts(
         pid: i32,
         bins: &[String],
         pidfile: &Path,
+        opts: &KillOpts,
     ) -> anyhow::Result<()> {
         match read_proc_stat(pid).await? {
             ProcStat::Gone => {
@@ -1351,7 +1352,7 @@ mod imp {
             }
             ProcStat::Alive { .. } => {}
         }
-        match check_proc_exe(pid, bins).await? {
+        match exe_check(pid, bins, opts).await? {
             ExeCheck::Matches => {
                 kasumi_log::ks_warn!(
                     kasumi_log::Area::Proc,
@@ -1367,7 +1368,11 @@ mod imp {
                 remove_pidfile(pidfile).await?;
                 Ok(())
             }
-            ExeCheck::Gone => match read_proc_stat(pid).await? {
+            ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
+                ProcStat::Gone => {
+                    remove_pidfile(pidfile).await?;
+                    Ok(())
+                }
                 ProcStat::ZombieLeader { .. } => {
                     kasumi_log::ks_warn!(
                         kasumi_log::Area::Proc,
@@ -1379,12 +1384,27 @@ mod imp {
                         pidfile.display()
                     );
                 }
-                ProcStat::Gone | ProcStat::Alive { .. } => {
-                    remove_pidfile(pidfile).await?;
-                    Ok(())
+                ProcStat::Alive { .. } => {
+                    kasumi_log::ks_warn!(
+                        kasumi_log::Area::Proc,
+                        "legacy PID-only record for pid {pid} at {} refers to a live process whose executable cannot be verified; refusing to signal or remove pidfile",
+                        pidfile.display()
+                    );
+                    anyhow::bail!(
+                        "legacy PID-only record for pid {pid} at {} refers to a live process whose executable cannot be verified; termination cannot be safely signaled or confirmed",
+                        pidfile.display()
+                    );
                 }
             },
         }
+    }
+
+    pub async fn handle_legacy_pid_only(
+        pid: i32,
+        bins: &[String],
+        pidfile: &Path,
+    ) -> anyhow::Result<()> {
+        handle_legacy_pid_only_with_opts(pid, bins, pidfile, &KillOpts::default()).await
     }
 
     pub async fn kill_if_running(
@@ -2074,6 +2094,58 @@ mod tests {
         );
         assert!(crate::fs::exists(&zombie_pidfile).await);
         zombie.wait().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_pid_only_preserves_pidfile_when_live_process_has_no_exe_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        for force_zombie_on_recheck in [false, true] {
+            let pidfile = dir
+                .path()
+                .join(format!("legacy_no_exe_{force_zombie_on_recheck}.pid"));
+            crate::fs::write_text(&pidfile, &pid.to_string())
+                .await
+                .unwrap();
+            let opts = imp::KillOpts {
+                force_exe_gone: true,
+                force_zombie_on_recheck,
+                ..Default::default()
+            };
+            let res = imp::handle_legacy_pid_only_with_opts(
+                pid,
+                std::slice::from_ref(&exe),
+                &pidfile,
+                &opts,
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "legacy PID-only record with missing exe link must not confirm exit"
+            );
+            assert!(
+                crate::fs::exists(&pidfile).await,
+                "pidfile must be preserved when process exit is unconfirmed"
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "legacy PID-only record must never signal a live process"
+            );
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     #[cfg(unix)]
