@@ -39,3 +39,36 @@ export async function runExclusiveSessionAction(
     }
   }
 }
+
+/** Complete a subscription editor save without closing a newer editor session
+ *  if the user cancelled and reopened the sheet while the save was in flight. */
+export async function saveSubEditorSession({
+  editSessionRef,
+  isNew,
+  save,
+  closeEditor,
+  closeAddSheet,
+  onSaved,
+  onError,
+}: {
+  editSessionRef: { current: number };
+  isNew: boolean;
+  save: () => Promise<void>;
+  closeEditor: () => void;
+  closeAddSheet: () => void;
+  onSaved: () => void;
+  onError: (e: unknown) => void;
+}): Promise<void> {
+  const session = editSessionRef.current;
+  try {
+    await save();
+  } catch (e) {
+    onError(e);
+    return;
+  }
+  if (editSessionRef.current === session) {
+    closeEditor();
+    if (isNew) closeAddSheet();
+  }
+  onSaved();
+}

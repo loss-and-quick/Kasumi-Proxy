@@ -315,21 +315,37 @@ export const useAppStore = create<Store>((set, get) => {
         return true;
     }
   };
-  const mutateState = (intent: MutationIntent): Promise<AppState> => {
+  const captureRoutingContext = () => {
     const prevActiveId = get().activeId;
     const prevRouteId = prevActiveId ? get().routeAssignments[prevActiveId]?.routeId : undefined;
     const prevActiveRoute = prevRouteId
       ? get().routes.find((r) => r.id === prevRouteId)
       : undefined;
+    return { prevRouteId, prevActiveRoute };
+  };
+  const notifyRoutingIfUntouched = async (
+    intent: MutationIntent,
+    prevRouteId: string | undefined,
+    prevActiveRoute: Route | undefined,
+  ): Promise<void> => {
+    if (!ROUTING_KINDS.has(intent.kind) || !isServiceUp(get().service.state)) return;
+    await routeAssignmentsPromise;
+    if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute)) {
+      get().notify(translateCurrent("store.routingEditNoRestart"));
+    }
+  };
+  const mutateState = (
+    intent: MutationIntent,
+    opts: { notifyRouting?: boolean } = {},
+  ): Promise<AppState> => {
+    const { notifyRouting = true } = opts;
+    const { prevRouteId, prevActiveRoute } = captureRoutingContext();
     return bridge
       .mutate(intent)
       .then(async (next) => {
         applyState(next);
-        if (ROUTING_KINDS.has(intent.kind) && isServiceUp(get().service.state)) {
-          await routeAssignmentsPromise;
-          if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute)) {
-            get().notify(translateCurrent("store.routingEditNoRestart"));
-          }
+        if (notifyRouting) {
+          await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute);
         }
         return next;
       })
@@ -338,8 +354,8 @@ export const useAppStore = create<Store>((set, get) => {
         throw new ReportedError(e);
       });
   };
-  const mutate = (intent: MutationIntent): Promise<void> =>
-    mutateState(intent).then(() => undefined);
+  const mutate = (intent: MutationIntent, opts?: { notifyRouting?: boolean }): Promise<void> =>
+    mutateState(intent, opts).then(() => undefined);
   // Settings edits are merged and written in order. Each write sends the whole
   // settings block, built from the store, which only updates once the backend
   // answers; two edits in a row (or in one tick) would otherwise each start from
@@ -1025,11 +1041,13 @@ export const useAppStore = create<Store>((set, get) => {
       await mutate({ kind: "upsertSub", subscription: sub, original });
     },
     async saveSubscription(sub, group, original) {
-      const beforeActiveId = get().activeId;
+      const runningId = get().service.activeId ?? get().activeId;
       if ("id" in group) {
         await mutate({ kind: "upsertSub", subscription: { ...sub, groupId: group.id }, original });
       } else {
-        const name = trimRustWhitespace(group.newName) || trimRustWhitespace(sub.remarks);
+        const typedName = trimRustWhitespace(group.newName);
+        const fallbackName = trimRustWhitespace(sub.remarks);
+        const name = typedName.trim() ? typedName : fallbackName.trim() ? fallbackName : "";
         if (!name) {
           await mutate({
             kind: "upsertSub",
@@ -1046,8 +1064,10 @@ export const useAppStore = create<Store>((set, get) => {
         }
       }
       const afterActiveId = get().activeId;
-      if (afterActiveId !== beforeActiveId && isServiceUp(get().service.state)) {
-        if (afterActiveId) await get().setActive(afterActiveId);
+      const runningRemoved =
+        runningId != null && !get().profiles.some((p) => p.meta.id === runningId);
+      if (isServiceUp(get().service.state) && (afterActiveId !== runningId || runningRemoved)) {
+        if (afterActiveId && afterActiveId !== runningId) await get().setActive(afterActiveId);
         else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
       }
     },
@@ -1102,18 +1122,26 @@ export const useAppStore = create<Store>((set, get) => {
       const isNew = !before.some((r) => r.id === rule.id);
       const caught = get().catchAllRules[blockId] ?? [];
       const catchAll = before.findIndex((r) => caught.includes(r.id));
-      await mutate({ kind: "upsertRoutingRule", blockId, rule });
+      const { prevRouteId, prevActiveRoute } = captureRoutingContext();
+      const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
+      await mutate(firstIntent, { notifyRouting: false });
       // Appended below a rule that matches everything, a new rule would never
       // match; it goes just above that rule instead.
-      if (!isNew || catchAll < 0) return;
-      const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
-      if (itself) return;
-      const at = blockOf(blockId)?.rules.findIndex((r) => r.id === rule.id) ?? -1;
-      if (at <= catchAll) return;
-      await mutate({ kind: "reorderRoutingRules", blockId, from: at, to: catchAll });
-      get().notify(
-        translateCurrent("store.rule.addedAboveCatchAll", { name: before[catchAll].remarks }),
-      );
+      let finalIntent: MutationIntent = firstIntent;
+      if (isNew && catchAll >= 0) {
+        const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
+        if (!itself) {
+          const at = blockOf(blockId)?.rules.findIndex((r) => r.id === rule.id) ?? -1;
+          if (at > catchAll) {
+            finalIntent = { kind: "reorderRoutingRules", blockId, from: at, to: catchAll };
+            await mutate(finalIntent, { notifyRouting: false });
+            get().notify(
+              translateCurrent("store.rule.addedAboveCatchAll", { name: before[catchAll].remarks }),
+            );
+          }
+        }
+      }
+      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute);
     },
     updateRoutingRule(blockId, id, rulePatch) {
       const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
@@ -1135,13 +1163,18 @@ export const useAppStore = create<Store>((set, get) => {
     async addRuleBlock(name, rules = [], place) {
       const id = uid();
       const block = { id, name, rules: rules.map((rule) => ({ ...rule, id: uid() })) };
-      await mutate({ kind: "upsertRuleBlock", block });
+      const { prevRouteId, prevActiveRoute } = captureRoutingContext();
+      const blockIntent: MutationIntent = { kind: "upsertRuleBlock", block };
+      await mutate(blockIntent, { notifyRouting: false });
       const route = place && get().routes.find((r) => r.id === place.routeId);
+      let finalIntent: MutationIntent = blockIntent;
       if (route) {
         const refs = [...routeBlocks(route)];
         refs.splice(place.index ?? refs.length, 0, { blockId: id, enabled: true });
-        await mutate({ kind: "upsertRoute", route: { ...route, blocks: refs } });
+        finalIntent = { kind: "upsertRoute", route: { ...route, blocks: refs } };
+        await mutate(finalIntent, { notifyRouting: false });
       }
+      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute);
       return id;
     },
     renameRuleBlock(id, name) {

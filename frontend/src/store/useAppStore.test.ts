@@ -597,6 +597,22 @@ describe("useAppStore", () => {
     });
     expect(bridge.mutate.mock.calls[2][0]).not.toHaveProperty("createGroup");
     expect(useAppStore.getState().subscriptions[2].groupId).toBe("g-main");
+
+    // U+FEFF-only newName is treated as blank and falls back to sub.remarks (or g-main if blank).
+    await saveSubscription(makeSub({ id: "s4", remarks: "BomFallback" }), { newName: "\uFEFF" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(4);
+    expect(bridge.mutate.mock.calls[3][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s4", groupId: null },
+      createGroup: { name: "BomFallback" },
+    });
+    await saveSubscription(makeSub({ id: "s5", remarks: "   " }), { newName: "\uFEFF" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(5);
+    expect(bridge.mutate.mock.calls[4][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s5", groupId: "g-main" },
+    });
+    expect(bridge.mutate.mock.calls[4][0]).not.toHaveProperty("createGroup");
   });
 
   it("removeSub takes the group made for it only when asked and left empty", async () => {
@@ -2023,5 +2039,111 @@ describe("useAppStore", () => {
       reason: "profile",
     });
     expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
+  it("saveSubscription stops or switches when the running service profile is removed even if activeId stayed unchanged", async () => {
+    const config = (id: string): Profile => {
+      const p = emptyProfile("custom", "gs");
+      return { ...p, origin: "provider", meta: { ...p.meta, id, subId: "s1" } } as Profile;
+    };
+    // Simulate service running c1 while store activeId was already switched to v1 (or null).
+    useAppStore.setState({
+      profiles: [config("c1"), makeVless({ meta: { id: "v1", groupId: "gs", subId: "s1" } })],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs", name: "Sub", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: true })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "v1",
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "c1" },
+    });
+
+    await useAppStore
+      .getState()
+      .saveSubscription(makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: false }), {
+        id: "gs",
+      });
+
+    expect(bridge.start).toHaveBeenCalledWith("v1");
+  });
+
+  it("addRoutingRule issues reorderRoutingRules immediately after upsertRoutingRule while resolveRoutes is pending", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const catchAllRule = {
+      id: "r-all",
+      remarks: "All",
+      enabled: true,
+      outboundTag: "direct",
+      domain: ["example.com"],
+    };
+    const bWork = { id: "b-work", name: "Work", rules: [catchAllRule] };
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b-work", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        ruleBlocks: [bWork],
+        routes: [rDefault],
+        activeId: "p1",
+      }),
+    );
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: "p1",
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    let releaseRoutes!: (v: Record<string, { routeId: string; reason: "default" }>) => void;
+    const pendingRoutes = new Promise<Record<string, { routeId: string; reason: "default" }>>(
+      (r) => {
+        releaseRoutes = r;
+      },
+    );
+    bridge.resolveRoutes.mockReturnValueOnce(pendingRoutes);
+    bridge.catchAllRules.mockResolvedValueOnce([false]);
+    useAppStore.setState({
+      catchAllRules: { "b-work": ["r-all"] },
+      groups: [...useAppStore.getState().groups],
+      toasts: [],
+    });
+    bridge.mutate.mockClear();
+
+    const addPromise = useAppStore.getState().addRoutingRule("b-work", {
+      id: "r-new",
+      remarks: "New",
+      enabled: true,
+      outboundTag: "block",
+      domain: ["ads.example"],
+    });
+
+    // Even while bridge.resolveRoutes is still pending, both upsertRoutingRule and
+    // reorderRoutingRules must be dispatched without blocking on routeAssignmentsPromise.
+    await vi.waitFor(() =>
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+        "upsertRoutingRule",
+        "reorderRoutingRules",
+      ]),
+    );
+
+    releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
+    await addPromise;
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
   });
 });

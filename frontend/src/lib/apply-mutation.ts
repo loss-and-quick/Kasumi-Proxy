@@ -217,19 +217,17 @@ export function subOwnership(
   };
 }
 
-function routeFor(routes: Route[], profile: Profile): Route | undefined {
-  const fallback = routes.find(isDefaultRoute);
+function routeForWithReason(
+  routes: Route[],
+  profile: Profile,
+): { route: Route; reason: RouteReason } | undefined {
   const live = routes.filter((r) => r.enabled ?? true);
-  return (
-    live.find((r) => routeProfiles(r).includes(profile.meta.id)) ??
-    live.find((r) => routeGroups(r).includes(profile.meta.groupId)) ??
-    fallback
-  );
-}
-
-function routeReason(route: Route, profile: Profile): RouteReason {
-  if (routeProfiles(route).includes(profile.meta.id)) return "profile";
-  return isDefaultRoute(route) ? "default" : "group";
+  const byProfile = live.find((r) => routeProfiles(r).includes(profile.meta.id));
+  if (byProfile) return { route: byProfile, reason: "profile" };
+  const byGroup = live.find((r) => routeGroups(r).includes(profile.meta.groupId));
+  if (byGroup) return { route: byGroup, reason: "group" };
+  const fallback = routes.find(isDefaultRoute);
+  return fallback ? { route: fallback, reason: "default" } : undefined;
 }
 
 /** Mirrors `resolve_route_assignments`. */
@@ -241,9 +239,9 @@ export function resolveRouteAssignments(
   for (const p of state.profiles) {
     if (seen.has(p.meta.id)) continue;
     seen.add(p.meta.id);
-    const route = routeFor(state.routes, p);
-    if (route) {
-      out[p.meta.id] = { routeId: route.id, reason: routeReason(route, p) };
+    const resolved = routeForWithReason(state.routes, p);
+    if (resolved) {
+      out[p.meta.id] = { routeId: resolved.route.id, reason: resolved.reason };
     }
   }
   return out;
@@ -446,16 +444,20 @@ function reuseEquivalentFoldedBlock<
 >(state: S, foldedId: string, existingBlocks: RuleBlock_Serialize[], existingRoutes: Route[]): S {
   const folded = (state.ruleBlocks ?? []).find((b) => b.id === foldedId);
   if (!folded) return state;
-  const defaultRoute = existingRoutes.find((r) => r.id === DEFAULT_ROUTE_ID);
-  const disabledOnDefault = (blockId: string) =>
-    defaultRoute != null &&
-    routeBlocks(defaultRoute).some((b) => b.blockId === blockId && !(b.enabled ?? true));
+  const disabledOnDefault = (routes: Route[], blockId: string) => {
+    const defaultRoute = routes.find((r) => r.id === DEFAULT_ROUTE_ID);
+    return (
+      defaultRoute != null &&
+      routeBlocks(defaultRoute).some((b) => b.blockId === blockId && !(b.enabled ?? true))
+    );
+  };
   const existing = existingBlocks.find(
     (b) =>
       b.sourceSubId == null &&
       b.name === folded.name &&
       sameRulesExact(b.rules, folded.rules) &&
-      !disabledOnDefault(b.id),
+      !disabledOnDefault(existingRoutes, b.id) &&
+      !disabledOnDefault(state.routes ?? [], b.id),
   );
   if (!existing) return state;
   return {
@@ -994,6 +996,9 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       if (!trimmed) return state;
       const key = trimmed.toLowerCase();
       if (state.groups.some((g) => trimRustWhitespace(g.name).toLowerCase() === key)) return state;
+      if (state.groups.some((g) => g.id === intent.id)) {
+        throw new Error(`duplicate group id: ${intent.id}`);
+      }
       return {
         ...state,
         groups: [
@@ -1045,6 +1050,9 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
           if (existing) {
             sub = { ...sub, groupId: existing.id };
           } else {
+            if (state.groups.some((g) => g.id === intent.createGroup?.id)) {
+              throw new Error(`duplicate group id: ${intent.createGroup.id}`);
+            }
             nextGroups = [
               ...state.groups,
               { id: intent.createGroup.id, name: trimmed, subId: sub.id },
@@ -1053,7 +1061,11 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
           }
         }
       }
-      let profiles = state.profiles;
+      let workingState: AppState = { ...state, groups: nextGroups };
+      if (!sub.allowProviderConfigs) {
+        workingState = withdrawProviderConfigsFromState(workingState, sub.id);
+      }
+      let profiles = workingState.profiles;
       const newG = sub.groupId ?? null;
       if (old && newG != null) {
         const oldG = old.groupId ?? null;
@@ -1074,21 +1086,18 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       // A group made for the sub follows its renames while it still has the old name.
       const groups =
         old && old.remarks !== sub.remarks
-          ? nextGroups.map((g) =>
+          ? workingState.groups.map((g) =>
               g.id === newG && g.subId === old.id && g.name === old.remarks
                 ? { ...g, name: sub.remarks }
                 : g,
             )
-          : nextGroups;
-      const nextState: AppState = {
-        ...state,
+          : workingState.groups;
+      return {
+        ...workingState,
         groups,
         profiles,
-        subscriptions: upsertById(state.subscriptions, sub),
+        subscriptions: upsertById(workingState.subscriptions, sub),
       };
-      return !sub.allowProviderConfigs
-        ? withdrawProviderConfigsFromState(nextState, sub.id)
-        : nextState;
     }
     case "setSubError":
       return {

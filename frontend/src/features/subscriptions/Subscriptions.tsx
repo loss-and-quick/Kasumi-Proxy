@@ -20,6 +20,7 @@ import { ProposedChangesSheet } from "./ProposedChangesSheet";
 import { SubCard, WarningsSheet } from "./SubCard";
 import { SubEditSheet } from "./SubEditSheet";
 import { displayTitle } from "./sub-display";
+import { saveSubEditorSession } from "./sub-edit";
 
 const ManageGroupsSheet = lazy(() =>
   import("../profiles/ManageGroupsSheet").then((module) => ({
@@ -48,6 +49,11 @@ export default function Subscriptions({
   const [addOpen, setAddOpen] = useState(false);
   const addDefaultGroup = useMemo<GroupChoice>(() => ({ id: BASE_GROUP_ID }), []);
   const [edit, setEdit] = useState<Subscription | "new" | null>(null);
+  const editSessionRef = useRef(0);
+  const openEditor = (target: Subscription | "new" | null) => {
+    editSessionRef.current += 1;
+    setEdit(target);
+  };
   // What the Add sheet handed the editor; the sheet stays open beneath it.
   const [newDraft, setNewDraft] = useState<SubDraft | undefined>(undefined);
   const [confirmDel, setConfirmDel] = useState<Subscription | null>(null);
@@ -198,7 +204,7 @@ export default function Subscriptions({
               onToggle={(enabled) => upsertSub({ ...s, enabled }, s)}
               updating={updatingSubs.has(s.id)}
               onUpdate={() => void updateSub(s.id)}
-              onEdit={() => setEdit(s)}
+              onEdit={() => openEditor(s)}
               onMore={() => setMenuOf(s.id)}
               onOpenUrl={(url) => void openUrl(url)}
               onShowWarnings={() => setWarningsOf(s.warnings ?? [])}
@@ -235,7 +241,7 @@ export default function Subscriptions({
         defaultGroup={addDefaultGroup}
         onManualSub={(draft) => {
           setNewDraft(draft);
-          setEdit("new");
+          openEditor("new");
         }}
         onDone={({ subs: added, profiles, profileGroup, routes }) => {
           if (added) notify(t("subs.imported", { count: added }));
@@ -263,25 +269,29 @@ export default function Subscriptions({
         open={!!edit}
         sub={edit === "new" ? null : edit}
         draft={edit === "new" ? newDraft : undefined}
-        onClose={() => setEdit(null)}
+        onClose={() => openEditor(null)}
         onSave={async (data, group) => {
           const isNew = edit === "new";
-          try {
-            await saveSubscription(data, group, edit && edit !== "new" ? edit : undefined);
-          } catch (e) {
-            if (!wasReported(e))
-              notify(
-                t("store.service.error", { error: String(e instanceof Error ? e.message : e) }),
-              );
-            return;
-          }
-          setEdit(null);
-          if (isNew) {
-            // Opened from the Add sheet beneath: saving completes the add.
-            setAddOpen(false);
-            // A new subscription is fetched straight away; the card shows the result.
-            void updateSub(data.id);
-          } else notify(t("subs.saved"));
+          const original = edit && edit !== "new" ? edit : undefined;
+          await saveSubEditorSession({
+            editSessionRef,
+            isNew,
+            save: () => saveSubscription(data, group, original),
+            closeEditor: () => openEditor(null),
+            closeAddSheet: () => setAddOpen(false),
+            onSaved: () => {
+              if (isNew) {
+                // A new subscription is fetched straight away; the card shows the result.
+                void updateSub(data.id);
+              } else notify(t("subs.saved"));
+            },
+            onError: (e) => {
+              if (!wasReported(e))
+                notify(
+                  t("store.service.error", { error: String(e instanceof Error ? e.message : e) }),
+                );
+            },
+          });
         }}
       />
 

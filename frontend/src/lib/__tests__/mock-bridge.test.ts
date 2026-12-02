@@ -344,6 +344,37 @@ describe("mockBridge", () => {
       });
       expect(absentAssignments["dup-route"]).toBeUndefined();
 
+      // Unnormalized state with a profile listed on a disabled default route reports "default"
+      // fallback, while an enabled default route pin reports "profile".
+      const disabledDefaultAssignments = resolveRouteAssignments({
+        profiles: [dupFirst],
+        routes: [
+          {
+            ...before.routes[0],
+            enabled: false,
+            profiles: ["dup-route"],
+          },
+        ],
+      });
+      expect(disabledDefaultAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+      const enabledDefaultAssignments = resolveRouteAssignments({
+        profiles: [dupFirst],
+        routes: [
+          {
+            ...before.routes[0],
+            enabled: true,
+            profiles: ["dup-route"],
+          },
+        ],
+      });
+      expect(enabledDefaultAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "profile",
+      });
+
       // importBackup allows duplicate entries for already-existing profile IDs (discarded on restore)
       // while still rejecting duplicate IDs among newly added profiles, including in merge mode
       // when the first entry matches an existing profile by identity.

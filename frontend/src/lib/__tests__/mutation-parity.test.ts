@@ -24,7 +24,8 @@ interface ParityCase {
   name: string;
   state: Record<string, unknown>;
   intent: MutationIntent;
-  expected: Record<string, unknown>;
+  expected?: Record<string, unknown>;
+  expectedError?: string;
   expectedSubOwnership?: {
     subId: string;
     expected: SubOwnershipInfo;
@@ -193,8 +194,13 @@ describe("mutation parity corpus", () => {
       }).toEqual(c.expectedSubOwnership.expected);
     }
 
+    if (c.expectedError) {
+      expect(() => applyMutation(initial, c.intent)).toThrow(c.expectedError);
+      return;
+    }
+
     const actual = applyMutation(initial, c.intent);
-    const expected = buildState(c.expected);
+    const expected = buildState(c.expected ?? {});
     expect(canonicalState(actual)).toEqual(canonicalState(expected));
 
     if (c.expectedRouteAssignments) {

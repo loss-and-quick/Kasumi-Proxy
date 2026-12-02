@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Subscription } from "../../../lib/bridge";
-import { runExclusiveSessionAction, savedName } from "../sub-edit";
+import { runExclusiveSessionAction, savedName, saveSubEditorSession } from "../sub-edit";
 
 const opened = (remarks: string, manualTitle: boolean): Subscription => ({
   id: "s1",
@@ -137,5 +137,62 @@ describe("runExclusiveSessionAction", () => {
     await fresh;
     expect(actionRef.current).toBe(false);
     expect(busyStates).toEqual([true, true, false]);
+  });
+});
+
+describe("saveSubEditorSession", () => {
+  it("does not close a newer editor or add sheet when a cancelled save resolves", async () => {
+    const editSessionRef = { current: 0 };
+    let edit: string | null = null;
+    let addOpen = true;
+    const openEditor = (target: string | null) => {
+      editSessionRef.current += 1;
+      edit = target;
+    };
+
+    // Open editor A ("new" draft 1) and start saving.
+    openEditor("new");
+    let resolveSaveA!: () => void;
+    const saveA = saveSubEditorSession({
+      editSessionRef,
+      isNew: true,
+      save: () =>
+        new Promise<void>((r) => {
+          resolveSaveA = r;
+        }),
+      closeEditor: () => openEditor(null),
+      closeAddSheet: () => {
+        addOpen = false;
+      },
+      onSaved: () => {},
+      onError: () => {},
+    });
+
+    // Cancel editor A and open editor B (a second "new" draft) while A's save is pending.
+    openEditor(null);
+    openEditor("new");
+    expect(edit).toBe("new");
+    expect(addOpen).toBe(true);
+
+    // Resolving A's save must not close editor B or the add sheet.
+    resolveSaveA();
+    await saveA;
+    expect(edit).toBe("new");
+    expect(addOpen).toBe(true);
+
+    // Saving editor B without cancelling closes both editor B and the add sheet.
+    await saveSubEditorSession({
+      editSessionRef,
+      isNew: true,
+      save: async () => {},
+      closeEditor: () => openEditor(null),
+      closeAddSheet: () => {
+        addOpen = false;
+      },
+      onSaved: () => {},
+      onError: () => {},
+    });
+    expect(edit).toBeNull();
+    expect(addOpen).toBe(false);
   });
 });
