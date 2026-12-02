@@ -80,9 +80,11 @@ export default function Subscriptions({
     let alive = true;
     if (idChanged) {
       setGroupLeftEmpty(null);
-      setOwnershipLoading(true);
       setOwnershipError(null);
     }
+    // Every recheck disables the confirmation until its own answer lands, so the
+    // dialog cannot be confirmed against an ownership verdict that just went stale.
+    setOwnershipLoading(true);
     bridge
       .subOwnership(confirmDelId)
       .then((info) => {

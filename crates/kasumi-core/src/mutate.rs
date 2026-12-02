@@ -337,17 +337,23 @@ fn migrated_backup<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<AppStat
     Backup::deserialize(d).map(|b| Box::new(b.state))
 }
 
+/// The group whose name matches `name` case-insensitively, ignoring surrounding
+/// whitespace — the one lookup both validation and application use, so a name
+/// validation expects to reuse is the name application reuses.
+fn group_by_name<'a>(state: &'a AppState, name: &str) -> Option<&'a Group> {
+    let key = name.trim().to_lowercase();
+    state
+        .groups
+        .iter()
+        .find(|g| g.name.trim().to_lowercase() == key)
+}
+
 fn validate_new_group_id(state: &AppState, id: &str, name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let key = trimmed.to_lowercase();
-    if state
-        .groups
-        .iter()
-        .any(|g| g.name.trim().to_lowercase() == key)
-    {
+    if group_by_name(state, trimmed).is_some() {
         return Ok(());
     }
     if state.groups.iter().any(|g| g.id == id) {
@@ -385,24 +391,53 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             }
             Ok(())
         }
-        MutationIntent::ImportBackup { incoming, .. } => {
-            let existing_ids: std::collections::HashSet<&str> = state
-                .profiles
-                .iter()
-                .map(|p| p.meta().id.as_str())
-                .collect();
-            let mut seen = std::collections::HashSet::with_capacity(incoming.profiles.len());
-            for p in &incoming.profiles {
-                let id = p.meta().id.as_str();
-                if existing_ids.contains(id) {
-                    continue;
+        MutationIntent::ImportBackup { incoming, mode } => match mode {
+            // A replace keeps the profiles already here and adds the backup's own; a
+            // repeated id among the rows it adds would land twice.
+            ImportMode::Replace => {
+                let existing: std::collections::HashSet<&str> = state
+                    .profiles
+                    .iter()
+                    .map(|p| p.meta().id.as_str())
+                    .collect();
+                let mut seen = std::collections::HashSet::with_capacity(incoming.profiles.len());
+                for p in &incoming.profiles {
+                    let id = p.meta().id.as_str();
+                    if existing.contains(id) {
+                        continue;
+                    }
+                    if !seen.insert(id) {
+                        return Err(format!("duplicate profile id: {id}"));
+                    }
                 }
-                if !seen.insert(id) {
-                    return Err(format!("duplicate profile id: {id}"));
-                }
+                Ok(())
             }
-            Ok(())
-        }
+            // A merge discards every incoming row that resolves to a profile already
+            // stored here, by id or by identity, so a repeated id is only a problem
+            // when it leaves more than one row to add.
+            ImportMode::Merge => {
+                let mut resolved: std::collections::HashMap<&str, Option<&str>> =
+                    std::collections::HashMap::with_capacity(incoming.profiles.len());
+                for p in &incoming.profiles {
+                    let id = p.meta().id.as_str();
+                    let kept = state
+                        .profiles
+                        .iter()
+                        .find(|old| {
+                            old.meta().id == id || crate::sub_apply::same_profile_identity(old, p)
+                        })
+                        .map(|old| old.meta().id.as_str());
+                    if resolved
+                        .get(id)
+                        .is_some_and(|previous| *previous != kept || kept.is_none())
+                    {
+                        return Err(format!("duplicate profile id: {id}"));
+                    }
+                    resolved.insert(id, kept);
+                }
+                Ok(())
+            }
+        },
         MutationIntent::ReplaceState { state: replacement } => {
             let mut seen = std::collections::HashSet::with_capacity(replacement.profiles.len());
             for p in &replacement.profiles {
@@ -483,12 +518,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             if trimmed.is_empty() {
                 return;
             }
-            let key = trimmed.to_lowercase();
-            if state
-                .groups
-                .iter()
-                .any(|g| g.name.trim().to_lowercase() == key)
-            {
+            if group_by_name(state, trimmed).is_some() {
                 return;
             }
             state.groups.push(Group {
@@ -546,25 +576,25 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 let trimmed = spec.name.trim();
                 if trimmed.is_empty() {
                     next.group_id = Some(BASE_GROUP_ID.into());
+                } else if let Some(existing) = group_by_name(state, trimmed) {
+                    next.group_id = Some(existing.id.clone());
                 } else {
-                    let key = trimmed.to_lowercase();
-                    if let Some(existing) = state
-                        .groups
-                        .iter()
-                        .find(|g| g.name.trim().to_lowercase() == key)
-                    {
-                        next.group_id = Some(existing.id.clone());
-                    } else {
-                        state.groups.push(Group {
-                            id: spec.id.clone(),
-                            name: trimmed.to_string(),
-                            sub_id: Some(next.id.clone()),
-                        });
-                        next.group_id = Some(spec.id.clone());
-                    }
+                    state.groups.push(Group {
+                        id: spec.id.clone(),
+                        name: trimmed.to_string(),
+                        sub_id: Some(next.id.clone()),
+                    });
+                    next.group_id = Some(spec.id.clone());
                 }
             }
-            if !next.allow_provider_configs {
+            // Only a real revocation removes the imported provider configs. A save that
+            // merely carries the already-withdrawn permission leaves them alone, so a
+            // filter edit cannot delete configs the user moved to another group.
+            let saved_permission = original
+                .as_deref()
+                .or_else(|| state.subscriptions.iter().find(|s| s.id == next.id))
+                .is_some_and(|s| s.allow_provider_configs);
+            if saved_permission && !next.allow_provider_configs {
                 withdraw_provider_configs(state, &next.id);
             }
             let subscription = &next;
@@ -2788,6 +2818,93 @@ mod tests {
             .unwrap_err()
             .contains("dup")
         );
+
+        // Merge mode accepts a repeated incoming ID when every row resolves to the same
+        // stored profile: the merge discards them all, so no duplicate is added.
+        let mut merge_repeated_identity = default_app_state();
+        merge_repeated_identity.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "same-twice", "g-main"),
+            with_id("trojan://pw@a.com:443#A", "same-twice", "g2"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(merge_repeated_identity),
+                    mode: ImportMode::Merge,
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_filter_only_sub_edit_keeps_the_provider_configs_the_user_moved() {
+        let mut s = base();
+        s.groups.push(Group {
+            id: "g-a".into(),
+            name: "Group A".into(),
+            sub_id: Some("s1".into()),
+        });
+        s.groups.push(Group {
+            id: "g-b".into(),
+            name: "Group B".into(),
+            sub_id: None,
+        });
+        let mut sub = mksub("s1", Some("g-a"));
+        sub.allow_provider_configs = true;
+        s.subscriptions = vec![sub.clone()];
+        let config = |id: &str, group: &str| -> Profile {
+            serde_json::from_value(json!({
+                "protocol": "custom",
+                "meta": { "id": id, "remarks": id, "groupId": group, "subId": "s1" },
+                "raw": "{}",
+                "origin": "provider",
+            }))
+            .unwrap()
+        };
+        s.profiles = vec![config("x-in-a", "g-a"), config("y-in-b", "g-b")];
+
+        // Move the subscription to the other group and revoke the permission in one save.
+        let mut edited = sub.clone();
+        edited.group_id = Some("g-b".into());
+        edited.allow_provider_configs = false;
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(edited.clone()),
+                original: Some(Box::new(sub.clone())),
+                create_group: None,
+            },
+        );
+        assert_eq!(
+            s.profiles
+                .iter()
+                .map(|p| p.meta().id.as_str())
+                .collect::<Vec<_>>(),
+            ["y-in-b"]
+        );
+
+        // A later, unrelated edit carries the already-withdrawn permission: it must not
+        // withdraw again, which would delete the config the user moved to the new group.
+        let mut filter_only = edited.clone();
+        filter_only.filter = "keep".into();
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(filter_only),
+                original: Some(Box::new(edited)),
+                create_group: None,
+            },
+        );
+        assert_eq!(
+            s.profiles
+                .iter()
+                .map(|p| p.meta().id.as_str())
+                .collect::<Vec<_>>(),
+            ["y-in-b"]
+        );
+        assert_eq!(s.profiles[0].meta().group_id, "g-b");
     }
 
     #[test]

@@ -364,9 +364,11 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   },
 
   mutate(intent) {
+    // The caller may still hold the intent it passed: write what it said at the time.
+    const requested = structuredClone(intent);
     return serialized(async () => {
-      state = await wasm.applyMutation(state, intent, false);
-      if (intent.kind === "setSettings" && serviceState.state === "connected") {
+      state = await wasm.applyMutation(state, requested, false);
+      if (requested.kind === "setSettings" && serviceState.state === "connected") {
         serviceState = { ...serviceState, pendingRestart: true };
       }
       return snapshot();
@@ -382,25 +384,21 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return serialized(async () => {
       const sub = state.subscriptions.find((x) => x.id === subId);
       if (!sub) throw new Error(`subscription not found: ${subId}`);
-      const prevActiveId = state.activeId;
       const runningId = serviceState.activeId;
       const prevProfiles = state.profiles;
       await new Promise((r) => setTimeout(r, 800));
-      state = await wasm.applySubscriptionProfiles(
-        state,
-        subId,
-        simFetchSub(sub.url),
-        new Date().toISOString(),
-      );
+      const fresh = simFetchSub(sub.url);
+      // Where the running profile points once the fetch lands, by the same resolution
+      // the refresh itself uses, so a re-created hop is restarted rather than stopped.
+      const refreshed = runningId ? await wasm.refreshedProfileIds(state, subId, fresh) : {};
+      state = await wasm.applySubscriptionProfiles(state, subId, fresh, new Date().toISOString());
       if (serviceState.state !== "stopped" && runningId) {
-        const stillExists = state.profiles.some((p) => p.meta.id === runningId);
-        if (!stillExists) {
-          if (state.activeId && runningId === prevActiveId) {
-            await simStop();
-            await simStart(state.activeId, { persistSelection: false });
-          } else {
-            await simStop();
-          }
+        const replacement = refreshed[runningId] === undefined ? runningId : refreshed[runningId];
+        if (!replacement) {
+          await simStop();
+        } else if (replacement !== runningId) {
+          await simStop();
+          await simStart(replacement, { persistSelection: false });
         } else {
           const prevChain = viaChain(runningId, prevProfiles);
           const nextChain = viaChain(runningId, state.profiles);
@@ -586,8 +584,10 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   },
 
   importBackup(backup, mode) {
+    // The caller may still hold the backup it passed: import what it said at the time.
+    const input = structuredClone(backup);
     return serialized(async () => {
-      const restored = await wasm.importBackup(state, backup, mode, false);
+      const restored = await wasm.importBackup(state, input, mode, false);
       state = restored.state;
       return { ...restored, state: structuredClone(restored.state) };
     });

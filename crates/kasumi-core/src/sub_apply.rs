@@ -262,6 +262,53 @@ pub fn map_fetched_subscription_profiles(
         .collect()
 }
 
+/// Whether `p` is a provider's whole Xray config — the kind `sub_id` may only keep
+/// while its `allow_provider_configs` permission is on.
+pub fn provider_config_profile(p: &Profile) -> bool {
+    matches!(p, Profile::Custom(c) if c.origin == CustomOrigin::Provider)
+}
+
+/// Rewrite every `via` whose hop is in `previous` but no longer in `profiles` onto
+/// the surviving profile that replaced it (same configuration, then the same
+/// identity and name); a hop with no equivalent is dropped, as
+/// [`crate::chain::fixup_dangling_via`] would do. Dedup can drop one of two copies
+/// of a hop, and a chain must keep dialling through the survivor.
+pub fn repoint_dropped_via(profiles: &mut [Profile], previous: &[Profile]) {
+    let alive: HashSet<&str> = profiles.iter().map(|p| p.meta().id.as_str()).collect();
+    let replacements: Vec<(String, String)> = previous
+        .iter()
+        .filter(|p| !alive.contains(p.meta().id.as_str()))
+        .filter_map(|gone| {
+            let survivor = profiles
+                .iter()
+                .find(|p| same_profile_config(p, gone))
+                .or_else(|| profiles.iter().find(|p| same_profile_identity(p, gone)))
+                .or_else(|| {
+                    profiles.iter().find(|p| {
+                        p.protocol() == gone.protocol() && p.meta().remarks == gone.meta().remarks
+                    })
+                })?;
+            Some((gone.meta().id.clone(), survivor.meta().id.clone()))
+        })
+        .collect();
+    let next: Vec<Option<String>> = profiles
+        .iter()
+        .map(|p| {
+            let via = p.meta().via.clone()?;
+            if alive.contains(via.as_str()) {
+                return Some(via);
+            }
+            replacements
+                .iter()
+                .find(|(gone, kept)| *gone == via && *kept != p.meta().id)
+                .map(|(_, kept)| kept.clone())
+        })
+        .collect();
+    for (p, via) in profiles.iter_mut().zip(next) {
+        p.meta_mut().via = via;
+    }
+}
+
 /// Re-resolve the active id after a subscription refresh (exact identity, else
 /// same-name fallback so the selection follows an endpoint change).
 pub fn next_active_id_after_subscription_update(
@@ -274,9 +321,87 @@ pub fn next_active_id_after_subscription_update(
     refreshed_id(profiles, active_id?, sub_id, sub_group_id, fresh_mapped)
 }
 
+/// Where every reference into `sub_id`'s profiles points once the fetch re-created
+/// them: each old profile is matched to at most one fresh one, and each fresh one is
+/// claimed at most once. The tiers are resolved for every old profile before the next
+/// tier, so a configuration-equivalent replacement always wins over a name-only one,
+/// and two old profiles never end up on the same replacement. Old profiles the
+/// subscription doesn't own keep their id.
+pub fn refreshed_ids(
+    profiles: &[Profile],
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+    fresh_mapped: &[Profile],
+) -> HashMap<String, Option<String>> {
+    let mut resolved: HashMap<String, Option<String>> = profiles
+        .iter()
+        .map(|p| {
+            let id = p.meta().id.clone();
+            (id.clone(), Some(id))
+        })
+        .collect();
+    let owned: Vec<&Profile> = profiles
+        .iter()
+        .filter(|p| owned_by_sub(p, sub_id, sub_group_id))
+        .collect();
+    let mut claimed = vec![false; fresh_mapped.len()];
+    let mut pending: Vec<&Profile> = owned.clone();
+    for tier in 0..=2u8 {
+        let mut left = Vec::with_capacity(pending.len());
+        for old in pending {
+            let found = fresh_mapped
+                .iter()
+                .enumerate()
+                .find(|(i, fresh)| !claimed[*i] && match_tier(old, fresh) == Some(tier));
+            match found {
+                Some((i, fresh)) => {
+                    claimed[i] = true;
+                    resolved.insert(old.meta().id.clone(), Some(fresh.meta().id.clone()));
+                }
+                None => left.push(old),
+            }
+        }
+        pending = left;
+        if pending.is_empty() {
+            return resolved;
+        }
+    }
+    for old in pending {
+        resolved.insert(old.meta().id.clone(), None);
+    }
+    resolved
+}
+
+/// How closely one of `sub_id`'s old profiles resembles a fresh one: the whole
+/// configuration, then the endpoint and name, then only the name.
+fn match_tier(old: &Profile, fresh: &Profile) -> Option<u8> {
+    if same_profile_config(old, fresh) {
+        return Some(0);
+    }
+    if same_profile_identity(old, fresh) {
+        return Some(1);
+    }
+    (old.protocol() == fresh.protocol() && old.meta().remarks == fresh.meta().remarks).then_some(2)
+}
+
+/// Same configuration: equal apart from the meta that only says where the profile
+/// sits and what it is called by the app (its id, group, subscription and chain).
+fn same_profile_config(a: &Profile, b: &Profile) -> bool {
+    let strip = |p: &Profile| {
+        let mut p = p.clone();
+        let m = p.meta_mut();
+        m.id.clear();
+        m.group_id.clear();
+        m.sub_id = None;
+        m.via = None;
+        p
+    };
+    strip(a) == strip(b)
+}
+
 /// Where a reference to profile `id` points after `sub_id`'s profiles were
 /// re-created with new ids: unchanged when `id` isn't owned by `sub_id`, else the
-/// refreshed profile with the same identity (then the same name), else `None`.
+/// refreshed profile the shared [`refreshed_ids`] resolution hands it, else `None`.
 pub fn refreshed_id(
     profiles: &[Profile],
     id: &str,
@@ -284,25 +409,10 @@ pub fn refreshed_id(
     sub_group_id: Option<&str>,
     fresh_mapped: &[Profile],
 ) -> Option<String> {
-    let Some(old) = profiles.iter().find(|p| p.meta().id == id) else {
-        return Some(id.to_string());
-    };
-    if !owned_by_sub(old, sub_id, sub_group_id) {
-        return Some(id.to_string());
-    }
-    if let Some(exact) = fresh_mapped.iter().find(|p| same_profile_identity(p, old)) {
-        return Some(exact.meta().id.clone());
-    }
-    fresh_mapped
-        .iter()
-        .find(|f| {
-            f.protocol() == old.protocol()
-                && f.meta().remarks == old.meta().remarks
-                && !profiles.iter().any(|other| {
-                    owned_by_sub(other, sub_id, sub_group_id) && same_profile_identity(f, other)
-                })
-        })
-        .map(|p| p.meta().id.clone())
+    refreshed_ids(profiles, sub_id, sub_group_id, fresh_mapped)
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| Some(id.to_string()))
 }
 
 pub struct SubApplyResult {
@@ -1175,5 +1285,129 @@ mod tests {
         normalize_routes(&mut state);
         assert!(state.routes[0].profiles.is_empty());
         assert_eq!(state.routes[1].profiles, vec![b_new_id]);
+    }
+
+    /// Two old profiles sharing only their name: one replacement cannot be given to
+    /// both, so the later one's pin is cleared instead of moved onto the survivor.
+    #[test]
+    fn two_olds_sharing_a_name_take_one_replacement_between_them() {
+        use crate::route::{Route, normalize_routes, repoint_profile_ids};
+        use crate::state::{AppState, default_app_state};
+
+        let s = sub("s1", Some("g-main"));
+        let mut a = p("vless://u@ep1.example:443?type=tcp#Node");
+        a.meta_mut().id = "a".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut b = p("vless://u@ep2.example:443?type=tcp#Node");
+        b.meta_mut().id = "b".into();
+        b.meta_mut().sub_id = Some("s1".into());
+        let profiles = vec![a, b];
+
+        let fresh = vec![p("vless://u@ep3.example:443?type=tcp#Node")];
+        let mapped = map_fetched_subscription_profiles(&fresh, &s, &profile_filter_regex(""));
+        let replacement = mapped[0].meta().id.clone();
+        let refreshed = refreshed_ids(&profiles, "s1", Some("g-main"), &mapped);
+        assert_eq!(refreshed["a"].as_deref(), Some(replacement.as_str()));
+        assert_eq!(refreshed["b"], None);
+
+        let res = apply_subscription_profiles(
+            &profiles,
+            std::slice::from_ref(&s),
+            None,
+            &s,
+            &mapped,
+            "now",
+        );
+        let mut state = AppState {
+            profiles: res.profiles,
+            subscriptions: res.subscriptions,
+            routes: vec![
+                crate::route::default_route(),
+                Route {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    enabled: true,
+                    profiles: vec!["b".into()],
+                    groups: vec![],
+                    blocks: vec![],
+                    final_outbound: "proxy".into(),
+                    source_sub_id: None,
+                },
+            ],
+            ..default_app_state()
+        };
+        state.routes[0].profiles = vec!["a".into()];
+        let kept = refreshed_ids(&profiles, &s.id, s.group_id.as_deref(), &mapped);
+        repoint_profile_ids(&mut state, &|id| {
+            kept.get(id).cloned().unwrap_or_else(|| Some(id.to_owned()))
+        });
+        normalize_routes(&mut state);
+        assert_eq!(state.routes[0].profiles, vec![replacement]);
+        assert!(state.routes[1].profiles.is_empty());
+    }
+
+    /// Two VLESS profiles equal in endpoint and name but differing in `flow` are two
+    /// different configurations: each pin follows its own replacement.
+    #[test]
+    fn flow_distinguished_duplicates_keep_their_own_pins() {
+        use crate::route::{Route, normalize_routes, repoint_profile_ids};
+        use crate::state::{AppState, default_app_state};
+
+        let s = sub("s1", Some("g-main"));
+        let vision =
+            "vless://u@e.example:443?type=tcp&security=tls&sni=s&flow=xtls-rprx-vision#Node";
+        let plain = "vless://u@e.example:443?type=tcp&security=tls&sni=s#Node";
+        let mut a = p(vision);
+        a.meta_mut().id = "a".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut b = p(plain);
+        b.meta_mut().id = "b".into();
+        b.meta_mut().sub_id = Some("s1".into());
+        let profiles = vec![a, b];
+
+        // The batch lists them in the other order on purpose.
+        let fresh = vec![
+            p(plain),
+            p("vless://u@e.example:443?type=tcp&security=tls&sni=s&flow=xtls-rprx-vision#Node"),
+        ];
+        let mapped = map_fetched_subscription_profiles(&fresh, &s, &profile_filter_regex(""));
+        assert!(same_profile_identity(&mapped[0], &mapped[1]));
+        let kept = refreshed_ids(&profiles, &s.id, s.group_id.as_deref(), &mapped);
+        assert_eq!(kept["a"].as_deref(), Some(mapped[1].meta().id.as_str()));
+        assert_eq!(kept["b"].as_deref(), Some(mapped[0].meta().id.as_str()));
+
+        let res = apply_subscription_profiles(
+            &profiles,
+            std::slice::from_ref(&s),
+            None,
+            &s,
+            &mapped,
+            "now",
+        );
+        let mut state = AppState {
+            profiles: res.profiles,
+            subscriptions: res.subscriptions,
+            routes: vec![
+                crate::route::default_route(),
+                Route {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    enabled: true,
+                    profiles: vec!["b".into()],
+                    groups: vec![],
+                    blocks: vec![],
+                    final_outbound: "proxy".into(),
+                    source_sub_id: None,
+                },
+            ],
+            ..default_app_state()
+        };
+        state.routes[0].profiles = vec!["a".into()];
+        repoint_profile_ids(&mut state, &|id| {
+            kept.get(id).cloned().unwrap_or_else(|| Some(id.to_owned()))
+        });
+        normalize_routes(&mut state);
+        assert_eq!(state.routes[0].profiles, vec![mapped[1].meta().id.clone()]);
+        assert_eq!(state.routes[1].profiles, vec![mapped[0].meta().id.clone()]);
     }
 }

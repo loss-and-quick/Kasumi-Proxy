@@ -608,6 +608,47 @@ async fn non_tun_mode_switch_applies_live_without_pending_restart() {
 }
 
 #[tokio::test]
+async fn restoring_the_active_profile_after_a_mode_only_change_clears_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+    let active_id = crate::state::read_app_state(&*platform)
+        .await
+        .unwrap()
+        .active_id
+        .expect("the seeded profile is active");
+
+    // Dropping the saved selection makes the running core stale.
+    svc.dispatch(Command::Mutate {
+        intent: Box::new(kasumi_core::mutate::MutationIntent::SetActive { id: None }),
+    })
+    .await
+    .unwrap();
+    assert!(pending_restart(&svc).await);
+
+    // With no active profile that mode change cannot be applied, so it stays pending.
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+    assert!(pending_restart(&svc).await);
+
+    // Restoring the same profile applies the mode change live: nothing is pending.
+    save_active(&svc, &active_id).await;
+    assert!(!pending_restart(&svc).await);
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+}
+
+#[tokio::test]
 async fn stateless_command_still_works_through_service() {
     let (platform, _d) = RecordingPlatform::new();
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;

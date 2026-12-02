@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 use crate::import_input::is_encrypted_url;
-use crate::profile::{CustomOrigin, Profile};
+use crate::profile::Profile;
 use crate::route::{PackageBlock, Route, RouteBlockRef, RoutePackage, RuleBlock, upsert_route};
 use crate::state::{
     AdvancedSettings, AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, ChangeAction,
@@ -564,7 +564,7 @@ pub fn provider_configs_of<'a>(
     sub: &'a Subscription,
 ) -> impl Iterator<Item = &'a Profile> {
     profiles.iter().filter(|p| {
-        matches!(p, Profile::Custom(c) if c.origin == CustomOrigin::Provider)
+        crate::sub_apply::provider_config_profile(p)
             && owned_by_sub(p, &sub.id, sub.group_id.as_deref())
     })
 }
@@ -862,6 +862,7 @@ pub fn remove_provider_routing(state: &mut AppState, sub_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::CustomOrigin;
     use crate::route::DEFAULT_ROUTE_ID;
     use crate::state::{MetaRisk, default_app_state};
 

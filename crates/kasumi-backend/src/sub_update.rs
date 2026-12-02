@@ -26,7 +26,8 @@ use kasumi_core::state::{
 };
 use kasumi_core::sub_apply::{
     ProfileFilter, apply_subscription_profiles, deduplicate_profiles_scoped,
-    map_fetched_subscription_profiles, owned_by_sub, profile_filter_regex, refreshed_id,
+    map_fetched_subscription_profiles, owned_by_sub, profile_filter_regex, provider_config_profile,
+    refreshed_ids, repoint_dropped_via,
 };
 use kasumi_core::sub_changes::{
     consented_keys, host_of, offer_changes, offer_provider_configs, push_audit, routing_off,
@@ -531,6 +532,17 @@ async fn apply(
     if require_enabled && !cur_sub.enabled {
         return None;
     }
+    // The fetch took seconds: the user may have withdrawn the permission to import
+    // this subscription's provider configs while it was in flight. Those rows are
+    // dropped; the subscription's ordinary profiles still apply.
+    let mapped: Vec<Profile> = if cur_sub.allow_provider_configs {
+        mapped
+    } else {
+        mapped
+            .into_iter()
+            .filter(|p| !provider_config_profile(p))
+            .collect()
+    };
 
     let old_active = current
         .profiles
@@ -549,14 +561,17 @@ async fn apply(
     let mut next = current.clone();
     // Routes and rules that name one of this subscription's profiles follow it
     // to its new id, as the active id does.
+    let refreshed = refreshed_ids(
+        &current.profiles,
+        &cur_sub.id,
+        cur_sub.group_id.as_deref(),
+        &mapped,
+    );
     repoint_profile_ids(&mut next, &|id| {
-        refreshed_id(
-            &current.profiles,
-            id,
-            &cur_sub.id,
-            cur_sub.group_id.as_deref(),
-            &mapped,
-        )
+        refreshed
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Some(id.to_owned()))
     });
     next.profiles = res.profiles;
     next.subscriptions = res.subscriptions;
@@ -598,12 +613,15 @@ async fn apply(
         }
     }
     if current.settings.dedup_on_update {
+        let before_dedup = next.profiles.clone();
         let (kept, _) = deduplicate_profiles_scoped(
             &next.profiles,
             next.active_id.as_deref(),
             cur_sub.group_id.as_deref(),
         );
         next.profiles = kept;
+        // A dropped copy of a hop must not silently turn a chain direct.
+        repoint_dropped_via(&mut next.profiles, &before_dedup);
     }
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
@@ -2058,5 +2076,91 @@ mod tests {
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
         assert_eq!(after_second.profiles[0].meta().group_id, "g-new");
+    }
+
+    #[tokio::test]
+    async fn a_mid_fetch_revocation_keeps_provider_configs_out() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let mut stored = sub("s1", "u");
+        stored.allow_provider_configs = false;
+        let stored_sub = stored.clone();
+        state.subscriptions = vec![stored];
+        write_app_state(&p, &state).await.unwrap();
+
+        let provider: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "cfg", "remarks": "Config", "groupId": "g-main", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        let mut node = sample_vless();
+        node.meta_mut().id = "node".into();
+        node.meta_mut().remarks = "Node".into();
+        let mapped = map_fetched_subscription_profiles(
+            &[provider, node],
+            &stored_sub,
+            &profile_filter_regex(""),
+        );
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        let after = apply(&p, &lc, &stored_sub, mapped, None, false)
+            .await
+            .expect("apply succeeds");
+        assert_eq!(
+            after
+                .profiles
+                .iter()
+                .map(|x| x.meta().id.as_str())
+                .collect::<Vec<_>>(),
+            ["node"],
+            "the revoked provider config never lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_on_update_repoints_a_chain_onto_the_surviving_hop() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+
+        let hop = |id: &str, sub_id: Option<&str>| {
+            let mut p =
+                kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None)
+                    .unwrap();
+            p.meta_mut().id = id.into();
+            p.meta_mut().sub_id = sub_id.map(str::to_owned);
+            p
+        };
+        let mut chained =
+            kasumi_core::share::parse_share_link("vless://u@exit.example:443?type=tcp#Exit", None)
+                .unwrap();
+        chained.meta_mut().id = "chained".into();
+        chained.meta_mut().via = Some("sub-hop".into());
+        state.profiles = vec![hop("manual-hop", None), hop("sub-hop", Some("s1")), chained];
+        write_app_state(&p, &state).await.unwrap();
+
+        // The fetch re-creates the hop under a new id; dedup keeps the manual copy.
+        let fresh =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        let mapped =
+            map_fetched_subscription_profiles(&[fresh], &stored, &profile_filter_regex(""));
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        let after = apply(&p, &lc, &stored, mapped, None, false)
+            .await
+            .expect("apply succeeds");
+        let chained = after
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "chained")
+            .unwrap();
+        assert_eq!(chained.meta().via.as_deref(), Some("manual-hop"));
     }
 }

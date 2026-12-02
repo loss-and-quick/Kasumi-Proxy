@@ -766,6 +766,32 @@ describe("mockBridge", () => {
         activeId: chainedManual.meta.id,
         pendingRestart: false,
       });
+
+      // 5. A running subscription profile that is not the saved selection restarts on its
+      // own replacement, and the saved selection stays what the WASM refresh made it.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [oldSubProfile, manualProfile],
+          activeId: manualProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(oldSubProfile.meta.id);
+      // The saved selection moves elsewhere while the subscription profile keeps running.
+      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
+      const afterRunningReplace = await mockBridge.applySubscription(sub.id);
+      const runningReplacement = afterRunningReplace.profiles.find((p) =>
+        p.meta.remarks.startsWith("Fetched #1"),
+      );
+      expect(runningReplacement).toBeDefined();
+      expect(afterRunningReplace.activeId).toBe(manualProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: runningReplacement?.meta.id,
+      });
     } finally {
       await mockBridge.stop();
       await mockBridge.mutate({
@@ -774,6 +800,57 @@ describe("mockBridge", () => {
       });
     }
   }, 15_000);
+
+  it("writes the intent it was handed, even if the caller mutates it afterwards", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const ids = [before.profiles[0].meta.id];
+      const pending = mockBridge.mutate({ kind: "removeProfiles", ids });
+      ids[0] = "someone-else";
+      const next = await pending;
+      expect(next.profiles.some((p) => p.meta.id === before.profiles[0].meta.id)).toBe(false);
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("imports the backup it was handed, even if the caller mutates it while queued", async () => {
+    const before = await mockBridge.readState();
+    try {
+      // The import queues behind this edit, so the caller has time to change the backup.
+      const blocker = mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-blocker",
+        name: "Blocker",
+        subId: null,
+      });
+      const backup = {
+        ...before,
+        profiles: [before.profiles[0]],
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "g-imported", name: "Imported" },
+        ],
+        schemaVersion: 0,
+      } as AppState_Serialize;
+      const pending = mockBridge.importBackup(backup, "replace");
+      backup.groups = [];
+      backup.profiles = [];
+      await blocker;
+      const restored = await pending;
+      // The clone's content landed: the import did not see the emptied backup.
+      expect(restored.state.groups.map((g) => g.id)).toContain("g-imported");
+      expect(restored.state.profiles).toHaveLength(before.profiles.length);
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 
   it("returns a detached state from importBackup", async () => {
     const before = await mockBridge.readState();

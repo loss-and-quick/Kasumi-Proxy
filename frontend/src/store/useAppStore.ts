@@ -283,9 +283,13 @@ export const useAppStore = create<Store>((set, get) => {
     intent: MutationIntent,
     prevRouteId: string | undefined,
     prevActiveRoute: Route | undefined,
+    assignmentsSettled: boolean,
   ): boolean => {
     const { routes, activeId, routeAssignments } = get();
     if (activeId === null) return false;
+    // A dispatch-time assignment from a refresh that has not landed yet may already be
+    // stale; like a missing id, it is no evidence the edit stays off the running path.
+    if (!assignmentsSettled) return true;
     const nextRouteId = routeAssignments[activeId]?.routeId;
     // If route resolution failed or omitted the active profile, assume the edit reaches it.
     if (!prevRouteId || !prevActiveRoute || !nextRouteId) return true;
@@ -321,16 +325,17 @@ export const useAppStore = create<Store>((set, get) => {
     const prevActiveRoute = prevRouteId
       ? get().routes.find((r) => r.id === prevRouteId)
       : undefined;
-    return { prevRouteId, prevActiveRoute };
+    return { prevRouteId, prevActiveRoute, assignmentsSettled: routeAssignmentsAreSettled() };
   };
   const notifyRoutingIfUntouched = async (
     intent: MutationIntent,
     prevRouteId: string | undefined,
     prevActiveRoute: Route | undefined,
+    assignmentsSettled: boolean,
   ): Promise<void> => {
     if (!ROUTING_KINDS.has(intent.kind) || !isServiceUp(get().service.state)) return;
     await routeAssignmentsPromise;
-    if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute)) {
+    if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute, assignmentsSettled)) {
       get().notify(translateCurrent("store.routingEditNoRestart"));
     }
   };
@@ -339,13 +344,13 @@ export const useAppStore = create<Store>((set, get) => {
     opts: { notifyRouting?: boolean } = {},
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
-    const { prevRouteId, prevActiveRoute } = captureRoutingContext();
+    const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
     return bridge
       .mutate(intent)
       .then(async (next) => {
         applyState(next);
         if (notifyRouting) {
-          await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute);
+          await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
         }
         return next;
       })
@@ -1006,7 +1011,9 @@ export const useAppStore = create<Store>((set, get) => {
     },
     async resolveGroup(choice, fallbackName, subId) {
       if ("id" in choice) return choice.id;
-      const name = trimRustWhitespace(choice.newName) || trimRustWhitespace(fallbackName);
+      const typed = trimRustWhitespace(choice.newName);
+      const fallback = trimRustWhitespace(fallbackName);
+      const name = typed.trim() ? typed : fallback.trim() ? fallback : "";
       if (!name) return BASE_GROUP_ID;
       const id = uid();
       const next = await mutateState({ kind: "ensureGroup", id, name, subId: subId ?? null });
@@ -1041,7 +1048,8 @@ export const useAppStore = create<Store>((set, get) => {
       await mutate({ kind: "upsertSub", subscription: sub, original });
     },
     async saveSubscription(sub, group, original) {
-      const runningId = get().service.activeId ?? get().activeId;
+      const beforeActiveId = get().activeId;
+      const runningId = get().service.activeId ?? beforeActiveId;
       if ("id" in group) {
         await mutate({ kind: "upsertSub", subscription: { ...sub, groupId: group.id }, original });
       } else {
@@ -1066,10 +1074,12 @@ export const useAppStore = create<Store>((set, get) => {
       const afterActiveId = get().activeId;
       const runningRemoved =
         runningId != null && !get().profiles.some((p) => p.meta.id === runningId);
-      if (isServiceUp(get().service.state) && (afterActiveId !== runningId || runningRemoved)) {
-        if (afterActiveId && afterActiveId !== runningId) await get().setActive(afterActiveId);
-        else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
-      }
+      // Only what this save did to the running path asks for a service command: a
+      // profile it removed, or a selection it moved to another profile.
+      const activeMoved = afterActiveId !== beforeActiveId && afterActiveId !== runningId;
+      if (!isServiceUp(get().service.state) || (!runningRemoved && !activeMoved)) return;
+      if (afterActiveId && afterActiveId !== runningId) await get().setActive(afterActiveId);
+      else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
     },
     async removeSub(id, deleteGroup = false) {
       const { profiles, activeId } = get();
@@ -1122,7 +1132,7 @@ export const useAppStore = create<Store>((set, get) => {
       const isNew = !before.some((r) => r.id === rule.id);
       const caught = get().catchAllRules[blockId] ?? [];
       const catchAll = before.findIndex((r) => caught.includes(r.id));
-      const { prevRouteId, prevActiveRoute } = captureRoutingContext();
+      const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
       await mutate(firstIntent, { notifyRouting: false });
       // Appended below a rule that matches everything, a new rule would never
@@ -1141,7 +1151,7 @@ export const useAppStore = create<Store>((set, get) => {
           }
         }
       }
-      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute);
+      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
     updateRoutingRule(blockId, id, rulePatch) {
       const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
@@ -1163,7 +1173,7 @@ export const useAppStore = create<Store>((set, get) => {
     async addRuleBlock(name, rules = [], place) {
       const id = uid();
       const block = { id, name, rules: rules.map((rule) => ({ ...rule, id: uid() })) };
-      const { prevRouteId, prevActiveRoute } = captureRoutingContext();
+      const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const blockIntent: MutationIntent = { kind: "upsertRuleBlock", block };
       await mutate(blockIntent, { notifyRouting: false });
       const route = place && get().routes.find((r) => r.id === place.routeId);
@@ -1174,7 +1184,7 @@ export const useAppStore = create<Store>((set, get) => {
         finalIntent = { kind: "upsertRoute", route: { ...route, blocks: refs } };
         await mutate(finalIntent, { notifyRouting: false });
       }
-      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute);
+      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
       return id;
     },
     renameRuleBlock(id, name) {
@@ -1336,7 +1346,12 @@ export const useAppStore = create<Store>((set, get) => {
 });
 
 let routeAssignmentsSeq = 0;
+let routeAssignmentsSettledSeq = 0;
 let routeAssignmentsPromise: Promise<void> = Promise.resolve();
+
+/** Whether the assignments in the store come from the newest refresh. */
+const routeAssignmentsAreSettled = (): boolean =>
+  routeAssignmentsSeq === routeAssignmentsSettledSeq;
 
 const refreshRouteAssignments = (): Promise<void> => {
   const seq = ++routeAssignmentsSeq;
@@ -1348,11 +1363,13 @@ const refreshRouteAssignments = (): Promise<void> => {
       for (const [id, a] of Object.entries(assignments)) {
         if (a) routeAssignments[id] = a;
       }
+      routeAssignmentsSettledSeq = seq;
       useAppStore.setState({ routeAssignments });
     })
     .catch((e: unknown) => {
       logError("route assignments not loaded", {}, errorStack(e));
       if (seq !== routeAssignmentsSeq) return routeAssignmentsPromise;
+      routeAssignmentsSettledSeq = seq;
       useAppStore.setState({ routeAssignments: {} });
     });
   routeAssignmentsPromise = p;

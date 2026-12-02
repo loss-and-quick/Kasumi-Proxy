@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type {
+  AppState_Serialize,
   Group,
   Profile,
   Route,
@@ -10,9 +11,9 @@ import type {
   RuleBlock_Serialize,
   SubOwnershipInfo,
 } from "../../generated/bindings";
-import { DEFAULT_ROUTE_ID, NEW_SUB_DEFAULTS } from "../../generated/defaults";
+import { DEFAULT_ROUTE_ID, NEW_SUB_DEFAULTS, SCHEMA_VERSION } from "../../generated/defaults";
 import { mergeSettings } from "../../store/defaults";
-import type { AppState, MutationIntent, Subscription } from "../bridge";
+import type { MutationIntent, Subscription } from "../bridge";
 import {
   applyMutation,
   normalizeProfile,
@@ -43,7 +44,7 @@ const CORPUS_PATH = resolve(
 );
 const corpus = JSON.parse(readFileSync(CORPUS_PATH, "utf8")) as ParityCorpus;
 
-function defaultAppState(): AppState {
+function defaultAppState(): AppState_Serialize {
   return {
     profiles: [],
     groups: [{ id: "g-main", name: "Main" }],
@@ -64,19 +65,21 @@ function defaultAppState(): AppState {
     assetFiles: [],
     settings: mergeSettings({}),
     activeId: null,
+    schemaVersion: SCHEMA_VERSION,
   };
 }
 
-function buildState(patch: Record<string, unknown>): AppState {
+function buildState(patch: Record<string, unknown>): AppState_Serialize {
   const base = defaultAppState();
   const settingsPatch =
     patch.settings && typeof patch.settings === "object"
-      ? (patch.settings as Partial<AppState["settings"]>)
+      ? (patch.settings as Partial<AppState_Serialize["settings"]>)
       : {};
   return {
     ...base,
-    ...(patch as Partial<AppState>),
+    ...(patch as Partial<AppState_Serialize>),
     settings: mergeSettings(settingsPatch),
+    schemaVersion: (patch.schemaVersion as number | undefined) ?? SCHEMA_VERSION,
   };
 }
 
@@ -161,7 +164,7 @@ function normalizeRoute(r: Route): Route {
   };
 }
 
-async function canonicalState(state: AppState): Promise<AppState> {
+async function canonicalState(state: AppState_Serialize): Promise<AppState_Serialize> {
   return {
     profiles: await Promise.all(state.profiles.map((p: Profile) => normalizeProfile(p))),
     groups: state.groups.map(normalizeGroup),
@@ -178,6 +181,7 @@ async function canonicalState(state: AppState): Promise<AppState> {
     settings: mergeSettings(state.settings),
     activeId: state.activeId ?? null,
     version: state.version ?? null,
+    schemaVersion: state.schemaVersion,
   };
 }
 

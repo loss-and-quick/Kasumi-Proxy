@@ -195,6 +195,11 @@ impl Service {
                 if let Some(running) = self.running_config.lock().unwrap().as_mut() {
                     running.config.plan.mode = mode;
                 }
+                // The live re-point applies what was outstanding too (an earlier save
+                // left no active profile), so nothing is pending any more.
+                if self.pending_restart.swap(false, Ordering::SeqCst) {
+                    self.emit_status().await;
+                }
             }
             MutationEffect::SetPending(pending) => {
                 if self.pending_restart.swap(pending, Ordering::SeqCst) != pending {

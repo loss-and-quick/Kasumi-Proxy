@@ -32,7 +32,7 @@ use kasumi_core::state::{
 };
 use kasumi_core::sub_apply::{
     apply_subscription_profiles, deduplicate_profiles_scoped, map_fetched_subscription_profiles,
-    profile_filter_regex, refreshed_id,
+    profile_filter_regex, provider_config_profile, refreshed_ids, repoint_dropped_via,
 };
 use kasumi_core::sub_changes::{consented_keys, routing_package};
 use kasumi_core::sub_meta_types::RoutingImport;
@@ -210,6 +210,15 @@ pub enum WasmRequest {
         fresh_raw: Vec<Profile>,
         #[serde(rename = "fetchedAt")]
         fetched_at: String,
+    },
+    /// Where each of the subscription's profile ids points in `fresh_raw`, by the
+    /// same resolution a refresh applies (`sub_apply::refreshed_ids`).
+    RefreshedProfileIds {
+        state: Box<AppState>,
+        #[serde(rename = "subId")]
+        sub_id: String,
+        #[serde(rename = "freshRaw")]
+        fresh_raw: Vec<Profile>,
     },
     CheckReadiness {
         state: Box<AppState>,
@@ -454,7 +463,12 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 .cloned()
                 .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
             let filter = profile_filter_regex(&sub.filter);
-            let mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
+            let mut mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
+            // The permission may have been withdrawn while the fetch was in flight:
+            // the provider configs are dropped, the ordinary profiles still apply.
+            if !sub.allow_provider_configs {
+                mapped.retain(|p| !provider_config_profile(p));
+            }
             let res = apply_subscription_profiles(
                 &state.profiles,
                 &state.subscriptions,
@@ -466,19 +480,52 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             let old_profiles = std::mem::replace(&mut state.profiles, res.profiles);
             state.subscriptions = res.subscriptions;
             state.active_id = res.active_id;
+            let refreshed = refreshed_ids(&old_profiles, &sub.id, sub.group_id.as_deref(), &mapped);
             repoint_profile_ids(&mut state, &|id| {
-                refreshed_id(&old_profiles, id, &sub.id, sub.group_id.as_deref(), &mapped)
+                refreshed
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| Some(id.to_owned()))
             });
             if state.settings.dedup_on_update {
+                let before_dedup = state.profiles.clone();
                 let (kept, _) = deduplicate_profiles_scoped(
                     &state.profiles,
                     state.active_id.as_deref(),
                     sub.group_id.as_deref(),
                 );
                 state.profiles = kept;
+                // A dropped copy of a hop must not silently turn a chain direct.
+                repoint_dropped_via(&mut state.profiles, &before_dedup);
             }
             apply_write_fixups(&mut state);
             serde_json::to_value(*state).map_err(|e| e.to_string())
+        }
+        WasmRequest::RefreshedProfileIds {
+            state,
+            sub_id,
+            fresh_raw,
+        } => {
+            let sub = state
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .cloned()
+                .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
+            let filter = profile_filter_regex(&sub.filter);
+            let mut mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
+            // The permission may have been withdrawn while the fetch was in flight:
+            // the provider configs are dropped, the ordinary profiles still apply.
+            if !sub.allow_provider_configs {
+                mapped.retain(|p| !provider_config_profile(p));
+            }
+            serde_json::to_value(refreshed_ids(
+                &state.profiles,
+                &sub.id,
+                sub.group_id.as_deref(),
+                &mapped,
+            ))
+            .map_err(|e| e.to_string())
         }
         WasmRequest::CheckReadiness {
             state,
@@ -1036,6 +1083,92 @@ mod tests {
         assert_eq!(kept_both["ok"], true);
         let kept_state: AppState = serde_json::from_value(kept_both["value"].clone()).unwrap();
         assert_eq!(kept_state.profiles.len(), 2);
+    }
+
+    #[test]
+    fn dedup_repoints_a_chain_onto_the_surviving_hop() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        state.settings.dedup_on_update = true;
+        let mut manual_hop =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        manual_hop.meta_mut().id = "manual-hop".into();
+        let mut sub_hop =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        sub_hop.meta_mut().id = "sub-hop".into();
+        sub_hop.meta_mut().sub_id = Some("s1".into());
+        let mut chained =
+            kasumi_core::share::parse_share_link("vless://u@exit.example:443?type=tcp#Exit", None)
+                .unwrap();
+        chained.meta_mut().id = "chained".into();
+        chained.meta_mut().via = Some("sub-hop".into());
+        state.profiles = vec![manual_hop, sub_hop, chained];
+
+        // The fetch re-creates the hop under a new id; dedup keeps the manual copy.
+        let fresh =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        let res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(res["ok"], true);
+        let next: AppState = serde_json::from_value(res["value"].clone()).unwrap();
+        let chained = next
+            .profiles
+            .iter()
+            .find(|p| p.meta().id == "chained")
+            .unwrap();
+        assert_eq!(chained.meta().via.as_deref(), Some("manual-hop"));
+    }
+
+    #[test]
+    fn refreshed_profile_ids_agree_with_apply_when_provider_configs_are_revoked() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            allow_provider_configs: false,
+            ..Default::default()
+        });
+        let mut stored: Profile = serde_json::from_value(json!({
+            "protocol": "custom",
+            "meta": { "id": "cfg-old", "remarks": "Config", "groupId": "g-main", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        stored.meta_mut().id = "cfg-old".into();
+        state.profiles = vec![stored];
+
+        let fresh: Profile = serde_json::from_value(json!({
+            "protocol": "custom",
+            "meta": { "id": "cfg-new", "remarks": "Config", "groupId": "g-main", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        let map = call_json(json!({
+            "op": "refreshedProfileIds",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh]
+        }));
+        assert_eq!(map["ok"], true);
+        // The dropped provider config has no replacement: apply deletes it too.
+        assert!(map["value"]["cfg-old"].is_null());
     }
 
     #[test]

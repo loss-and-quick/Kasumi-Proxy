@@ -1639,6 +1639,17 @@ describe("useAppStore", () => {
     const bomId = await useAppStore.getState().resolveGroup({ newName: "\uFEFFProvider" }, "");
     expect(bomId).not.toBe("g-prov");
     expect(useAppStore.getState().groups.find((g) => g.id === bomId)?.name).toBe("\uFEFFProvider");
+
+    // A U+FEFF-only name is blank to the UI, so the fallback name is used instead —
+    // both parts of a mixed import then land in the same group.
+    const bomOnlyId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: "\uFEFF" }, "Fallback", "s1");
+    expect(useAppStore.getState().groups.find((g) => g.id === bomOnlyId)?.name).toBe("Fallback");
+    const bomOnlyAgainId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: " \uFEFF " }, "Fallback");
+    expect(bomOnlyAgainId).toBe(bomOnlyId);
   });
 
   it("refreshes routeAssignments and uses them for routingEditTouchesRunningPath", async () => {
@@ -2073,6 +2084,29 @@ describe("useAppStore", () => {
     expect(bridge.start).toHaveBeenCalledWith("v1");
   });
 
+  it("saveSubscription leaves the service alone when the save changes nothing it runs", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [makeSub({ id: "s1" }), makeSub({ id: "s2", remarks: "Other" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+    });
+    // The save returns the state it produced: p1 is still there, still running.
+    bridge.mutate.mockResolvedValue(makeState({ profiles: [p1], activeId: null }));
+    bridge.start.mockClear();
+    bridge.stop.mockClear();
+
+    await useAppStore
+      .getState()
+      .saveSubscription(makeSub({ id: "s2", remarks: "Renamed" }), { id: "g-main" });
+
+    expect(bridge.start).not.toHaveBeenCalled();
+    expect(bridge.stop).not.toHaveBeenCalled();
+  });
+
   it("addRoutingRule issues reorderRoutingRules immediately after upsertRoutingRule while resolveRoutes is pending", async () => {
     const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
     const catchAllRule = {
@@ -2125,7 +2159,6 @@ describe("useAppStore", () => {
     bridge.catchAllRules.mockResolvedValueOnce([false]);
     useAppStore.setState({
       catchAllRules: { "b-work": ["r-all"] },
-      groups: [...useAppStore.getState().groups],
       toasts: [],
     });
     bridge.mutate.mockClear();
@@ -2138,8 +2171,9 @@ describe("useAppStore", () => {
       domain: ["ads.example"],
     });
 
-    // Even while bridge.resolveRoutes is still pending, both upsertRoutingRule and
-    // reorderRoutingRules must be dispatched without blocking on routeAssignmentsPromise.
+    // Even while the refresh the first mutation reply started is still pending, both
+    // upsertRoutingRule and reorderRoutingRules must be dispatched without blocking on
+    // routeAssignmentsPromise.
     await vi.waitFor(() =>
       expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
         "upsertRoutingRule",

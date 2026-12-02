@@ -731,6 +731,18 @@ pub fn fixup_active_id(state: &mut AppState) {
 /// its profiles vanish. Also forget an owning subscription that no longer
 /// exists. Pure; idempotent; assumes the base group exists.
 pub fn fixup_dangling_groups(state: &mut AppState) {
+    // Everything missing a group is pointed at the base group, so it has to exist
+    // even in a state that arrived without one (an otherwise empty backup).
+    if !state.groups.iter().any(|g| g.id == BASE_GROUP_ID) {
+        state.groups.insert(
+            0,
+            Group {
+                id: BASE_GROUP_ID.into(),
+                name: "Main".into(),
+                sub_id: None,
+            },
+        );
+    }
     let known: std::collections::HashSet<String> =
         state.groups.iter().map(|g| g.id.clone()).collect();
     for p in &mut state.profiles {
@@ -764,6 +776,28 @@ pub fn apply_write_fixups(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixup_creates_the_base_group_a_dangling_reference_is_pointed_at() {
+        let mut state = default_app_state();
+        state.groups.clear();
+        state
+            .profiles
+            .push(crate::share::parse_share_link("trojan://pw@a.example:443#A", None).unwrap());
+        state.profiles[0].meta_mut().group_id = "gone".into();
+        fixup_dangling_groups(&mut state);
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].id, BASE_GROUP_ID);
+        assert_eq!(state.groups[0].name, "Main");
+        assert_eq!(state.profiles[0].meta().group_id, BASE_GROUP_ID);
+
+        // An existing base group keeps its name and stays where it is.
+        let mut renamed = state.clone();
+        renamed.groups[0].name = "Home".into();
+        fixup_dangling_groups(&mut renamed);
+        assert_eq!(renamed.groups.len(), 1);
+        assert_eq!(renamed.groups[0].name, "Home");
+    }
 
     #[test]
     fn group_omits_optional_sub_id() {

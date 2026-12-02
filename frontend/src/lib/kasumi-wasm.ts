@@ -151,11 +151,11 @@ async function callWasm<T>(req: WasmRequest_Deserialize): Promise<T> {
 }
 
 export function applyMutation(
-  state: AppState,
+  state: AppState | AppState_Serialize,
   intent: MutationIntent,
   supportsProxyModes?: boolean,
-): Promise<AppState> {
-  return callWasm<AppState>({
+): Promise<AppState_Serialize> {
+  return callWasm<AppState_Serialize>({
     op: "applyMutation",
     state,
     intent,
@@ -362,6 +362,20 @@ export function applySubscriptionProfiles(
     subId,
     freshRaw,
     fetchedAt,
+  });
+}
+
+/** Where each of the subscription's profile ids points in `freshRaw`. */
+export function refreshedProfileIds(
+  state: AppState,
+  subId: string,
+  freshRaw: Profile[],
+): Promise<Record<string, string | null>> {
+  return callWasm<Record<string, string | null>>({
+    op: "refreshedProfileIds",
+    state,
+    subId,
+    freshRaw,
   });
 }
 
