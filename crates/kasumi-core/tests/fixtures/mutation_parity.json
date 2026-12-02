@@ -2032,6 +2032,307 @@
           }
         ]
       }
+    },
+    {
+      "name": "upsertSub createGroup wins over stale original groupId",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Two" },
+          { "id": "g3", "name": "Three" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g3",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g3", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "Sub",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": null,
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": {
+          "id": "s1",
+          "remarks": "Sub",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "g2",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "createGroup": { "id": "g-unused", "name": "Two" }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g2", "name": "Two" },
+          { "id": "g3", "name": "Three" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g2",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p1", "remarks": "P1", "groupId": "g2", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "importBackup merge does not reuse disabled equivalent block on default route",
+      "state": {
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-legacy",
+                "remarks": "Legacy",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": ["example.org"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "block-main", "enabled": false }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "merge",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [],
+          "routingRules": [
+            {
+              "id": "r-legacy",
+              "remarks": "Legacy",
+              "enabled": true,
+              "outboundTag": "direct",
+              "domain": ["example.org"]
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null
+        }
+      },
+      "expected": {
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-legacy",
+                "remarks": "Legacy",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": ["example.org"]
+              }
+            ]
+          },
+          {
+            "id": "block-main-2",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-legacy",
+                "remarks": "Legacy",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": ["example.org"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [
+              { "blockId": "block-main", "enabled": false },
+              { "blockId": "block-main-2", "enabled": true }
+            ],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "upsertSub atomically withdraws provider configs and clears activeId when allowProviderConfigs is disabled",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 2,
+            "allowProviderConfigs": true
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "v1", "remarks": "Node", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": "c1"
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "Sub",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "gs",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0,
+          "allowProviderConfigs": false
+        },
+        "original": {
+          "id": "s1",
+          "remarks": "Sub",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": "gs",
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0,
+          "allowProviderConfigs": true
+        }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "gs", "name": "Sub", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "gs",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 2,
+            "allowProviderConfigs": false
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "v1", "remarks": "Node", "groupId": "gs", "subId": "s1" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": null
+      }
     }
   ]
 }

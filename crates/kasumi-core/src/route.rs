@@ -293,7 +293,11 @@ pub fn route_for<'a>(state: &'a AppState, profile: &Profile) -> Option<&'a Route
 /// Resolve the active route and assignment reason for every profile in `state`.
 pub fn resolve_route_assignments(state: &AppState) -> HashMap<String, RouteAssignment> {
     let mut out = HashMap::with_capacity(state.profiles.len());
+    let mut seen = HashSet::with_capacity(state.profiles.len());
     for profile in &state.profiles {
+        if !seen.insert(profile.meta().id.as_str()) {
+            continue;
+        }
         if let Some(route) = route_for(state, profile) {
             let reason = if route.profiles.contains(&profile.meta().id) {
                 RouteReason::Profile
@@ -302,11 +306,13 @@ pub fn resolve_route_assignments(state: &AppState) -> HashMap<String, RouteAssig
             } else {
                 RouteReason::Group
             };
-            out.entry(profile.meta().id.clone())
-                .or_insert(RouteAssignment {
+            out.insert(
+                profile.meta().id.clone(),
+                RouteAssignment {
                     route_id: route.id.clone(),
                     reason,
-                });
+                },
+            );
         }
     }
     out
@@ -434,20 +440,34 @@ pub fn fold_legacy_rules_avoiding(
 }
 
 /// If `existing_blocks` already contains a user-owned block with the same name
-/// and rules as the newly folded block `folded_id`, rewrite `folded_id` and any
-/// route block refs pointing to it to reuse that existing block's ID.
+/// and rules as the newly folded block `folded_id` (and it is not disabled on
+/// `existing_routes`'s default route), rewrite `folded_id` and any route block
+/// refs pointing to it to reuse that existing block's ID.
 pub fn reuse_equivalent_folded_block(
     state: &mut AppState,
     folded_id: &str,
     existing_blocks: &[RuleBlock],
+    existing_routes: &[Route],
 ) {
     let Some(folded) = state.rule_blocks.iter().find(|b| b.id == folded_id) else {
         return;
     };
-    let Some(existing) = existing_blocks
-        .iter()
-        .find(|b| b.source_sub_id.is_none() && b.name == folded.name && b.rules == folded.rules)
-    else {
+    let disabled_on_default = |block_id: &str| {
+        existing_routes
+            .iter()
+            .find(|r| r.id == DEFAULT_ROUTE_ID)
+            .is_some_and(|r| {
+                r.blocks
+                    .iter()
+                    .any(|b| b.block_id == block_id && !b.enabled)
+            })
+    };
+    let Some(existing) = existing_blocks.iter().find(|b| {
+        b.source_sub_id.is_none()
+            && b.name == folded.name
+            && b.rules == folded.rules
+            && !disabled_on_default(&b.id)
+    }) else {
         return;
     };
     let existing_id = existing.id.clone();
@@ -1276,5 +1296,18 @@ mod tests {
                 reason: RouteReason::Default,
             })
         );
+    }
+
+    #[test]
+    fn resolve_route_assignments_keeps_first_absent_route_for_duplicate_profile_ids() {
+        let mut s = state();
+        let mut team = route("team", &["ads"]);
+        team.groups = vec!["g2".into()];
+        // Remove the default route so the first "dup" (in g-main) has no route.
+        s.routes = vec![team];
+        s.profiles = vec![profile("dup", "g-main"), profile("dup", "g2")];
+
+        let assignments = resolve_route_assignments(&s);
+        assert!(!assignments.contains_key("dup"));
     }
 }

@@ -370,6 +370,15 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             let mut seen = std::collections::HashSet::with_capacity(incoming.profiles.len());
             for p in &incoming.profiles {
                 let id = p.meta().id.as_str();
+                if !seen.insert(id) {
+                    // Duplicate within the incoming batch.
+                    if existing_ids.contains(id) {
+                        // Discard duplicates of existing profiles in both modes.
+                        continue;
+                    }
+                    // Reject duplicates of new profiles in both modes.
+                    return Err(format!("duplicate profile id: {id}"));
+                }
                 if existing_ids.contains(id) {
                     continue;
                 }
@@ -380,9 +389,6 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                         .any(|cur| crate::sub_apply::same_profile_identity(cur, p))
                 {
                     continue;
-                }
-                if !seen.insert(id) {
-                    return Err(format!("duplicate profile id: {id}"));
                 }
             }
             Ok(())
@@ -523,6 +529,9 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             create_group,
         } => {
             let mut next = (**subscription).clone();
+            if let Some(stored) = state.subscriptions.iter().find(|s| s.id == next.id) {
+                merge_sub_edit(&mut next, stored, original.as_deref());
+            }
             if let Some(spec) = create_group {
                 let trimmed = spec.name.trim();
                 if trimmed.is_empty() {
@@ -544,9 +553,6 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                         next.group_id = Some(spec.id.clone());
                     }
                 }
-            }
-            if let Some(stored) = state.subscriptions.iter().find(|s| s.id == next.id) {
-                merge_sub_edit(&mut next, stored, original.as_deref());
             }
             let subscription = &next;
             rename_owned_group(state, subscription);
@@ -585,7 +591,12 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                     _ => {}
                 }
             }
+            let sub_id = next.id.clone();
+            let allow_provider_configs = next.allow_provider_configs;
             upsert_by_id(&mut state.subscriptions, next);
+            if !allow_provider_configs {
+                withdraw_provider_configs(state, &sub_id);
+            }
         }
         MutationIntent::SetSubError { id, message } => {
             if let Some(sub) = state.subscriptions.iter_mut().find(|s| s.id == *id) {
@@ -849,7 +860,7 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         Some(profiles.get(id).cloned().unwrap_or_else(|| id.to_owned()))
     });
     if let Some(folded_id) = folded_id {
-        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks);
+        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks, &state.routes);
     }
 
     state.groups.extend(
@@ -910,7 +921,7 @@ fn matched_ids<T>(
 fn merge_routes(state: &mut AppState, incoming: &AppState) {
     let mut incoming = incoming.clone();
     if let Some(folded_id) = fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks) {
-        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks);
+        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks, &state.routes);
     }
     for block in incoming.rule_blocks {
         if !state.rule_blocks.iter().any(|b| b.id == block.id) {
@@ -2732,7 +2743,9 @@ mod tests {
             .is_ok()
         );
 
-        // Merge mode still rejects duplicate IDs among entries that would be added.
+        // Merge mode still rejects duplicate IDs among entries that would be added,
+        // including when the first entry matches an existing profile by identity and
+        // the second entry shares that new ID with a distinct endpoint/name.
         let mut merge_dup_new = default_app_state();
         merge_dup_new.profiles = vec![
             with_id("trojan://pw@a.com:443#A", "p-same", "g-main"),
@@ -2749,6 +2762,23 @@ mod tests {
             )
             .unwrap_err()
             .contains("p-new")
+        );
+
+        let mut merge_dup_after_identity = default_app_state();
+        merge_dup_after_identity.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "dup", "g-main"),
+            with_id("trojan://pw@d.com:443#D", "dup", "g2"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(merge_dup_after_identity),
+                    mode: ImportMode::Merge,
+                },
+            )
+            .unwrap_err()
+            .contains("dup")
         );
     }
 
@@ -2880,5 +2910,122 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["block-main", "block-main-2"]
         );
+    }
+
+    #[test]
+    fn upsert_sub_create_group_wins_over_stale_original_group_id() {
+        let mut s = base();
+        s.groups.push(Group {
+            id: "g3".into(),
+            name: "Three".into(),
+            sub_id: None,
+        });
+        // Edit opened on g2, then another save moved stored sub to g3.
+        let opened = mksub("s1", Some("g2"));
+        s.subscriptions = vec![mksub("s1", Some("g3"))];
+        s.profiles = vec![owned("trojan://pw@a.com:443#A", "a", "g3", "s1")];
+
+        // User picks "New group..." and types "Two", which resolves back to g2.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(mksub("s1", None)),
+                original: Some(Box::new(opened)),
+                create_group: Some(NewGroup {
+                    id: "g-unused".into(),
+                    name: "Two".into(),
+                }),
+            },
+        );
+
+        assert!(!s.groups.iter().any(|g| g.id == "g-unused"));
+        assert_eq!(s.subscriptions[0].group_id.as_deref(), Some("g2"));
+        assert_eq!(s.profiles[0].meta().group_id, "g2");
+    }
+
+    #[test]
+    fn merge_backup_does_not_reuse_disabled_equivalent_block_on_default_route() {
+        let mut s = base();
+        let mut legacy = v1_backup();
+        legacy["routingRules"] = json!([{
+            "id": "r-legacy",
+            "remarks": "Legacy",
+            "enabled": true,
+            "outboundTag": "direct",
+            "domain": ["example.org"]
+        }]);
+
+        // First merge creates block-main enabled on default route.
+        import(&mut s, &legacy, "merge");
+        assert_eq!(s.rule_blocks.len(), 1);
+        assert_eq!(s.rule_blocks[0].id, "block-main");
+
+        // User disables block-main on the default route.
+        s.routes[0].blocks[0].enabled = false;
+
+        // Re-importing the legacy backup must not reuse the disabled block-main ref;
+        // it allocates an enabled block-main-2 instead, and a third import reuses block-main-2.
+        import(&mut s, &legacy, "merge");
+        assert_eq!(s.rule_blocks.len(), 2);
+        assert_eq!(s.rule_blocks[1].id, "block-main-2");
+        assert_eq!(
+            s.routes[0]
+                .blocks
+                .iter()
+                .map(|b| (b.block_id.as_str(), b.enabled))
+                .collect::<Vec<_>>(),
+            vec![("block-main", false), ("block-main-2", true)]
+        );
+
+        import(&mut s, &legacy, "merge");
+        assert_eq!(s.rule_blocks.len(), 2);
+        assert_eq!(
+            s.routes[0]
+                .blocks
+                .iter()
+                .map(|b| (b.block_id.as_str(), b.enabled))
+                .collect::<Vec<_>>(),
+            vec![("block-main", false), ("block-main-2", true)]
+        );
+    }
+
+    #[test]
+    fn upsert_sub_atomically_withdraws_provider_configs_when_disabled() {
+        let mut s = base();
+        owned_group(&mut s, "gs", "Sub", "s1");
+        let mut sub = mksub("s1", Some("gs"));
+        sub.allow_provider_configs = true;
+        s.subscriptions = vec![sub.clone()];
+        let custom: Profile = serde_json::from_value(json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "Prov", "groupId": "gs", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        let node = owned("trojan://pw@a.com:443#A", "v1", "gs", "s1");
+        s.profiles = vec![custom, node];
+        s.active_id = Some("c1".into());
+
+        let mut edited = sub.clone();
+        edited.allow_provider_configs = false;
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(edited),
+                original: Some(Box::new(sub)),
+                create_group: None,
+            },
+        );
+
+        assert!(!s.subscriptions[0].allow_provider_configs);
+        assert_eq!(
+            s.profiles
+                .iter()
+                .map(|p| p.meta().id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v1"]
+        );
+        assert_eq!(s.active_id, None);
     }
 }
