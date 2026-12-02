@@ -326,8 +326,27 @@ describe("mockBridge", () => {
         reason: "default",
       });
 
+      // Duplicate profile IDs keep the first absent route when the first entry has no route.
+      const absentAssignments = resolveRouteAssignments({
+        profiles: [dupFirst, dupSecond],
+        routes: [
+          {
+            id: "r-team",
+            name: "Team",
+            enabled: true,
+            profiles: [],
+            groups: ["g-team"],
+            blocks: [],
+            finalOutbound: "proxy",
+            sourceSubId: null,
+          },
+        ],
+      });
+      expect(absentAssignments["dup-route"]).toBeUndefined();
+
       // importBackup allows duplicate entries for already-existing profile IDs (discarded on restore)
-      // while still rejecting duplicate IDs among newly added profiles.
+      // while still rejecting duplicate IDs among newly added profiles, including in merge mode
+      // when the first entry matches an existing profile by identity.
       const newProfile = {
         protocol: "vless",
         meta: { id: "new-unique", remarks: "New", groupId: "g-main" },
@@ -355,6 +374,25 @@ describe("mockBridge", () => {
           } as AppState_Serialize,
         }),
       ).toThrow("duplicate profile id: new-unique");
+      const sameIdentityDup = {
+        ...before.profiles[0],
+        meta: { ...before.profiles[0].meta, id: "dup-after-identity" },
+      } as Profile;
+      const distinctDup = {
+        ...newProfile,
+        meta: { ...newProfile.meta, id: "dup-after-identity" },
+      } as Profile;
+      expect(() =>
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "merge",
+          incoming: {
+            ...before,
+            profiles: [sameIdentityDup, distinctDup],
+            schemaVersion: 0,
+          } as AppState_Serialize,
+        }),
+      ).toThrow("duplicate profile id: dup-after-identity");
     } finally {
       await mockBridge.mutate({
         kind: "replaceState",

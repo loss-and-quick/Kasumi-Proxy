@@ -237,8 +237,10 @@ export function resolveRouteAssignments(
   state: Pick<AppState, "profiles" | "routes">,
 ): Record<string, RouteAssignment> {
   const out: Record<string, RouteAssignment> = Object.create(null);
+  const seen = new Set<string>();
   for (const p of state.profiles) {
-    if (p.meta.id in out) continue;
+    if (seen.has(p.meta.id)) continue;
+    seen.add(p.meta.id);
     const route = routeFor(state.routes, p);
     if (route) {
       out[p.meta.id] = { routeId: route.id, reason: routeReason(route, p) };
@@ -441,11 +443,19 @@ function reuseEquivalentFoldedBlock<
     routes?: Route[];
     ruleBlocks?: RuleBlock_Serialize[];
   },
->(state: S, foldedId: string, existingBlocks: RuleBlock_Serialize[]): S {
+>(state: S, foldedId: string, existingBlocks: RuleBlock_Serialize[], existingRoutes: Route[]): S {
   const folded = (state.ruleBlocks ?? []).find((b) => b.id === foldedId);
   if (!folded) return state;
+  const defaultRoute = existingRoutes.find((r) => r.id === DEFAULT_ROUTE_ID);
+  const disabledOnDefault = (blockId: string) =>
+    defaultRoute != null &&
+    routeBlocks(defaultRoute).some((b) => b.blockId === blockId && !(b.enabled ?? true));
   const existing = existingBlocks.find(
-    (b) => b.sourceSubId == null && b.name === folded.name && sameRulesExact(b.rules, folded.rules),
+    (b) =>
+      b.sourceSubId == null &&
+      b.name === folded.name &&
+      sameRulesExact(b.rules, folded.rules) &&
+      !disabledOnDefault(b.id),
   );
   if (!existing) return state;
   return {
@@ -469,7 +479,7 @@ function mergeRoutes(state: AppState, raw: AppState): Pick<AppState, "ruleBlocks
     state.ruleBlocks.map((b) => b.id),
   );
   const incoming = foldedId
-    ? reuseEquivalentFoldedBlock(folded, foldedId, state.ruleBlocks)
+    ? reuseEquivalentFoldedBlock(folded, foldedId, state.ruleBlocks, state.routes)
     : folded;
   const blockIds = new Set(state.ruleBlocks.map((b) => b.id));
   const ruleBlocks = [
@@ -590,7 +600,7 @@ function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
     ruleBlocks: repointedBlocks,
   };
   const reusedIncoming = foldedId
-    ? reuseEquivalentFoldedBlock(repointedIncoming, foldedId, state.ruleBlocks)
+    ? reuseEquivalentFoldedBlock(repointedIncoming, foldedId, state.ruleBlocks, state.routes)
     : repointedIncoming;
 
   return {
@@ -881,6 +891,28 @@ function resolveSubChange(state: AppState, intent: ResolveIntent): AppState {
   return next;
 }
 
+function withdrawProviderConfigsFromState(state: AppState, subId: string): AppState {
+  const sub = state.subscriptions.find((s) => s.id === subId);
+  if (!sub) return state;
+  const gone = new Set(providerConfigsOf(state.profiles, sub).map((p) => p.meta.id));
+  let activeId = state.activeId;
+  if (activeId && gone.has(activeId)) {
+    const old = state.profiles.find((p) => p.meta.id === activeId);
+    const left = state.profiles.filter((p) => p.meta.subId === subId && !gone.has(p.meta.id));
+    const replacement = old
+      ? (left.find((p) => sameProfileIdentity(p, old)) ??
+        left.find((p) => p.protocol === old.protocol && p.meta.remarks === old.meta.remarks))
+      : undefined;
+    activeId = replacement?.meta.id ?? null;
+  }
+  return {
+    ...state,
+    activeId,
+    profiles: state.profiles.filter((p) => !gone.has(p.meta.id)),
+    subscriptions: upsertById(state.subscriptions, { ...sub, allowProviderConfigs: false }),
+  };
+}
+
 /** Apply one intent to `state`, returning a new state. Mirrors Rust `apply_mutation`. */
 function applyIntent(state: AppState, intent: MutationIntent): AppState {
   switch (intent.kind) {
@@ -996,32 +1028,31 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
     }
 
     case "upsertSub": {
-      let nextSub = intent.subscription;
+      // The intent drags the sub's profiles with its group (mirrors the Rust
+      // UpsertSub arm): the sub still in state is the old one here.
+      const old = state.subscriptions.find((s) => s.id === intent.subscription.id);
+      let sub = old ? mergeSubEdit(intent.subscription, old, intent.original) : intent.subscription;
       let nextGroups = state.groups;
       if (intent.createGroup) {
         const trimmed = trimRustWhitespace(intent.createGroup.name);
         if (!trimmed) {
-          nextSub = { ...nextSub, groupId: BASE_GROUP_ID };
+          sub = { ...sub, groupId: BASE_GROUP_ID };
         } else {
           const key = trimmed.toLowerCase();
           const existing = state.groups.find(
             (g) => trimRustWhitespace(g.name).toLowerCase() === key,
           );
           if (existing) {
-            nextSub = { ...nextSub, groupId: existing.id };
+            sub = { ...sub, groupId: existing.id };
           } else {
             nextGroups = [
               ...state.groups,
-              { id: intent.createGroup.id, name: trimmed, subId: nextSub.id },
+              { id: intent.createGroup.id, name: trimmed, subId: sub.id },
             ];
-            nextSub = { ...nextSub, groupId: intent.createGroup.id };
+            sub = { ...sub, groupId: intent.createGroup.id };
           }
         }
       }
-      // The intent drags the sub's profiles with its group (mirrors the Rust
-      // UpsertSub arm): the sub still in state is the old one here.
-      const old = state.subscriptions.find((s) => s.id === nextSub.id);
-      const sub = old ? mergeSubEdit(nextSub, old, intent.original) : nextSub;
       let profiles = state.profiles;
       const newG = sub.groupId ?? null;
       if (old && newG != null) {
@@ -1049,12 +1080,15 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
                 : g,
             )
           : nextGroups;
-      return {
+      const nextState: AppState = {
         ...state,
         groups,
         profiles,
         subscriptions: upsertById(state.subscriptions, sub),
       };
+      return !sub.allowProviderConfigs
+        ? withdrawProviderConfigsFromState(nextState, sub.id)
+        : nextState;
     }
     case "setSubError":
       return {
@@ -1083,29 +1117,8 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
     }
     case "resolveSubChange":
       return resolveSubChange(state, intent);
-    case "withdrawProviderConfigs": {
-      const sub = state.subscriptions.find((s) => s.id === intent.subId);
-      if (!sub) return state;
-      const gone = new Set(providerConfigsOf(state.profiles, sub).map((p) => p.meta.id));
-      let activeId = state.activeId;
-      if (activeId && gone.has(activeId)) {
-        const old = state.profiles.find((p) => p.meta.id === activeId);
-        const left = state.profiles.filter(
-          (p) => p.meta.subId === intent.subId && !gone.has(p.meta.id),
-        );
-        const replacement = old
-          ? (left.find((p) => sameProfileIdentity(p, old)) ??
-            left.find((p) => p.protocol === old.protocol && p.meta.remarks === old.meta.remarks))
-          : undefined;
-        activeId = replacement?.meta.id ?? null;
-      }
-      return {
-        ...state,
-        activeId,
-        profiles: state.profiles.filter((p) => !gone.has(p.meta.id)),
-        subscriptions: upsertById(state.subscriptions, { ...sub, allowProviderConfigs: false }),
-      };
-    }
+    case "withdrawProviderConfigs":
+      return withdrawProviderConfigsFromState(state, intent.subId);
 
     case "upsertRoutingRule":
       return editBlock(state, intent.blockId, (rules) => upsertById(rules, intent.rule));
@@ -1198,9 +1211,6 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       const seen = new Set<string>();
       for (const p of intent.incoming.profiles as Profile[]) {
         if (existingIds.has(p.meta.id)) continue;
-        if (intent.mode === "merge" && state.profiles.some((cur) => sameProfileIdentity(cur, p))) {
-          continue;
-        }
         if (seen.has(p.meta.id)) {
           throw new Error(`duplicate profile id: ${p.meta.id}`);
         }

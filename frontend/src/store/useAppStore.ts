@@ -288,13 +288,13 @@ export const useAppStore = create<Store>((set, get) => {
     if (activeId === null) return false;
     const nextRouteId = routeAssignments[activeId]?.routeId;
     // If route resolution failed or omitted the active profile, assume the edit reaches it.
-    if (!nextRouteId) return true;
-    if (prevRouteId && prevRouteId !== nextRouteId) return true;
+    if (!prevRouteId || !prevActiveRoute || !nextRouteId) return true;
+    if (prevRouteId !== nextRouteId) return true;
     const activeRoute = routes.find((r) => r.id === nextRouteId);
     if (!activeRoute) return true;
     const uses = (blockId: string) =>
       routeBlocks(activeRoute).some((r) => r.blockId === blockId) ||
-      (prevActiveRoute ? routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId) : false);
+      routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId);
     switch (intent.kind) {
       case "upsertRoute":
         return intent.route.id === nextRouteId || intent.route.id === prevRouteId;
@@ -531,17 +531,6 @@ export const useAppStore = create<Store>((set, get) => {
       set({ busy: false });
       await get().refreshStatus();
     }
-  };
-
-  // The backend removes the configs and picks the next active profile; the data
-  // path only changes when the active one was among them.
-  const withdrawProviderConfigs = async (subId: string) => {
-    const before = get().activeId;
-    await mutate({ kind: "withdrawProviderConfigs", subId });
-    const after = get().activeId;
-    if (after === before || !isServiceUp(get().service.state)) return;
-    if (after) await get().setActive(after);
-    else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
   };
 
   return {
@@ -1036,9 +1025,7 @@ export const useAppStore = create<Store>((set, get) => {
       await mutate({ kind: "upsertSub", subscription: sub, original });
     },
     async saveSubscription(sub, group, original) {
-      const withdrawn =
-        !sub.allowProviderConfigs &&
-        get().subscriptions.some((s) => s.id === sub.id && s.allowProviderConfigs);
+      const beforeActiveId = get().activeId;
       if ("id" in group) {
         await mutate({ kind: "upsertSub", subscription: { ...sub, groupId: group.id }, original });
       } else {
@@ -1058,7 +1045,11 @@ export const useAppStore = create<Store>((set, get) => {
           });
         }
       }
-      if (withdrawn) await withdrawProviderConfigs(sub.id);
+      const afterActiveId = get().activeId;
+      if (afterActiveId !== beforeActiveId && isServiceUp(get().service.state)) {
+        if (afterActiveId) await get().setActive(afterActiveId);
+        else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
+      }
     },
     async removeSub(id, deleteGroup = false) {
       const { profiles, activeId } = get();

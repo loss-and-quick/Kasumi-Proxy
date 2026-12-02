@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Subscription } from "../../../lib/bridge";
-import { savedName } from "../sub-edit";
+import { runExclusiveSessionAction, savedName } from "../sub-edit";
 
 const opened = (remarks: string, manualTitle: boolean): Subscription => ({
   id: "s1",
@@ -48,5 +48,94 @@ describe("savedName", () => {
       remarks: "sub.example.org",
       manualTitle: false,
     });
+  });
+});
+
+describe("runExclusiveSessionAction", () => {
+  it("blocks overlapping actions across the shared lock and keeps busy true until completion", async () => {
+    const actionRef = { current: false };
+    const sessionRef = { current: 1 };
+    const busyStates: boolean[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    const first = runExclusiveSessionAction(
+      actionRef,
+      sessionRef,
+      (b) => busyStates.push(b),
+      async () => {
+        await firstGate;
+      },
+    );
+    expect(actionRef.current).toBe(true);
+    expect(busyStates).toEqual([true]);
+
+    // A second action (e.g. withdrawConfigs while submit is awaiting) is rejected immediately.
+    let secondRan = false;
+    const second = await runExclusiveSessionAction(
+      actionRef,
+      sessionRef,
+      (b) => busyStates.push(b),
+      async () => {
+        secondRan = true;
+      },
+    );
+    expect(second).toBe(false);
+    expect(secondRan).toBe(false);
+    expect(busyStates).toEqual([true]);
+
+    releaseFirst();
+    expect(await first).toBe(true);
+    expect(actionRef.current).toBe(false);
+    expect(busyStates).toEqual([true, false]);
+  });
+
+  it("does not clear a newer session's lock or busy state when an older session settles", async () => {
+    const actionRef = { current: false };
+    const sessionRef = { current: 1 };
+    const busyStates: boolean[] = [];
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((r) => {
+      releaseStale = r;
+    });
+
+    const stale = runExclusiveSessionAction(
+      actionRef,
+      sessionRef,
+      (b) => busyStates.push(b),
+      async (isCurrent) => {
+        await staleGate;
+        expect(isCurrent()).toBe(false);
+      },
+    );
+
+    // Sheet reopens: session increments and lock resets for the new session.
+    sessionRef.current += 1;
+    actionRef.current = false;
+    let releaseFresh!: () => void;
+    const freshGate = new Promise<void>((r) => {
+      releaseFresh = r;
+    });
+    const fresh = runExclusiveSessionAction(
+      actionRef,
+      sessionRef,
+      (b) => busyStates.push(b),
+      async (isCurrent) => {
+        await freshGate;
+        expect(isCurrent()).toBe(true);
+      },
+    );
+
+    releaseStale();
+    await stale;
+    expect(actionRef.current).toBe(true);
+    expect(busyStates).toEqual([true, true]);
+
+    releaseFresh();
+    await fresh;
+    expect(actionRef.current).toBe(false);
+    expect(busyStates).toEqual([true, true, false]);
   });
 });

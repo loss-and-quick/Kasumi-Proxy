@@ -644,7 +644,7 @@ describe("useAppStore", () => {
     it("removes them on save and stops the core that ran one", async () => {
       setUp("c1");
       await save(false);
-      expect(kinds()).toEqual(["upsertSub", "withdrawProviderConfigs"]);
+      expect(kinds()).toEqual(["upsertSub"]);
       const s = useAppStore.getState();
       expect(s.profiles.map((p) => p.meta.id)).toEqual(["v1"]);
       expect(s.subscriptions[0].allowProviderConfigs).toBe(false);
@@ -652,9 +652,28 @@ describe("useAppStore", () => {
       expect(bridge.stop).toHaveBeenCalled();
     });
 
+    it("leaves allowProviderConfigs and provider configs intact when upsertSub fails so Save can be retried", async () => {
+      setUp("c1");
+      bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
+      await expect(save(false)).rejects.toThrow();
+      let s = useAppStore.getState();
+      expect(s.subscriptions[0].allowProviderConfigs).toBe(true);
+      expect(s.profiles.map((p) => p.meta.id)).toEqual(["c1", "v1"]);
+      expect(s.activeId).toBe("c1");
+      expect(bridge.stop).not.toHaveBeenCalled();
+
+      await save(false);
+      s = useAppStore.getState();
+      expect(s.subscriptions[0].allowProviderConfigs).toBe(false);
+      expect(s.profiles.map((p) => p.meta.id)).toEqual(["v1"]);
+      expect(s.activeId).toBeNull();
+      expect(bridge.stop).toHaveBeenCalledTimes(1);
+    });
+
     it("leaves the running core alone when the active profile stays", async () => {
       setUp("v1");
       await save(false);
+      expect(kinds()).toEqual(["upsertSub"]);
       expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["v1"]);
       expect(useAppStore.getState().activeId).toBe("v1");
       expect(bridge.stop).not.toHaveBeenCalled();
@@ -1743,18 +1762,93 @@ describe("useAppStore", () => {
     );
     await useAppStore.getState().hydrate();
     expect(await bridge.subOwnership("s1")).toMatchObject({ providerConfigCount: 1 });
+    bridge.mutate.mockClear();
 
     await useAppStore
       .getState()
       .saveSubscription({ ...sub, allowProviderConfigs: false }, { id: "gs" }, sub);
 
-    expect(bridge.mutate).toHaveBeenCalledWith({ kind: "withdrawProviderConfigs", subId: "s1" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "upsertSub",
+      subscription: { ...sub, allowProviderConfigs: false, groupId: "gs" },
+      original: sub,
+    });
     expect(useAppStore.getState().profiles).toEqual([]);
     expect(useAppStore.getState().subscriptions[0].allowProviderConfigs).toBe(false);
   });
 
+  it("suppresses no-restart toast when previous route assignment or route is unknown", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bOther = { id: "b-other", name: "Other", rules: [] };
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    const rOther = {
+      id: "r-other",
+      name: "Other",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b-other", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        ruleBlocks: [bOther],
+        routes: [rDefault, rOther],
+        activeId: "p1",
+      }),
+    );
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: "p1",
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    // Simulate an earlier resolveRoutes failure leaving routeAssignments empty:
+    // even when resolveRoutes succeeds on the edit, prevRouteId was unknown so no false
+    // "no restart needed" toast is emitted.
+    useAppStore.setState({ routeAssignments: {}, toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Also when prevRouteId points to a route missing from state (prevActiveRoute undefined),
+    // no false "no restart needed" toast is emitted.
+    useAppStore.setState({
+      routeAssignments: { p1: { routeId: "r-missing", reason: "profile" } },
+      toasts: [],
+    });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated 2" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
   it("waits for the latest overlapping resolveRoutes refresh before evaluating routingEditTouchesRunningPath", async () => {
     const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bOther = { id: "b-other", name: "Other", rules: [] };
     const bWork = {
       id: "b-work",
       name: "Work",
@@ -1778,11 +1872,21 @@ describe("useAppStore", () => {
       finalOutbound: "proxy",
       sourceSubId: null,
     };
+    const rOther = {
+      id: "r-other",
+      name: "Other",
+      enabled: true,
+      profiles: ["p1"],
+      groups: [],
+      blocks: [{ blockId: "b-other", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
     const rWork = {
       id: "r-work",
       name: "Work",
       enabled: true,
-      profiles: ["p1"],
+      profiles: [],
       groups: [],
       blocks: [{ blockId: "b-work", enabled: true }],
       finalOutbound: "proxy",
@@ -1792,8 +1896,8 @@ describe("useAppStore", () => {
     bridge.readState.mockResolvedValue(
       makeState({
         profiles: [p1],
-        ruleBlocks: [bWork],
-        routes: [rDefault, rWork],
+        ruleBlocks: [bOther, bWork],
+        routes: [rDefault, rOther, rWork],
         activeId: "p1",
       }),
     );
@@ -1803,12 +1907,12 @@ describe("useAppStore", () => {
       activeId: "p1",
     });
     bridge.resolveRoutes.mockResolvedValueOnce({
-      p1: { routeId: "r-work", reason: "profile" },
+      p1: { routeId: "r-other", reason: "profile" },
     });
     await useAppStore.getState().hydrate();
     await vi.waitFor(() =>
       expect(useAppStore.getState().routeAssignments.p1).toEqual({
-        routeId: "r-work",
+        routeId: "r-other",
         reason: "profile",
       }),
     );
@@ -1823,47 +1927,39 @@ describe("useAppStore", () => {
       return { promise, resolve, reject };
     };
 
-    const refresh1 = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
-    const refresh2 = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    // Stale-success case: edit starts refreshEdit, then a newer refresh starts before
+    // refreshEdit settles. Settling refreshEdit with stale r-other must keep the edit
+    // pending across a full task turn until refreshNewer resolves with r-work.
+    const editRefreshStarted = deferred<void>();
+    const refreshEdit =
+      deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    const refreshNewer =
+      deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
     bridge.resolveRoutes
-      .mockReturnValueOnce(refresh1.promise)
-      .mockReturnValueOnce(refresh2.promise);
+      .mockImplementationOnce(() => {
+        editRefreshStarted.resolve();
+        return refreshEdit.promise;
+      })
+      .mockReturnValueOnce(refreshNewer.promise);
 
-    // Start refresh #1 (slow).
-    useAppStore.setState({ groups: [...useAppStore.getState().groups], toasts: [] });
-
-    // Start a rule edit on b-work; mutateState awaits refresh #1's promise.
+    useAppStore.setState({ toasts: [] });
     let editSettled = false;
     const editPromise = useAppStore
       .getState()
-      .addRoutingRule("b-work", {
-        id: "r2",
-        remarks: "R2",
-        enabled: true,
-        outboundTag: "block",
-        domain: ["ads.example"],
-      })
+      .saveRoute({ ...rWork, name: "Work 2" })
       .then(() => {
         editSettled = true;
       });
 
-    // Let bridge.mutate resolve so mutateState is awaiting refresh #1.
-    await Promise.resolve();
-    await Promise.resolve();
-
-    // Trigger refresh #2 before refresh #1 settles.
+    await editRefreshStarted.promise;
     useAppStore.setState({ groups: [...useAppStore.getState().groups] });
 
-    // Refresh #1 resolves with stale assignments: mutateState must wait for refresh #2
-    // instead of evaluating routingEditTouchesRunningPath against stale state.
-    refresh1.resolve({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
-    await Promise.resolve();
-    await Promise.resolve();
+    refreshEdit.resolve({ p1: { routeId: "r-other", reason: "profile" } });
+    await new Promise((r) => setTimeout(r, 0));
     expect(editSettled).toBe(false);
     expect(useAppStore.getState().toasts).toEqual([]);
 
-    // Refresh #2 resolves with the current assignment (r-work uses b-work): no false toast.
-    refresh2.resolve({ p1: { routeId: "r-work", reason: "profile" } });
+    refreshNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
     await editPromise;
     expect(editSettled).toBe(true);
     expect(useAppStore.getState().routeAssignments.p1).toEqual({
@@ -1872,41 +1968,60 @@ describe("useAppStore", () => {
     });
     expect(useAppStore.getState().toasts).toEqual([]);
 
-    // Also verify a superseded failing refresh waits for the newer refresh instead of clearing.
-    const fail1 = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
-    const ok2 = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
-    bridge.resolveRoutes.mockReturnValueOnce(fail1.promise).mockReturnValueOnce(ok2.promise);
-
+    // Stale-failure case: reset initial assignment to r-other, start edit refresh,
+    // supersede it, reject the stale refresh, and verify the edit stays pending across
+    // a full task turn without clearing routeAssignments or emitting a false toast.
+    const resetDone = deferred<void>();
+    bridge.resolveRoutes.mockImplementationOnce(() => {
+      resetDone.resolve();
+      return Promise.resolve({ p1: { routeId: "r-other", reason: "profile" } });
+    });
     useAppStore.setState({ groups: [...useAppStore.getState().groups], toasts: [] });
+    await resetDone.promise;
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-other",
+        reason: "profile",
+      }),
+    );
+
+    const failRefreshStarted = deferred<void>();
+    const failEdit = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    const okNewer = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    bridge.resolveRoutes
+      .mockImplementationOnce(() => {
+        failRefreshStarted.resolve();
+        return failEdit.promise;
+      })
+      .mockReturnValueOnce(okNewer.promise);
+
     let edit2Settled = false;
     const edit2Promise = useAppStore
       .getState()
-      .addRoutingRule("b-work", {
-        id: "r3",
-        remarks: "R3",
-        enabled: true,
-        outboundTag: "block",
-        domain: ["ads2.example"],
-      })
+      .saveRoute({ ...rWork, name: "Work 3" })
       .then(() => {
         edit2Settled = true;
       });
-    await Promise.resolve();
-    await Promise.resolve();
 
+    await failRefreshStarted.promise;
     useAppStore.setState({ groups: [...useAppStore.getState().groups] });
-    fail1.reject(new Error("stale failure"));
-    await Promise.resolve();
-    await Promise.resolve();
+
+    failEdit.reject(new Error("stale failure"));
+    await new Promise((r) => setTimeout(r, 0));
     expect(edit2Settled).toBe(false);
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-other",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    okNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
+    await edit2Promise;
+    expect(edit2Settled).toBe(true);
     expect(useAppStore.getState().routeAssignments.p1).toEqual({
       routeId: "r-work",
       reason: "profile",
     });
-
-    ok2.resolve({ p1: { routeId: "r-work", reason: "profile" } });
-    await edit2Promise;
-    expect(edit2Settled).toBe(true);
     expect(useAppStore.getState().toasts).toEqual([]);
   });
 });
