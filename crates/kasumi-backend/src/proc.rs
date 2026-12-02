@@ -12,7 +12,7 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-use crate::fs::{read_text, remove_file};
+use crate::fs::{read_text, try_remove_file, write_text};
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
@@ -94,6 +94,51 @@ pub async fn silent(argv: &[String]) -> i32 {
         .unwrap_or(-1)
 }
 
+/// A persisted process identity: the OS PID plus an optional launch-time
+/// identifier (`starttime` from `/proc/<pid>/stat` on Unix, `GetProcessTimes`
+/// creation `FILETIME` packed as `u64` on Windows). Legacy PID-only files parse
+/// with `launch_id: None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidRecord {
+    pub pid: i32,
+    pub launch_id: Option<u64>,
+}
+
+/// Parse a pidfile body (`"<pid>:<launch_id>"` or legacy `"<pid>"`).
+pub fn parse_pid_record(raw: &str) -> Option<PidRecord> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.split_once(':') {
+        Some((pid_str, launch_str)) => {
+            if pid_str.is_empty()
+                || !pid_str.bytes().all(|b| b.is_ascii_digit())
+                || launch_str.is_empty()
+                || !launch_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let pid = pid_str.parse::<i32>().ok().filter(|&p| p > 0)?;
+            let launch_id = launch_str.parse::<u64>().ok()?;
+            Some(PidRecord {
+                pid,
+                launch_id: Some(launch_id),
+            })
+        }
+        None => {
+            if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let pid = raw.parse::<i32>().ok().filter(|&p| p > 0)?;
+            Some(PidRecord {
+                pid,
+                launch_id: None,
+            })
+        }
+    }
+}
+
 /// True if `pid` is alive and its executable is `bin`.
 pub async fn pid_matches_bin(pid: i32, bin: impl AsRef<Path>) -> bool {
     if pid <= 0 {
@@ -112,41 +157,128 @@ pub async fn pid_matches_any(pid: i32, bins: &[String]) -> bool {
     false
 }
 
-/// Read a pidfile, returning 0 for a missing/garbage file.
-pub async fn read_pidfile(path: impl AsRef<Path>) -> i32 {
-    match read_text(path).await {
-        Some(raw) => {
-            let raw = raw.trim();
-            if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-                raw.parse().unwrap_or(0)
-            } else {
-                0
-            }
-        }
-        None => 0,
+/// True if `record` refers to a live process whose executable is `bin` and whose
+/// launch-time identity matches `record.launch_id`. Legacy PID-only records
+/// (`launch_id: None`) return `false`.
+pub async fn pid_record_matches_bin(record: PidRecord, bin: impl AsRef<Path>) -> bool {
+    let Some(launch_id) = record.launch_id else {
+        return false;
+    };
+    if record.pid <= 0 {
+        return false;
     }
+    imp::pid_matches_bin_with_launch_id(record.pid, launch_id, bin.as_ref()).await
 }
 
-/// Kill `pid` (when it still matches `bin`, or unconditionally if `bin` is `None`)
-/// and drop its pidfile. With `graceful`, give a tun-managing core (sing-box
-/// auto_route) a window to tear down its own routing + tun device before a hard
-/// kill — on POSIX that's SIGTERM-then-SIGKILL; on Windows there is no SIGTERM, so
-/// it's a `TerminateProcess` and the wintun driver reclaims the adapter on exit.
+/// True if `record` refers to a live process whose executable is one of `bins`
+/// and whose launch-time identity matches `record.launch_id`.
+pub async fn pid_record_matches_any(record: PidRecord, bins: &[String]) -> bool {
+    for bin in bins {
+        if pid_record_matches_bin(record, bin).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read a pidfile record, returning `None` for a missing or malformed file.
+pub async fn read_pid_record(path: impl AsRef<Path>) -> Option<PidRecord> {
+    read_text(path).await.and_then(|raw| parse_pid_record(&raw))
+}
+
+/// Read a pidfile, returning 0 for a missing/garbage file.
+pub async fn read_pidfile(path: impl AsRef<Path>) -> i32 {
+    read_pid_record(path).await.map_or(0, |r| r.pid)
+}
+
+/// Capture `pid`'s launch-time identity and persist `"<pid>:<launch_id>"`.
+/// Fails if `pid <= 0` or if the process's launch-time identity cannot be captured.
+pub async fn write_pidfile(path: impl AsRef<Path>, pid: i32) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid pid {pid}"),
+        ));
+    }
+    let launch_id = imp::capture_launch_id(pid).await.ok_or_else(|| {
+        std::io::Error::other(format!("failed to capture launch identity for pid {pid}"))
+    })?;
+    write_text(path, &format!("{pid}:{launch_id}")).await
+}
+
+async fn remove_pidfile(pidfile: &Path) -> anyhow::Result<()> {
+    try_remove_file(pidfile).await.map_err(|e| {
+        anyhow::Error::new(e).context(format!("failed to remove pidfile {}", pidfile.display()))
+    })
+}
+
+/// Kill the process recorded in `pidfile` if it is still running one of `bins`
+/// with the recorded launch-time identity, wait for confirmed exit, and remove
+/// `pidfile`. Never signals unconditionally: verifies executable identity and
+/// launch-time identity to guard against PID reuse. Legacy PID-only records
+/// (`launch_id: None`) never signal: if the PID is confirmed gone or mismatched,
+/// `pidfile` is removed and `Ok(())` is returned; if it matches a live process
+/// (or zombie leader on Unix), `pidfile` is preserved and an error is returned.
+///
+/// With `graceful`, give a tun-managing core (sing-box auto_route) a window to
+/// tear down its own routing + tun device before a hard kill — on POSIX that's
+/// SIGTERM-then-SIGKILL; on Windows there is no SIGTERM, so it's a
+/// `TerminateProcess` and the wintun driver reclaims the adapter on exit.
+///
+/// Returns `Ok(())` and removes `pidfile` only when the process is confirmed gone
+/// (absent, mismatched executable / reused PID, legacy PID-only record, or exited
+/// after signal). Propagates inspection, permission, wait-timeout, or pidfile
+/// removal errors and preserves `pidfile`.
 pub async fn kill_if_running(
-    pid: i32,
-    bin: Option<&str>,
+    pidfile: impl AsRef<Path>,
+    bins: &[String],
+    graceful: bool,
+) -> anyhow::Result<()> {
+    let pidfile = pidfile.as_ref();
+    if bins.is_empty() {
+        anyhow::bail!(
+            "no expected binaries provided for pidfile {}",
+            pidfile.display()
+        );
+    }
+    let raw = match tokio::fs::read_to_string(pidfile).await {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("failed to read pidfile {}", pidfile.display())));
+        }
+    };
+    let Some(record) = parse_pid_record(&raw) else {
+        remove_pidfile(pidfile).await?;
+        return Ok(());
+    };
+    kill_record_if_running(record, bins, pidfile, graceful).await
+}
+
+/// Kill `record` if it is still running one of `bins` with matching launch-time
+/// identity, wait for confirmed exit, and remove `pidfile`. Legacy PID-only
+/// records (`launch_id: None`) never signal: they remove `pidfile` only when the
+/// PID is confirmed gone or mismatched, and return an error while preserving
+/// `pidfile` if it matches a live process (or zombie leader on Unix).
+pub async fn kill_record_if_running(
+    record: PidRecord,
+    bins: &[String],
     pidfile: impl AsRef<Path>,
     graceful: bool,
-) {
-    let should_kill = pid > 0
-        && match bin {
-            None => true,
-            Some(b) => pid_matches_bin(pid, b).await,
-        };
-    if should_kill {
-        imp::kill(pid, graceful).await;
+) -> anyhow::Result<()> {
+    let pidfile = pidfile.as_ref();
+    if bins.is_empty() {
+        anyhow::bail!("no expected binaries provided for pid {}", record.pid);
     }
-    remove_file(pidfile).await;
+    if record.pid <= 0 {
+        remove_pidfile(pidfile).await?;
+        return Ok(());
+    }
+    let Some(launch_id) = record.launch_id else {
+        return imp::handle_legacy_pid_only(record.pid, bins, pidfile).await;
+    };
+    imp::kill_if_running(record.pid, launch_id, bins, pidfile, graceful).await
 }
 
 /// Tie a spawned data-path process (the core / tun2socks) to the helper that is its
@@ -395,96 +527,987 @@ mod job {
 }
 
 /// POSIX process identity: a pid's executable is matched by `(dev, ino)` of
-/// `/proc/<pid>/exe`, and termination is `kill(2)` (graceful = SIGTERM, then
-/// SIGKILL after a grace window).
+/// `/proc/<pid>/exe` and `/proc/<pid>/stat` start time, pinned via `pidfd_open`
+/// (falling back to `kill(2)` only on `ENOSYS`). Termination is `SIGTERM` (when
+/// `graceful`) then `SIGKILL`, waiting for confirmed exit before removing the pidfile.
 #[cfg(unix)]
 mod imp {
+    use std::io::ErrorKind;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::time::Duration;
 
-    /// `(dev, ino)` of a path (following symlinks), or `None`.
-    async fn dev_ino(path: impl AsRef<Path>) -> Option<(u64, u64)> {
-        let m = tokio::fs::metadata(path).await.ok()?;
-        Some((m.dev(), m.ino()))
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    use super::remove_pidfile;
+
+    const GRACE_WAIT: Duration = Duration::from_secs(2);
+    const KILL_WAIT: Duration = Duration::from_secs(2);
+    const POLL_STEP: Duration = Duration::from_millis(25);
+
+    pub(super) struct KillOpts {
+        pub grace_timeout: Duration,
+        pub kill_timeout: Duration,
+        #[cfg(test)]
+        pub force_signal_errno: Option<i32>,
+        #[cfg(test)]
+        pub suppress_signal: bool,
+        #[cfg(test)]
+        pub force_pidfd_enosys: bool,
+        #[cfg(test)]
+        pub force_pidfd_not_ready: bool,
+        #[cfg(test)]
+        pub force_exe_gone: bool,
+        #[cfg(test)]
+        pub force_zombie_on_recheck: bool,
+    }
+
+    impl Default for KillOpts {
+        fn default() -> Self {
+            Self {
+                grace_timeout: GRACE_WAIT,
+                kill_timeout: KILL_WAIT,
+                #[cfg(test)]
+                force_signal_errno: None,
+                #[cfg(test)]
+                suppress_signal: false,
+                #[cfg(test)]
+                force_pidfd_enosys: false,
+                #[cfg(test)]
+                force_pidfd_not_ready: false,
+                #[cfg(test)]
+                force_exe_gone: false,
+                #[cfg(test)]
+                force_zombie_on_recheck: false,
+            }
+        }
+    }
+
+    fn is_gone_err(e: &std::io::Error) -> bool {
+        e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// `(dev, ino)` of a path (following symlinks), returning `Ok(None)` when
+    /// missing and propagating other inspection errors.
+    async fn dev_ino(path: impl AsRef<Path>) -> std::io::Result<Option<(u64, u64)>> {
+        match tokio::fs::metadata(path).await {
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+            Err(e) if is_gone_err(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn pid_matches_bin(pid: i32, bin: &Path) -> bool {
-        let Some(exe) = dev_ino(format!("/proc/{pid}/exe")).await else {
+        let Ok(Some(exe)) = dev_ino(format!("/proc/{pid}/exe")).await else {
             return false;
         };
-        dev_ino(bin).await == Some(exe)
+        matches!(dev_ino(bin).await, Ok(Some(b)) if b == exe)
     }
 
-    /// True while `/proc/<pid>` exists (the process isn't yet reaped).
-    async fn pid_exists(pid: i32) -> bool {
-        tokio::fs::metadata(format!("/proc/{pid}")).await.is_ok()
+    pub async fn pid_matches_bin_with_launch_id(
+        pid: i32,
+        expected_launch_id: u64,
+        bin: &Path,
+    ) -> bool {
+        match read_proc_stat(pid).await {
+            Ok(ProcStat::Alive { starttime }) if starttime == expected_launch_id => {}
+            _ => return false,
+        }
+        pid_matches_bin(pid, bin).await
     }
 
-    fn send_signal(pid: i32, sig: i32) {
-        // Errors (ESRCH on an already-reaped pid) are intentionally ignored.
-        unsafe {
-            libc::kill(pid, sig);
+    pub async fn capture_launch_id(pid: i32) -> Option<u64> {
+        match read_proc_stat(pid).await {
+            Ok(ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }) => {
+                Some(starttime)
+            }
+            _ => None,
         }
     }
 
-    pub async fn kill(pid: i32, graceful: bool) {
-        if graceful {
-            send_signal(pid, libc::SIGTERM);
-            for _ in 0..20 {
-                if !pid_exists(pid).await {
-                    return;
+    /// Parse `(state, starttime)` from raw `/proc/<pid>/stat` bytes.
+    /// Field 2 (`comm`) is enclosed in `(...)` and may contain arbitrary non-UTF-8
+    /// bytes, spaces, or `)`, so we locate the final `b')'` byte and parse only
+    /// the ASCII fields that follow it: index 0 is field 3 (`state`), index 19 is
+    /// field 22 (`starttime`).
+    pub(super) fn parse_proc_stat(stat: &[u8]) -> Option<(u8, u64)> {
+        let rparen = stat.iter().rposition(|&b| b == b')')?;
+        let rest = stat.get(rparen + 1..)?;
+        let rest_str = std::str::from_utf8(rest).ok()?;
+        let fields: Vec<&str> = rest_str.split_whitespace().collect();
+        let state_str = *fields.first()?;
+        if state_str.len() != 1 {
+            return None;
+        }
+        let state = state_str.as_bytes()[0];
+        let starttime = fields.get(19)?.parse::<u64>().ok()?;
+        Some((state, starttime))
+    }
+
+    enum ProcStat {
+        Alive { starttime: u64 },
+        ZombieLeader { starttime: u64 },
+        Gone,
+    }
+
+    async fn read_proc_stat(pid: i32) -> anyhow::Result<ProcStat> {
+        let stat_path = format!("/proc/{pid}/stat");
+        let raw = match tokio::fs::read(&stat_path).await {
+            Ok(bytes) => bytes,
+            Err(e) if is_gone_err(&e) => return Ok(ProcStat::Gone),
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("failed to read {stat_path}")));
+            }
+        };
+        let (state, starttime) =
+            parse_proc_stat(&raw).ok_or_else(|| anyhow::anyhow!("failed to parse {stat_path}"))?;
+        match state {
+            b'X' | b'x' => Ok(ProcStat::Gone),
+            b'Z' => Ok(ProcStat::ZombieLeader { starttime }),
+            _ => Ok(ProcStat::Alive { starttime }),
+        }
+    }
+
+    enum ExeCheck {
+        Matches,
+        Mismatch,
+        Gone,
+    }
+
+    async fn check_proc_exe(pid: i32, bins: &[String]) -> anyhow::Result<ExeCheck> {
+        let exe_path = format!("/proc/{pid}/exe");
+        let Some(exe_id) = dev_ino(&exe_path)
+            .await
+            .map_err(|e| anyhow::Error::new(e).context(format!("failed to inspect {exe_path}")))?
+        else {
+            return Ok(ExeCheck::Gone);
+        };
+        let mut first_err: Option<anyhow::Error> = None;
+        for bin in bins {
+            match dev_ino(bin).await {
+                Ok(Some(bin_id)) if bin_id == exe_id => return Ok(ExeCheck::Matches),
+                Ok(_) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(
+                            anyhow::Error::new(e)
+                                .context(format!("failed to inspect candidate binary {bin}")),
+                        );
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        send_signal(pid, libc::SIGKILL);
-        // Wait for the pid to actually vanish before returning: a sing-box auto_route
-        // core still owns its tun + routing rules until it's reaped, and the caller
-        // (stop_data_path) spawns the next core as soon as we return — overlapping tuns
-        // wedge routing. Bounded so a stuck/unreapable pid can't hang the stop path.
-        for _ in 0..20 {
-            if !pid_exists(pid).await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(err) = first_err {
+            return Err(err);
         }
+        Ok(ExeCheck::Mismatch)
+    }
+
+    pub(super) enum VerifyResult {
+        Same,
+        GoneOrMismatch,
+    }
+
+    /// [`check_proc_exe`], with the executable-inspection result overridden when a
+    /// test asks for it (a live pid's exe link is only unreachable in a race).
+    async fn exe_check(pid: i32, bins: &[String], opts: &KillOpts) -> anyhow::Result<ExeCheck> {
+        #[cfg(test)]
+        if opts.force_exe_gone {
+            return Ok(ExeCheck::Gone);
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+        check_proc_exe(pid, bins).await
+    }
+
+    /// [`read_proc_stat`] as the post-inspection re-check, with a test-only override
+    /// that reports a zombie leader for a process that still answers as alive — the
+    /// alive-to-zombie transition that races the executable inspection.
+    async fn recheck_proc_stat(pid: i32, opts: &KillOpts) -> anyhow::Result<ProcStat> {
+        #[cfg(not(test))]
+        let _ = opts;
+        match read_proc_stat(pid).await? {
+            #[cfg(test)]
+            ProcStat::Alive { starttime } if opts.force_zombie_on_recheck => {
+                Ok(ProcStat::ZombieLeader { starttime })
+            }
+            stat => Ok(stat),
+        }
+    }
+
+    pub(super) async fn verify_after_pidfd_open(
+        pid: i32,
+        pidfd: RawFd,
+        bins: &[String],
+        expected_start: u64,
+        opts: &KillOpts,
+    ) -> anyhow::Result<VerifyResult> {
+        match read_proc_stat(pid).await? {
+            ProcStat::Gone => return Ok(VerifyResult::GoneOrMismatch),
+            ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                if starttime != expected_start =>
+            {
+                return Ok(VerifyResult::GoneOrMismatch);
+            }
+            ProcStat::ZombieLeader { .. } => {
+                // A zombie leader has already dropped its mm, so its executable can
+                // no longer be read; only pidfd readiness can confirm that the whole
+                // process (worker threads included) is gone.
+                return if pidfd_ready(pidfd, opts)? {
+                    Ok(VerifyResult::GoneOrMismatch)
+                } else {
+                    anyhow::bail!(
+                        "process {pid} leader is a zombie and its executable cannot be verified; exit cannot be confirmed"
+                    );
+                };
+            }
+            ProcStat::Alive { .. } => {}
+        }
+        match exe_check(pid, bins, opts).await? {
+            ExeCheck::Matches => Ok(VerifyResult::Same),
+            ExeCheck::Mismatch => Ok(VerifyResult::GoneOrMismatch),
+            ExeCheck::Gone => {
+                if pidfd_ready(pidfd, opts)? {
+                    return Ok(VerifyResult::GoneOrMismatch);
+                }
+                // Without an inspected executable only a ready pidfd confirms the
+                // exit: a process still there — a live one or a zombie leader — is
+                // unconfirmed, so never report it as verified.
+                match recheck_proc_stat(pid, opts).await? {
+                    ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                        if starttime == expected_start =>
+                    {
+                        anyhow::bail!(
+                            "process {pid} is alive but its executable cannot be verified; exit cannot be confirmed"
+                        );
+                    }
+                    _ => Ok(VerifyResult::GoneOrMismatch),
+                }
+            }
+        }
+    }
+
+    pub(super) enum NoPidfdVerify {
+        Same,
+        GoneOrMismatch,
+        ZombieLeader,
+    }
+
+    pub(super) async fn verify_same_process_no_pidfd(
+        pid: i32,
+        bins: &[String],
+        expected_start: u64,
+        opts: &KillOpts,
+    ) -> anyhow::Result<NoPidfdVerify> {
+        match read_proc_stat(pid).await? {
+            ProcStat::Gone => return Ok(NoPidfdVerify::GoneOrMismatch),
+            ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                if starttime != expected_start =>
+            {
+                return Ok(NoPidfdVerify::GoneOrMismatch);
+            }
+            ProcStat::ZombieLeader { .. } => return Ok(NoPidfdVerify::ZombieLeader),
+            ProcStat::Alive { .. } => {}
+        }
+        match exe_check(pid, bins, opts).await? {
+            ExeCheck::Matches => Ok(NoPidfdVerify::Same),
+            ExeCheck::Mismatch => Ok(NoPidfdVerify::GoneOrMismatch),
+            // Nothing can confirm the exit without a pidfd, so keep the pidfile and
+            // make the caller report it rather than signal an unverified process.
+            ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
+                ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                    if starttime == expected_start =>
+                {
+                    Ok(NoPidfdVerify::ZombieLeader)
+                }
+                _ => Ok(NoPidfdVerify::GoneOrMismatch),
+            },
+        }
+    }
+
+    enum PreKillCheck {
+        Proceed,
+        ExitedOrMismatch,
+    }
+
+    async fn verify_before_sigkill(
+        pid: i32,
+        pidfd: RawFd,
+        bins: &[String],
+        expected_start: u64,
+        opts: &KillOpts,
+    ) -> anyhow::Result<PreKillCheck> {
+        if pidfd_ready(pidfd, opts)? {
+            return Ok(PreKillCheck::ExitedOrMismatch);
+        }
+        match verify_after_pidfd_open(pid, pidfd, bins, expected_start, opts).await? {
+            VerifyResult::Same => Ok(PreKillCheck::Proceed),
+            VerifyResult::GoneOrMismatch => Ok(PreKillCheck::ExitedOrMismatch),
+        }
+    }
+
+    pub(super) enum PidfdOpen {
+        Opened(OwnedFd),
+        Gone,
+        Unsupported,
+    }
+
+    pub(super) fn open_pidfd(pid: i32, opts: &KillOpts) -> anyhow::Result<PidfdOpen> {
+        #[cfg(test)]
+        if opts.force_pidfd_enosys {
+            return Ok(PidfdOpen::Unsupported);
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: pidfd_open(pid, 0) returns a new fd or -1 with errno.
+            let fd = unsafe {
+                libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint)
+            };
+            if fd >= 0 {
+                // SAFETY: pidfd_open returned a valid owned file descriptor.
+                return Ok(PidfdOpen::Opened(unsafe {
+                    OwnedFd::from_raw_fd(fd as RawFd)
+                }));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ESRCH) => Ok(PidfdOpen::Gone),
+                Some(libc::ENOSYS) => Ok(PidfdOpen::Unsupported),
+                _ => {
+                    Err(anyhow::Error::new(err).context(format!("pidfd_open failed for pid {pid}")))
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = pid;
+            Ok(PidfdOpen::Unsupported)
+        }
+    }
+
+    enum SignalOutcome {
+        Sent,
+        AlreadyExited,
+        Unsupported,
+    }
+
+    fn send_pidfd_signal(pidfd: RawFd, sig: i32, opts: &KillOpts) -> anyhow::Result<SignalOutcome> {
+        #[cfg(test)]
+        {
+            if let Some(errno) = opts.force_signal_errno {
+                let err = std::io::Error::from_raw_os_error(errno);
+                if errno == libc::ESRCH {
+                    return Ok(SignalOutcome::AlreadyExited);
+                }
+                return Err(anyhow::Error::new(err).context(format!("signal {sig} failed")));
+            }
+            if opts.suppress_signal {
+                return Ok(SignalOutcome::Sent);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: pidfd_send_signal(pidfd, sig, NULL, 0).
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd,
+                    sig as libc::c_int,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0 as libc::c_uint,
+                )
+            };
+            if rc == 0 {
+                return Ok(SignalOutcome::Sent);
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ESRCH) => Ok(SignalOutcome::AlreadyExited),
+                Some(libc::ENOSYS) => Ok(SignalOutcome::Unsupported),
+                _ => {
+                    Err(anyhow::Error::new(err).context(format!("pidfd_send_signal({sig}) failed")))
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (pidfd, sig);
+            Ok(SignalOutcome::Unsupported)
+        }
+    }
+
+    fn send_kill_signal(pid: i32, sig: i32, opts: &KillOpts) -> anyhow::Result<SignalOutcome> {
+        #[cfg(test)]
+        {
+            if let Some(errno) = opts.force_signal_errno {
+                let err = std::io::Error::from_raw_os_error(errno);
+                if errno == libc::ESRCH {
+                    return Ok(SignalOutcome::AlreadyExited);
+                }
+                return Err(anyhow::Error::new(err).context(format!("kill({pid}, {sig}) failed")));
+            }
+            if opts.suppress_signal {
+                return Ok(SignalOutcome::Sent);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+
+        // SAFETY: pid > 0 was verified by the caller.
+        let rc = unsafe { libc::kill(pid as libc::c_int, sig as libc::c_int) };
+        if rc == 0 {
+            return Ok(SignalOutcome::Sent);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(SignalOutcome::AlreadyExited);
+        }
+        Err(anyhow::Error::new(err).context(format!("kill({pid}, {sig}) failed")))
+    }
+
+    /// [`pidfd_exited`], with the answer overridden when a test asks for it: a
+    /// zombie leader whose workers still run reports its pidfd as not ready, which
+    /// needs a real multithreaded process to reproduce otherwise.
+    fn pidfd_ready(pidfd: RawFd, opts: &KillOpts) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if opts.force_pidfd_not_ready {
+            return Ok(false);
+        }
+        #[cfg(not(test))]
+        let _ = opts;
+        pidfd_exited(pidfd)
+    }
+
+    fn pidfd_exited(pidfd: RawFd) -> std::io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: pfd points to a valid pollfd struct for 1 fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc == 0 {
+                return Ok(false);
+            }
+            if rc > 0 {
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+                }
+                return Ok((pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+    }
+
+    async fn wait_pidfd_async(
+        async_fd: &AsyncFd<OwnedFd>,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        let fd = async_fd.get_ref().as_raw_fd();
+        if pidfd_exited(fd)? {
+            return Ok(true);
+        }
+        let fut = async {
+            loop {
+                let mut guard = async_fd.readable().await?;
+                if pidfd_exited(fd)? {
+                    return Ok::<bool, std::io::Error>(true);
+                }
+                guard.clear_ready();
+            }
+        };
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => Ok(res?),
+            Err(_) => pidfd_exited(fd).map_err(Into::into),
+        }
+    }
+
+    async fn wait_pidfd_poll(fd: RawFd, timeout: Duration) -> anyhow::Result<bool> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if pidfd_exited(fd)? {
+                return Ok(true);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep((deadline - now).min(POLL_STEP)).await;
+        }
+    }
+
+    enum PidfdWaiter {
+        Async(AsyncFd<OwnedFd>),
+        Poll(OwnedFd),
+    }
+
+    impl PidfdWaiter {
+        fn new(fd: OwnedFd) -> Self {
+            match AsyncFd::try_with_interest(fd, Interest::READABLE) {
+                Ok(afd) => Self::Async(afd),
+                Err(e) => Self::Poll(e.into_parts().0),
+            }
+        }
+
+        fn raw_fd(&self) -> RawFd {
+            match self {
+                Self::Async(afd) => afd.get_ref().as_raw_fd(),
+                Self::Poll(fd) => fd.as_raw_fd(),
+            }
+        }
+
+        async fn wait_exit(&self, timeout: Duration) -> anyhow::Result<bool> {
+            match self {
+                Self::Async(afd) => wait_pidfd_async(afd, timeout).await,
+                Self::Poll(fd) => wait_pidfd_poll(fd.as_raw_fd(), timeout).await,
+            }
+        }
+    }
+
+    enum WaitOutcome {
+        Exited,
+        TimedOutAlive,
+        UnconfirmedZombie,
+    }
+
+    async fn wait_proc_exit(
+        pid: i32,
+        expected_start: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<WaitOutcome> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let saw_zombie = match read_proc_stat(pid).await? {
+                ProcStat::Gone => return Ok(WaitOutcome::Exited),
+                ProcStat::Alive { starttime } | ProcStat::ZombieLeader { starttime }
+                    if starttime != expected_start =>
+                {
+                    return Ok(WaitOutcome::Exited);
+                }
+                ProcStat::ZombieLeader { .. } => true,
+                ProcStat::Alive { .. } => false,
+            };
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(if saw_zombie {
+                    WaitOutcome::UnconfirmedZombie
+                } else {
+                    WaitOutcome::TimedOutAlive
+                });
+            }
+            tokio::time::sleep((deadline - now).min(POLL_STEP)).await;
+        }
+    }
+
+    async fn kill_via_pidfd(
+        pid: i32,
+        fd: OwnedFd,
+        bins: &[String],
+        expected_start: u64,
+        graceful: bool,
+        opts: &KillOpts,
+    ) -> anyhow::Result<()> {
+        let waiter = PidfdWaiter::new(fd);
+        let raw_fd = waiter.raw_fd();
+
+        if graceful {
+            match send_pidfd_signal(raw_fd, libc::SIGTERM, opts)? {
+                SignalOutcome::Sent => {
+                    if waiter.wait_exit(opts.grace_timeout).await? {
+                        return Ok(());
+                    }
+                }
+                SignalOutcome::AlreadyExited => return Ok(()),
+                SignalOutcome::Unsupported => {
+                    drop(waiter);
+                    return kill_via_libc(pid, bins, expected_start, graceful, opts).await;
+                }
+            }
+
+            // A pidfd pins the process instance, not its executable image (an execve
+            // during the SIGTERM grace window replaces the image in place). Revalidate
+            // before escalating to SIGKILL; note this is still not an atomic
+            // check-and-signal guarantee.
+            match verify_before_sigkill(pid, raw_fd, bins, expected_start, opts).await? {
+                PreKillCheck::Proceed => {}
+                PreKillCheck::ExitedOrMismatch => return Ok(()),
+            }
+        }
+
+        match send_pidfd_signal(raw_fd, libc::SIGKILL, opts)? {
+            SignalOutcome::Sent => {
+                if waiter.wait_exit(opts.kill_timeout).await? {
+                    return Ok(());
+                }
+                anyhow::bail!("process {pid} did not exit after SIGKILL");
+            }
+            SignalOutcome::AlreadyExited => Ok(()),
+            SignalOutcome::Unsupported => {
+                drop(waiter);
+                kill_via_libc(pid, bins, expected_start, false, opts).await
+            }
+        }
+    }
+
+    async fn kill_via_libc(
+        pid: i32,
+        bins: &[String],
+        expected_start: u64,
+        graceful: bool,
+        opts: &KillOpts,
+    ) -> anyhow::Result<()> {
+        if graceful {
+            match verify_same_process_no_pidfd(pid, bins, expected_start, opts).await? {
+                NoPidfdVerify::Same => {}
+                NoPidfdVerify::GoneOrMismatch => return Ok(()),
+                NoPidfdVerify::ZombieLeader => {
+                    anyhow::bail!(
+                        "process {pid} leader is a zombie and exit cannot be confirmed without pidfd"
+                    );
+                }
+            }
+            match send_kill_signal(pid, libc::SIGTERM, opts)? {
+                SignalOutcome::Sent => {
+                    if matches!(
+                        wait_proc_exit(pid, expected_start, opts.grace_timeout).await?,
+                        WaitOutcome::Exited
+                    ) {
+                        return Ok(());
+                    }
+                }
+                SignalOutcome::AlreadyExited => return Ok(()),
+                SignalOutcome::Unsupported => unreachable!(),
+            }
+        }
+
+        match verify_same_process_no_pidfd(pid, bins, expected_start, opts).await? {
+            NoPidfdVerify::Same => {}
+            NoPidfdVerify::GoneOrMismatch => return Ok(()),
+            NoPidfdVerify::ZombieLeader => {
+                anyhow::bail!(
+                    "process {pid} leader is a zombie and exit cannot be confirmed without pidfd"
+                );
+            }
+        }
+        match send_kill_signal(pid, libc::SIGKILL, opts)? {
+            SignalOutcome::Sent => {
+                match wait_proc_exit(pid, expected_start, opts.kill_timeout).await? {
+                    WaitOutcome::Exited => Ok(()),
+                    WaitOutcome::TimedOutAlive => {
+                        anyhow::bail!("process {pid} did not exit after SIGKILL")
+                    }
+                    WaitOutcome::UnconfirmedZombie => {
+                        anyhow::bail!(
+                            "process {pid} leader is a zombie and exit cannot be confirmed without pidfd"
+                        )
+                    }
+                }
+            }
+            SignalOutcome::AlreadyExited => Ok(()),
+            SignalOutcome::Unsupported => unreachable!(),
+        }
+    }
+
+    pub(super) async fn kill_with_opts(
+        pid: i32,
+        expected_launch_id: u64,
+        bins: &[String],
+        pidfile: &Path,
+        graceful: bool,
+        opts: &KillOpts,
+    ) -> anyhow::Result<()> {
+        if bins.is_empty() {
+            anyhow::bail!("no expected binaries provided for pid {pid}");
+        }
+        if pid <= 0 {
+            remove_pidfile(pidfile).await?;
+            return Ok(());
+        }
+
+        let zombie_leader = match read_proc_stat(pid).await? {
+            ProcStat::Gone => {
+                remove_pidfile(pidfile).await?;
+                return Ok(());
+            }
+            ProcStat::Alive { starttime } => {
+                if starttime != expected_launch_id {
+                    remove_pidfile(pidfile).await?;
+                    return Ok(());
+                }
+                false
+            }
+            ProcStat::ZombieLeader { starttime } => {
+                if starttime != expected_launch_id {
+                    remove_pidfile(pidfile).await?;
+                    return Ok(());
+                }
+                true
+            }
+        };
+
+        if !zombie_leader {
+            match exe_check(pid, bins, opts).await? {
+                ExeCheck::Matches => {}
+                ExeCheck::Mismatch => {
+                    remove_pidfile(pidfile).await?;
+                    return Ok(());
+                }
+                ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
+                    // A zombie leader's executable cannot be checked either; only the
+                    // pidfd below decides whether the whole process is gone.
+                    ProcStat::ZombieLeader { starttime } if starttime == expected_launch_id => {}
+                    // The exe link can vanish before the leader turns into a zombie;
+                    // that does not confirm exit, so keep the pidfile and report it.
+                    ProcStat::Alive { starttime } if starttime == expected_launch_id => {
+                        anyhow::bail!(
+                            "process {pid} is alive but its executable cannot be verified; exit cannot be confirmed"
+                        );
+                    }
+                    _ => {
+                        remove_pidfile(pidfile).await?;
+                        return Ok(());
+                    }
+                },
+            }
+        }
+
+        let pidfd = match open_pidfd(pid, opts)? {
+            PidfdOpen::Opened(fd) => Some(fd),
+            PidfdOpen::Gone => {
+                remove_pidfile(pidfile).await?;
+                return Ok(());
+            }
+            PidfdOpen::Unsupported => None,
+        };
+
+        if let Some(fd) = pidfd {
+            if pidfd_ready(fd.as_raw_fd(), opts)? {
+                remove_pidfile(pidfile).await?;
+                return Ok(());
+            }
+            match verify_after_pidfd_open(pid, fd.as_raw_fd(), bins, expected_launch_id, opts)
+                .await?
+            {
+                VerifyResult::Same => {}
+                VerifyResult::GoneOrMismatch => {
+                    drop(fd);
+                    remove_pidfile(pidfile).await?;
+                    return Ok(());
+                }
+            }
+            kill_via_pidfd(pid, fd, bins, expected_launch_id, graceful, opts).await?;
+        } else {
+            match verify_same_process_no_pidfd(pid, bins, expected_launch_id, opts).await? {
+                NoPidfdVerify::Same => {}
+                NoPidfdVerify::GoneOrMismatch => {
+                    remove_pidfile(pidfile).await?;
+                    return Ok(());
+                }
+                NoPidfdVerify::ZombieLeader => {
+                    anyhow::bail!(
+                        "process {pid} leader is a zombie and exit cannot be confirmed without pidfd"
+                    );
+                }
+            }
+            kill_via_libc(pid, bins, expected_launch_id, graceful, opts).await?;
+        }
+
+        remove_pidfile(pidfile).await?;
+        Ok(())
+    }
+
+    pub(super) async fn handle_legacy_pid_only_with_opts(
+        pid: i32,
+        bins: &[String],
+        pidfile: &Path,
+        opts: &KillOpts,
+    ) -> anyhow::Result<()> {
+        match read_proc_stat(pid).await? {
+            ProcStat::Gone => {
+                remove_pidfile(pidfile).await?;
+                return Ok(());
+            }
+            ProcStat::ZombieLeader { .. } => {
+                kasumi_log::ks_warn!(
+                    kasumi_log::Area::Proc,
+                    "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; refusing to signal or remove pidfile",
+                    pidfile.display()
+                );
+                anyhow::bail!(
+                    "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; termination cannot be safely signaled or confirmed",
+                    pidfile.display()
+                );
+            }
+            ProcStat::Alive { .. } => {}
+        }
+        match exe_check(pid, bins, opts).await? {
+            ExeCheck::Matches => {
+                kasumi_log::ks_warn!(
+                    kasumi_log::Area::Proc,
+                    "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; refusing to signal",
+                    pidfile.display()
+                );
+                anyhow::bail!(
+                    "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; termination cannot be safely signaled or confirmed",
+                    pidfile.display()
+                );
+            }
+            ExeCheck::Mismatch => {
+                remove_pidfile(pidfile).await?;
+                Ok(())
+            }
+            ExeCheck::Gone => match recheck_proc_stat(pid, opts).await? {
+                ProcStat::Gone => {
+                    remove_pidfile(pidfile).await?;
+                    Ok(())
+                }
+                ProcStat::ZombieLeader { .. } => {
+                    kasumi_log::ks_warn!(
+                        kasumi_log::Area::Proc,
+                        "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; refusing to signal or remove pidfile",
+                        pidfile.display()
+                    );
+                    anyhow::bail!(
+                        "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; termination cannot be safely signaled or confirmed",
+                        pidfile.display()
+                    );
+                }
+                ProcStat::Alive { .. } => {
+                    kasumi_log::ks_warn!(
+                        kasumi_log::Area::Proc,
+                        "legacy PID-only record for pid {pid} at {} refers to a live process whose executable cannot be verified; refusing to signal or remove pidfile",
+                        pidfile.display()
+                    );
+                    anyhow::bail!(
+                        "legacy PID-only record for pid {pid} at {} refers to a live process whose executable cannot be verified; termination cannot be safely signaled or confirmed",
+                        pidfile.display()
+                    );
+                }
+            },
+        }
+    }
+
+    pub async fn handle_legacy_pid_only(
+        pid: i32,
+        bins: &[String],
+        pidfile: &Path,
+    ) -> anyhow::Result<()> {
+        handle_legacy_pid_only_with_opts(pid, bins, pidfile, &KillOpts::default()).await
+    }
+
+    pub async fn kill_if_running(
+        pid: i32,
+        expected_launch_id: u64,
+        bins: &[String],
+        pidfile: &Path,
+        graceful: bool,
+    ) -> anyhow::Result<()> {
+        kill_with_opts(
+            pid,
+            expected_launch_id,
+            bins,
+            pidfile,
+            graceful,
+            &KillOpts::default(),
+        )
+        .await
     }
 }
 
 /// Windows process identity: there is no `/proc` inode, so a pid's executable is
-/// matched by its full image path (`QueryFullProcessImageNameW`), and termination
-/// is `TerminateProcess` (no SIGTERM — the wintun driver reclaims a core's adapter
-/// when the process exits, so the hard kill is still clean).
+/// matched by its full image path (`QueryFullProcessImageNameW`) and creation time
+/// (`GetProcessTimes`), and termination is `TerminateProcess` + `WaitForSingleObject`
+/// (no SIGTERM — the wintun driver reclaims a core's adapter when the process exits,
+/// so the hard kill is still clean).
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
 
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess,
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    };
+
+    use super::remove_pidfile;
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null handle owned by this wrapper.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn image_path_from_handle(handle: HANDLE) -> std::io::Result<PathBuf> {
+        let mut buf = vec![0u16; 32_768];
+        let mut size = buf.len() as u32;
+        // SAFETY: `handle` is open with PROCESS_QUERY_LIMITED_INFORMATION and `buf`
+        // has `size` elements.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..size as usize])))
+    }
+
+    fn creation_time(handle: HANDLE) -> std::io::Result<u64> {
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: `handle` is open with PROCESS_QUERY_LIMITED_INFORMATION and all
+        // four FILETIME pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
 
     /// Full on-disk path of a running pid's executable image, or `None` if the
     /// process is gone / inaccessible.
     fn image_path(pid: u32) -> Option<PathBuf> {
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return None;
-            }
-            let mut buf = vec![0u16; 32_768];
-            let mut size = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
-            CloseHandle(handle);
-            if ok == 0 {
-                return None;
-            }
-            Some(PathBuf::from(OsString::from_wide(&buf[..size as usize])))
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
         }
+        let handle = OwnedHandle(handle);
+        image_path_from_handle(handle.0).ok()
     }
 
     /// Compare two image paths. Canonicalize both (resolves 8.3 / case / symlinks);
@@ -498,6 +1521,10 @@ mod imp {
         }
     }
 
+    fn matches_any_bin(image: &Path, bins: &[String]) -> bool {
+        bins.iter().any(|b| same_image(image, Path::new(b)))
+    }
+
     pub async fn pid_matches_bin(pid: i32, bin: &Path) -> bool {
         match image_path(pid as u32) {
             Some(image) => same_image(&image, bin),
@@ -505,16 +1532,246 @@ mod imp {
         }
     }
 
-    pub async fn kill(pid: i32, _graceful: bool) {
-        // No POSIX SIGTERM on Windows; TerminateProcess ends the process and the
-        // wintun driver tears the core's adapter down on exit.
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
-            if !handle.is_null() {
-                TerminateProcess(handle, 1);
-                CloseHandle(handle);
+    fn pid_matches_bin_with_launch_id_sync(pid: u32, expected_launch_id: u64, bin: &Path) -> bool {
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let handle = OwnedHandle(handle);
+        let Ok(created) = creation_time(handle.0) else {
+            return false;
+        };
+        if created != expected_launch_id {
+            return false;
+        }
+        let Ok(image) = image_path_from_handle(handle.0) else {
+            return false;
+        };
+        same_image(&image, bin)
+    }
+
+    pub async fn pid_matches_bin_with_launch_id(
+        pid: i32,
+        expected_launch_id: u64,
+        bin: &Path,
+    ) -> bool {
+        pid_matches_bin_with_launch_id_sync(pid as u32, expected_launch_id, bin)
+    }
+
+    fn capture_launch_id_sync(pid: u32) -> Option<u64> {
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        creation_time(handle.0).ok()
+    }
+
+    pub async fn capture_launch_id(pid: i32) -> Option<u64> {
+        if pid <= 0 {
+            return None;
+        }
+        capture_launch_id_sync(pid as u32)
+    }
+
+    fn kill_verified_sync(
+        pid: u32,
+        expected_launch_id: u64,
+        bins: &[String],
+    ) -> anyhow::Result<()> {
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if query_handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(());
+            }
+            return Err(
+                anyhow::Error::new(err).context(format!("OpenProcess(query) failed for pid {pid}"))
+            );
+        }
+        let query_handle = OwnedHandle(query_handle);
+
+        let created1 = creation_time(query_handle.0).map_err(|e| {
+            anyhow::Error::new(e).context(format!("GetProcessTimes failed for pid {pid}"))
+        })?;
+        if created1 != expected_launch_id {
+            return Ok(());
+        }
+        let image1 = image_path_from_handle(query_handle.0).map_err(|e| {
+            anyhow::Error::new(e)
+                .context(format!("QueryFullProcessImageNameW failed for pid {pid}"))
+        })?;
+        if !matches_any_bin(&image1, bins) {
+            return Ok(());
+        }
+
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let term_handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if term_handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(());
+            }
+            // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+            let sync_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if !sync_handle.is_null() {
+                let sync_handle = OwnedHandle(sync_handle);
+                // SAFETY: `sync_handle` has PROCESS_SYNCHRONIZE.
+                if unsafe { WaitForSingleObject(sync_handle.0, 0) } == WAIT_OBJECT_0 {
+                    return Ok(());
+                }
+            }
+            return Err(anyhow::Error::new(err)
+                .context(format!("OpenProcess(terminate) failed for pid {pid}")));
+        }
+        let term_handle = OwnedHandle(term_handle);
+
+        let image2 = image_path_from_handle(term_handle.0).map_err(|e| {
+            anyhow::Error::new(e)
+                .context(format!("QueryFullProcessImageNameW failed for pid {pid}"))
+        })?;
+        let created2 = creation_time(term_handle.0).map_err(|e| {
+            anyhow::Error::new(e).context(format!("GetProcessTimes failed for pid {pid}"))
+        })?;
+        if created2 != expected_launch_id || !matches_any_bin(&image2, bins) {
+            return Ok(());
+        }
+
+        // SAFETY: `term_handle` is open with PROCESS_TERMINATE | PROCESS_SYNCHRONIZE.
+        let term_ok = unsafe { TerminateProcess(term_handle.0, 1) };
+        if term_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `term_handle` has PROCESS_SYNCHRONIZE.
+            if unsafe { WaitForSingleObject(term_handle.0, 0) } == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            return Err(
+                anyhow::Error::new(err).context(format!("TerminateProcess failed for pid {pid}"))
+            );
+        }
+
+        // SAFETY: `term_handle` has PROCESS_SYNCHRONIZE.
+        match unsafe { WaitForSingleObject(term_handle.0, 2000) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => {
+                anyhow::bail!("process {pid} did not exit within 2000ms after TerminateProcess")
+            }
+            WAIT_FAILED => Err(anyhow::Error::new(std::io::Error::last_os_error())
+                .context(format!("WaitForSingleObject failed for pid {pid}"))),
+            other => {
+                anyhow::bail!(
+                    "WaitForSingleObject returned unexpected status {other} for pid {pid}"
+                )
             }
         }
+    }
+
+    fn check_legacy_pid_only_sync(pid: u32, bins: &[String]) -> anyhow::Result<bool> {
+        // SAFETY: OpenProcess returns NULL on failure; OwnedHandle closes on drop.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(false);
+            }
+            return Err(
+                anyhow::Error::new(err).context(format!("OpenProcess(query) failed for pid {pid}"))
+            );
+        }
+        let handle = OwnedHandle(handle);
+
+        // SAFETY: `handle` has PROCESS_SYNCHRONIZE.
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_OBJECT_0 => return Ok(false),
+            WAIT_TIMEOUT => {}
+            WAIT_FAILED => {
+                return Err(anyhow::Error::new(std::io::Error::last_os_error())
+                    .context(format!("WaitForSingleObject failed for pid {pid}")));
+            }
+            other => {
+                anyhow::bail!(
+                    "WaitForSingleObject returned unexpected status {other} for pid {pid}"
+                );
+            }
+        }
+
+        let image = match image_path_from_handle(handle.0) {
+            Ok(path) => path,
+            Err(err) => {
+                // SAFETY: `handle` has PROCESS_SYNCHRONIZE.
+                if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+                    return Ok(false);
+                }
+                return Err(anyhow::Error::new(err)
+                    .context(format!("QueryFullProcessImageNameW failed for pid {pid}")));
+            }
+        };
+        Ok(matches_any_bin(&image, bins))
+    }
+
+    pub async fn handle_legacy_pid_only(
+        pid: i32,
+        bins: &[String],
+        pidfile: &Path,
+    ) -> anyhow::Result<()> {
+        let bins_owned = bins.to_vec();
+        let live_match = tokio::task::spawn_blocking(move || {
+            check_legacy_pid_only_sync(pid as u32, &bins_owned)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("legacy pid inspection task failed: {e}"))??;
+        if live_match {
+            kasumi_log::ks_warn!(
+                kasumi_log::Area::Proc,
+                "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; refusing to signal",
+                pidfile.display()
+            );
+            anyhow::bail!(
+                "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; termination cannot be safely signaled or confirmed",
+                pidfile.display()
+            );
+        }
+        remove_pidfile(pidfile).await?;
+        Ok(())
+    }
+
+    pub async fn kill_if_running(
+        pid: i32,
+        expected_launch_id: u64,
+        bins: &[String],
+        pidfile: &Path,
+        _graceful: bool,
+    ) -> anyhow::Result<()> {
+        if bins.is_empty() {
+            anyhow::bail!("no expected binaries provided for pid {pid}");
+        }
+        if pid <= 0 {
+            remove_pidfile(pidfile).await?;
+            return Ok(());
+        }
+        let bins = bins.to_vec();
+        tokio::task::spawn_blocking(move || {
+            kill_verified_sync(pid as u32, expected_launch_id, &bins)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("process termination task failed: {e}"))??;
+        remove_pidfile(pidfile).await?;
+        Ok(())
     }
 }
 
@@ -563,14 +1820,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_pidfile_handles_missing_and_garbage() {
+    async fn read_pidfile_and_record_handle_missing_legacy_and_garbage() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_pidfile(dir.path().join("none")).await, 0);
+        assert_eq!(read_pid_record(dir.path().join("none")).await, None);
+
         let p = dir.path().join("pid");
         crate::fs::write_text(&p, "  4321\n").await.unwrap();
         assert_eq!(read_pidfile(&p).await, 4321);
-        crate::fs::write_text(&p, "notapid").await.unwrap();
-        assert_eq!(read_pidfile(&p).await, 0);
+        assert_eq!(
+            read_pid_record(&p).await,
+            Some(PidRecord {
+                pid: 4321,
+                launch_id: None
+            })
+        );
+
+        crate::fs::write_text(&p, "4321:987654\n").await.unwrap();
+        assert_eq!(read_pidfile(&p).await, 4321);
+        assert_eq!(
+            read_pid_record(&p).await,
+            Some(PidRecord {
+                pid: 4321,
+                launch_id: Some(987_654)
+            })
+        );
+
+        for bad in ["notapid", "0", "-1", "4321:", "4321:abc", "4321:1:2", "0:1"] {
+            crate::fs::write_text(&p, bad).await.unwrap();
+            assert_eq!(read_pidfile(&p).await, 0, "{bad}");
+            assert_eq!(read_pid_record(&p).await, None, "{bad}");
+        }
     }
 
     #[cfg(unix)]
@@ -599,15 +1879,850 @@ mod tests {
         assert!(!pid_matches_any(me, &[]).await);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn kill_if_running_drops_pidfile() {
+    async fn write_pidfile_captures_launch_id_and_verifies_record_match() {
         let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("p.pid");
-        crate::fs::write_text(&pidfile, "999999").await.unwrap();
-        // No process matches (bin is a path nothing runs as, pid is bogus) → just
-        // unlink the pidfile without signalling anything.
-        kill_if_running(999_999, Some("/no/such/binary"), &pidfile, false).await;
+        let pidfile = dir.path().join("live.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let record = read_pid_record(&pidfile).await.unwrap();
+        assert_eq!(record.pid, pid);
+        let launch_id = record.launch_id.expect("live process has launch_id");
+
+        assert!(pid_record_matches_bin(record, &exe).await);
+        assert!(pid_record_matches_any(record, std::slice::from_ref(&exe)).await);
+        assert!(
+            !pid_record_matches_bin(
+                PidRecord {
+                    pid,
+                    launch_id: Some(launch_id + 1)
+                },
+                &exe
+            )
+            .await
+        );
+        assert!(
+            !pid_record_matches_bin(
+                PidRecord {
+                    pid,
+                    launch_id: None
+                },
+                &exe
+            )
+            .await
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn write_pidfile_fails_for_invalid_or_exited_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_pid in [0, -1] {
+            let pidfile = dir.path().join(format!("bad_{bad_pid}.pid"));
+            assert!(write_pidfile(&pidfile, bad_pid).await.is_err());
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
+
+        #[cfg(unix)]
+        {
+            let mut exited = Command::new("true").spawn().unwrap();
+            let exited_pid = exited.id().unwrap() as i32;
+            exited.wait().await.unwrap();
+            let pidfile = dir.path().join("exited_write.pid");
+            assert!(write_pidfile(&pidfile, exited_pid).await.is_err());
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_if_running_rejects_empty_bins_and_preserves_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_pidfile = dir.path().join("empty_0.pid");
+        crate::fs::write_text(&zero_pidfile, "0").await.unwrap();
+        assert!(kill_if_running(&zero_pidfile, &[], false).await.is_err());
+        assert!(crate::fs::exists(&zero_pidfile).await);
+
+        #[cfg(unix)]
+        {
+            let mut exited = Command::new("true").spawn().unwrap();
+            let exited_pid = exited.id().unwrap() as i32;
+            exited.wait().await.unwrap();
+            let exited_pidfile = dir.path().join("empty_exited.pid");
+            crate::fs::write_text(&exited_pidfile, &format!("{exited_pid}:1"))
+                .await
+                .unwrap();
+            assert!(kill_if_running(&exited_pidfile, &[], false).await.is_err());
+            assert!(crate::fs::exists(&exited_pidfile).await);
+
+            let pidfile = dir.path().join("empty_live.pid");
+            let mut child = Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            write_pidfile(&pidfile, pid).await.unwrap();
+
+            assert!(kill_if_running(&pidfile, &[], false).await.is_err());
+            assert!(crate::fs::exists(&pidfile).await);
+            assert!(child.try_wait().unwrap().is_none());
+
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_if_running_handles_already_gone_and_nonpositive_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        for pid in [0, -1] {
+            let pidfile = dir.path().join(format!("p_{pid}.pid"));
+            crate::fs::write_text(&pidfile, &pid.to_string())
+                .await
+                .unwrap();
+            kill_if_running(&pidfile, &["/no/such/binary".into()], false)
+                .await
+                .unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
+
+        #[cfg(unix)]
+        {
+            let mut child = Command::new("true").spawn().unwrap();
+            let pid = child.id().unwrap() as i32;
+            child.wait().await.unwrap();
+            let pidfile = dir.path().join("exited.pid");
+            crate::fs::write_text(&pidfile, &format!("{pid}:1"))
+                .await
+                .unwrap();
+            kill_if_running(&pidfile, &["/no/such/binary".into()], false)
+                .await
+                .unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_never_signals_legacy_pid_only_record() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) Live matching process: refuse to signal, preserve pidfile, return Err.
+        let live_pidfile = dir.path().join("legacy_live.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::fs::write_text(&live_pidfile, &pid.to_string())
+            .await
+            .unwrap();
+
+        assert!(kill_if_running(&live_pidfile, &[exe], false).await.is_err());
+        assert!(
+            crate::fs::exists(&live_pidfile).await,
+            "legacy PID-only pidfile for a live matching process must be preserved"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "legacy PID-only record must never signal a live process"
+        );
+
+        // (b1) Live mismatched process: remove stale pidfile and return Ok without signaling.
+        let mismatch_pidfile = dir.path().join("legacy_mismatch.pid");
+        crate::fs::write_text(&mismatch_pidfile, &pid.to_string())
+            .await
+            .unwrap();
+        kill_if_running(&mismatch_pidfile, &["/no/such/binary".into()], false)
+            .await
+            .unwrap();
+        assert!(!crate::fs::exists(&mismatch_pidfile).await);
+        assert!(child.try_wait().unwrap().is_none());
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+
+        // (b2) Exited process: remove stale pidfile and return Ok.
+        let mut exited = Command::new("true").spawn().unwrap();
+        let exited_pid = exited.id().unwrap() as i32;
+        exited.wait().await.unwrap();
+        let exited_pidfile = dir.path().join("legacy_exited.pid");
+        crate::fs::write_text(&exited_pidfile, &exited_pid.to_string())
+            .await
+            .unwrap();
+        kill_if_running(&exited_pidfile, &["/no/such/binary".into()], false)
+            .await
+            .unwrap();
+        assert!(!crate::fs::exists(&exited_pidfile).await);
+
+        // (c) Zombie leader: preserve pidfile and return Err.
+        let mut zombie = Command::new("true").spawn().unwrap();
+        let zombie_pid = zombie.id().unwrap() as i32;
+        for _ in 0..100 {
+            let raw = std::fs::read(format!("/proc/{zombie_pid}/stat")).unwrap();
+            if matches!(imp::parse_proc_stat(&raw), Some((b'Z', _))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let zombie_pidfile = dir.path().join("legacy_zombie.pid");
+        crate::fs::write_text(&zombie_pidfile, &zombie_pid.to_string())
+            .await
+            .unwrap();
+        assert!(
+            kill_if_running(&zombie_pidfile, &["/no/such/binary".into()], false)
+                .await
+                .is_err()
+        );
+        assert!(crate::fs::exists(&zombie_pidfile).await);
+        zombie.wait().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_pid_only_preserves_pidfile_when_live_process_has_no_exe_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        for force_zombie_on_recheck in [false, true] {
+            let pidfile = dir
+                .path()
+                .join(format!("legacy_no_exe_{force_zombie_on_recheck}.pid"));
+            crate::fs::write_text(&pidfile, &pid.to_string())
+                .await
+                .unwrap();
+            let opts = imp::KillOpts {
+                force_exe_gone: true,
+                force_zombie_on_recheck,
+                ..Default::default()
+            };
+            let res = imp::handle_legacy_pid_only_with_opts(
+                pid,
+                std::slice::from_ref(&exe),
+                &pidfile,
+                &opts,
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "legacy PID-only record with missing exe link must not confirm exit"
+            );
+            assert!(
+                crate::fs::exists(&pidfile).await,
+                "pidfile must be preserved when process exit is unconfirmed"
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "legacy PID-only record must never signal a live process"
+            );
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_proc_stat_reads_self_and_handles_tricky_and_non_utf8_comm() {
+        let raw = std::fs::read("/proc/self/stat").unwrap();
+        let (state, starttime) = imp::parse_proc_stat(&raw).unwrap();
+        assert!(starttime > 0);
+        assert!(matches!(state, b'R' | b'S' | b'D'));
+
+        let rparen = raw.iter().rposition(|&b| b == b')').unwrap();
+        let expected: u64 = std::str::from_utf8(&raw[rparen + 1..])
+            .unwrap()
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(starttime, expected);
+
+        let tricky = b"1234 (my ) weird (proc)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 100 200";
+        assert_eq!(imp::parse_proc_stat(tricky), Some((b'S', 987_654_321)));
+
+        let non_utf8 = b"1234 (\xff\xfe) bad ) name) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 100 200";
+        assert_eq!(imp::parse_proc_stat(non_utf8), Some((b'Z', 987_654_321)));
+
+        assert_eq!(imp::parse_proc_stat(b""), None);
+        assert_eq!(imp::parse_proc_stat(b"123 (unclosed"), None);
+        assert_eq!(imp::parse_proc_stat(b"123 (short) S 1 2"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_never_signals_mismatched_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("mismatch.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        write_pidfile(&pidfile, pid).await.unwrap();
+
+        kill_if_running(&pidfile, &["/no/such/binary".into()], false)
+            .await
+            .unwrap();
         assert!(!crate::fs::exists(&pidfile).await);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "mismatched process must never be signalled"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_never_signals_reused_pid_with_changed_starttime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let (_, starttime) = imp::parse_proc_stat(&stat).unwrap();
+
+        for force_pidfd_enosys in [false, true] {
+            let pidfile = dir.path().join(format!("reused_{force_pidfd_enosys}.pid"));
+            crate::fs::write_text(&pidfile, &format!("{pid}:{}", starttime + 1))
+                .await
+                .unwrap();
+            let opts = imp::KillOpts {
+                force_pidfd_enosys,
+                ..Default::default()
+            };
+            imp::kill_with_opts(
+                pid,
+                starttime + 1,
+                std::slice::from_ref(&exe),
+                &pidfile,
+                false,
+                &opts,
+            )
+            .await
+            .unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "reused PID with changed start time must never be signalled"
+            );
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_preserves_pidfile_on_candidate_inspection_error_and_allows_other_match()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("inspect_err.pid");
+        let not_a_dir = dir.path().join("regular_file");
+        crate::fs::write_text(&not_a_dir, "x").await.unwrap();
+        let bad_candidate = not_a_dir.join("bin").to_string_lossy().into_owned();
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+
+        // No candidate matches and one candidate fails inspection (ENOTDIR): error and keep pidfile.
+        assert!(
+            kill_if_running(&pidfile, std::slice::from_ref(&bad_candidate), false)
+                .await
+                .is_err()
+        );
+        assert!(crate::fs::exists(&pidfile).await);
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Another candidate matches despite the failing candidate: proceed to kill and remove pidfile.
+        // Reap from another task: without pidfd the exit check polls /proc, where an
+        // unreaped zombie reads as an unconfirmed exit and the stop would error.
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
+        kill_if_running(&pidfile, &[bad_candidate, exe], false)
+            .await
+            .unwrap();
+        assert!(!crate::fs::exists(&pidfile).await);
+        let status = reaped.await.unwrap();
+        assert!(!status.success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_preserves_pidfile_on_permission_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("eperm.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            force_signal_errno: Some(libc::EPERM),
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, false, &opts).await;
+        assert!(res.is_err());
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved when signalling fails"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_preserves_pidfile_on_wait_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("timeout.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            grace_timeout: std::time::Duration::from_millis(30),
+            kill_timeout: std::time::Duration::from_millis(30),
+            suppress_signal: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, true, &opts).await;
+        assert!(res.is_err());
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved when process stays alive past wait"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn kill_if_running_preserves_pidfile_on_removal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("not_a_file");
+        tokio::fs::create_dir(&subdir).await.unwrap();
+        let res = kill_record_if_running(
+            PidRecord {
+                pid: 0,
+                launch_id: None,
+            },
+            &["/no/such/binary".into()],
+            &subdir,
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(crate::fs::exists(&subdir).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_handles_zombie_leader_with_pidfd_and_errors_without_pidfd() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+
+        // Wait until the child enters zombie state without reaping it.
+        for _ in 0..100 {
+            let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+            if matches!(imp::parse_proc_stat(&raw), Some((b'Z', _))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pidfile = dir.path().join("zombie.pid");
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        // Without pidfd (ENOSYS), a zombie leader cannot confirm whole-process exit.
+        let opts = imp::KillOpts {
+            force_pidfd_enosys: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(
+            pid,
+            launch_id,
+            &["/no/such/binary".into()],
+            &pidfile,
+            false,
+            &opts,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(crate::fs::exists(&pidfile).await);
+
+        // With pidfd, readiness confirms the whole process exited and removes pidfile.
+        // Without pidfd support that state cannot be confirmed, so only assert it there.
+        if matches!(
+            imp::open_pidfd(pid, &imp::KillOpts::default()),
+            Ok(imp::PidfdOpen::Opened(_))
+        ) {
+            kill_if_running(&pidfile, &["/no/such/binary".into()], false)
+                .await
+                .unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+        }
+
+        child.wait().await.unwrap();
+    }
+
+    /// A zombie leader whose workers still run cannot have its executable checked
+    /// and its pidfd is not ready, so exit is unconfirmed: the stop must report that
+    /// and keep the pidfile instead of signalling it. Real such processes need a
+    /// multithreaded leader, so the not-ready answer is forced here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_errors_when_zombie_leader_exit_is_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        for _ in 0..100 {
+            let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+            if matches!(imp::parse_proc_stat(&raw), Some((b'Z', _))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pidfile = dir.path().join("zombie_leader.pid");
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            force_pidfd_not_ready: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(
+            pid,
+            launch_id,
+            &["/no/such/binary".into()],
+            &pidfile,
+            false,
+            &opts,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "an unconfirmed zombie-leader exit must be an error"
+        );
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved"
+        );
+
+        child.wait().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_keeps_pidfile_when_a_live_process_has_no_exe_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("no_exe.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            force_exe_gone: true,
+            ..Default::default()
+        };
+        let res = imp::kill_with_opts(
+            pid,
+            launch_id,
+            std::slice::from_ref(&exe),
+            &pidfile,
+            false,
+            &opts,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "a live process whose exe link is gone has not exited"
+        );
+        assert!(
+            crate::fs::exists(&pidfile).await,
+            "pidfile must be preserved"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "an unverified process must never be signalled"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    /// A process that answers as alive, then fails the executable inspection and
+    /// turns into a zombie leader before the re-check, is never a confirmed exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifying_a_process_that_turns_into_a_zombie_is_unconfirmed() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let (_, starttime) = imp::parse_proc_stat(&stat).unwrap();
+
+        // An empty pipe read end stands in for a pidfd that is not ready.
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe(2) fills both descriptors on success.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+        let opts = imp::KillOpts {
+            force_exe_gone: true,
+            force_zombie_on_recheck: true,
+            ..Default::default()
+        };
+        let res =
+            imp::verify_after_pidfd_open(pid, fds[0], std::slice::from_ref(&exe), starttime, &opts)
+                .await;
+        assert!(
+            res.is_err(),
+            "a process that became a zombie is not a confirmed exit"
+        );
+
+        let no_pidfd =
+            imp::verify_same_process_no_pidfd(pid, std::slice::from_ref(&exe), starttime, &opts)
+                .await;
+        assert!(
+            matches!(no_pidfd, Ok(imp::NoPidfdVerify::ZombieLeader)),
+            "the pidfd-less check must not accept the process as verified"
+        );
+
+        // SAFETY: closing the two descriptors opened above.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_kills_matching_process_and_removes_pidfile() {
+        use std::os::unix::process::ExitStatusExt;
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Reap each child from another task: without pidfd the exit check polls
+        // /proc, where an unreaped zombie looks like an unconfirmed exit.
+        for graceful in [false, true] {
+            let pidfile = dir.path().join(format!("kill_{graceful}.pid"));
+            let mut child = Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            write_pidfile(&pidfile, pid).await.unwrap();
+
+            let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
+            kill_if_running(&pidfile, &[exe], graceful).await.unwrap();
+            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!reaped.await.unwrap().success());
+        }
+
+        // Graceful kill falls back to SIGKILL when SIGTERM is ignored.
+        let pidfile = dir.path().join("sigterm_ignored.pid");
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        // Hold the stdin pipe open, or the reaping task below closes it and the
+        // shell exits on EOF instead of ignoring SIGTERM.
+        let _stdin = child.stdin.take().unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+        let opts = imp::KillOpts {
+            grace_timeout: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
+        imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, true, &opts)
+            .await
+            .unwrap();
+        assert!(!crate::fs::exists(&pidfile).await);
+        assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
+
+        // ENOSYS fallback kills via kill(2), and a concurrent reap is what lets the
+        // /proc poll observe the exit.
+        let pidfile = dir.path().join("enosys.pid");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+        let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
+        let opts = imp::KillOpts {
+            force_pidfd_enosys: true,
+            ..Default::default()
+        };
+        imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, false, &opts)
+            .await
+            .unwrap();
+        assert!(!crate::fs::exists(&pidfile).await);
+        assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_if_running_skips_sigkill_when_exe_changes_during_grace_period() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("exec_swap.pid");
+        let mut child = Command::new("sh")
+            .args(["-c", "trap 'exec sleep 30' TERM; echo ready; read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+
+        let pid = child.id().unwrap() as i32;
+        let sh_exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_pidfile(&pidfile, pid).await.unwrap();
+        let launch_id = read_pid_record(&pidfile).await.unwrap().launch_id.unwrap();
+
+        let opts = imp::KillOpts {
+            grace_timeout: std::time::Duration::from_millis(200),
+            ..Default::default()
+        };
+        imp::kill_with_opts(
+            pid,
+            launch_id,
+            std::slice::from_ref(&sh_exe),
+            &pidfile,
+            true,
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "process that exec'd a different binary during grace period must not receive SIGKILL"
+        );
+        assert_ne!(
+            std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            std::path::PathBuf::from(&sh_exe),
+            "child should have exec'd into sleep before SIGKILL check"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     #[cfg(unix)]
@@ -799,7 +2914,16 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        imp::kill(pid, false).await;
+        let cleanup_dir = tempfile::tempdir().unwrap();
+        let cleanup_pidfile = cleanup_dir.path().join("cleanup.pid");
+        if write_pidfile(&cleanup_pidfile, pid).await.is_ok() {
+            let _ = kill_if_running(
+                &cleanup_pidfile,
+                &[exe.to_string_lossy().into_owned()],
+                false,
+            )
+            .await;
+        }
         panic!("child {pid} outlived its killed parent");
     }
 }

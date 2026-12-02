@@ -57,6 +57,14 @@ impl Service {
         ks_info!(Area::Lifecycle, "{verb} requested");
         match cmd {
             LifecycleCmd::Start(id) | LifecycleCmd::Restart(id) => {
+                {
+                    let mut blocked = self.os_proxy_blocked.lock().await;
+                    *blocked = true;
+                    // Clear any previously-set OS proxy before tearing down the old
+                    // data path so a failed stop or config build never leaves the OS
+                    // pointed at a dead port.
+                    self.platform.clear_os_proxy().await;
+                }
                 self.platform
                     .stop_data_path(StopDataPath {
                         keep_service_state: true,
@@ -80,30 +88,41 @@ impl Service {
                     ks_error!(Area::Lifecycle, "{verb} failed: {e}");
                     // A failed bring-up must not leave a previously-set OS proxy
                     // pointing at a dead port.
+                    let mut blocked = self.os_proxy_blocked.lock().await;
+                    *blocked = true;
                     self.platform.clear_os_proxy().await;
+                    drop(blocked);
                     self.note_data_path_stopped();
                     return Err(e.to_string());
                 }
                 // With the data-path up, align the OS proxy with the mode (set for
                 // system/pac, cleared otherwise — covers mode switches).
-                self.platform
-                    .set_os_proxy(built.plan.mode, &built.plan)
-                    .await;
+                {
+                    let mut blocked = self.os_proxy_blocked.lock().await;
+                    *blocked = false;
+                    self.platform
+                        .set_os_proxy(built.plan.mode, &built.plan)
+                        .await;
+                }
                 self.note_data_path_started(built, profile_id);
                 self.settle_pending_restart().await;
                 ks_info!(Area::Lifecycle, "{verb} complete");
                 Ok(())
             }
             LifecycleCmd::Stop => {
-                // A stopped core must never leave the OS pointed at a dead port.
-                self.platform.clear_os_proxy().await;
-                self.note_data_path_stopped();
+                {
+                    let mut blocked = self.os_proxy_blocked.lock().await;
+                    *blocked = true;
+                    // A stopped core must never leave the OS pointed at a dead port.
+                    self.platform.clear_os_proxy().await;
+                }
                 self.platform
                     .stop_data_path(StopDataPath::default())
                     .await
                     .map_err(|e| e.to_string())?;
-                // Only once it is down: a core a failed stop left running still has
-                // the old geo data.
+                // Only once the data path is down: drop the running-config baseline
+                // and clear the stale-assets flag.
+                self.note_data_path_stopped();
                 self.assets_stale.store(false, Ordering::SeqCst);
                 Ok(())
             }
@@ -178,7 +197,16 @@ impl Service {
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
+                let blocked = self.os_proxy_blocked.lock().await;
+                if *blocked {
+                    drop(blocked);
+                    if !self.pending_restart.swap(true, Ordering::SeqCst) {
+                        self.emit_status().await;
+                    }
+                    return;
+                }
                 self.platform.set_os_proxy(mode, &next_cfg.plan).await;
+                drop(blocked);
                 if let Some(running) = self.running_config.lock().unwrap().as_mut() {
                     running.config.plan.mode = mode;
                 }

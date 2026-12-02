@@ -22,6 +22,11 @@ struct RecordingPlatform {
     hold_start: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    /// When set, `stop_data_path` parks until `stop_release` so a test can act
+    /// while a stop is in flight.
+    hold_stop: AtomicBool,
+    stop_entered: tokio::sync::Notify,
+    stop_release: tokio::sync::Notify,
     /// The running core's `force-in` port the connectivity probe goes through;
     /// 0 = no proxy to probe.
     core_socks: AtomicU16,
@@ -61,6 +66,9 @@ impl RecordingPlatform {
                 hold_start: AtomicBool::new(false),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
+                hold_stop: AtomicBool::new(false),
+                stop_entered: tokio::sync::Notify::new(),
+                stop_release: tokio::sync::Notify::new(),
                 core_socks: AtomicU16::new(0),
                 started: StdMutex::new(None),
                 network: StdMutex::new(None),
@@ -90,6 +98,9 @@ impl Platform for RecordingPlatform {
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {
         self.log(&format!("os_proxy:{mode:?}"));
     }
+    async fn clear_os_proxy(&self) {
+        self.log("clear_os_proxy");
+    }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
         *self.started.lock().unwrap() = Some(plan.clone());
@@ -102,6 +113,10 @@ impl Platform for RecordingPlatform {
     }
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
         self.log(&format!("stop:keep={}", opts.keep_service_state));
+        if self.hold_stop.load(Ordering::SeqCst) {
+            self.stop_entered.notify_one();
+            self.stop_release.notified().await;
+        }
         if self.fail_stop.load(Ordering::SeqCst) {
             anyhow::bail!("stop failed");
         }
@@ -190,8 +205,10 @@ async fn start_stops_first_then_writes_config_and_starts() {
     assert!(matches!(r, Response::Ok));
     {
         let calls = platform.calls.lock().unwrap();
-        // A start always tears down first (keep_service_state) then spawns the core.
-        assert_eq!(calls[0], "stop:keep=true");
+        // A start clears any prior OS proxy and tears down first (keep_service_state)
+        // before spawning the core.
+        assert_eq!(calls[0], "clear_os_proxy");
+        assert_eq!(calls[1], "stop:keep=true");
         assert!(calls.iter().any(|c| c.starts_with("start:")));
     }
     let cfg = read_text(&platform.paths.xray_config).await.unwrap();
@@ -481,6 +498,159 @@ async fn a_failed_stop_keeps_the_geo_flag() {
         .await
         .unwrap();
     assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn failed_stop_preserves_running_config_and_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(svc.running_config.lock().unwrap().is_some());
+    assert!(pending_restart(&svc).await);
+
+    platform.calls.lock().unwrap().clear();
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "clear_os_proxy")
+    );
+    assert!(svc.running_config.lock().unwrap().is_some());
+    assert!(pending_restart(&svc).await);
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    // The baseline is still intact, so reverting the edit clears pending_restart
+    // and re-applying it raises pending_restart again.
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(!pending_restart(&svc).await);
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(svc.running_config.lock().unwrap().is_none());
+    assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn stop_blocks_live_os_proxy_reenable_during_and_after_failed_stop() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Concurrent mutation while Stop is awaiting stop_data_path must not re-enable OS proxy.
+    platform.calls.lock().unwrap().clear();
+    platform.hold_stop.store(true, Ordering::SeqCst);
+    let stopping = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.dispatch(Command::Stop).await }
+    });
+    platform.stop_entered.notified().await;
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+    platform.stop_release.notify_one();
+    stopping.await.unwrap().unwrap();
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+
+    // Failed Stop keeps OS proxy blocked against subsequent live mode switches until Start succeeds.
+    platform.hold_stop.store(false, Ordering::SeqCst);
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "clear_os_proxy")
+    );
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+    assert!(pending_restart(&svc).await);
+
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+
+    // Start/Restart also clears the OS proxy before stop_data_path and keeps live
+    // mode switches blocked if stop_data_path fails.
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(
+        svc.dispatch(Command::Restart { profile_id: None })
+            .await
+            .is_err()
+    );
+    {
+        let calls = platform.calls.lock().unwrap();
+        let clear_idx = calls.iter().position(|c| c == "clear_os_proxy").unwrap();
+        let stop_idx = calls.iter().position(|c| c == "stop:keep=true").unwrap();
+        assert!(clear_idx < stop_idx, "{calls:?}");
+    }
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System")
+    );
+    assert!(pending_restart(&svc).await);
 }
 
 #[tokio::test]
