@@ -606,7 +606,7 @@ export const EMPTY_TRANSPORTS = {
     "mode": "",
     "path": ""
   }
-} as unknown as Record<Transport["kind"], Transport>;
+} satisfies { [K in Transport["kind"]]: Extract<Transport, { kind: K }> };
 
 /** Default advanced settings (serde defaults; the single source of settings defaults). */
 export const DEFAULT_ADVANCED_SETTINGS = {

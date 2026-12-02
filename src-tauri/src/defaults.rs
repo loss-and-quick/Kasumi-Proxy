@@ -114,7 +114,7 @@ pub fn render() -> String {
     );
     out.push_str("export const EMPTY_TRANSPORTS = ");
     out.push_str(&transports_json);
-    out.push_str(" as unknown as Record<Transport[\"kind\"], Transport>;\n\n");
+    out.push_str(" satisfies { [K in Transport[\"kind\"]]: Extract<Transport, { kind: K }> };\n\n");
 
     // The default advanced settings (serde defaults of `AdvancedSettings`). The
     // frontend's runtime/seed/test settings build on this so a new field is typed
