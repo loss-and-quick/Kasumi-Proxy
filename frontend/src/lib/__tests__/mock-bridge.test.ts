@@ -291,6 +291,70 @@ describe("mockBridge", () => {
           remarks: "Copy",
         }),
       ).rejects.toThrow(`duplicate profile id: ${before.profiles[0].meta.id}`);
+
+      // Duplicate profile IDs keep the first route assignment (matching Rust route_for).
+      const dupFirst = {
+        protocol: "vless",
+        meta: { id: "dup-route", remarks: "First", groupId: "g-main" },
+        endpoint: { address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      } as unknown as Profile;
+      const dupSecond = {
+        protocol: "vless",
+        meta: { id: "dup-route", remarks: "Second", groupId: "g-team" },
+        endpoint: { address: "1.2.3.5", port: 443 },
+        uuid: "u2",
+      } as unknown as Profile;
+      const dupAssignments = resolveRouteAssignments({
+        profiles: [dupFirst, dupSecond],
+        routes: [
+          ...before.routes,
+          {
+            id: "r-team",
+            name: "Team",
+            enabled: true,
+            profiles: [],
+            groups: ["g-team"],
+            blocks: [],
+            finalOutbound: "proxy",
+            sourceSubId: null,
+          },
+        ],
+      });
+      expect(dupAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+
+      // importBackup allows duplicate entries for already-existing profile IDs (discarded on restore)
+      // while still rejecting duplicate IDs among newly added profiles.
+      const newProfile = {
+        protocol: "vless",
+        meta: { id: "new-unique", remarks: "New", groupId: "g-main" },
+        endpoint: { address: "9.9.9.9", port: 443 },
+        uuid: "u-new",
+      } as unknown as Profile;
+      const restored = applyMutation(before, {
+        kind: "importBackup",
+        mode: "replace",
+        incoming: {
+          ...before,
+          profiles: [before.profiles[0], before.profiles[0], newProfile],
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      expect(restored.profiles.some((p) => p.meta.id === "new-unique")).toBe(true);
+      expect(() =>
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "replace",
+          incoming: {
+            ...before,
+            profiles: [before.profiles[0], newProfile, newProfile],
+            schemaVersion: 0,
+          } as AppState_Serialize,
+        }),
+      ).toThrow("duplicate profile id: new-unique");
     } finally {
       await mockBridge.mutate({
         kind: "replaceState",

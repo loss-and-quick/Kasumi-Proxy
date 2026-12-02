@@ -2641,8 +2641,10 @@ mod tests {
         let mut backup = default_app_state();
         let mut b1 = vless();
         b1.meta_mut().id = "b-dup".into();
+        b1.meta_mut().remarks = "Backup 1".into();
         let mut b2 = vless();
         b2.meta_mut().id = "b-dup".into();
+        b2.meta_mut().remarks = "Backup 2".into();
         backup.profiles = vec![b1, b2];
         let err = run_mutation(
             &p,
@@ -2721,6 +2723,83 @@ mod tests {
         assert_eq!(
             crate::fs::read_text(&p.paths().profiles).await.unwrap(),
             profiles_before
+        );
+    }
+
+    #[tokio::test]
+    async fn run_mutation_upsert_sub_create_group_preserves_ownership_across_fixup() {
+        use kasumi_core::mutate::NewGroup;
+        use kasumi_core::state::Subscription;
+
+        let (p, _d) = TestPlatform::new();
+        let created = run_mutation(
+            &p,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s1".into(),
+                    remarks: "Provider".into(),
+                    url: "https://sub.example/1".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov".into(),
+                    name: "  Provider  ".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let g = created.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(g.name, "Provider");
+        assert_eq!(g.sub_id.as_deref(), Some("s1"));
+        assert_eq!(created.subscriptions[0].group_id.as_deref(), Some("g-prov"));
+
+        let persisted = crate::state::read_app_state(&p).await.unwrap();
+        let persisted_g = persisted.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(persisted_g.sub_id.as_deref(), Some("s1"));
+
+        // Reusing an existing group case-insensitively preserves its existing sub_id.
+        let reused = run_mutation(
+            &p,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s2".into(),
+                    remarks: "Other".into(),
+                    url: "https://sub.example/2".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-unused".into(),
+                    name: "provider".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!reused.groups.iter().any(|g| g.id == "g-unused"));
+        assert_eq!(
+            reused
+                .groups
+                .iter()
+                .find(|g| g.id == "g-prov")
+                .unwrap()
+                .sub_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert_eq!(
+            reused
+                .subscriptions
+                .iter()
+                .find(|s| s.id == "s2")
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some("g-prov")
         );
     }
 }

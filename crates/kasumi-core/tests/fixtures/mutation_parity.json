@@ -1800,6 +1800,238 @@
           }
         ]
       }
+    },
+    {
+      "name": "upsertSub with createGroup creates owned group and assigns subscription groupId",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s1",
+          "remarks": "Provider",
+          "url": "https://sub.example/1",
+          "enabled": true,
+          "groupId": null,
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": null,
+        "createGroup": { "id": "g-prov", "name": "  Provider  " }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "upsertSub with createGroup reuses existing group case-insensitively and preserves existing subId",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertSub",
+        "subscription": {
+          "id": "s2",
+          "remarks": "Other",
+          "url": "https://sub.example/2",
+          "enabled": true,
+          "groupId": null,
+          "autoUpdate": false,
+          "interval": 360,
+          "allowInsecure": false,
+          "userAgent": "",
+          "filter": "",
+          "lastUpdated": "",
+          "count": 0
+        },
+        "original": null,
+        "createGroup": { "id": "g-unused", "name": "provider" }
+      },
+      "expected": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          },
+          {
+            "id": "s2",
+            "remarks": "Other",
+            "url": "https://sub.example/2",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "importBackup merge reuses equivalent folded legacy block after repointing profile outboundTag",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Node A", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-profile",
+                "remarks": "Via A",
+                "enabled": true,
+                "outboundTag": "p-cur",
+                "domain": ["example.org"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "block-main", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "merge",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-bak", "remarks": "Node A", "groupId": "g-main" },
+              "endpoint": { "address": "a.example", "port": 443 },
+              "uuid": "u1"
+            }
+          ],
+          "routingRules": [
+            {
+              "id": "r-profile",
+              "remarks": "Via A",
+              "enabled": true,
+              "outboundTag": "p-bak",
+              "domain": ["example.org"]
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Node A", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "block-main",
+            "name": "My rules",
+            "rules": [
+              {
+                "id": "r-profile",
+                "remarks": "Via A",
+                "enabled": true,
+                "outboundTag": "p-cur",
+                "domain": ["example.org"]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [{ "blockId": "block-main", "enabled": true }],
+            "finalOutbound": "proxy",
+            "sourceSubId": null
+          }
+        ]
+      }
     }
   ]
 }

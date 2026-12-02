@@ -1036,11 +1036,28 @@ export const useAppStore = create<Store>((set, get) => {
       await mutate({ kind: "upsertSub", subscription: sub, original });
     },
     async saveSubscription(sub, group, original) {
-      const groupId = await get().resolveGroup(group, sub.remarks, sub.id);
       const withdrawn =
         !sub.allowProviderConfigs &&
         get().subscriptions.some((s) => s.id === sub.id && s.allowProviderConfigs);
-      await mutate({ kind: "upsertSub", subscription: { ...sub, groupId }, original });
+      if ("id" in group) {
+        await mutate({ kind: "upsertSub", subscription: { ...sub, groupId: group.id }, original });
+      } else {
+        const name = trimRustWhitespace(group.newName) || trimRustWhitespace(sub.remarks);
+        if (!name) {
+          await mutate({
+            kind: "upsertSub",
+            subscription: { ...sub, groupId: BASE_GROUP_ID },
+            original,
+          });
+        } else {
+          await mutate({
+            kind: "upsertSub",
+            subscription: { ...sub, groupId: null },
+            original,
+            createGroup: { id: uid(), name },
+          });
+        }
+      }
       if (withdrawn) await withdrawProviderConfigs(sub.id);
     },
     async removeSub(id, deleteGroup = false) {
@@ -1302,7 +1319,7 @@ const refreshRouteAssignments = (): Promise<void> => {
   const p = bridge
     .resolveRoutes()
     .then((assignments) => {
-      if (seq !== routeAssignmentsSeq) return;
+      if (seq !== routeAssignmentsSeq) return routeAssignmentsPromise;
       const routeAssignments: Record<string, RouteAssignment> = Object.create(null);
       for (const [id, a] of Object.entries(assignments)) {
         if (a) routeAssignments[id] = a;
@@ -1311,7 +1328,8 @@ const refreshRouteAssignments = (): Promise<void> => {
     })
     .catch((e: unknown) => {
       logError("route assignments not loaded", {}, errorStack(e));
-      if (seq === routeAssignmentsSeq) useAppStore.setState({ routeAssignments: {} });
+      if (seq !== routeAssignmentsSeq) return routeAssignmentsPromise;
+      useAppStore.setState({ routeAssignments: {} });
     });
   routeAssignmentsPromise = p;
   return p;

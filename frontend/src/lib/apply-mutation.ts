@@ -238,6 +238,7 @@ export function resolveRouteAssignments(
 ): Record<string, RouteAssignment> {
   const out: Record<string, RouteAssignment> = Object.create(null);
   for (const p of state.profiles) {
+    if (p.meta.id in out) continue;
     const route = routeFor(state.routes, p);
     if (route) {
       out[p.meta.id] = { routeId: route.id, reason: routeReason(route, p) };
@@ -300,14 +301,14 @@ function ensureDefaultRoute(routes: Route[] = []): Route[] {
   return [newRoute(DEFAULT_ROUTE_ID, "Default"), ...routes];
 }
 
-function foldLegacyRules<
+function foldLegacyRulesWithId<
   S extends {
     routes?: Route[];
     ruleBlocks?: RuleBlock_Serialize[];
     routingRules?: RoutingRule[];
   },
->(state: S, extraTakenIds?: Iterable<string>): S {
-  if (!state.routingRules?.length) return state;
+>(state: S, extraTakenIds?: Iterable<string>): { state: S; foldedId: string | null } {
+  if (!state.routingRules?.length) return { state, foldedId: null };
   const normalizedRoutes = ensureDefaultRoute(state.routes ?? []);
   const existingBlocks = state.ruleBlocks ?? [];
   const taken = new Set(existingBlocks.map((b) => b.id));
@@ -326,7 +327,17 @@ function foldLegacyRules<
     },
     ...normalizedRoutes.slice(1),
   ];
-  return { ...state, routes, ruleBlocks, routingRules: undefined };
+  return { state: { ...state, routes, ruleBlocks, routingRules: undefined }, foldedId: id };
+}
+
+function foldLegacyRules<
+  S extends {
+    routes?: Route[];
+    ruleBlocks?: RuleBlock_Serialize[];
+    routingRules?: RoutingRule[];
+  },
+>(state: S, extraTakenIds?: Iterable<string>): S {
+  return foldLegacyRulesWithId(state, extraTakenIds).state;
 }
 
 /**
@@ -406,12 +417,60 @@ function editBlock(
   };
 }
 
+function sameRulesExact(a: RoutingRule[], b: RoutingRule[]): boolean {
+  if (a.length !== b.length) return false;
+  const normRule = (r: RoutingRule) => ({
+    id: r.id,
+    remarks: r.remarks ?? "",
+    enabled: r.enabled ?? true,
+    outboundTag: r.outboundTag ?? "",
+    domain: r.domain ?? null,
+    ip: r.ip ?? null,
+    port: r.port ?? null,
+    network: r.network ?? null,
+    protocol: r.protocol ?? null,
+    process: r.process ?? null,
+    packageName: r.packageName ?? null,
+    sourceIp: r.sourceIp ?? null,
+  });
+  return a.every((r, i) => canonicalJson(normRule(r)) === canonicalJson(normRule(b[i])));
+}
+
+function reuseEquivalentFoldedBlock<
+  S extends {
+    routes?: Route[];
+    ruleBlocks?: RuleBlock_Serialize[];
+  },
+>(state: S, foldedId: string, existingBlocks: RuleBlock_Serialize[]): S {
+  const folded = (state.ruleBlocks ?? []).find((b) => b.id === foldedId);
+  if (!folded) return state;
+  const existing = existingBlocks.find(
+    (b) => b.sourceSubId == null && b.name === folded.name && sameRulesExact(b.rules, folded.rules),
+  );
+  if (!existing) return state;
+  return {
+    ...state,
+    ruleBlocks: (state.ruleBlocks ?? []).map((b) =>
+      b.id === foldedId ? { ...b, id: existing.id } : b,
+    ),
+    routes: (state.routes ?? []).map((r) => ({
+      ...r,
+      blocks: routeBlocks(r).map((ref) =>
+        ref.blockId === foldedId ? { ...ref, blockId: existing.id } : ref,
+      ),
+    })),
+  };
+}
+
 /** Mirrors `merge_routes`: the backup's blocks and routes join the current ones. */
 function mergeRoutes(state: AppState, raw: AppState): Pick<AppState, "ruleBlocks" | "routes"> {
-  const incoming = foldLegacyRules(
+  const { state: folded, foldedId } = foldLegacyRulesWithId(
     raw,
     state.ruleBlocks.map((b) => b.id),
   );
+  const incoming = foldedId
+    ? reuseEquivalentFoldedBlock(folded, foldedId, state.ruleBlocks)
+    : folded;
   const blockIds = new Set(state.ruleBlocks.map((b) => b.id));
   const ruleBlocks = [
     ...state.ruleBlocks,
@@ -422,9 +481,13 @@ function mergeRoutes(state: AppState, raw: AppState): Pick<AppState, "ruleBlocks
     if (route.id === DEFAULT_ROUTE_ID) {
       const idx = routes.findIndex((r) => r.id === DEFAULT_ROUTE_ID);
       if (idx >= 0) {
+        const existingBlockIds = new Set((routes[idx].blocks ?? []).map((b) => b.blockId));
         routes[idx] = {
           ...routes[idx],
-          blocks: [...(routes[idx].blocks ?? []), ...(route.blocks ?? [])],
+          blocks: [
+            ...(routes[idx].blocks ?? []),
+            ...(route.blocks ?? []).filter((b) => !existingBlockIds.has(b.blockId)),
+          ],
         };
       } else {
         routes = [route, ...routes];
@@ -453,7 +516,7 @@ function matchedIds<T>(
 }
 
 function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
-  const incoming = foldLegacyRules(
+  const { state: incoming, foldedId } = foldLegacyRulesWithId(
     rawIncoming,
     state.ruleBlocks.map((b) => b.id),
   );
@@ -526,6 +589,9 @@ function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
     routes: repointedRoutes,
     ruleBlocks: repointedBlocks,
   };
+  const reusedIncoming = foldedId
+    ? reuseEquivalentFoldedBlock(repointedIncoming, foldedId, state.ruleBlocks)
+    : repointedIncoming;
 
   return {
     ...state,
@@ -533,7 +599,7 @@ function mergeBackup(state: AppState, rawIncoming: AppState): AppState {
     subscriptions: [...state.subscriptions, ...repointedSubs.filter((s) => !subsMap.has(s.id))],
     assetFiles: [...state.assetFiles, ...incoming.assetFiles.filter((a) => !assetsMap.has(a.id))],
     profiles: [...state.profiles, ...repointedProfiles.filter((p) => !profilesMap.has(p.meta.id))],
-    ...mergeRoutes(state, repointedIncoming),
+    ...mergeRoutes(state, reusedIncoming),
     settings: mergeSettings(incoming.settings),
   };
 }
@@ -930,12 +996,32 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
     }
 
     case "upsertSub": {
+      let nextSub = intent.subscription;
+      let nextGroups = state.groups;
+      if (intent.createGroup) {
+        const trimmed = trimRustWhitespace(intent.createGroup.name);
+        if (!trimmed) {
+          nextSub = { ...nextSub, groupId: BASE_GROUP_ID };
+        } else {
+          const key = trimmed.toLowerCase();
+          const existing = state.groups.find(
+            (g) => trimRustWhitespace(g.name).toLowerCase() === key,
+          );
+          if (existing) {
+            nextSub = { ...nextSub, groupId: existing.id };
+          } else {
+            nextGroups = [
+              ...state.groups,
+              { id: intent.createGroup.id, name: trimmed, subId: nextSub.id },
+            ];
+            nextSub = { ...nextSub, groupId: intent.createGroup.id };
+          }
+        }
+      }
       // The intent drags the sub's profiles with its group (mirrors the Rust
       // UpsertSub arm): the sub still in state is the old one here.
-      const old = state.subscriptions.find((s) => s.id === intent.subscription.id);
-      const sub = old
-        ? mergeSubEdit(intent.subscription, old, intent.original)
-        : intent.subscription;
+      const old = state.subscriptions.find((s) => s.id === nextSub.id);
+      const sub = old ? mergeSubEdit(nextSub, old, intent.original) : nextSub;
       let profiles = state.profiles;
       const newG = sub.groupId ?? null;
       if (old && newG != null) {
@@ -957,12 +1043,12 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       // A group made for the sub follows its renames while it still has the old name.
       const groups =
         old && old.remarks !== sub.remarks
-          ? state.groups.map((g) =>
+          ? nextGroups.map((g) =>
               g.id === newG && g.subId === old.id && g.name === old.remarks
                 ? { ...g, name: sub.remarks }
                 : g,
             )
-          : state.groups;
+          : nextGroups;
       return {
         ...state,
         groups,
@@ -1108,8 +1194,13 @@ function applyIntent(state: AppState, intent: MutationIntent): AppState {
       return { ...state, activeId: intent.id ?? null };
 
     case "importBackup": {
+      const existingIds = new Set(state.profiles.map((p) => p.meta.id));
       const seen = new Set<string>();
       for (const p of intent.incoming.profiles as Profile[]) {
+        if (existingIds.has(p.meta.id)) continue;
+        if (intent.mode === "merge" && state.profiles.some((cur) => sameProfileIdentity(cur, p))) {
+          continue;
+        }
         if (seen.has(p.meta.id)) {
           throw new Error(`duplicate profile id: ${p.meta.id}`);
         }

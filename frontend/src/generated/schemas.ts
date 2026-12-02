@@ -1280,6 +1280,13 @@ export const RoutePackage_SerializeSchema = z.object({
 export type RoutePackage_Serialize = z.infer<typeof RoutePackage_SerializeSchema>;
 
 
+export const NewGroupSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+});
+export type NewGroup = z.infer<typeof NewGroupSchema>;
+
+
 export const ImportModeSchema = z.union([z.literal("merge"), z.literal("replace")]);
 export type ImportMode = z.infer<typeof ImportModeSchema>;
 
@@ -1408,6 +1415,7 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("upsertSub"),
 	subscription: Subscription_SerializeSchema,
 	original: Subscription_SerializeSchema.nullable().optional(),
+	createGroup: NewGroupSchema.nullable().optional(),
 }), z.object({
 	kind: z.literal("withdrawProviderConfigs"),
 	subId: z.string(),
@@ -1728,6 +1736,7 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("upsertSub"),
 	subscription: Subscription_DeserializeSchema,
 	original: Subscription_DeserializeSchema.nullable().optional(),
+	createGroup: NewGroupSchema.nullable().optional(),
 }), z.object({
 	kind: z.literal("withdrawProviderConfigs"),
 	subId: z.string(),

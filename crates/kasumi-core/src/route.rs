@@ -302,13 +302,11 @@ pub fn resolve_route_assignments(state: &AppState) -> HashMap<String, RouteAssig
             } else {
                 RouteReason::Group
             };
-            out.insert(
-                profile.meta().id.clone(),
-                RouteAssignment {
+            out.entry(profile.meta().id.clone())
+                .or_insert(RouteAssignment {
                     route_id: route.id.clone(),
                     reason,
-                },
-            );
+                });
         }
     }
     out
@@ -407,14 +405,18 @@ fn ensure_default_route(state: &mut AppState) {
 /// Move a flat `routing_rules` list (pre-routes state or backup) into a block
 /// at the end of the default route.
 pub fn fold_legacy_rules(state: &mut AppState) {
-    fold_legacy_rules_avoiding(state, &[]);
+    let _ = fold_legacy_rules_avoiding(state, &[]);
 }
 
 /// Like [`fold_legacy_rules`], while also avoiding block IDs already present in
 /// `extra_blocks` (used when merging a legacy backup into an existing state).
-pub fn fold_legacy_rules_avoiding(state: &mut AppState, extra_blocks: &[RuleBlock]) {
+/// Returns the ID of the newly folded block when `routing_rules` was non-empty.
+pub fn fold_legacy_rules_avoiding(
+    state: &mut AppState,
+    extra_blocks: &[RuleBlock],
+) -> Option<String> {
     if state.routing_rules.is_empty() {
-        return;
+        return None;
     }
     ensure_default_route(state);
     let id = unique_block_id_avoiding(state, extra_blocks, LEGACY_BLOCK_ID);
@@ -425,9 +427,40 @@ pub fn fold_legacy_rules_avoiding(state: &mut AppState, extra_blocks: &[RuleBloc
         source_sub_id: None,
     });
     state.routes[0].blocks.push(RouteBlockRef {
-        block_id: id,
+        block_id: id.clone(),
         enabled: true,
     });
+    Some(id)
+}
+
+/// If `existing_blocks` already contains a user-owned block with the same name
+/// and rules as the newly folded block `folded_id`, rewrite `folded_id` and any
+/// route block refs pointing to it to reuse that existing block's ID.
+pub fn reuse_equivalent_folded_block(
+    state: &mut AppState,
+    folded_id: &str,
+    existing_blocks: &[RuleBlock],
+) {
+    let Some(folded) = state.rule_blocks.iter().find(|b| b.id == folded_id) else {
+        return;
+    };
+    let Some(existing) = existing_blocks
+        .iter()
+        .find(|b| b.source_sub_id.is_none() && b.name == folded.name && b.rules == folded.rules)
+    else {
+        return;
+    };
+    let existing_id = existing.id.clone();
+    if let Some(folded_mut) = state.rule_blocks.iter_mut().find(|b| b.id == folded_id) {
+        folded_mut.id = existing_id.clone();
+    }
+    for route in &mut state.routes {
+        for block_ref in &mut route.blocks {
+            if block_ref.block_id == folded_id {
+                block_ref.block_id = existing_id.clone();
+            }
+        }
+    }
 }
 
 pub fn unique_block_id(state: &AppState, base: &str) -> String {
@@ -1222,6 +1255,25 @@ mod tests {
             Some(&RouteAssignment {
                 route_id: "team".into(),
                 reason: RouteReason::Group,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_route_assignments_keeps_first_entry_for_duplicate_profile_ids() {
+        let mut s = state();
+        let mut team = route("team", &["ads"]);
+        team.groups = vec!["g2".into()];
+        s.routes.push(team);
+        // First "dup" is in g-main (Default), second "dup" is in g2 (Group "team").
+        s.profiles = vec![profile("dup", "g-main"), profile("dup", "g2")];
+
+        let assignments = resolve_route_assignments(&s);
+        assert_eq!(
+            assignments.get("dup"),
+            Some(&RouteAssignment {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                reason: RouteReason::Default,
             })
         );
     }

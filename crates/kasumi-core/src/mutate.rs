@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::profile::{CustomOrigin, Profile};
 use crate::route::{
     DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
-    same_block, set_profile_route, unique_block_id, unique_route_id, upsert_route,
+    reuse_equivalent_folded_block, same_block, set_profile_route, unique_block_id, unique_route_id,
+    upsert_route,
 };
 use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
@@ -38,6 +39,15 @@ use crate::sub_meta_types::RoutingImport;
 pub enum ImportMode {
     Merge,
     Replace,
+}
+
+/// Group to create (or reuse case-insensitively by name) atomically when saving
+/// a subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct NewGroup {
+    pub id: String,
+    pub name: String,
 }
 
 /// A single state-changing verb dispatched by the UI. The tag `kind` selects the
@@ -120,12 +130,17 @@ pub enum MutationIntent {
     /// Add a subscription, or replace the user's settings of the one with the
     /// same `id`. Fetch results and the provider proposals with their answers
     /// stay as stored.
+    #[serde(rename_all = "camelCase")]
     UpsertSub {
         subscription: Box<Subscription>,
         /// The copy the edit started from. With it, only the settings that differ
         /// from it are applied, so a fetch that changed the others meanwhile stays.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original: Option<Box<Subscription>>,
+        /// Create (or reuse case-insensitively) a group for this subscription in
+        /// the same atomic mutation so `fixup_dangling_groups` sees the subscription.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_group: Option<NewGroup>,
     },
     /// Show `message` as the subscription's last error, for a failure the UI
     /// detects itself (the backend wasn't reached, or the proxy isn't running).
@@ -346,10 +361,26 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             }
             Ok(())
         }
-        MutationIntent::ImportBackup { incoming, .. } => {
+        MutationIntent::ImportBackup { incoming, mode } => {
+            let existing_ids: std::collections::HashSet<&str> = state
+                .profiles
+                .iter()
+                .map(|p| p.meta().id.as_str())
+                .collect();
             let mut seen = std::collections::HashSet::with_capacity(incoming.profiles.len());
             for p in &incoming.profiles {
                 let id = p.meta().id.as_str();
+                if existing_ids.contains(id) {
+                    continue;
+                }
+                if matches!(mode, ImportMode::Merge)
+                    && state
+                        .profiles
+                        .iter()
+                        .any(|cur| crate::sub_apply::same_profile_identity(cur, p))
+                {
+                    continue;
+                }
                 if !seen.insert(id) {
                     return Err(format!("duplicate profile id: {id}"));
                 }
@@ -489,8 +520,31 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         MutationIntent::UpsertSub {
             subscription,
             original,
+            create_group,
         } => {
             let mut next = (**subscription).clone();
+            if let Some(spec) = create_group {
+                let trimmed = spec.name.trim();
+                if trimmed.is_empty() {
+                    next.group_id = Some(BASE_GROUP_ID.into());
+                } else {
+                    let key = trimmed.to_lowercase();
+                    if let Some(existing) = state
+                        .groups
+                        .iter()
+                        .find(|g| g.name.trim().to_lowercase() == key)
+                    {
+                        next.group_id = Some(existing.id.clone());
+                    } else {
+                        state.groups.push(Group {
+                            id: spec.id.clone(),
+                            name: trimmed.to_string(),
+                            sub_id: Some(next.id.clone()),
+                        });
+                        next.group_id = Some(spec.id.clone());
+                    }
+                }
+            }
             if let Some(stored) = state.subscriptions.iter().find(|s| s.id == next.id) {
                 merge_sub_edit(&mut next, stored, original.as_deref());
             }
@@ -734,7 +788,7 @@ fn block_mut<'a>(state: &'a mut AppState, id: &str) -> Option<&'a mut RuleBlock>
 fn merge_backup(state: &mut AppState, incoming: &AppState) {
     let mut incoming = incoming.clone();
     // Legacy rules can name profiles, so they are folded before the re-pointing.
-    fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks);
+    let folded_id = fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks);
 
     let groups = matched_ids(
         &state.groups,
@@ -794,6 +848,9 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
     crate::route::repoint_profile_ids(&mut incoming, &|id| {
         Some(profiles.get(id).cloned().unwrap_or_else(|| id.to_owned()))
     });
+    if let Some(folded_id) = folded_id {
+        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks);
+    }
 
     state.groups.extend(
         incoming
@@ -852,7 +909,9 @@ fn matched_ids<T>(
 /// list, which becomes a block first.
 fn merge_routes(state: &mut AppState, incoming: &AppState) {
     let mut incoming = incoming.clone();
-    fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks);
+    if let Some(folded_id) = fold_legacy_rules_avoiding(&mut incoming, &state.rule_blocks) {
+        reuse_equivalent_folded_block(&mut incoming, &folded_id, &state.rule_blocks);
+    }
     for block in incoming.rule_blocks {
         if !state.rule_blocks.iter().any(|b| b.id == block.id) {
             state.rule_blocks.push(block);
@@ -861,7 +920,15 @@ fn merge_routes(state: &mut AppState, incoming: &AppState) {
     for route in incoming.routes {
         if route.id == DEFAULT_ROUTE_ID {
             if let Some(default) = state.routes.iter_mut().find(|r| r.id == DEFAULT_ROUTE_ID) {
-                default.blocks.extend(route.blocks);
+                for block_ref in route.blocks {
+                    if !default
+                        .blocks
+                        .iter()
+                        .any(|b| b.block_id == block_ref.block_id)
+                    {
+                        default.blocks.push(block_ref);
+                    }
+                }
             } else {
                 state.routes.insert(0, route);
             }
@@ -1401,6 +1468,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(mksub("s1", Some("g2"))),
                 original: None,
+                create_group: None,
             },
         );
         let group_of = |id: &str| {
@@ -1431,6 +1499,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(mksub("s1", Some("g2"))),
                 original: None,
+                create_group: None,
             },
         );
         assert!(s.profiles.iter().all(|p| p.meta().group_id == "g2"));
@@ -1446,6 +1515,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(mksub("s1", Some("g2"))),
                 original: None,
+                create_group: None,
             },
         );
         assert_eq!(s.profiles[0].meta().group_id, "g-main");
@@ -1524,6 +1594,7 @@ mod tests {
                 &MutationIntent::UpsertSub {
                     subscription: Box::new(edited_copy()),
                     original: None,
+                    create_group: None,
                 },
             );
             let mut want = edited_copy();
@@ -1544,6 +1615,7 @@ mod tests {
                 &MutationIntent::UpsertSub {
                     subscription: Box::new(stale),
                     original: None,
+                    create_group: None,
                 },
             );
             assert_eq!(s.subscriptions[0], edited_copy(), "{field}");
@@ -1564,6 +1636,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(mksub("s1", Some("g-main"))),
                 original: None,
+                create_group: None,
             },
         );
         assert_eq!(s.subscriptions[0], mksub("s1", Some("g-main")));
@@ -1590,6 +1663,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(edited),
                 original: Some(Box::new(opened.clone())),
+                create_group: None,
             },
         );
     }
@@ -2323,6 +2397,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(next.clone()),
                 original: None,
+                create_group: None,
             },
         );
         assert_eq!(
@@ -2344,6 +2419,7 @@ mod tests {
             &MutationIntent::UpsertSub {
                 subscription: Box::new(next),
                 original: None,
+                create_group: None,
             },
         );
         assert_eq!(s.groups.iter().find(|g| g.id == "gs").unwrap().name, "Mine");
@@ -2541,7 +2617,7 @@ mod tests {
 
         let mut backup = default_app_state();
         backup.profiles = vec![
-            with_id("trojan://pw@a.com:443#A", "b-dup", "g-main"),
+            with_id("trojan://pw@c.com:443#C", "b-dup", "g-main"),
             with_id("trojan://pw@b.com:443#B", "b-dup", "g2"),
         ];
         let dup_backup = MutationIntent::ImportBackup {
@@ -2590,5 +2666,219 @@ mod tests {
             .map(|b| b.block_id.as_str())
             .collect();
         assert_eq!(block_ids, vec!["block-main", "block-main-2"]);
+    }
+
+    #[test]
+    fn validate_mutation_allows_discarded_backup_duplicates_and_rejects_new_duplicates() {
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p-cur", "g-main")];
+
+        // Replace mode: duplicate entries for an already-existing profile ID are discarded,
+        // while a distinct new profile is accepted.
+        let mut replace_ok = default_app_state();
+        replace_ok.profiles = vec![
+            with_id("trojan://pw@b.com:443#B", "p-cur", "g-main"),
+            with_id("trojan://pw@c.com:443#C", "p-cur", "g2"),
+            with_id("trojan://pw@d.com:443#D", "p-new", "g-main"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(replace_ok),
+                    mode: ImportMode::Replace,
+                },
+            )
+            .is_ok()
+        );
+
+        // Replace mode still rejects duplicate IDs among entries that would be added.
+        let mut replace_dup_new = default_app_state();
+        replace_dup_new.profiles = vec![
+            with_id("trojan://pw@b.com:443#B", "p-cur", "g-main"),
+            with_id("trojan://pw@c.com:443#C", "p-new", "g-main"),
+            with_id("trojan://pw@d.com:443#D", "p-new", "g2"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(replace_dup_new),
+                    mode: ImportMode::Replace,
+                },
+            )
+            .unwrap_err()
+            .contains("p-new")
+        );
+
+        // Merge mode: duplicate entries matching existing ID or same_profile_identity are
+        // discarded, while a distinct new profile is accepted.
+        let mut merge_ok = default_app_state();
+        merge_ok.profiles = vec![
+            with_id("trojan://pw@b.com:443#B", "p-cur", "g-main"),
+            with_id("trojan://pw@c.com:443#C", "p-cur", "g2"),
+            with_id("trojan://pw@a.com:443#A", "p-same-1", "g-main"),
+            with_id("trojan://pw@a.com:443#A", "p-same-2", "g2"),
+            with_id("trojan://pw@d.com:443#D", "p-new", "g-main"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(merge_ok),
+                    mode: ImportMode::Merge,
+                },
+            )
+            .is_ok()
+        );
+
+        // Merge mode still rejects duplicate IDs among entries that would be added.
+        let mut merge_dup_new = default_app_state();
+        merge_dup_new.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "p-same", "g-main"),
+            with_id("trojan://pw@d.com:443#D", "p-new", "g-main"),
+            with_id("trojan://pw@e.com:443#E", "p-new", "g2"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(merge_dup_new),
+                    mode: ImportMode::Merge,
+                },
+            )
+            .unwrap_err()
+            .contains("p-new")
+        );
+    }
+
+    #[test]
+    fn upsert_sub_with_create_group_creates_owned_group_and_reuses_case_insensitively() {
+        let mut s = base();
+        // Creating a new subscription with create_group creates an owned group.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(mksub("s1", None)),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov".into(),
+                    name: "  Provider  ".into(),
+                }),
+            },
+        );
+        let created = s.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(created.name, "Provider");
+        assert_eq!(created.sub_id.as_deref(), Some("s1"));
+        assert_eq!(s.subscriptions[0].group_id.as_deref(), Some("g-prov"));
+
+        // Reusing an existing group case-insensitively preserves its existing sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(mksub("s2", None)),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-unused".into(),
+                    name: "provider".into(),
+                }),
+            },
+        );
+        assert!(!s.groups.iter().any(|g| g.id == "g-unused"));
+        assert_eq!(
+            s.groups
+                .iter()
+                .find(|g| g.id == "g-prov")
+                .unwrap()
+                .sub_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert_eq!(s.subscriptions[1].group_id.as_deref(), Some("g-prov"));
+
+        // Empty/whitespace create_group falls back to g-main.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(mksub("s3", None)),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-empty".into(),
+                    name: "   ".into(),
+                }),
+            },
+        );
+        assert!(!s.groups.iter().any(|g| g.id == "g-empty"));
+        assert_eq!(s.subscriptions[2].group_id.as_deref(), Some(BASE_GROUP_ID));
+    }
+
+    #[test]
+    fn merge_backup_reuses_equivalent_folded_block_and_allocates_new_id_when_rules_differ() {
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p-cur", "g-main")];
+
+        let mut legacy = v1_backup();
+        legacy["profiles"] = json!([{
+            "protocol": "trojan",
+            "meta": { "id": "p-bak", "remarks": "A", "groupId": "g-main" },
+            "endpoint": { "address": "a.com", "port": 443 },
+            "password": "pw"
+        }]);
+        legacy["routingRules"] = json!([{
+            "id": "r-profile",
+            "remarks": "Via A",
+            "enabled": true,
+            "outboundTag": "p-bak",
+            "domain": ["example.org"]
+        }]);
+
+        // First merge folds legacy rules into block-main and repoints p-bak -> p-cur.
+        import(&mut s, &legacy, "merge");
+        assert_eq!(s.rule_blocks.len(), 1);
+        assert_eq!(s.rule_blocks[0].id, "block-main");
+        assert_eq!(s.rule_blocks[0].rules[0].outbound_tag, "p-cur");
+        assert_eq!(
+            s.routes[0]
+                .blocks
+                .iter()
+                .map(|b| b.block_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["block-main"]
+        );
+
+        // Second merge of the same legacy backup reuses block-main without creating
+        // block-main-2 or duplicate default-route block refs.
+        import(&mut s, &legacy, "merge");
+        assert_eq!(s.rule_blocks.len(), 1);
+        assert_eq!(s.rule_blocks[0].id, "block-main");
+        assert_eq!(
+            s.routes[0]
+                .blocks
+                .iter()
+                .map(|b| b.block_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["block-main"]
+        );
+
+        // Merging a legacy backup with different rules still allocates block-main-2.
+        let mut different = v1_backup();
+        different["routingRules"] = json!([{
+            "id": "r-other",
+            "remarks": "Other",
+            "enabled": true,
+            "outboundTag": "direct",
+            "domain": ["other.example"]
+        }]);
+        import(&mut s, &different, "merge");
+        assert_eq!(s.rule_blocks.len(), 2);
+        assert_eq!(s.rule_blocks[1].id, "block-main-2");
+        assert_eq!(
+            s.routes[0]
+                .blocks
+                .iter()
+                .map(|b| b.block_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["block-main", "block-main-2"]
+        );
     }
 }
