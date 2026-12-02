@@ -1,5 +1,11 @@
 export { uid } from "./profile-utils";
 
+/** `str::trim` as Rust does it: only Unicode `White_Space`, unlike JS `.trim()`,
+ *  which also strips U+FEFF. Names the backend compares must be trimmed this way. */
+export function trimRustWhitespace(s: string): string {
+  return s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function toText(value?: string[]): string {
   return value?.join("\n") ?? "";
 }

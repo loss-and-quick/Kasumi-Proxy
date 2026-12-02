@@ -33,7 +33,7 @@ import { BASE_GROUP_ID, type GroupChoice } from "../lib/groups";
 import { showNativeToast } from "../lib/ksu-webui";
 import { errorStack, logError, logWarn } from "../lib/logger";
 import { type CatchAllRules, newRoute, type RoutePackage, routeBlocks } from "../lib/routes";
-import { uid } from "../lib/utils";
+import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
@@ -190,9 +190,6 @@ interface Store extends AppState {
   // backup
   importBackup: (json: string, mode: "merge" | "replace") => Promise<void>;
 }
-
-const trimRustWhitespace = (s: string): string =>
-  s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 
 /** Profiles in the group (all of them for none / "all") whose last ping failed. */
 export function unreachableIds(

@@ -2756,7 +2756,188 @@
           }
         ]
       }
+    },
+    {
+      "name": "importBackup replace moves a kept profile out of a group the backup lacks",
+      "state": {
+        "groups": [
+          { "id": "g-main", "name": "Main" },
+          { "id": "g-old", "name": "Old" }
+        ],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Current", "groupId": "g-old" },
+            "endpoint": { "address": "cur.example", "port": 443 },
+            "uuid": "u1"
+          }
+        ],
+        "activeId": "p-cur"
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "replace",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-bak", "remarks": "Backup", "groupId": "g-main" },
+              "endpoint": { "address": "bak.example", "port": 443 },
+              "uuid": "u2"
+            }
+          ],
+          "ruleBlocks": [],
+          "routes": [
+            {
+              "id": "route-default",
+              "name": "Default",
+              "enabled": true,
+              "profiles": [],
+              "groups": [],
+              "blocks": [],
+              "finalOutbound": "proxy",
+              "sourceSubId": null
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null
+        }
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Current", "groupId": "g-main" },
+            "endpoint": { "address": "cur.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-bak", "remarks": "Backup", "groupId": "g-main" },
+            "endpoint": { "address": "bak.example", "port": 443 },
+            "uuid": "u2"
+          }
+        ],
+        "activeId": null
+      }
+    },
+    {
+      "name": "importBackup replace nulls a via whose hop the backup dropped and keeps one whose hop survived",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Current", "groupId": "g-main", "via": "p-gone" },
+            "endpoint": { "address": "cur.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-keep", "remarks": "Keep", "groupId": "g-main", "via": "p-cur" },
+            "endpoint": { "address": "keep.example", "port": 443 },
+            "password": "pw"
+          }
+        ],
+        "activeId": "p-cur"
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "replace",
+        "incoming": {
+          "groups": [{ "id": "g-main", "name": "Main" }],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "vless",
+              "meta": { "id": "p-bak-hop", "remarks": "Hop", "groupId": "g-main" },
+              "endpoint": { "address": "hop.example", "port": 443 },
+              "uuid": "u3"
+            }
+          ],
+          "ruleBlocks": [],
+          "routes": [
+            {
+              "id": "route-default",
+              "name": "Default",
+              "enabled": true,
+              "profiles": [],
+              "groups": [],
+              "blocks": [],
+              "finalOutbound": "proxy",
+              "sourceSubId": null
+            }
+          ],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": null
+        }
+      },
+      "expected": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-cur", "remarks": "Current", "groupId": "g-main" },
+            "endpoint": { "address": "cur.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-keep", "remarks": "Keep", "groupId": "g-main", "via": "p-cur" },
+            "endpoint": { "address": "keep.example", "port": 443 },
+            "password": "pw"
+          },
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-bak-hop", "remarks": "Hop", "groupId": "g-main" },
+            "endpoint": { "address": "hop.example", "port": 443 },
+            "uuid": "u3"
+          }
+        ],
+        "activeId": null
+      }
+    },
+    {
+      "name": "setActive nulls both vias of a two-hop cycle",
+      "state": {
+        "groups": [{ "id": "g-main", "name": "Main" }],
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-a", "remarks": "A", "groupId": "g-main", "via": "p-b" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-b", "remarks": "B", "groupId": "g-main", "via": "p-a" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": { "kind": "setActive", "id": null },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "vless",
+            "meta": { "id": "p-a", "remarks": "A", "groupId": "g-main" },
+            "endpoint": { "address": "a.example", "port": 443 },
+            "uuid": "u1"
+          },
+          {
+            "protocol": "trojan",
+            "meta": { "id": "p-b", "remarks": "B", "groupId": "g-main" },
+            "endpoint": { "address": "b.example", "port": 443 },
+            "password": "pw"
+          }
+        ]
+      }
     }
-
   ]
 }

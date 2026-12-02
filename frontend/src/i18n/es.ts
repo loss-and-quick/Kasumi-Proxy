@@ -451,8 +451,8 @@ const es = {
   "groups.picker.newNamed": "Nuevo grupo «{name}»",
   "groups.picker.nameLabel": "Nombre del nuevo grupo",
   "groups.picker.namePh": "Nombre del grupo",
-  "groups.picker.createOrReuse":
-    "Se creará un grupo con este nombre al guardar, o se reutilizará si ya existe",
+  "groups.picker.reuse": "«{name}» ya existe y se usará",
+  "groups.picker.willCreate": "El grupo se crea al guardar",
   "groups.picker.needName": "Ponle nombre al nuevo grupo",
   "subs.edit.remarksHint": "Opcional: por defecto, el host de la URL",
   "subs.edit.addAndUpdate": "Añadir y actualizar",

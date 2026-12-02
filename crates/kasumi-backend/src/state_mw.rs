@@ -187,6 +187,38 @@ mod tests {
         assert_eq!(default_chain().len(), 1);
     }
 
+    /// The chain must stay the shared helper: a second copy of the step order here
+    /// would let the persisted write path drift from what the parity harness and the
+    /// WASM mock run.
+    #[test]
+    fn the_chain_runs_the_same_fixups_as_the_shared_helper() {
+        let mut a = p("vless://u1@e.x:443?type=tcp#A");
+        a.meta_mut().id = "a".into();
+        a.meta_mut().group_id = "gone".into();
+        a.meta_mut().via = Some("gone-too".into());
+        let prev = default_app_state();
+        let mut next = default_app_state();
+        next.profiles = vec![a];
+        next.active_id = Some("a".into());
+        next.subscriptions = vec![kasumi_core::state::Subscription {
+            id: "s1".into(),
+            group_id: Some("gone".into()),
+            ..Default::default()
+        }];
+        next.groups.push(kasumi_core::state::Group {
+            id: "ownerless".into(),
+            name: "Ownerless".into(),
+            sub_id: Some("missing".into()),
+        });
+        next.routes[0].groups.push("gone".into());
+        next.routes[0].profiles.push("missing".into());
+
+        let mut via_chain = next.clone();
+        default_chain().run(&prev, &mut via_chain);
+        kasumi_core::state::apply_write_fixups(&mut next);
+        assert_eq!(via_chain, next);
+    }
+
     #[test]
     fn chain_runs_rules_in_registration_order() {
         // Two sentinels writing the same field; the later one wins, proving order.
