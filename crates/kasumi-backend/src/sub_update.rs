@@ -26,7 +26,7 @@ use kasumi_core::state::{
 };
 use kasumi_core::sub_apply::{
     ProfileFilter, apply_subscription_profiles, deduplicate_profiles_scoped,
-    map_fetched_subscription_profiles, profile_filter_regex, refreshed_id,
+    map_fetched_subscription_profiles, owned_by_sub, profile_filter_regex, refreshed_id,
 };
 use kasumi_core::sub_changes::{
     consented_keys, host_of, offer_changes, offer_provider_configs, push_audit, routing_off,
@@ -536,6 +536,7 @@ async fn apply(
         .profiles
         .iter()
         .find(|p| Some(p.meta().id.as_str()) == current.active_id.as_deref())
+        .filter(|p| owned_by_sub(p, &cur_sub.id, cur_sub.group_id.as_deref()))
         .cloned();
     let res = apply_subscription_profiles(
         &current.profiles,
@@ -549,7 +550,13 @@ async fn apply(
     // Routes and rules that name one of this subscription's profiles follow it
     // to its new id, as the active id does.
     repoint_profile_ids(&mut next, &|id| {
-        refreshed_id(&current.profiles, id, &cur_sub.id, &mapped)
+        refreshed_id(
+            &current.profiles,
+            id,
+            &cur_sub.id,
+            cur_sub.group_id.as_deref(),
+            &mapped,
+        )
     });
     next.profiles = res.profiles;
     next.subscriptions = res.subscriptions;

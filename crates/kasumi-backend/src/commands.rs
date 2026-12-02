@@ -20,11 +20,8 @@ use kasumi_core::contract::{
     Capabilities, ConnectionProbe, CoreResolution, FetchMode, HopConflict, LogTarget, ServiceState,
     TestKind, WsInfo,
 };
-use kasumi_core::core::{
-    chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core,
-    rule_target_fallbacks, xray_only_settings,
-};
-use kasumi_core::core_config::{CoreConfig, build_core_config};
+use kasumi_core::core::chain_conflicts;
+use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
 use kasumi_core::data_path_plan::AppRouting;
 use kasumi_core::enums::{CoreEngine, wire_value};
 use kasumi_core::import_input::{
@@ -876,54 +873,10 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let mut all: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
-            all.retain(|s| !profiles.iter().any(|p| p.meta().id == s.meta().id));
-            all.extend(profiles.iter().cloned());
-            Ok(Response::CoreResolutions(
-                profiles
-                    .iter()
-                    .map(|p| {
-                        let (resolved, forced, forced_by_hop, conflict) =
-                            match chain_forced_core(p, &all) {
-                                Ok(Some((engine, by))) => (
-                                    engine,
-                                    Some(engine),
-                                    (by.meta().id != p.meta().id)
-                                        .then(|| by.meta().remarks.clone()),
-                                    core_conflict(p),
-                                ),
-                                Ok(None) => {
-                                    (preferred_core(p, &settings), None, None, core_conflict(p))
-                                }
-                                Err(c) => {
-                                    let own = forced_core(p);
-                                    let resolved =
-                                        own.unwrap_or_else(|| preferred_core(p, &settings));
-                                    (resolved, own, None, Some(c))
-                                }
-                            };
-                        let tls_descriptor = if p.tls().is_some() {
-                            Some(kasumi_core::contract::resolve_tls_probe_descriptor(
-                                p, &settings, &all,
-                            ))
-                        } else {
-                            None
-                        };
-                        CoreResolution {
-                            resolved,
-                            forced,
-                            forced_by_hop,
-                            conflict,
-                            sees_processes: kasumi_core::app_process::sees_processes(
-                                resolved, &settings,
-                            ),
-                            rule_target_fallback: rule_target_fallbacks(p, &all),
-                            xray_only_settings: xray_only_settings(p),
-                            tls_descriptor,
-                        }
-                    })
-                    .collect(),
-            ))
+            let stored: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
+            Ok(Response::CoreResolutions(resolve_core_resolutions(
+                &profiles, &stored, &settings,
+            )))
         }
 
         Command::Ping { profile_id } => Ok(Response::Ping(
@@ -989,9 +942,7 @@ pub(crate) async fn run_mutation(
     // fail to bind only at the next start. A clash already on disk doesn't block
     // unrelated edits.
     let pac = platform.supports_proxy_modes();
-    if let Some(clash) = next.settings.port_collision(pac)
-        && prev.settings.port_collision(pac) != Some(clash)
-    {
+    if let Some(clash) = next.settings.new_port_collision(&prev.settings, pac) {
         return Err(err(clash.to_string()));
     }
     persist_with_chain(platform, &prev, &mut next)

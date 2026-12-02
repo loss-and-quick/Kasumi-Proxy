@@ -91,9 +91,9 @@ impl std::fmt::Display for PortCollision {
 }
 
 impl AdvancedSettings {
-    /// The first pair of local listeners these settings put on one port. `pac`
+    /// Every pair of local listeners these settings put on one port. `pac`
     /// says whether the platform runs the PAC server at all (desktop only).
-    pub fn port_collision(&self, pac: bool) -> Option<PortCollision> {
+    pub fn port_collisions(&self, pac: bool) -> Vec<PortCollision> {
         let socks = self.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
         let http = self.local_http_port.unwrap_or(DEFAULT_LOCAL_HTTP_PORT);
         let mut ports = vec![
@@ -107,16 +107,33 @@ impl AdvancedSettings {
                 self.local_pac_port.unwrap_or(DEFAULT_LOCAL_PAC_PORT),
             ));
         }
-        ports.iter().enumerate().find_map(|(i, &(first, port))| {
-            ports[i + 1..]
-                .iter()
-                .find(|&&(_, other)| other == port)
-                .map(|&(second, _)| PortCollision {
-                    port,
-                    first,
-                    second,
-                })
-        })
+        let mut collisions = Vec::new();
+        for (i, &(first, port)) in ports.iter().enumerate() {
+            for &(second, other) in &ports[i + 1..] {
+                if other == port {
+                    collisions.push(PortCollision {
+                        port,
+                        first,
+                        second,
+                    });
+                }
+            }
+        }
+        collisions
+    }
+
+    /// The first pair of local listeners these settings put on one port. `pac`
+    /// says whether the platform runs the PAC server at all (desktop only).
+    pub fn port_collision(&self, pac: bool) -> Option<PortCollision> {
+        self.port_collisions(pac).into_iter().next()
+    }
+
+    /// The first port collision in `self` that was not already present in `prev`.
+    pub fn new_port_collision(&self, prev: &Self, pac: bool) -> Option<PortCollision> {
+        let prev_collisions = prev.port_collisions(pac);
+        self.port_collisions(pac)
+            .into_iter()
+            .find(|c| !prev_collisions.contains(c))
     }
 
     /// The timeout for a connectivity/latency check — the per-profile ping/latency
@@ -806,6 +823,53 @@ mod tests {
         );
         // Without a PAC server the same layout is fine.
         assert_eq!(shifted.port_collision(false), None);
+
+        // An existing SOCKS/HTTP collision must not mask a newly introduced PAC collision.
+        let existing = ports(Some(10808), Some(10808), Some(10811));
+        let added_pac = ports(Some(10808), Some(10808), Some(10808));
+        assert_eq!(
+            added_pac.port_collisions(true),
+            vec![
+                PortCollision {
+                    port: 10808,
+                    first: LocalPort::Socks,
+                    second: LocalPort::Http,
+                },
+                PortCollision {
+                    port: 10808,
+                    first: LocalPort::Socks,
+                    second: LocalPort::Pac,
+                },
+                PortCollision {
+                    port: 10808,
+                    first: LocalPort::Http,
+                    second: LocalPort::Pac,
+                },
+            ]
+        );
+        assert_eq!(
+            added_pac.new_port_collision(&existing, true),
+            clash(10808, LocalPort::Socks, LocalPort::Pac)
+        );
+        assert_eq!(added_pac.new_port_collision(&existing, false), None);
+
+        // Moving an existing SOCKS/HTTP collision to a new port is still a new collision
+        // even when PAC is disabled.
+        let moved_pair = ports(Some(10809), Some(10809), Some(10811));
+        assert_eq!(
+            moved_pair.new_port_collision(&existing, false),
+            clash(10809, LocalPort::Socks, LocalPort::Http)
+        );
+        assert_eq!(
+            moved_pair.new_port_collision(&existing, true),
+            clash(10809, LocalPort::Socks, LocalPort::Http)
+        );
+
+        // Unrelated edits keep the existing collision without introducing a new one.
+        let mut unrelated = existing.clone();
+        unrelated.fragment = true;
+        assert_eq!(unrelated.new_port_collision(&existing, true), None);
+        assert_eq!(unrelated.new_port_collision(&existing, false), None);
     }
 
     #[test]

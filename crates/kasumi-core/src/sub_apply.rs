@@ -218,7 +218,7 @@ pub fn remove_profiles_by_sub_id(
 
 /// `p` came from `sub_id` and still sits in its group; one the user moved
 /// elsewhere is theirs.
-pub(crate) fn owned_by_sub(p: &Profile, sub_id: &str, sub_group_id: Option<&str>) -> bool {
+pub fn owned_by_sub(p: &Profile, sub_id: &str, sub_group_id: Option<&str>) -> bool {
     let m = p.meta();
     m.sub_id.as_deref() == Some(sub_id) && sub_group_id.is_none_or(|g| m.group_id == g)
 }
@@ -268,24 +268,26 @@ pub fn next_active_id_after_subscription_update(
     profiles: &[Profile],
     active_id: Option<&str>,
     sub_id: &str,
+    sub_group_id: Option<&str>,
     fresh_mapped: &[Profile],
 ) -> Option<String> {
-    refreshed_id(profiles, active_id?, sub_id, fresh_mapped)
+    refreshed_id(profiles, active_id?, sub_id, sub_group_id, fresh_mapped)
 }
 
 /// Where a reference to profile `id` points after `sub_id`'s profiles were
-/// re-created with new ids: unchanged when `id` isn't one of them, else the
+/// re-created with new ids: unchanged when `id` isn't owned by `sub_id`, else the
 /// refreshed profile with the same identity (then the same name), else `None`.
 pub fn refreshed_id(
     profiles: &[Profile],
     id: &str,
     sub_id: &str,
+    sub_group_id: Option<&str>,
     fresh_mapped: &[Profile],
 ) -> Option<String> {
     let Some(old) = profiles.iter().find(|p| p.meta().id == id) else {
         return Some(id.to_string());
     };
-    if old.meta().sub_id.as_deref() != Some(sub_id) {
+    if !owned_by_sub(old, sub_id, sub_group_id) {
         return Some(id.to_string());
     }
     if let Some(exact) = fresh_mapped.iter().find(|p| same_profile_identity(p, old)) {
@@ -324,10 +326,15 @@ pub fn apply_subscription_profiles(
     let old_active = profiles
         .iter()
         .find(|p| Some(p.meta().id.as_str()) == active_id)
-        .filter(|p| p.meta().sub_id.as_deref() == Some(sub.id.as_str()));
+        .filter(|p| owned_by_sub(p, &sub.id, sub.group_id.as_deref()));
     let active_affected = old_active.is_some();
-    let next_active =
-        next_active_id_after_subscription_update(profiles, active_id, &sub.id, fresh_mapped);
+    let next_active = next_active_id_after_subscription_update(
+        profiles,
+        active_id,
+        &sub.id,
+        sub.group_id.as_deref(),
+        fresh_mapped,
+    );
 
     // A share link carries no chain, so a refreshed profile keeps the `via` the
     // user gave its previous copy; then every `via` into this subscription follows
@@ -335,7 +342,7 @@ pub fn apply_subscription_profiles(
     let mut fresh: Vec<Profile> = fresh_mapped.to_vec();
     for f in &mut fresh {
         if let Some(old) = profiles.iter().find(|p| {
-            p.meta().sub_id.as_deref() == Some(sub.id.as_str()) && same_profile_identity(p, f)
+            owned_by_sub(p, &sub.id, sub.group_id.as_deref()) && same_profile_identity(p, f)
         }) {
             f.meta_mut().via = old.meta().via.clone();
         }
@@ -349,7 +356,13 @@ pub fn apply_subscription_profiles(
     new_profiles.extend(fresh);
     for p in &mut new_profiles {
         if let Some(via) = p.meta().via.clone() {
-            p.meta_mut().via = refreshed_id(profiles, &via, &sub.id, fresh_mapped);
+            p.meta_mut().via = refreshed_id(
+                profiles,
+                &via,
+                &sub.id,
+                sub.group_id.as_deref(),
+                fresh_mapped,
+            );
         }
     }
 
@@ -736,6 +749,7 @@ mod tests {
             std::slice::from_ref(&old),
             Some("old"),
             "s1",
+            Some("g-main"),
             &[provider_custom("nl", "NL", "proxy", "nl.example"), fresh],
         );
         assert_eq!(next.as_deref(), Some("new"));
@@ -795,15 +809,141 @@ mod tests {
         active.meta_mut().sub_id = Some("s1".into());
         let fresh = vec![p("vless://u@e.x:9443?type=tcp#Server")];
         let profiles = vec![active.clone()];
-        let next =
-            next_active_id_after_subscription_update(&profiles, Some("active"), "s1", &fresh);
+        let next = next_active_id_after_subscription_update(
+            &profiles,
+            Some("active"),
+            "s1",
+            Some("g-main"),
+            &fresh,
+        );
         assert_eq!(next.as_deref(), Some(fresh[0].meta().id.as_str()));
 
         // When the active profile belongs to another subscription, it's untouched.
         let mut other = active.clone();
         other.meta_mut().sub_id = Some("s2".into());
-        let keep = next_active_id_after_subscription_update(&[other], Some("active"), "s1", &fresh);
+        let keep = next_active_id_after_subscription_update(
+            &[other],
+            Some("active"),
+            "s1",
+            Some("g-main"),
+            &fresh,
+        );
         assert_eq!(keep.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn moved_out_profile_keeps_active_via_and_route_references_when_dropped_from_feed() {
+        use crate::route::{Route, RuleBlock, repoint_profile_ids};
+        use crate::state::{AppState, RoutingRule, default_app_state};
+
+        let s = sub("s1", Some("g-sub"));
+        let mut moved =
+            p("vless://u@moved.ex:443?type=tcp&security=reality&sni=old.sni&pbk=k&sid=11#Moved");
+        moved.meta_mut().id = "moved".into();
+        moved.meta_mut().sub_id = Some("s1".into());
+        moved.meta_mut().group_id = "g-main".into();
+
+        let mut in_sub = p("trojan://pw@sub.ex:443#InSub");
+        in_sub.meta_mut().id = "in-sub".into();
+        in_sub.meta_mut().sub_id = Some("s1".into());
+        in_sub.meta_mut().group_id = "g-sub".into();
+
+        let mut manual = p("trojan://pw@manual.ex:443#Manual");
+        manual.meta_mut().id = "manual".into();
+        manual.meta_mut().group_id = "g-main".into();
+        manual.meta_mut().via = Some("moved".into());
+
+        let fresh = vec![p("trojan://pw@other.ex:443#Other")];
+        let mapped = map_fetched_subscription_profiles(&fresh, &s, &profile_filter_regex(""));
+
+        let profiles = vec![moved.clone(), in_sub, manual];
+        let res = apply_subscription_profiles(
+            &profiles,
+            std::slice::from_ref(&s),
+            Some("moved"),
+            &s,
+            &mapped,
+            "now",
+        );
+        assert!(!res.active_affected);
+        assert_eq!(res.active_id.as_deref(), Some("moved"));
+        assert!(res.profiles.iter().any(|x| x.meta().id == "moved"));
+        assert_eq!(
+            res.profiles
+                .iter()
+                .find(|x| x.meta().id == "manual")
+                .unwrap()
+                .meta()
+                .via
+                .as_deref(),
+            Some("moved")
+        );
+
+        let mut state = AppState {
+            profiles: res.profiles,
+            subscriptions: res.subscriptions,
+            active_id: res.active_id,
+            routes: vec![Route {
+                id: "r1".into(),
+                name: "Work".into(),
+                enabled: true,
+                profiles: vec!["moved".into()],
+                groups: vec![],
+                blocks: vec![],
+                final_outbound: "moved".into(),
+                source_sub_id: None,
+            }],
+            rule_blocks: vec![RuleBlock {
+                id: "rb1".into(),
+                name: "Block".into(),
+                rules: vec![RoutingRule {
+                    id: "rule1".into(),
+                    remarks: "Rule".into(),
+                    enabled: true,
+                    outbound_tag: "moved".into(),
+                    domain: Some(vec!["example.com".into()]),
+                    ip: None,
+                    port: None,
+                    network: None,
+                    protocol: None,
+                    process: None,
+                    package_name: None,
+                    source_ip: None,
+                }],
+                source_sub_id: None,
+            }],
+            ..default_app_state()
+        };
+        repoint_profile_ids(&mut state, &|id| {
+            refreshed_id(&profiles, id, &s.id, s.group_id.as_deref(), &mapped)
+        });
+        assert_eq!(state.routes[0].profiles, vec!["moved"]);
+        assert_eq!(state.routes[0].final_outbound, "moved");
+        assert_eq!(state.rule_blocks[0].rules[0].outbound_tag, "moved");
+
+        // Even if the feed re-emits a node with the same identity and a different REALITY pick,
+        // the moved-out active profile stays untouched and does not donate its pick.
+        let re_emitted = vec![p(
+            "vless://u@moved.ex:443?type=tcp&security=reality&sni=new.sni&pbk=k&sid=22#Moved",
+        )];
+        let re_mapped =
+            map_fetched_subscription_profiles(&re_emitted, &s, &profile_filter_regex(""));
+        let res2 = apply_subscription_profiles(
+            &profiles,
+            std::slice::from_ref(&s),
+            Some("moved"),
+            &s,
+            &re_mapped,
+            "later",
+        );
+        assert!(!res2.active_affected);
+        assert_eq!(res2.active_id.as_deref(), Some("moved"));
+        let fresh_copy = res2
+            .profiles
+            .iter()
+            .find(|x| x.meta().group_id == "g-sub")
+            .unwrap();
+        assert_eq!(fresh_copy.tls().unwrap().sni, "new.sni");
     }
 
     /// The live fixture's profiles, as a fresh fetch maps them for `s1`.

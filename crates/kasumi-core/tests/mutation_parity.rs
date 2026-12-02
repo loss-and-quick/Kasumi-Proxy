@@ -104,7 +104,6 @@ fn mutation_parity_corpus() {
         }
         validate_mutation(&actual, &case.intent)
             .unwrap_or_else(|e| panic!("unexpected validation error in case {}: {e}", case.name));
-
         apply_mutation(&mut actual, &case.intent);
         fixup_dangling_groups(&mut actual);
         fixup_active_id(&mut actual);

@@ -588,8 +588,13 @@ pub fn withdraw_provider_configs(state: &mut AppState, sub_id: &str) {
             .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id) && !gone.contains(&p.meta().id))
             .cloned()
             .collect();
-        state.active_id =
-            next_active_id_after_subscription_update(&state.profiles, Some(active), sub_id, &left);
+        state.active_id = next_active_id_after_subscription_update(
+            &state.profiles,
+            Some(active),
+            sub_id,
+            sub.group_id.as_deref(),
+            &left,
+        );
     }
     state.profiles.retain(|p| !gone.contains(&p.meta().id));
 }

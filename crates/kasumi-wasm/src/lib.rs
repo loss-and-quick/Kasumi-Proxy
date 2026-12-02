@@ -6,13 +6,10 @@ use serde::{Deserialize, Serialize};
 use kasumi_core::asset::{AssetDraftInput, validate_asset_draft};
 use kasumi_core::chain::{chain_candidates, fixup_dangling_via};
 use kasumi_core::contract::{
-    BackupRestored, CoreResolution, HopConflict, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
+    BackupRestored, HopConflict, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
 };
-use kasumi_core::core::{
-    chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core, resolve_core,
-    rule_target_fallbacks, xray_only_settings,
-};
-use kasumi_core::core_config::build_core_config;
+use kasumi_core::core::{chain_conflicts, resolve_core};
+use kasumi_core::core_config::{build_core_config, resolve_core_resolutions};
 use kasumi_core::data_path_plan::{AppRouting, HostTraits};
 use kasumi_core::import_input::{
     is_encrypted_url, resolve_import_text, subscription_fetch_url, withhold_unavailable,
@@ -244,8 +241,7 @@ fn run_mutation_in_memory(
     let mut next = prev.clone();
     apply_mutation(&mut next, intent);
     if let Some(pac) = supports_proxy_modes
-        && let Some(clash) = next.settings.port_collision(pac)
-        && prev.settings.port_collision(pac) != Some(clash)
+        && let Some(clash) = next.settings.new_port_collision(&prev.settings, pac)
     {
         return Err(clash.to_string());
     }
@@ -386,49 +382,12 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             profiles,
             stored_profiles,
             settings,
-        } => {
-            let mut all = stored_profiles;
-            all.retain(|s| !profiles.iter().any(|p| p.meta().id == s.meta().id));
-            all.extend(profiles.iter().cloned());
-            let resolutions: Vec<CoreResolution> = profiles
-                .iter()
-                .map(|p| {
-                    let (resolved, forced, forced_by_hop, conflict) =
-                        match chain_forced_core(p, &all) {
-                            Ok(Some((engine, by))) => (
-                                engine,
-                                Some(engine),
-                                (by.meta().id != p.meta().id).then(|| by.meta().remarks.clone()),
-                                core_conflict(p),
-                            ),
-                            Ok(None) => {
-                                (preferred_core(p, &settings), None, None, core_conflict(p))
-                            }
-                            Err(c) => {
-                                let own = forced_core(p);
-                                let resolved = own.unwrap_or_else(|| preferred_core(p, &settings));
-                                (resolved, own, None, Some(c))
-                            }
-                        };
-                    let tls_descriptor = p.tls().map(|_| {
-                        kasumi_core::contract::resolve_tls_probe_descriptor(p, &settings, &all)
-                    });
-                    CoreResolution {
-                        resolved,
-                        forced,
-                        forced_by_hop,
-                        conflict,
-                        sees_processes: kasumi_core::app_process::sees_processes(
-                            resolved, &settings,
-                        ),
-                        rule_target_fallback: rule_target_fallbacks(p, &all),
-                        xray_only_settings: xray_only_settings(p),
-                        tls_descriptor,
-                    }
-                })
-                .collect();
-            serde_json::to_value(resolutions).map_err(|e| e.to_string())
-        }
+        } => serde_json::to_value(resolve_core_resolutions(
+            &profiles,
+            &stored_profiles,
+            &settings,
+        ))
+        .map_err(|e| e.to_string()),
         WasmRequest::ChainCandidates {
             profile,
             stored_profiles,
@@ -512,7 +471,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             state.subscriptions = res.subscriptions;
             state.active_id = res.active_id;
             repoint_profile_ids(&mut state, &|id| {
-                refreshed_id(&old_profiles, id, &sub.id, &mapped)
+                refreshed_id(&old_profiles, id, &sub.id, sub.group_id.as_deref(), &mapped)
             });
             fixup_dangling_groups(&mut state);
             fixup_active_id(&mut state);
@@ -834,5 +793,149 @@ mod tests {
         assert_eq!(NO_RESPONSE, 0);
         assert_eq!(pack(0x1234 as *mut u8, 11), (11u64 << 32) | 0x1234);
         assert_eq!(pack_response(&[]), NO_RESPONSE);
+    }
+
+    #[test]
+    fn apply_mutation_rejects_new_port_collision_even_when_another_already_exists() {
+        let mut state = default_app_state();
+        state.settings.local_socks_port = Some(10808);
+        state.settings.local_http_port = Some(10808);
+        state.settings.local_pac_port = Some(10811);
+
+        let mut pac_clash = state.settings.clone();
+        pac_clash.local_pac_port = Some(10808);
+
+        // With PAC enabled, adding a PAC collision on top of an existing SOCKS/HTTP collision fails.
+        let err = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "setSettings", "settings": pac_clash },
+            "supportsProxyModes": true
+        }));
+        assert_eq!(err["ok"], false);
+        assert!(err["error"].as_str().unwrap().contains("10808"));
+
+        // With PAC disabled, changing localPacPort introduces no new collision.
+        let ok = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "setSettings", "settings": pac_clash },
+            "supportsProxyModes": false
+        }));
+        assert_eq!(ok["ok"], true);
+
+        // Moving the SOCKS/HTTP collision to a new port is rejected even with PAC disabled.
+        let mut moved_pair = state.settings.clone();
+        moved_pair.local_socks_port = Some(10809);
+        moved_pair.local_http_port = Some(10809);
+        let moved_err = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "setSettings", "settings": moved_pair },
+            "supportsProxyModes": false
+        }));
+        assert_eq!(moved_err["ok"], false);
+        assert!(moved_err["error"].as_str().unwrap().contains("10809"));
+    }
+
+    #[test]
+    fn apply_subscription_preserves_moved_out_profile_references_when_dropped() {
+        let mut state = default_app_state();
+        state.groups.push(Group {
+            id: "g-sub".into(),
+            name: "Sub".into(),
+            sub_id: Some("s1".into()),
+        });
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-sub".into()),
+            ..Default::default()
+        });
+
+        let mut moved =
+            kasumi_core::share::parse_share_link("trojan://pw@moved.example:443#Moved", None)
+                .unwrap();
+        moved.meta_mut().id = "moved".into();
+        moved.meta_mut().sub_id = Some("s1".into());
+        moved.meta_mut().group_id = "g-main".into();
+
+        let mut in_sub =
+            kasumi_core::share::parse_share_link("trojan://pw@sub.example:443#InSub", None)
+                .unwrap();
+        in_sub.meta_mut().id = "in-sub".into();
+        in_sub.meta_mut().sub_id = Some("s1".into());
+        in_sub.meta_mut().group_id = "g-sub".into();
+
+        let mut manual =
+            kasumi_core::share::parse_share_link("trojan://pw@manual.example:443#Manual", None)
+                .unwrap();
+        manual.meta_mut().id = "manual".into();
+        manual.meta_mut().group_id = "g-main".into();
+        manual.meta_mut().via = Some("moved".into());
+
+        state.profiles = vec![moved, in_sub, manual];
+        state.active_id = Some("moved".into());
+        state.rule_blocks.push(RuleBlock {
+            id: "rb1".into(),
+            name: "Block".into(),
+            rules: vec![RoutingRule {
+                id: "rule1".into(),
+                remarks: "Rule".into(),
+                enabled: true,
+                outbound_tag: "moved".into(),
+                domain: Some(vec!["example.com".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        });
+        state.routes.push(Route {
+            id: "r1".into(),
+            name: "Work".into(),
+            enabled: true,
+            profiles: vec!["moved".into()],
+            groups: vec![],
+            blocks: vec![],
+            final_outbound: "moved".into(),
+            source_sub_id: None,
+        });
+
+        let fresh =
+            kasumi_core::share::parse_share_link("trojan://pw@fresh.example:443#Fresh", None)
+                .unwrap();
+        let res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(res["ok"], true);
+        let next: AppState = serde_json::from_value(res["value"].clone()).unwrap();
+        assert_eq!(next.active_id.as_deref(), Some("moved"));
+        assert!(next.profiles.iter().any(|p| p.meta().id == "moved"));
+        assert_eq!(
+            next.profiles
+                .iter()
+                .find(|p| p.meta().id == "manual")
+                .unwrap()
+                .meta()
+                .via
+                .as_deref(),
+            Some("moved")
+        );
+        let route = next.routes.iter().find(|r| r.id == "r1").unwrap();
+        assert_eq!(route.profiles, vec!["moved"]);
+        assert_eq!(route.final_outbound, "moved");
+        let block = next.rule_blocks.iter().find(|b| b.id == "rb1").unwrap();
+        assert_eq!(block.rules[0].outbound_tag, "moved");
     }
 }
