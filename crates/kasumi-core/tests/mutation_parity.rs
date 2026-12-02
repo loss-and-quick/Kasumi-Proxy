@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
+use kasumi_core::chain::fixup_dangling_via;
 use kasumi_core::mutate::{
     MutationIntent, apply_mutation, owned_group_left_empty, provider_configs_count,
     validate_mutation,
 };
 use kasumi_core::route::{RouteAssignment, normalize_routes, resolve_route_assignments};
-use kasumi_core::state::{AppState, Group, default_app_state, fixup_active_id};
+use kasumi_core::state::{
+    AppState, Group, default_app_state, fixup_active_id, fixup_dangling_groups,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -103,7 +106,9 @@ fn mutation_parity_corpus() {
             .unwrap_or_else(|e| panic!("unexpected validation error in case {}: {e}", case.name));
 
         apply_mutation(&mut actual, &case.intent);
+        fixup_dangling_groups(&mut actual);
         fixup_active_id(&mut actual);
+        fixup_dangling_via(&mut actual);
         normalize_routes(&mut actual);
 
         let expected = build_state(

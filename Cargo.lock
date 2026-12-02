@@ -2519,6 +2519,7 @@ dependencies = [
  "http",
  "kasumi-core",
  "kasumi-log",
+ "kasumi-wasm",
  "libc",
  "log",
  "regex",

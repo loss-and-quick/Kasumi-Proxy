@@ -31,7 +31,7 @@ use kasumi_core::share::{export_share_link, extract_uris, parse_share_links};
 use kasumi_core::singbox_config::matches_every_connection;
 use kasumi_core::state::{
     AdvancedSettings, AppState, Group, RoutingRule, Subscription, default_app_state,
-    fixup_active_id,
+    fixup_active_id, fixup_dangling_groups,
 };
 use kasumi_core::sub_apply::{
     apply_subscription_profiles, map_fetched_subscription_profiles, profile_filter_regex,
@@ -49,17 +49,17 @@ mod wasm_random {
         fn kasumi_wasm_random(ptr: *mut u8, len: usize) -> i32;
     }
 
-    fn fill_random(dest: &mut [u8]) -> Result<(), i32> {
-        if dest.is_empty() {
+    fn fill_random_ptr(ptr: *mut u8, len: usize) -> Result<(), i32> {
+        if len == 0 {
             return Ok(());
         }
-        // SAFETY: `dest` is valid for `dest.len()` writable bytes.
-        let rc = unsafe { kasumi_wasm_random(dest.as_mut_ptr(), dest.len()) };
+        // SAFETY: caller guarantees `ptr` is valid for `len` writable bytes.
+        let rc = unsafe { kasumi_wasm_random(ptr, len) };
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     fn getrandom_02_custom(dest: &mut [u8]) -> Result<(), getrandom_02::Error> {
-        fill_random(dest).map_err(|_| {
+        fill_random_ptr(dest.as_mut_ptr(), dest.len()).map_err(|_| {
             let code = NonZeroU32::new(getrandom_02::Error::CUSTOM_START + 1)
                 .expect("CUSTOM_START + 1 is non-zero");
             getrandom_02::Error::from(code)
@@ -73,12 +73,7 @@ mod wasm_random {
         dest: *mut u8,
         len: usize,
     ) -> Result<(), getrandom_04::Error> {
-        if len == 0 {
-            return Ok(());
-        }
-        // SAFETY: caller guarantees `dest` is valid for `len` writable bytes.
-        let slice = unsafe { core::slice::from_raw_parts_mut(dest, len) };
-        fill_random(slice).map_err(|_| getrandom_04::Error::new_custom(1))
+        fill_random_ptr(dest, len).map_err(|_| getrandom_04::Error::new_custom(1))
     }
 }
 
@@ -254,6 +249,7 @@ fn run_mutation_in_memory(
     {
         return Err(clash.to_string());
     }
+    fixup_dangling_groups(&mut next);
     fixup_active_id(&mut next);
     fixup_dangling_via(&mut next);
     normalize_routes(&mut next);
@@ -518,6 +514,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             repoint_profile_ids(&mut state, &|id| {
                 refreshed_id(&old_profiles, id, &sub.id, &mapped)
             });
+            fixup_dangling_groups(&mut state);
             fixup_active_id(&mut state);
             fixup_dangling_via(&mut state);
             normalize_routes(&mut state);

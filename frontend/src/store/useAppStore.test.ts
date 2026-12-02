@@ -1606,6 +1606,7 @@ describe("useAppStore", () => {
           { id: "g-main", name: "Main" },
           { id: "g-prov", name: "Provider" },
         ],
+        subscriptions: [makeSub({ id: "s1" })],
       }),
     );
     await useAppStore.getState().hydrate();
@@ -1621,6 +1622,14 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().groups.find((g) => g.id === createdId)).toMatchObject({
       name: "Work",
       subId: "s1",
+    });
+
+    const orphanId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: "Orphan" }, "", "missing-sub");
+    expect(useAppStore.getState().groups.find((g) => g.id === orphanId)).toEqual({
+      id: orphanId,
+      name: "Orphan",
     });
 
     const fallbackId = await useAppStore.getState().resolveGroup({ newName: "   " }, "");

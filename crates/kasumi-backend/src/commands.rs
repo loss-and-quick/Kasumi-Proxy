@@ -2768,4 +2768,52 @@ mod tests {
             Some("g-prov")
         );
     }
+
+    #[tokio::test]
+    async fn run_mutation_matches_kasumi_wasm_for_upsert_sub_and_ensure_group() {
+        use kasumi_core::mutate::NewGroup;
+        use kasumi_core::state::Subscription;
+        use kasumi_wasm::{WasmRequest, dispatch_request};
+
+        let (p, _d) = TestPlatform::new();
+        let mut wasm_state = default_app_state();
+
+        let intents = vec![
+            MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s1".into(),
+                    remarks: "Provider".into(),
+                    url: "https://sub.example/1".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov".into(),
+                    name: "  Provider  ".into(),
+                }),
+            },
+            MutationIntent::EnsureGroup {
+                id: "g-standalone".into(),
+                name: "  Standalone  ".into(),
+                sub_id: Some("missing-sub".into()),
+            },
+            MutationIntent::EnsureGroup {
+                id: "g-dup".into(),
+                name: "provider".into(),
+                sub_id: Some("s2".into()),
+            },
+        ];
+
+        for intent in intents {
+            let native = run_mutation(&p, &intent).await.unwrap();
+            let wasm_val = dispatch_request(WasmRequest::ApplyMutation {
+                state: Box::new(wasm_state),
+                intent: Box::new(intent),
+                supports_proxy_modes: Some(p.supports_proxy_modes()),
+            })
+            .unwrap();
+            wasm_state = serde_json::from_value(wasm_val).unwrap();
+            assert_eq!(native, wasm_state);
+        }
+    }
 }
