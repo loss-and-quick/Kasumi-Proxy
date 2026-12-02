@@ -118,6 +118,9 @@ async function simStart(
   profileId: string,
   { persistSelection = true }: { persistSelection?: boolean } = {},
 ): Promise<ServiceStatus> {
+  if (!state.profiles.some((p) => p.meta.id === profileId)) {
+    throw new Error(`profile not found: ${profileId}`);
+  }
   if (uptimeTimer) {
     clearInterval(uptimeTimer);
     uptimeTimer = null;

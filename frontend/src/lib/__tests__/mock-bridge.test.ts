@@ -5,7 +5,12 @@ import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
 import type { AppState_Serialize, Profile } from "../../generated/bindings";
 import { SCHEMA_VERSION } from "../../generated/defaults";
 import { AppStateSchema } from "../../generated/schemas";
-import { applyMutation, normalizeRoutes, resolveRouteAssignments } from "../kasumi-wasm";
+import {
+  applyMutation,
+  applySubscriptionProfiles,
+  normalizeRoutes,
+  resolveRouteAssignments,
+} from "../kasumi-wasm";
 import { mockBridge } from "../mock-bridge";
 import { emptyProfile, type ProfileOf } from "../profile-utils";
 
@@ -75,6 +80,7 @@ describe("mockBridge", () => {
       // The first intent's reply cannot know about the second; the second runs on top
       // of it, and the state keeps both.
       expect(first.groups.some((g) => g.id === "g-one")).toBe(true);
+      expect(first.groups.some((g) => g.id === "g-two")).toBe(false);
       expect(second.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
       const after = await mockBridge.readState();
       expect(after.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
@@ -399,30 +405,30 @@ describe("mockBridge", () => {
 
       // Unnormalized state with a profile listed on a disabled default route reports "default"
       // fallback, while an enabled default route pin reports "profile".
-      const disabledDefaultAssignments = resolveRouteAssignments({
-        profiles: [dupFirst],
-        routes: [
+      const disabledDefaultAssignments = await resolveRouteAssignments(
+        [dupFirst],
+        [
           {
             ...before.routes[0],
             enabled: false,
             profiles: ["dup-route"],
           },
         ],
-      });
+      );
       expect(disabledDefaultAssignments["dup-route"]).toEqual({
         routeId: "route-default",
         reason: "default",
       });
-      const enabledDefaultAssignments = resolveRouteAssignments({
-        profiles: [dupFirst],
-        routes: [
+      const enabledDefaultAssignments = await resolveRouteAssignments(
+        [dupFirst],
+        [
           {
             ...before.routes[0],
             enabled: true,
             profiles: ["dup-route"],
           },
         ],
-      });
+      );
       expect(enabledDefaultAssignments["dup-route"]).toEqual({
         routeId: "route-default",
         reason: "profile",
@@ -818,18 +824,189 @@ describe("mockBridge", () => {
     const failingExec = () => {
       throw new Error("cargo unavailable");
     };
-    expect(
-      resolveCargoWasmPath(
-        repoRoot,
-        { CARGO_TARGET_DIR: "fallback-target" },
-        { execFileSync: failingExec, resolve },
-      ),
-    ).toBe(
-      resolveCargoWasmPath(
-        repoRoot,
-        { CARGO_BUILD_TARGET_DIR: "fallback-target" },
-        { execFileSync: failingExec, resolve },
-      ),
+    const expectedFallback = resolve(
+      repoRoot,
+      "fallback-target/wasm32-unknown-unknown/release/kasumi_wasm.wasm",
     );
+    const fromFallbackTargetDir = resolveCargoWasmPath(
+      repoRoot,
+      { CARGO_TARGET_DIR: "fallback-target" },
+      { execFileSync: failingExec, resolve },
+    );
+    const fromFallbackBuildTargetDir = resolveCargoWasmPath(
+      repoRoot,
+      { CARGO_BUILD_TARGET_DIR: "fallback-target" },
+      { execFileSync: failingExec, resolve },
+    );
+    expect(fromFallbackTargetDir).toBe(expectedFallback);
+    expect(fromFallbackBuildTargetDir).toBe(expectedFallback);
+  });
+
+  it("honors dedupOnUpdate in applySubscriptionProfiles", async () => {
+    const before = await mockBridge.readState();
+    const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
+    const sub = {
+      id: "s-dedup",
+      remarks: "Dedup",
+      url: "https://sub.example/dedup",
+      enabled: true,
+      groupId: "g-main",
+      autoUpdate: false,
+      interval: 360,
+      allowInsecure: false,
+      userAgent: "",
+      filter: "",
+      updateMode: "auto" as const,
+      lastUpdated: "",
+      count: 0,
+      lastError: null,
+      prevProfile: null,
+      nextProfile: null,
+      provider: null,
+      manualTitle: false,
+      providerIntervalHours: null,
+      intervalOverride: false,
+      requestTimeoutSecs: null,
+      bodyEncrypted: false,
+      warnings: [],
+      lastErrorKind: null,
+      request: {},
+      client: "happ" as const,
+      pendingChanges: [],
+      decisions: [],
+      audit: [],
+      fallbackUrl: null,
+      insecureByProvider: false,
+      allowProviderConfigs: false,
+    };
+    const dupA: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: { ...trojanBase.meta, id: "dup-a", remarks: "Dup A", groupId: "g-main" },
+      endpoint: { ...trojanBase.endpoint, address: "dup.example.com", port: 443 },
+      password: "pw",
+    };
+    const dupB: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: { ...trojanBase.meta, id: "dup-b", remarks: "Dup B", groupId: "g-main" },
+      endpoint: { ...trojanBase.endpoint, address: "dup.example.com", port: 443 },
+      password: "pw",
+    };
+    const baseState = {
+      ...before,
+      subscriptions: [sub],
+      profiles: [],
+      activeId: null,
+    };
+
+    const deduped = await applySubscriptionProfiles(
+      { ...baseState, settings: { ...before.settings, dedupOnUpdate: true } },
+      sub.id,
+      [dupA, dupB],
+      "2026-06-14T00:00:00Z",
+    );
+    expect(deduped.profiles).toHaveLength(1);
+
+    const keptBoth = await applySubscriptionProfiles(
+      { ...baseState, settings: { ...before.settings, dedupOnUpdate: false } },
+      sub.id,
+      [dupA, dupB],
+      "2026-06-14T00:00:00Z",
+    );
+    expect(keptBoth.profiles).toHaveLength(2);
+  });
+
+  it("rejects a queued start when an overlapping subscription refresh removes the profile", async () => {
+    const before = await mockBridge.readState();
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
+    const sub = {
+      id: "s-race",
+      remarks: "Race",
+      url: "https://sub.example/race",
+      enabled: true,
+      groupId: "g-main",
+      autoUpdate: false,
+      interval: 360,
+      allowInsecure: false,
+      userAgent: "",
+      filter: "",
+      updateMode: "auto" as const,
+      lastUpdated: "",
+      count: 0,
+      lastError: null,
+      prevProfile: null,
+      nextProfile: null,
+      provider: null,
+      manualTitle: false,
+      providerIntervalHours: null,
+      intervalOverride: false,
+      requestTimeoutSecs: null,
+      bodyEncrypted: false,
+      warnings: [],
+      lastErrorKind: null,
+      request: {},
+      client: "happ" as const,
+      pendingChanges: [],
+      decisions: [],
+      audit: [],
+      fallbackUrl: null,
+      insecureByProvider: false,
+      allowProviderConfigs: false,
+    };
+    const goneSubProfile: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: {
+        ...trojanBase.meta,
+        id: "p-sub-gone",
+        remarks: "Removed Node",
+        groupId: "g-main",
+        subId: sub.id,
+      },
+      endpoint: { ...trojanBase.endpoint, address: "gone.example.com", port: 443 },
+      password: "pw",
+    };
+    const manualProfile: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: {
+        ...vlessBase.meta,
+        id: "p-manual",
+        remarks: "Manual",
+        groupId: "g-main",
+        subId: null,
+      },
+      endpoint: { ...vlessBase.endpoint, address: "manual.example.com", port: 443 },
+      uuid: "u-manual",
+    };
+
+    try {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [goneSubProfile, manualProfile],
+          activeId: manualProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(manualProfile.meta.id);
+
+      const refreshPromise = mockBridge.applySubscription(sub.id);
+      const startPromise = mockBridge.start(goneSubProfile.meta.id);
+      await expect(refreshPromise).resolves.toBeDefined();
+      await expect(startPromise).rejects.toThrow(`profile not found: ${goneSubProfile.meta.id}`);
+
+      expect((await mockBridge.readState()).activeId).toBe(manualProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: manualProfile.meta.id,
+      });
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
   });
 });
