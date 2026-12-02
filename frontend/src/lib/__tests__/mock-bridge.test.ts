@@ -446,6 +446,11 @@ describe("mockBridge", () => {
           schemaVersion: 0,
         } as AppState_Serialize,
       });
+      const existingMatches = restored.profiles.filter(
+        (p) => p.meta.id === before.profiles[0].meta.id,
+      );
+      expect(existingMatches).toHaveLength(1);
+      expect(existingMatches[0]).toEqual(before.profiles[0]);
       expect(restored.profiles.some((p) => p.meta.id === "new-unique")).toBe(true);
       await expect(
         applyMutation(before, {
@@ -523,6 +528,50 @@ describe("mockBridge", () => {
       await expect(mockBridge.importBackup(collidingBackup, "replace")).rejects.toThrow(
         "SOCKS and HTTP ports are both 10808",
       );
+
+      // An existing SOCKS/HTTP collision must not mask a newly introduced PAC collision
+      // when PAC is enabled, while leaving PAC disabled allows unrelated PAC port edits.
+      const existingCollisionState = {
+        ...before,
+        settings: {
+          ...before.settings,
+          localSocksPort: 10808,
+          localHttpPort: 10808,
+          localPacPort: 10811,
+        },
+      };
+      const addedPacCollision = {
+        ...existingCollisionState.settings,
+        localPacPort: 10808,
+      };
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          { kind: "setSettings", settings: addedPacCollision },
+          true,
+        ),
+      ).rejects.toThrow("SOCKS and PAC ports are both 10808");
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          { kind: "setSettings", settings: addedPacCollision },
+          false,
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          {
+            kind: "setSettings",
+            settings: {
+              ...existingCollisionState.settings,
+              localSocksPort: 10809,
+              localHttpPort: 10809,
+            },
+          },
+          false,
+        ),
+      ).rejects.toThrow("SOCKS and HTTP ports are both 10809");
     } finally {
       await mockBridge.stop();
       await mockBridge.mutate({
@@ -658,7 +707,7 @@ describe("mockBridge", () => {
         activeId: null,
       });
 
-      // 3. Unrelated running profile stays connected without interruption.
+      // 3. Unrelated running profile stays connected without interruption or clearing pendingRestart.
       await mockBridge.mutate({
         kind: "replaceState",
         state: {
@@ -670,31 +719,46 @@ describe("mockBridge", () => {
         } as AppState_Serialize,
       });
       await mockBridge.start(manualProfile.meta.id);
+      await mockBridge.mutate({
+        kind: "setSettings",
+        settings: { ...before.settings, fragment: !before.settings.fragment },
+      });
+      expect((await mockBridge.status()).pendingRestart).toBe(true);
       await mockBridge.applySubscription(sub.id);
       expect(await mockBridge.status()).toMatchObject({
         state: "connected",
         activeId: manualProfile.meta.id,
+        pendingRestart: true,
       });
 
-      // 4. Running profile whose via hop was replaced restarts on itself with the updated hop.
+      // 4. Running profile whose via hop was replaced restarts on itself, clears pendingRestart,
+      // and preserves a distinct saved state.activeId.
       await mockBridge.mutate({
         kind: "replaceState",
         state: {
           ...before,
           subscriptions: [sub],
-          profiles: [oldSubProfile, chainedManual],
+          profiles: [oldSubProfile, manualProfile, chainedManual],
           activeId: chainedManual.meta.id,
           schemaVersion: 0,
         } as AppState_Serialize,
       });
       await mockBridge.start(chainedManual.meta.id);
+      await mockBridge.mutate({
+        kind: "setSettings",
+        settings: { ...before.settings, fragment: !before.settings.fragment },
+      });
+      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
+      expect((await mockBridge.status()).pendingRestart).toBe(true);
       const afterVia = await mockBridge.applySubscription(sub.id);
       const updatedChained = afterVia.profiles.find((p) => p.meta.id === chainedManual.meta.id);
       expect(updatedChained?.meta.via).toBeTruthy();
       expect(updatedChained?.meta.via).not.toBe(oldSubProfile.meta.id);
+      expect(afterVia.activeId).toBe(manualProfile.meta.id);
       expect(await mockBridge.status()).toMatchObject({
         state: "connected",
         activeId: chainedManual.meta.id,
+        pendingRestart: false,
       });
     } finally {
       await mockBridge.stop();
@@ -704,6 +768,39 @@ describe("mockBridge", () => {
       });
     }
   }, 15_000);
+
+  it("returns a detached state from importBackup", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const backup = {
+        ...before,
+        activeId: before.profiles[0].meta.id,
+        schemaVersion: 0,
+      } as AppState_Serialize;
+      const restored = await mockBridge.importBackup(backup, "replace");
+      const originalRemarks = restored.state.profiles[0].meta.remarks;
+      const originalPort = restored.state.settings.localSocksPort;
+
+      restored.state.activeId = "mutated-by-caller";
+      restored.state.profiles[0].meta.remarks = "Mutated By Caller";
+      restored.state.settings.localSocksPort = 19999;
+
+      const internalAfterCallerEdit = await mockBridge.readState();
+      expect(internalAfterCallerEdit.activeId).toBe(before.profiles[0].meta.id);
+      expect(internalAfterCallerEdit.profiles[0].meta.remarks).toBe(originalRemarks);
+      expect(internalAfterCallerEdit.settings.localSocksPort).toBe(originalPort);
+
+      const secondId = before.profiles[1]?.meta.id ?? before.profiles[0].meta.id;
+      await mockBridge.start(secondId);
+      expect(restored.state.activeId).toBe("mutated-by-caller");
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 
   it("resolves CARGO_BUILD_TARGET_DIR and CARGO_TARGET_DIR to the same wasm path", () => {
     const repoRoot = resolve(__dirname, "../../../..");

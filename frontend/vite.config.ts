@@ -40,22 +40,22 @@ function kasumiWasmPlugin(): Plugin {
   return {
     name: "kasumi-wasm",
     configureServer(server) {
-      // Build once per dev-server process: cargo is incremental, and keeping the flag
-      // avoids shelling out on every request (restart Vite after editing Rust).
-      let built = false;
+      // Build once per dev-server process: cargo is incremental, and caching the
+      // bytes avoids shelling out on every request (restart Vite after editing Rust).
+      let cachedWasm: Buffer | null = null;
       server.middlewares.use((req, res, next) => {
         const pathname = req.url?.split("?")[0];
         if (!pathname || !pathname.endsWith("/kasumi_wasm.wasm")) {
           next();
           return;
         }
-        if (!built) {
+        if (!cachedWasm) {
           buildWasm();
-          built = true;
+          cachedWasm = readFileSync(wasmPath());
         }
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/wasm");
-        res.end(readFileSync(wasmPath()));
+        res.end(cachedWasm);
       });
     },
     generateBundle() {

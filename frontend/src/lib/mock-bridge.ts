@@ -114,12 +114,17 @@ function simPing(): number {
 }
 
 /** Start the simulated service for `profileId`. Runs inside the transition queue. */
-async function simStart(profileId: string): Promise<ServiceStatus> {
+async function simStart(
+  profileId: string,
+  { persistSelection = true }: { persistSelection?: boolean } = {},
+): Promise<ServiceStatus> {
   if (uptimeTimer) {
     clearInterval(uptimeTimer);
     uptimeTimer = null;
   }
-  state.activeId = profileId;
+  if (persistSelection) {
+    state.activeId = profileId;
+  }
   serviceState = {
     ...serviceState,
     state: "connecting",
@@ -389,7 +394,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
         if (!stillExists) {
           if (state.activeId && runningId === prevActiveId) {
             await simStop();
-            await simStart(state.activeId);
+            await simStart(state.activeId, { persistSelection: false });
           } else {
             await simStop();
           }
@@ -398,7 +403,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
           const nextChain = viaChain(runningId, state.profiles);
           if (JSON.stringify(prevChain) !== JSON.stringify(nextChain)) {
             await simStop();
-            await simStart(runningId);
+            await simStart(runningId, { persistSelection: false });
           }
         }
       }
@@ -581,7 +586,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return serialized(async () => {
       const restored = await wasm.importBackup(state, backup, mode, false);
       state = restored.state;
-      return restored;
+      return { ...restored, state: structuredClone(restored.state) };
     });
   },
 };
