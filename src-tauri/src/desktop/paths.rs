@@ -53,6 +53,7 @@ pub(crate) fn path_args(paths: &DesktopPaths) -> [(&'static str, String); 3] {
 
 /// Resolved desktop paths. Built once at platform construction (the env/exe lookups
 /// are stable for the process lifetime).
+#[derive(Clone)]
 pub struct DesktopPaths {
     pub backend: BackendPaths,
     pub datadir: String,

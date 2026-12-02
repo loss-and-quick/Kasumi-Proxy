@@ -110,6 +110,11 @@ impl DesktopPlatform {
         })
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn desktop_paths(&self) -> &DesktopPaths {
+        &self.p
+    }
+
     fn core_bin(&self, engine: CoreEngine) -> &str {
         match engine {
             CoreEngine::SingBox => &self.p.singbox_bin,
