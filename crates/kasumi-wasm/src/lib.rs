@@ -31,8 +31,9 @@ use kasumi_core::state::{
     default_app_state,
 };
 use kasumi_core::sub_apply::{
-    apply_subscription_profiles, deduplicate_profiles_scoped, map_fetched_subscription_profiles,
-    profile_filter_regex, provider_config_profile, refreshed_ids, repoint_dropped_via,
+    apply_subscription_profiles, deduplicate_profiles_scoped_with_map,
+    map_fetched_subscription_profiles, profile_filter_regex, provider_config_profile,
+    refreshed_ids, repoint_dropped_via,
 };
 use kasumi_core::sub_changes::{consented_keys, routing_package};
 use kasumi_core::sub_meta_types::RoutingImport;
@@ -488,15 +489,14 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                     .unwrap_or_else(|| Some(id.to_owned()))
             });
             if state.settings.dedup_on_update {
-                let before_dedup = state.profiles.clone();
-                let (kept, _) = deduplicate_profiles_scoped(
+                let (kept, replaced) = deduplicate_profiles_scoped_with_map(
                     &state.profiles,
                     state.active_id.as_deref(),
                     sub.group_id.as_deref(),
                 );
                 state.profiles = kept;
                 // A dropped copy of a hop must not silently turn a chain direct.
-                repoint_dropped_via(&mut state.profiles, &before_dedup);
+                repoint_dropped_via(&mut state.profiles, &replaced);
             }
             apply_write_fixups(&mut state);
             serde_json::to_value(*state).map_err(|e| e.to_string())
@@ -1097,11 +1097,15 @@ mod tests {
             ..Default::default()
         });
         state.settings.dedup_on_update = true;
+        // The two copies differ in remarks only: no identity or name heuristic could
+        // pair them up, so the chain must follow the dedup's own map.
         let mut manual_hop =
-            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#B manual", None)
+                .unwrap();
         manual_hop.meta_mut().id = "manual-hop".into();
         let mut sub_hop =
-            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#A sub", None)
+                .unwrap();
         sub_hop.meta_mut().id = "sub-hop".into();
         sub_hop.meta_mut().sub_id = Some("s1".into());
         let mut chained =
@@ -1112,8 +1116,8 @@ mod tests {
         state.profiles = vec![manual_hop, sub_hop, chained];
 
         // The fetch re-creates the hop under a new id; dedup keeps the manual copy.
-        let fresh =
-            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        let fresh = kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#A sub", None)
+            .unwrap();
         let res = call_json(json!({
             "op": "applySubscriptionProfiles",
             "state": state,

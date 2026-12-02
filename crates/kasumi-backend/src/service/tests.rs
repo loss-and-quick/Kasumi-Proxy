@@ -1187,6 +1187,148 @@ async fn state_reads_wait_for_in_flight_state_write_lock() {
 }
 
 #[tokio::test]
+async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
+    use kasumi_core::mutate::MutationIntent;
+    use kasumi_core::profile::Profile;
+    use kasumi_core::state::{Group, Subscription};
+
+    let provider_raw = serde_json::json!({
+        "outbounds": [{
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "srv.example",
+                    "port": 443,
+                    "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }]
+                }]
+            }
+        }]
+    })
+    .to_string();
+    let body =
+        serde_json::json!([serde_json::from_str::<serde_json::Value>(&provider_raw).unwrap()])
+            .to_string()
+            .into_bytes();
+    let (base, _) =
+        crate::testutil::serve(vec![crate::testutil::http_response(200, &[], &body)]).await;
+
+    let sub = Subscription {
+        id: "apply-lock-sub".into(),
+        remarks: "Sub".into(),
+        url: format!("{base}/s"),
+        group_id: Some("gs".into()),
+        allow_provider_configs: true,
+        ..Default::default()
+    };
+    let provider: Profile = serde_json::from_value(serde_json::json!({
+        "protocol": "custom",
+        "meta": { "id": "c1", "remarks": "Prov", "groupId": "gs", "subId": "apply-lock-sub" },
+        "raw": provider_raw,
+        "origin": "provider",
+    }))
+    .unwrap();
+
+    // A manual profile runs, so the refresh itself touches no lifecyle: only the
+    // read-modify-write window matters here.
+    let (platform, _d) = RecordingPlatform::new();
+    let mut manual = sample_vless();
+    manual.meta_mut().id = "manual".into();
+    let mut state = default_app_state();
+    state.groups.push(Group {
+        id: "gs".into(),
+        name: "Sub".into(),
+        sub_id: Some("apply-lock-sub".into()),
+    });
+    state.subscriptions.push(sub.clone());
+    state.profiles = vec![provider, manual];
+    state.active_id = Some("manual".into());
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // Hold the apply right after it read the state, then revoke the permission from
+    // another task while the read-modify-write window is open.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::sub_update::APPLY_PAUSE.lock().unwrap() = Some(crate::sub_update::ApplyPause {
+        sub_id: "apply-lock-sub".into(),
+        reached,
+        release: release_rx,
+    });
+    let applying = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.dispatch(Command::ApplySubscription {
+                sub_id: "apply-lock-sub".into(),
+            })
+            .await
+        }
+    });
+    reached_rx.await.unwrap();
+
+    let mut revoked = sub.clone();
+    revoked.allow_provider_configs = false;
+    let original = sub.clone();
+    let mut revoking = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.dispatch(Command::Mutate {
+                intent: Box::new(MutationIntent::UpsertSub {
+                    subscription: Box::new(revoked),
+                    original: Some(Box::new(original)),
+                    create_group: None,
+                }),
+            })
+            .await
+        }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut revoking)
+            .await
+            .is_err(),
+        "the revocation must wait for the apply's read-modify-write window"
+    );
+
+    drop(release);
+    assert!(applying.await.unwrap().is_ok());
+    assert!(revoking.await.unwrap().is_ok());
+
+    // The apply's write did not resurrect what the revocation removed.
+    let after = crate::state::read_app_state(&*platform).await.unwrap();
+    assert!(!after.subscriptions[0].allow_provider_configs);
+    assert!(
+        after.profiles.iter().all(|p| p.meta().id != "c1"),
+        "the withdrawn provider config must not come back: {:?}",
+        after
+            .profiles
+            .iter()
+            .map(|p| p.meta().id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        after.profiles.iter().all(|p| !matches!(
+            p,
+            Profile::Custom(c) if c.origin == kasumi_core::profile::CustomOrigin::Provider
+        )),
+        "no provider config survives the revocation"
+    );
+    // The running profile was never touched, so nothing is pending a restart.
+    assert_eq!(after.active_id.as_deref(), Some("manual"));
+    assert!(!pending_restart(&svc).await);
+    assert_eq!(
+        svc.current_status().await.unwrap().active_id.as_deref(),
+        Some("manual")
+    );
+}
+
+#[tokio::test]
 async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restart() {
     use kasumi_core::mutate::MutationIntent;
     use kasumi_core::profile::Profile;

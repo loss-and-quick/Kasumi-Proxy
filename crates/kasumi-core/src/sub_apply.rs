@@ -153,6 +153,20 @@ pub fn deduplicate_profiles(
     profiles: &[Profile],
     active_id: Option<&str>,
 ) -> (Vec<Profile>, usize) {
+    let (kept, replaced) = deduplicate_profiles_with_map(profiles, active_id);
+    let removed = profiles.len() - kept.len();
+    debug_assert_eq!(removed, replaced.len());
+    (kept, removed)
+}
+
+/// [`deduplicate_profiles`] plus the re-creation map: for every dropped copy, the id
+/// of the copy that stayed. Two profiles are copies by [`profile_dedup_key`], so this
+/// is the only exact answer to "what replaced the profile you dropped" — remarks and
+/// other meta may differ between the copies.
+pub fn deduplicate_profiles_with_map(
+    profiles: &[Profile],
+    active_id: Option<&str>,
+) -> (Vec<Profile>, HashMap<String, String>) {
     let mut seen: HashMap<String, String> = HashMap::new(); // key -> kept profile id
     for p in profiles {
         let key = profile_dedup_key(p);
@@ -168,8 +182,17 @@ pub fn deduplicate_profiles(
         })
         .cloned()
         .collect();
-    let removed = profiles.len() - kept.len();
-    (kept, removed)
+    let replaced: HashMap<String, String> = profiles
+        .iter()
+        .filter(|p| {
+            seen.get(&profile_dedup_key(p)).map(String::as_str) != Some(p.meta().id.as_str())
+        })
+        .map(|p| {
+            let kept_id = seen[&profile_dedup_key(p)].clone();
+            (p.meta().id.clone(), kept_id)
+        })
+        .collect();
+    (kept, replaced)
 }
 
 /// Dedup only within `group_id` (or everything when it's `None`/`"all"`), keeping
@@ -180,6 +203,17 @@ pub fn deduplicate_profiles_scoped(
     active_id: Option<&str>,
     group_id: Option<&str>,
 ) -> (Vec<Profile>, HashSet<String>) {
+    let (kept, replaced) = deduplicate_profiles_scoped_with_map(profiles, active_id, group_id);
+    (kept, replaced.into_keys().collect())
+}
+
+/// [`deduplicate_profiles_scoped`] plus the re-creation map (see
+/// [`deduplicate_profiles_with_map`]): every dropped id and the copy that stayed.
+pub fn deduplicate_profiles_scoped_with_map(
+    profiles: &[Profile],
+    active_id: Option<&str>,
+    group_id: Option<&str>,
+) -> (Vec<Profile>, HashMap<String, String>) {
     let affected: Vec<Profile> = match group_id {
         None | Some("all") => profiles.to_vec(),
         Some(g) => profiles
@@ -188,19 +222,19 @@ pub fn deduplicate_profiles_scoped(
             .cloned()
             .collect(),
     };
-    let (kept_affected, _) = deduplicate_profiles(&affected, active_id);
+    let (kept_affected, replaced) = deduplicate_profiles_with_map(&affected, active_id);
     let kept_ids: HashSet<&str> = kept_affected.iter().map(|p| p.meta().id.as_str()).collect();
-    let removed_ids: HashSet<String> = affected
-        .iter()
-        .filter(|p| !kept_ids.contains(p.meta().id.as_str()))
-        .map(|p| p.meta().id.clone())
-        .collect();
+    debug_assert!(
+        affected
+            .iter()
+            .all(|p| kept_ids.contains(p.meta().id.as_str()) || replaced.contains_key(&p.meta().id))
+    );
     let kept = profiles
         .iter()
-        .filter(|p| !removed_ids.contains(&p.meta().id))
+        .filter(|p| !replaced.contains_key(&p.meta().id))
         .cloned()
         .collect();
-    (kept, removed_ids)
+    (kept, replaced)
 }
 
 /// Remove a subscription's profiles, preserving any manually moved to another group.
@@ -268,29 +302,15 @@ pub fn provider_config_profile(p: &Profile) -> bool {
     matches!(p, Profile::Custom(c) if c.origin == CustomOrigin::Provider)
 }
 
-/// Rewrite every `via` whose hop is in `previous` but no longer in `profiles` onto
-/// the surviving profile that replaced it (same configuration, then the same
-/// identity and name); a hop with no equivalent is dropped, as
-/// [`crate::chain::fixup_dangling_via`] would do. Dedup can drop one of two copies
-/// of a hop, and a chain must keep dialling through the survivor.
-pub fn repoint_dropped_via(profiles: &mut [Profile], previous: &[Profile]) {
+/// Point every `via` whose hop the dedup dropped at the copy that stayed, by the map
+/// [`deduplicate_profiles_scoped_with_map`] returns — the exact answer, since two
+/// copies may differ in remarks or other meta. A hop the map doesn't know is dropped,
+/// as [`crate::chain::fixup_dangling_via`] would do.
+pub fn repoint_dropped_via(profiles: &mut [Profile], replaced: &HashMap<String, String>) {
+    if replaced.is_empty() {
+        return;
+    }
     let alive: HashSet<&str> = profiles.iter().map(|p| p.meta().id.as_str()).collect();
-    let replacements: Vec<(String, String)> = previous
-        .iter()
-        .filter(|p| !alive.contains(p.meta().id.as_str()))
-        .filter_map(|gone| {
-            let survivor = profiles
-                .iter()
-                .find(|p| same_profile_config(p, gone))
-                .or_else(|| profiles.iter().find(|p| same_profile_identity(p, gone)))
-                .or_else(|| {
-                    profiles.iter().find(|p| {
-                        p.protocol() == gone.protocol() && p.meta().remarks == gone.meta().remarks
-                    })
-                })?;
-            Some((gone.meta().id.clone(), survivor.meta().id.clone()))
-        })
-        .collect();
     let next: Vec<Option<String>> = profiles
         .iter()
         .map(|p| {
@@ -298,10 +318,10 @@ pub fn repoint_dropped_via(profiles: &mut [Profile], previous: &[Profile]) {
             if alive.contains(via.as_str()) {
                 return Some(via);
             }
-            replacements
-                .iter()
-                .find(|(gone, kept)| *gone == via && *kept != p.meta().id)
-                .map(|(_, kept)| kept.clone())
+            replaced
+                .get(&via)
+                .filter(|kept| **kept != p.meta().id)
+                .cloned()
         })
         .collect();
     for (p, via) in profiles.iter_mut().zip(next) {
@@ -667,6 +687,55 @@ mod tests {
             "tls": if net == "tcp" { "none" } else { "tls" }, "scy": "auto"
         });
         format!("vmess://{}", STANDARD.encode(json.to_string()))
+    }
+
+    #[test]
+    fn dedup_map_pairs_copies_that_differ_only_in_remarks() {
+        let mut sub_hop = p("trojan://pw@hop.example:443#A sub");
+        sub_hop.meta_mut().id = "sub-hop".into();
+        sub_hop.meta_mut().group_id = "g1".into();
+        let mut manual_hop = p("trojan://pw@hop.example:443#B manual");
+        manual_hop.meta_mut().id = "manual-hop".into();
+        manual_hop.meta_mut().group_id = "g1".into();
+        let mut chained = p("vless://u@exit.example:443?type=tcp#Exit");
+        chained.meta_mut().id = "chained".into();
+        chained.meta_mut().group_id = "g1".into();
+        chained.meta_mut().via = Some("sub-hop".into());
+
+        let mut profiles = vec![manual_hop, sub_hop, chained];
+        let (kept, replaced) = deduplicate_profiles_scoped_with_map(&profiles, None, Some("g1"));
+        // The copies are equal to dedup, so the map is the only link between them.
+        assert_eq!(
+            replaced.get("sub-hop").map(String::as_str),
+            Some("manual-hop")
+        );
+        assert!(kept.iter().all(|p| p.meta().id != "sub-hop"));
+
+        // Without a map the dropped hop leaves a dangling reference, as before.
+        let mut without_map = kept.clone();
+        repoint_dropped_via(&mut without_map, &HashMap::new());
+        assert_eq!(
+            without_map
+                .iter()
+                .find(|p| p.meta().id == "chained")
+                .unwrap()
+                .meta()
+                .via,
+            Some("sub-hop".into())
+        );
+
+        profiles = kept;
+        repoint_dropped_via(&mut profiles, &replaced);
+        assert_eq!(
+            profiles
+                .iter()
+                .find(|p| p.meta().id == "chained")
+                .unwrap()
+                .meta()
+                .via
+                .as_deref(),
+            Some("manual-hop")
+        );
     }
 
     #[test]

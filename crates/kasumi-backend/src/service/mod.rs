@@ -159,6 +159,7 @@ impl Service {
                     &*self.platform,
                     self,
                     &self.serialize,
+                    &self.state_write,
                     &self.sub_cookies,
                     &sub_id,
                 )
