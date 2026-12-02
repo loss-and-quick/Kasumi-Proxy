@@ -52,6 +52,7 @@ export function SubEditSheet({
   const [group, setGroup] = useState<GroupChoice>({ newName: "" });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   const sessionRef = useRef(0);
   // Whether the saved URL is an encrypted link (`null` while the backend checks),
   // and the address behind it once the user asks to see it.
@@ -107,6 +108,7 @@ export function SubEditSheet({
 
   useEffect(() => {
     sessionRef.current += 1;
+    setWithdrawing(false);
     if (!open) return;
     setErrors({});
     setSaving(false);
@@ -162,6 +164,7 @@ export function SubEditSheet({
   const providerHours = d.providerIntervalHours ?? null;
   const ownInterval = providerHours == null || d.intervalOverride;
   const submit = async () => {
+    if (saving || withdrawing) return;
     const nextErrors: Record<string, string> = {};
     let url = d.url.trim();
     let saveName = name;
@@ -230,28 +233,34 @@ export function SubEditSheet({
     !(d.pendingChanges ?? []).some((p) => p.action.kind === "allowProviderConfigs");
   // Saving the withdrawal removes the configs the provider already sent.
   const withdrawConfigs = async () => {
+    if (withdrawing) return;
     const session = sessionRef.current;
-    let count = 0;
-    if (sub) {
-      try {
-        count = (await bridge.subOwnership(sub.id)).providerConfigCount;
-      } catch (e) {
+    setWithdrawing(true);
+    try {
+      let count = 0;
+      if (sub) {
+        try {
+          count = (await bridge.subOwnership(sub.id)).providerConfigCount;
+        } catch (e) {
+          if (session !== sessionRef.current) return;
+          notify(errorMessage(e));
+          return;
+        }
         if (session !== sessionRef.current) return;
-        notify(errorMessage(e));
-        return;
       }
+      const ok =
+        count === 0 ||
+        (await confirm({
+          icon: "data_object",
+          title: t("subs.edit.withdrawConfigsTitle"),
+          body: t("subs.edit.withdrawConfigsBody", { count }),
+          confirmLabel: t("subs.edit.stopUsing"),
+        }));
       if (session !== sessionRef.current) return;
+      if (ok) set("allowProviderConfigs", false);
+    } finally {
+      if (session === sessionRef.current) setWithdrawing(false);
     }
-    const ok =
-      count === 0 ||
-      (await confirm({
-        icon: "data_object",
-        title: t("subs.edit.withdrawConfigsTitle"),
-        body: t("subs.edit.withdrawConfigsBody", { count }),
-        confirmLabel: t("subs.edit.stopUsing"),
-      }));
-    if (session !== sessionRef.current) return;
-    if (ok) set("allowProviderConfigs", false);
   };
   const reveal = async () => {
     if (!sub) return;
@@ -438,7 +447,12 @@ export function SubEditSheet({
         <Btn variant="text" onClick={onClose}>
           {t("subs.confirmDel.cancel")}
         </Btn>
-        <Btn variant="filled" icon="check" disabled={saving} onClick={() => void submit()}>
+        <Btn
+          variant="filled"
+          icon="check"
+          disabled={saving || withdrawing}
+          onClick={() => void submit()}
+        >
           {sub ? t("subs.edit.save") : t("subs.edit.addAndUpdate")}
         </Btn>
       </div>
