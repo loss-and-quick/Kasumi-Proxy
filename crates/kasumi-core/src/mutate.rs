@@ -420,11 +420,17 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     std::collections::HashMap::with_capacity(incoming.profiles.len());
                 for p in &incoming.profiles {
                     let id = p.meta().id.as_str();
+                    // The same precedence `merge_backup`'s `matched_ids` uses: an exact
+                    // id wins over an identity match elsewhere in the stored set.
                     let kept = state
                         .profiles
                         .iter()
-                        .find(|old| {
-                            old.meta().id == id || crate::sub_apply::same_profile_identity(old, p)
+                        .find(|old| old.meta().id == id)
+                        .or_else(|| {
+                            state
+                                .profiles
+                                .iter()
+                                .find(|old| crate::sub_apply::same_profile_identity(old, p))
                         })
                         .map(|old| old.meta().id.as_str());
                     if resolved
@@ -2836,6 +2842,44 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn merge_validation_prefers_an_exact_id_over_an_identity_match() {
+        // b is the identity match, c carries the incoming id; the merge itself keeps
+        // rows by id first, so both copies are discarded by c.
+        let mut s = base();
+        s.profiles = vec![
+            with_id("trojan://pw@b.com:443#B", "y", "g-main"),
+            with_id("trojan://pw@c.com:443#C", "dup", "g-main"),
+        ];
+        let mut incoming = default_app_state();
+        incoming.profiles = vec![
+            with_id("trojan://pw@b.com:443#B", "dup", "g-main"),
+            with_id("trojan://pw@d.com:443#D", "dup", "g2"),
+        ];
+        assert!(
+            validate_mutation(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(incoming.clone()),
+                    mode: ImportMode::Merge,
+                },
+            )
+            .is_ok(),
+            "both rows resolve to the stored `dup` by id, so the merge discards them"
+        );
+
+        // The merge really does leave the stored set alone.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+        );
+        let ids: Vec<&str> = s.profiles.iter().map(|p| p.meta().id.as_str()).collect();
+        assert_eq!(ids, ["y", "dup"]);
     }
 
     #[test]

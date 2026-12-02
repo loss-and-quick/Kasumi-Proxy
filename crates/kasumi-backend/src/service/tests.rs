@@ -394,6 +394,32 @@ async fn pending_restart(svc: &Service) -> bool {
 }
 
 #[tokio::test]
+async fn a_stopped_service_cannot_be_flagged_pending() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A refresh that cloned the running baseline before the stop reaches its flag write
+    // with nothing running: the stop's clear stands, and nothing is reported pending.
+    assert!(!svc.set_pending_restart(true));
+    assert!(!pending_restart(&svc).await);
+
+    // Once a start lands again, the same call flags the new baseline.
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc.set_pending_restart(true));
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
 async fn config_mutation_flags_pending_restart_until_restart() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;

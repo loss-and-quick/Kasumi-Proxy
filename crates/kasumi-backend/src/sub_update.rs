@@ -523,12 +523,15 @@ pub(crate) static APPLY_PAUSE: std::sync::Mutex<Option<ApplyPause>> = std::sync:
 
 #[cfg(test)]
 async fn pause_after_state_read(sub_id: &str) {
-    let Some(pause) = APPLY_PAUSE
-        .lock()
-        .unwrap()
-        .take()
-        .filter(|p| p.sub_id == sub_id)
-    else {
+    let pause = {
+        let mut armed = APPLY_PAUSE.lock().unwrap();
+        match armed.as_ref() {
+            // Another subscription's apply must leave the seam for the armed one.
+            Some(p) if p.sub_id == sub_id => armed.take(),
+            _ => None,
+        }
+    };
+    let Some(pause) = pause else {
         return;
     };
     let _ = pause.reached.send(());
@@ -2248,6 +2251,60 @@ mod tests {
             ["node"],
             "the revoked provider config never lands"
         );
+    }
+
+    #[tokio::test]
+    async fn the_pause_seam_waits_for_its_own_subscription() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u"), sub("s2", "u")];
+        write_app_state(&p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "s2".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let lc = || RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        // Another subscription's apply leaves the seam armed for "s2".
+        let mut node = sample_vless();
+        node.meta_mut().id = "node-1".into();
+        let other = sub("s1", "u");
+        let mapped = map_fetched_subscription_profiles(&[node], &other, &profile_filter_regex(""));
+        assert!(
+            apply(&p, &lc(), &Mutex::new(()), &other, mapped, None, false)
+                .await
+                .is_some()
+        );
+        assert!(
+            APPLY_PAUSE.lock().unwrap().is_some(),
+            "the seam stays armed"
+        );
+
+        // The armed subscription does pause, and only its release lets it through.
+        let armed = sub("s2", "u");
+        let mut node2 = sample_vless();
+        node2.meta_mut().id = "node-2".into();
+        let mapped2 =
+            map_fetched_subscription_profiles(&[node2], &armed, &profile_filter_regex(""));
+        let applying = async {
+            let lc = lc();
+            apply(&p, &lc, &Mutex::new(()), &armed, mapped2, None, false).await
+        };
+        let releasing = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+                .await
+                .expect("the armed apply reaches the seam")
+                .unwrap();
+            drop(release);
+        };
+        let (applied, ()) = tokio::join!(applying, releasing);
+        assert!(applied.is_some());
     }
 
     #[tokio::test]

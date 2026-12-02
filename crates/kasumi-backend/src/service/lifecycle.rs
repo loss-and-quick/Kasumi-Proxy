@@ -169,7 +169,7 @@ impl Service {
             .iter()
             .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
-            if !self.pending_restart.swap(true, Ordering::SeqCst) {
+            if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return;
@@ -179,7 +179,7 @@ impl Service {
         // when the running profile is gone or no longer active.
         let Ok(next_cfg) = commands::build_profile_config(&*self.platform, active_id).await else {
             if (running_missing || active_id != running.profile_id)
-                && !self.pending_restart.swap(true, Ordering::SeqCst)
+                && self.set_pending_restart(true)
             {
                 self.emit_status().await;
             }
@@ -197,16 +197,26 @@ impl Service {
                 }
                 // The live re-point applies what was outstanding too (an earlier save
                 // left no active profile), so nothing is pending any more.
-                if self.pending_restart.swap(false, Ordering::SeqCst) {
+                if self.set_pending_restart(false) {
                     self.emit_status().await;
                 }
             }
             MutationEffect::SetPending(pending) => {
-                if self.pending_restart.swap(pending, Ordering::SeqCst) != pending {
+                if self.set_pending_restart(pending) {
                     self.emit_status().await;
                 }
             }
         }
+    }
+
+    /// Flip `pending_restart` under the running-path lock and answer whether it
+    /// changed. A concurrent `note_data_path_stopped` clears the baseline and the flag
+    /// under that same lock, so re-checking it here keeps the two consistent: with
+    /// nothing running there is nothing stale to flag, and the stop's clear stands.
+    pub(super) fn set_pending_restart(&self, pending: bool) -> bool {
+        let running = self.running_config.lock().unwrap();
+        let target = pending && running.is_some();
+        self.pending_restart.swap(target, Ordering::SeqCst) != target
     }
 
     /// The saved active profile builds exactly what runs, under another id: a

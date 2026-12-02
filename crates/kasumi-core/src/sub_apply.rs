@@ -329,6 +329,13 @@ pub fn repoint_dropped_via(profiles: &mut [Profile], replaced: &HashMap<String, 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread resolved a refresh map; a test reads it to hold the
+    /// apply to one resolution.
+    static RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Re-resolve the active id after a subscription refresh (exact identity, else
 /// same-name fallback so the selection follows an endpoint change).
 pub fn next_active_id_after_subscription_update(
@@ -353,6 +360,8 @@ pub fn refreshed_ids(
     sub_group_id: Option<&str>,
     fresh_mapped: &[Profile],
 ) -> HashMap<String, Option<String>> {
+    #[cfg(test)]
+    RESOLUTIONS.with(|c| c.set(c.get() + 1));
     let mut resolved: HashMap<String, Option<String>> = profiles
         .iter()
         .map(|p| {
@@ -419,6 +428,15 @@ fn same_profile_config(a: &Profile, b: &Profile) -> bool {
     strip(a) == strip(b)
 }
 
+/// One id's answer from a [`refreshed_ids`] map: the replacement it was given, or the
+/// id itself when the map doesn't know it (a reference outside `profiles`).
+fn refreshed_value(refreshed: &HashMap<String, Option<String>>, id: &str) -> Option<String> {
+    refreshed
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| Some(id.to_string()))
+}
+
 /// Where a reference to profile `id` points after `sub_id`'s profiles were
 /// re-created with new ids: unchanged when `id` isn't owned by `sub_id`, else the
 /// refreshed profile the shared [`refreshed_ids`] resolution hands it, else `None`.
@@ -429,10 +447,10 @@ pub fn refreshed_id(
     sub_group_id: Option<&str>,
     fresh_mapped: &[Profile],
 ) -> Option<String> {
-    refreshed_ids(profiles, sub_id, sub_group_id, fresh_mapped)
-        .get(id)
-        .cloned()
-        .unwrap_or_else(|| Some(id.to_string()))
+    refreshed_value(
+        &refreshed_ids(profiles, sub_id, sub_group_id, fresh_mapped),
+        id,
+    )
 }
 
 pub struct SubApplyResult {
@@ -464,13 +482,11 @@ pub fn apply_subscription_profiles(
         .find(|p| Some(p.meta().id.as_str()) == active_id)
         .filter(|p| owned_by_sub(p, &sub.id, sub.group_id.as_deref()));
     let active_affected = old_active.is_some();
-    let next_active = next_active_id_after_subscription_update(
-        profiles,
-        active_id,
-        &sub.id,
-        sub.group_id.as_deref(),
-        fresh_mapped,
-    );
+    // One resolution for the whole apply: the selection and every chain reference are
+    // the same question asked of the same batch, and resolving it repeatedly could
+    // answer differently for a reference that the active id already claimed.
+    let refreshed = refreshed_ids(profiles, &sub.id, sub.group_id.as_deref(), fresh_mapped);
+    let next_active = active_id.and_then(|id| refreshed_value(&refreshed, id));
 
     // A share link carries no chain, so a refreshed profile keeps the `via` the
     // user gave its previous copy; then every `via` into this subscription follows
@@ -496,13 +512,7 @@ pub fn apply_subscription_profiles(
     new_profiles.extend(fresh);
     for p in &mut new_profiles {
         if let Some(via) = p.meta().via.clone() {
-            p.meta_mut().via = refreshed_id(
-                profiles,
-                &via,
-                &sub.id,
-                sub.group_id.as_deref(),
-                fresh_mapped,
-            );
+            p.meta_mut().via = refreshed_value(&refreshed, &via);
         }
     }
 
@@ -687,6 +697,51 @@ mod tests {
             "tls": if net == "tcp" { "none" } else { "tls" }, "scy": "auto"
         });
         format!("vmess://{}", STANDARD.encode(json.to_string()))
+    }
+
+    #[test]
+    fn apply_resolves_the_refresh_map_once() {
+        let s = sub("s1", Some("g-main"));
+        let mut hop = p("trojan://pw@hop.example:443#Hop");
+        hop.meta_mut().id = "hop".into();
+        hop.meta_mut().sub_id = Some("s1".into());
+        // Three profiles chain through the subscription's hop, and one is active: the
+        // selection and every reference answer from the same single resolution.
+        let mut chained = Vec::new();
+        for id in ["c1", "c2", "c3"] {
+            let mut c = p("vless://u@exit.example:443?type=tcp#Exit");
+            c.meta_mut().id = id.into();
+            c.meta_mut().via = Some("hop".into());
+            chained.push(c);
+        }
+        let mut profiles = vec![hop];
+        profiles.extend(chained);
+        let fresh = vec![p("trojan://pw@hop.example:443#Hop")];
+        let mapped = map_fetched_subscription_profiles(&fresh, &s, &profile_filter_regex(""));
+
+        let before = RESOLUTIONS.with(std::cell::Cell::get);
+        let r = apply_subscription_profiles(
+            &profiles,
+            std::slice::from_ref(&s),
+            Some("c1"),
+            &s,
+            &mapped,
+            "now",
+        );
+        let resolved = RESOLUTIONS.with(std::cell::Cell::get) - before;
+        assert_eq!(resolved, 1, "one resolution serves the whole apply");
+        for id in ["c1", "c2", "c3"] {
+            assert_eq!(
+                r.profiles
+                    .iter()
+                    .find(|p| p.meta().id == id)
+                    .unwrap()
+                    .meta()
+                    .via
+                    .as_deref(),
+                Some(mapped[0].meta().id.as_str())
+            );
+        }
     }
 
     #[test]
