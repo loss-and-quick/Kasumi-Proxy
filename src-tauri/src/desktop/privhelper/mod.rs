@@ -180,6 +180,7 @@ where
 
     let srv = server::Server::new(platform.clone(), None);
     let mut active: Option<server::ActiveConn> = None;
+    let mut pending_accept: Option<std::pin::Pin<Box<Fut>>> = None;
     // A GUI that started the service but died before connecting must not leave it
     // owned forever.
     let first_client = tokio::time::sleep(std::time::Duration::from_secs(60));
@@ -198,11 +199,13 @@ where
             continue;
         }
 
-        let accept_fut = accept();
-        tokio::pin!(accept_fut);
+        let accept_fut = pending_accept.get_or_insert_with(|| Box::pin(accept()));
 
         let accepted = tokio::select! {
-            res = &mut accept_fut => Some(res?),
+            res = accept_fut.as_mut() => {
+                pending_accept = None;
+                Some(res?)
+            }
             _ = shutdown.notified() => None,
             _ = async {
                 if let Some(conn) = active.as_ref() {
@@ -390,6 +393,8 @@ mod tests {
         stops: AtomicUsize,
         start_entered: Option<Arc<Notify>>,
         release_start: Option<Arc<Notify>>,
+        stop_entered: Option<Arc<Notify>>,
+        release_stop: Option<Arc<Notify>>,
     }
 
     #[async_trait]
@@ -410,7 +415,15 @@ mod tests {
             Ok(())
         }
         async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
-            self.stops.fetch_add(1, Ordering::SeqCst);
+            let n = self.stops.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                if let Some(entered) = &self.stop_entered {
+                    entered.notify_one();
+                }
+                if let Some(release) = &self.release_stop {
+                    release.notified().await;
+                }
+            }
             Ok(())
         }
         async fn service_state(&self) -> anyhow::Result<DataPathState> {
@@ -556,6 +569,7 @@ mod tests {
             stops: AtomicUsize::new(0),
             start_entered: Some(start_entered.clone()),
             release_start: Some(release_start.clone()),
+            ..Default::default()
         });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -634,6 +648,7 @@ mod tests {
             stops: AtomicUsize::new(0),
             start_entered: Some(start_entered.clone()),
             release_start: Some(release_start.clone()),
+            ..Default::default()
         });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -760,6 +775,7 @@ mod tests {
             stops: AtomicUsize::new(0),
             start_entered: Some(start_entered.clone()),
             release_start: Some(release_start),
+            ..Default::default()
         });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -826,6 +842,7 @@ mod tests {
             stops: AtomicUsize::new(0),
             start_entered: Some(start_entered.clone()),
             release_start: Some(release_start),
+            ..Default::default()
         });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -981,6 +998,7 @@ mod tests {
             stops: AtomicUsize::new(0),
             start_entered: Some(start_entered.clone()),
             release_start: Some(release_start),
+            ..Default::default()
         });
         let platform: Arc<dyn Platform> = stub.clone();
         let shutdown = Arc::new(Notify::new());
@@ -1037,6 +1055,164 @@ mod tests {
             }
             c1_stream.flush().await.unwrap();
             drop(c1_stream);
+        };
+
+        run_loop(service, clients).await;
+        assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn client_connecting_during_disconnect_wait_is_served_without_dropping_bound_stream() {
+        let stop_entered = Arc::new(Notify::new());
+        let release_stop = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stop_entered: Some(stop_entered.clone()),
+            release_stop: Some(release_stop.clone()),
+            ..Default::default()
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let bound_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let bound_notify = Arc::new(Notify::new());
+        let accept_calls = Arc::new(AtomicUsize::new(0));
+
+        let bound_queue_srv = bound_queue.clone();
+        let bound_notify_srv = bound_notify.clone();
+        let accept_calls_srv = accept_calls.clone();
+        let service = serve_pipe_with(
+            platform,
+            shutdown.clone(),
+            None,
+            Duration::from_secs(10),
+            move || {
+                let n = accept_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let (accepted, client, closed) =
+                    tracked_duplex_pair(Some(2), &format!("duplex-{n}"));
+                let connect_notify = Arc::new(Notify::new());
+                bound_queue_srv
+                    .lock()
+                    .unwrap()
+                    .push_back((client, closed, connect_notify.clone()));
+                bound_notify_srv.notify_one();
+                async move {
+                    connect_notify.notified().await;
+                    Ok(accepted)
+                }
+            },
+        );
+
+        let clients = async {
+            bound_notify.notified().await;
+            let (c1, c1_closed, connect1) = bound_queue.lock().unwrap().pop_front().unwrap();
+            connect1.notify_one();
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            bound_notify.notified().await;
+            let (c2, _c2_closed, connect2) = bound_queue.lock().unwrap().pop_front().unwrap();
+
+            drop(c1);
+            c1_closed.notified().await;
+            stop_entered.notified().await;
+            assert_eq!(accept_calls.load(Ordering::SeqCst), 2);
+
+            connect2.notify_one();
+            let ping2 = tokio::spawn(async move {
+                let res = c2.call_raw(PrivRequest::Ping).await;
+                (c2, res)
+            });
+            tokio::task::yield_now().await;
+            release_stop.notify_one();
+
+            let (c2, res) = ping2.await.unwrap();
+            assert_eq!(
+                res.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+            assert!(stub.stops.load(Ordering::SeqCst) >= 1);
+            drop(c2);
+            shutdown.notify_one();
+        };
+
+        run_loop(service, clients).await;
+    }
+
+    #[tokio::test]
+    async fn client_connecting_during_disconnect_wait_with_owner_exits_without_serving() {
+        let stop_entered = Arc::new(Notify::new());
+        let release_stop = Arc::new(Notify::new());
+        let stub = Arc::new(StubPlatform {
+            stop_entered: Some(stop_entered.clone()),
+            release_stop: Some(release_stop.clone()),
+            ..Default::default()
+        });
+        let platform: Arc<dyn Platform> = stub.clone();
+        let shutdown = Arc::new(Notify::new());
+        let bound_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let bound_notify = Arc::new(Notify::new());
+        let accept_calls = Arc::new(AtomicUsize::new(0));
+
+        let bound_queue_srv = bound_queue.clone();
+        let bound_notify_srv = bound_notify.clone();
+        let accept_calls_srv = accept_calls.clone();
+        let service = serve_pipe_with(
+            platform,
+            shutdown,
+            Some(2),
+            Duration::from_secs(10),
+            move || {
+                let n = accept_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let (accepted, client, closed) =
+                    tracked_duplex_pair(Some(2), &format!("duplex-{n}"));
+                let connect_notify = Arc::new(Notify::new());
+                bound_queue_srv
+                    .lock()
+                    .unwrap()
+                    .push_back((client, closed, connect_notify.clone()));
+                bound_notify_srv.notify_one();
+                async move {
+                    connect_notify.notified().await;
+                    Ok(accepted)
+                }
+            },
+        );
+
+        let clients = async {
+            bound_notify.notified().await;
+            let (c1, c1_closed, connect1) = bound_queue.lock().unwrap().pop_front().unwrap();
+            connect1.notify_one();
+            assert_eq!(
+                c1.call_raw(PrivRequest::Ping).await.unwrap(),
+                PrivReply::Pong {
+                    protocol: Some(PROTOCOL_VERSION),
+                }
+            );
+
+            bound_notify.notified().await;
+            let (c2, _c2_closed, connect2) = bound_queue.lock().unwrap().pop_front().unwrap();
+
+            drop(c1);
+            c1_closed.notified().await;
+            stop_entered.notified().await;
+            assert_eq!(accept_calls.load(Ordering::SeqCst), 2);
+
+            connect2.notify_one();
+            let ping2 = tokio::spawn(async move { c2.call_raw(PrivRequest::Ping).await });
+            tokio::task::yield_now().await;
+            release_stop.notify_one();
+
+            let res = ping2.await.unwrap();
+            assert!(
+                !matches!(res, Ok(PrivReply::OtherSession { .. })),
+                "owner disconnect must not send OtherSession: {res:?}"
+            );
+            assert!(res.is_err(), "expected closed stream, got {res:?}");
         };
 
         run_loop(service, clients).await;
