@@ -752,6 +752,15 @@ pub fn fixup_dangling_groups(state: &mut AppState) {
     }
 }
 
+/// Run every write-side state invariant in dependency order:
+/// dangling groups -> dangling active_id -> dangling via -> route normalization.
+pub fn apply_write_fixups(state: &mut AppState) {
+    fixup_dangling_groups(state);
+    fixup_active_id(state);
+    crate::chain::fixup_dangling_via(state);
+    crate::route::normalize_routes(state);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

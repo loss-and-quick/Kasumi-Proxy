@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use serde::{Deserialize, Serialize};
 
 use kasumi_core::asset::{AssetDraftInput, validate_asset_draft};
-use kasumi_core::chain::{chain_candidates, fixup_dangling_via};
+use kasumi_core::chain::chain_candidates;
 use kasumi_core::contract::{
     BackupRestored, HopConflict, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
 };
@@ -27,12 +27,12 @@ use kasumi_core::route::{
 use kasumi_core::share::{export_share_link, extract_uris, parse_share_links};
 use kasumi_core::singbox_config::matches_every_connection;
 use kasumi_core::state::{
-    AdvancedSettings, AppState, Group, RoutingRule, Subscription, default_app_state,
-    fixup_active_id, fixup_dangling_groups,
+    AdvancedSettings, AppState, Group, RoutingRule, Subscription, apply_write_fixups,
+    default_app_state,
 };
 use kasumi_core::sub_apply::{
-    apply_subscription_profiles, map_fetched_subscription_profiles, profile_filter_regex,
-    refreshed_id,
+    apply_subscription_profiles, deduplicate_profiles_scoped, map_fetched_subscription_profiles,
+    profile_filter_regex, refreshed_id,
 };
 use kasumi_core::sub_changes::{consented_keys, routing_package};
 use kasumi_core::sub_meta_types::RoutingImport;
@@ -240,15 +240,11 @@ fn run_mutation_in_memory(
     validate_mutation(prev, intent)?;
     let mut next = prev.clone();
     apply_mutation(&mut next, intent);
-    if let Some(pac) = supports_proxy_modes
-        && let Some(clash) = next.settings.new_port_collision(&prev.settings, pac)
-    {
+    let pac = supports_proxy_modes.unwrap_or(false);
+    if let Some(clash) = next.settings.new_port_collision(&prev.settings, pac) {
         return Err(clash.to_string());
     }
-    fixup_dangling_groups(&mut next);
-    fixup_active_id(&mut next);
-    fixup_dangling_via(&mut next);
-    normalize_routes(&mut next);
+    apply_write_fixups(&mut next);
     Ok(next)
 }
 
@@ -473,10 +469,15 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             repoint_profile_ids(&mut state, &|id| {
                 refreshed_id(&old_profiles, id, &sub.id, sub.group_id.as_deref(), &mapped)
             });
-            fixup_dangling_groups(&mut state);
-            fixup_active_id(&mut state);
-            fixup_dangling_via(&mut state);
-            normalize_routes(&mut state);
+            if state.settings.dedup_on_update {
+                let (kept, _) = deduplicate_profiles_scoped(
+                    &state.profiles,
+                    state.active_id.as_deref(),
+                    sub.group_id.as_deref(),
+                );
+                state.profiles = kept;
+            }
+            apply_write_fixups(&mut state);
             serde_json::to_value(*state).map_err(|e| e.to_string())
         }
         WasmRequest::CheckReadiness {
@@ -937,5 +938,156 @@ mod tests {
         assert_eq!(route.final_outbound, "moved");
         let block = next.rule_blocks.iter().find(|b| b.id == "rb1").unwrap();
         assert_eq!(block.rules[0].outbound_tag, "moved");
+    }
+
+    #[test]
+    fn apply_mutation_checks_non_pac_port_collisions_when_supports_proxy_modes_omitted() {
+        let state = default_app_state();
+        let mut socks_http_clash = state.settings.clone();
+        socks_http_clash.local_socks_port = Some(10808);
+        socks_http_clash.local_http_port = Some(10808);
+
+        let err = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "setSettings", "settings": socks_http_clash }
+        }));
+        assert_eq!(err["ok"], false);
+        assert!(err["error"].as_str().unwrap().contains("10808"));
+
+        let mut pac_only_clash = state.settings.clone();
+        pac_only_clash.local_pac_port = Some(10808);
+        let ok = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "setSettings", "settings": pac_only_clash }
+        }));
+        assert_eq!(ok["ok"], true);
+
+        let mut existing_state = default_app_state();
+        existing_state.settings.local_socks_port = Some(10808);
+        existing_state.settings.local_http_port = Some(10808);
+        let mut unrelated = existing_state.settings.clone();
+        unrelated.fragment = !unrelated.fragment;
+        let ok_unrelated = call_json(json!({
+            "op": "applyMutation",
+            "state": existing_state,
+            "intent": { "kind": "setSettings", "settings": unrelated }
+        }));
+        assert_eq!(ok_unrelated["ok"], true);
+    }
+
+    #[test]
+    fn resolve_import_input_withholds_base64_encoded_unavailable_links() {
+        let naive = "naive+https://user:pass@n.example:443#Naive";
+        let vless = "vless://11111111-1111-1111-1111-111111111111@e.example:443?security=tls#Node";
+        let encoded = "dmxlc3M6Ly8xMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTFAZS5leGFtcGxlOjQ0Mz9zZWN1cml0eT10bHMjTm9kZQpuYWl2ZStodHRwczovL3VzZXI6cGFzc0BuLmV4YW1wbGU6NDQzI05haXZl";
+
+        let res = call_json(json!({
+            "op": "resolveImportInput",
+            "text": encoded,
+            "unavailable": ["naive"]
+        }));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["value"]["shareText"], vless);
+        assert_eq!(res["value"]["unsupported"][0]["text"], naive);
+        assert_eq!(
+            res["value"]["unsupported"][0]["kind"],
+            "unavailableProtocol"
+        );
+    }
+
+    #[test]
+    fn apply_subscription_honors_dedup_on_update() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let dup_a =
+            kasumi_core::share::parse_share_link("trojan://pw@dup.example:443#DupA", None).unwrap();
+        let dup_b =
+            kasumi_core::share::parse_share_link("trojan://pw@dup.example:443#DupB", None).unwrap();
+
+        state.settings.dedup_on_update = true;
+        let deduped = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [dup_a, dup_b],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(deduped["ok"], true);
+        let deduped_state: AppState = serde_json::from_value(deduped["value"].clone()).unwrap();
+        assert_eq!(deduped_state.profiles.len(), 1);
+
+        state.settings.dedup_on_update = false;
+        let kept_both = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [dup_a, dup_b],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(kept_both["ok"], true);
+        let kept_state: AppState = serde_json::from_value(kept_both["value"].clone()).unwrap();
+        assert_eq!(kept_state.profiles.len(), 2);
+    }
+
+    #[test]
+    fn apply_subscription_name_fallback_does_not_steal_exact_identity_route_pin() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let mut a =
+            kasumi_core::share::parse_share_link("vless://u@ep1.example:443?type=tcp#Node", None)
+                .unwrap();
+        a.meta_mut().id = "a".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut b =
+            kasumi_core::share::parse_share_link("vless://u@ep2.example:443?type=tcp#Node", None)
+                .unwrap();
+        b.meta_mut().id = "b".into();
+        b.meta_mut().sub_id = Some("s1".into());
+        state.profiles = vec![a, b];
+        state.routes[0].profiles = vec!["a".into()];
+        state.routes.push(Route {
+            id: "work".into(),
+            name: "Work".into(),
+            enabled: true,
+            profiles: vec!["b".into()],
+            groups: vec![],
+            blocks: vec![],
+            final_outbound: "proxy".into(),
+            source_sub_id: None,
+        });
+
+        let fresh_b =
+            kasumi_core::share::parse_share_link("vless://u@ep2.example:443?type=tcp#Node", None)
+                .unwrap();
+        let res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh_b],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(res["ok"], true);
+        let next: AppState = serde_json::from_value(res["value"].clone()).unwrap();
+        assert_eq!(next.profiles.len(), 1);
+        let b_new_id = next.profiles[0].meta().id.clone();
+        assert!(next.routes[0].profiles.is_empty());
+        let work = next.routes.iter().find(|r| r.id == "work").unwrap();
+        assert_eq!(work.profiles, vec![b_new_id]);
     }
 }

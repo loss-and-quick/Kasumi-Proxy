@@ -582,6 +582,12 @@ pub fn withdraw_provider_configs(state: &mut AppState, sub_id: &str) {
         .map(|p| p.meta().id.clone())
         .collect();
     if let Some(active) = state.active_id.as_deref().filter(|id| gone.contains(*id)) {
+        let gone_profiles: Vec<Profile> = state
+            .profiles
+            .iter()
+            .filter(|p| gone.contains(&p.meta().id))
+            .cloned()
+            .collect();
         let left: Vec<Profile> = state
             .profiles
             .iter()
@@ -589,7 +595,7 @@ pub fn withdraw_provider_configs(state: &mut AppState, sub_id: &str) {
             .cloned()
             .collect();
         state.active_id = next_active_id_after_subscription_update(
-            &state.profiles,
+            &gone_profiles,
             Some(active),
             sub_id,
             sub.group_id.as_deref(),

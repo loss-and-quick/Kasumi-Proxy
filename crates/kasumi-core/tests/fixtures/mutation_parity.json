@@ -2414,6 +2414,22 @@
         "groups": [
           { "id": "g-main", "name": "Main" },
           { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
         ]
       },
       "intent": {
@@ -2426,6 +2442,22 @@
         "groups": [
           { "id": "g-main", "name": "Main" },
           { "id": "g-prov", "name": "Provider", "subId": "s1" }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Provider",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-prov",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 0
+          }
         ]
       }
     },

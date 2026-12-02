@@ -116,8 +116,13 @@ pub fn resolve_core_resolutions(
     stored_profiles: &[Profile],
     settings: &AdvancedSettings,
 ) -> Vec<CoreResolution> {
-    let mut all = stored_profiles.to_vec();
-    all.retain(|s| !profiles.iter().any(|p| p.meta().id == s.meta().id));
+    let draft_ids: std::collections::HashSet<&str> =
+        profiles.iter().map(|p| p.meta().id.as_str()).collect();
+    let mut all: Vec<Profile> = stored_profiles
+        .iter()
+        .filter(|s| !draft_ids.contains(s.meta().id.as_str()))
+        .cloned()
+        .collect();
     all.extend(profiles.iter().cloned());
     profiles
         .iter()

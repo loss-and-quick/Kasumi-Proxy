@@ -302,16 +302,32 @@ pub fn withhold_unavailable(resolved: &mut ResolvedImport, unavailable: &[Protoc
     if unavailable.is_empty() {
         return;
     }
-    let mut kept = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     for line in resolved.share_text.lines() {
-        match parse_share_link(line.trim(), None) {
-            Some(p) if unavailable.contains(&p.protocol()) => {
-                resolved.unsupported.push(UnsupportedLink {
-                    text: line.trim().to_owned(),
-                    kind: UnsupportedInput::UnavailableProtocol,
-                });
+        let trimmed = line.trim();
+        let uris = crate::share::extract_uris(trimmed);
+        if uris.is_empty() {
+            kept.push(line.to_owned());
+            continue;
+        }
+        let mut allowed = Vec::new();
+        let mut withheld_any = false;
+        for uri in uris {
+            match parse_share_link(&uri, None) {
+                Some(p) if unavailable.contains(&p.protocol()) => {
+                    withheld_any = true;
+                    resolved.unsupported.push(UnsupportedLink {
+                        text: uri,
+                        kind: UnsupportedInput::UnavailableProtocol,
+                    });
+                }
+                _ => allowed.push(uri),
             }
-            _ => kept.push(line),
+        }
+        if withheld_any {
+            kept.extend(allowed);
+        } else {
+            kept.push(line.to_owned());
         }
     }
     resolved.share_text = kept.join("\n");
@@ -347,6 +363,39 @@ mod tests {
         withhold_unavailable(&mut r, &[]);
         assert_eq!(r.share_text, text);
         assert!(r.unsupported.is_empty());
+    }
+
+    #[test]
+    fn withholds_base64_encoded_unavailable_share_links() {
+        let single_b64 = STANDARD.encode(NAIVE);
+        let mut r = resolve_import_text(&single_b64);
+        withhold_unavailable(&mut r, &[Protocol::Naive]);
+        assert!(r.share_text.is_empty());
+        assert_eq!(
+            r.unsupported,
+            [UnsupportedLink {
+                text: NAIVE.into(),
+                kind: UnsupportedInput::UnavailableProtocol,
+            }]
+        );
+
+        let mixed_b64 = STANDARD.encode(format!("{VLESS}\n{NAIVE}"));
+        let mut r_mixed = resolve_import_text(&mixed_b64);
+        withhold_unavailable(&mut r_mixed, &[Protocol::Naive]);
+        assert_eq!(r_mixed.share_text, VLESS);
+        assert_eq!(
+            r_mixed.unsupported,
+            [UnsupportedLink {
+                text: NAIVE.into(),
+                kind: UnsupportedInput::UnavailableProtocol,
+            }]
+        );
+
+        let allowed_b64 = STANDARD.encode(VLESS);
+        let mut r_allowed = resolve_import_text(&allowed_b64);
+        withhold_unavailable(&mut r_allowed, &[Protocol::Naive]);
+        assert_eq!(r_allowed.share_text, allowed_b64);
+        assert!(r_allowed.unsupported.is_empty());
     }
 
     /// Vendor-issued `happ://crypt5` links, copied from happ-sub's fixtures, with the

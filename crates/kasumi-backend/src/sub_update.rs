@@ -2013,4 +2013,50 @@ mod tests {
             }]
         );
     }
+
+    #[tokio::test]
+    async fn apply_restamps_profiles_when_sub_group_changed_mid_fetch() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.groups.push(kasumi_core::state::Group {
+            id: "g-new".into(),
+            name: "New".into(),
+            sub_id: Some("s1".into()),
+        });
+        let mut sub_before = sub("s1", "u");
+        sub_before.group_id = Some("g-main".into());
+        let mut sub_after = sub_before.clone();
+        sub_after.group_id = Some("g-new".into());
+        state.subscriptions = vec![sub_after.clone()];
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut first = sample_vless();
+        first.meta_mut().id = "first".into();
+        first.meta_mut().remarks = "First".into();
+        let mapped_first =
+            map_fetched_subscription_profiles(&[first], &sub_before, &profile_filter_regex(""));
+        assert_eq!(mapped_first[0].meta().group_id, "g-main");
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        let after_first = apply(&p, &lc, &sub_before, mapped_first, None, false)
+            .await
+            .expect("first apply succeeds");
+        assert_eq!(after_first.profiles.len(), 1);
+        assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
+        assert_eq!(after_first.profiles[0].meta().sub_id.as_deref(), Some("s1"));
+
+        let mut second = crate::testutil::vless_at(8443);
+        second.meta_mut().id = "second".into();
+        second.meta_mut().remarks = "Second".into();
+        let mapped_second =
+            map_fetched_subscription_profiles(&[second], &sub_after, &profile_filter_regex(""));
+        let after_second = apply(&p, &lc, &sub_after, mapped_second, None, false)
+            .await
+            .expect("second apply succeeds");
+        assert_eq!(after_second.profiles.len(), 1);
+        assert_eq!(after_second.profiles[0].meta().remarks, "Second");
+        assert_eq!(after_second.profiles[0].meta().group_id, "g-new");
+    }
 }
