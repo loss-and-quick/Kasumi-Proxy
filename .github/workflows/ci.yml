@@ -93,7 +93,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target
-          key: cargo-wasm-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
+          key: cargo-wasm-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-wasm-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
 
