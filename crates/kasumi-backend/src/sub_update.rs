@@ -689,22 +689,29 @@ async fn apply(
     // as it was must not interrupt it.
     let mut restarted = false;
     if let Some(running_id) = lifecycle.running_profile_id().await {
-        // A refresh re-creates this subscription's own profiles under new ids, and the
-        // selection follows to the new one; any other running profile keeps its id.
-        let next_id: Option<String> = if current.active_id.as_deref() == Some(running_id.as_str()) {
-            res.active_id.clone()
-        } else if next.profiles.iter().any(|p| p.meta().id == running_id) {
-            Some(running_id.clone())
-        } else {
-            None
-        };
-        if config_changed(
-            &current,
-            &running_id,
-            &next,
-            next_id.as_deref(),
-            platform.host_traits(),
-        ) {
+        // Where the profile the core dials points after the refresh: the same map that
+        // renames this subscription's re-created profiles, so an equivalent fetch moves
+        // the core to the replacement instead of leaving it on an id that is gone.
+        let next_id = refreshed
+            .get(&running_id)
+            .cloned()
+            .unwrap_or_else(|| Some(running_id.clone()))
+            .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+        // A replacement under a new id is a restart even when the build is identical —
+        // the core has to be started from the profile that now stands for it — unless
+        // that profile is the selection, which the status hands the running core to
+        // without a reconnect.
+        let moved = next_id.as_deref() != Some(running_id.as_str())
+            && current.active_id.as_deref() != Some(running_id.as_str());
+        if moved
+            || config_changed(
+                &current,
+                &running_id,
+                &next,
+                next_id.as_deref(),
+                platform.host_traits(),
+            )
+        {
             restarted = true;
             let _ = match &next_id {
                 Some(id) => lifecycle.restart(Some(id.clone())).await,
@@ -1039,6 +1046,42 @@ mod tests {
         .expect("apply succeeds");
 
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:hop-next"]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_restarts_the_replacement_of_the_running_profile() {
+        let (p, _d) = TestPlatform::new();
+        // The core dials `old`, a profile of the subscription; the saved selection is
+        // another profile. The refresh re-creates `old` as `fresh`.
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        old.meta_mut().group_id = BASE_GROUP_ID.into();
+
+        let mut selected = crate::testutil::vless_at(8443);
+        selected.meta_mut().id = "selected".into();
+        selected.meta_mut().remarks = "Selected".into();
+
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        state.profiles = vec![old, selected];
+        state.active_id = Some("selected".into());
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh = sample_vless();
+        fresh.meta_mut().id = "fresh".into();
+        let lc = RecordingLifecycle::running("old");
+        let next = apply(&p, &lc, &Mutex::new(()), &stored, vec![fresh], None, false)
+            .await
+            .expect("apply succeeds");
+
+        // The running profile's replacement is started, not stopped.
+        assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"fresh\")"]);
+        assert_eq!(next.active_id.as_deref(), Some("selected"));
+        let ids: Vec<&str> = next.profiles.iter().map(|x| x.meta().id.as_str()).collect();
+        assert!(ids.contains(&"fresh"), "{ids:?}");
+        assert!(!ids.contains(&"old"), "{ids:?}");
     }
 
     #[tokio::test]

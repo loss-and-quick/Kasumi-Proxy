@@ -114,6 +114,12 @@ pub async fn resolve_and_write_config(
         .or_else(|| state.as_ref().and_then(|s| s.active_id.clone()))
         .unwrap_or_default();
     let built = build_profile_config(platform, &id).await?;
+    // The plan names the profile it runs, so the shell records it with the data path
+    // and a later process can tell what the core dials.
+    let built = CoreConfig {
+        plan: built.plan.for_profile(&id),
+        ..built
+    };
     let engine = built.engine();
     let cfg_path = match engine {
         CoreEngine::SingBox => &paths.singbox_config,

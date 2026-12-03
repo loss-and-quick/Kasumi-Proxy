@@ -40,6 +40,8 @@ struct RecordingPlatform {
     /// The recorded data path still claims to run but its core process is gone, as
     /// after a crash or an OOM kill.
     core_dead: AtomicBool,
+    /// The profile the recorded data path names, as a fresh process would read it.
+    recorded_profile: StdMutex<Option<String>>,
 }
 
 impl RecordingPlatform {
@@ -74,6 +76,7 @@ impl RecordingPlatform {
                 network: StdMutex::new(None),
                 uplink_restarts: AtomicBool::new(true),
                 fail_stop: AtomicBool::new(false),
+                recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
             }),
             dir,
@@ -139,6 +142,9 @@ impl Platform for RecordingPlatform {
             engine: (running && !self.core_dead.load(Ordering::SeqCst)).then_some(CoreEngine::Xray),
             tether_offload_bypass: false,
         })
+    }
+    async fn running_profile_id(&self) -> Option<String> {
+        self.recorded_profile.lock().unwrap().clone()
     }
     async fn data_path_healthy(&self) -> Option<bool> {
         self.core_dead.load(Ordering::SeqCst).then_some(false)
@@ -946,21 +952,56 @@ async fn status_names_the_running_profile_not_the_saved_one() {
 }
 
 #[tokio::test]
-async fn a_core_that_outlived_the_process_still_names_the_profile_it_dials() {
+async fn a_core_that_outlived_the_process_is_named_by_the_recorded_data_path() {
     let (platform, _d) = RecordingPlatform::new();
     seed_two(&platform).await;
-    // The previous process started the core; this one has no in-memory baseline for
-    // it, only the platform's word that a core is up.
+    // A previous process started `a` and recorded it; this one has no baseline, and
+    // the saved selection meanwhile names `b` (a switch that was never started).
     platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_profile.lock().unwrap() = Some("a".into());
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let status = svc.current_status().await.unwrap();
     assert_eq!(status.active_id.as_deref(), Some("a"));
     assert_eq!(status.running_id.as_deref(), Some("a"));
 
-    // Nothing runs: there is no profile to name, whatever the saved selection says.
-    platform.running.store(false, Ordering::SeqCst);
+    save_active(&svc, "b").await;
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("b"));
+    // The saved switch is not what dials: the record still names the profile running.
+    assert_eq!(status.running_id.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn a_data_path_record_without_a_profile_leaves_the_running_one_unknown() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_two(&platform).await;
+    // A document written before the field existed: unknown, never the saved selection.
+    platform.running.store(true, Ordering::SeqCst);
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    assert!(svc.current_status().await.unwrap().running_id.is_none());
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("a"));
+    assert!(status.running_id.is_none());
+}
+
+#[tokio::test]
+async fn a_core_that_died_is_not_named_even_with_a_live_baseline() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_two(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.current_status().await.unwrap().running_id.as_deref(),
+        Some("a")
+    );
+
+    // The core exits while this process still holds the baseline it started with:
+    // nothing is dialing, so nothing is named.
+    platform.core_dead.store(true, Ordering::SeqCst);
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.service.engine, None);
+    assert!(status.running_id.is_none());
 }
 
 #[tokio::test]

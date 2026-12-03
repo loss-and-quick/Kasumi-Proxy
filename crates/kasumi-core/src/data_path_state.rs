@@ -50,6 +50,11 @@ pub struct DataPathState {
     /// (vs bring-up `connecting`) and drives uptime. Every non-running write clears it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub started_at: Option<u64>,
+    /// The profile the data path was started with. A process that did not start it
+    /// reads what the core dials here; absent in documents written before the field
+    /// existed, which then says "unknown" rather than guessing the saved selection.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub profile_id: Option<String>,
 }
 
 /// Which of a data path's tuns an external helper bridges.
@@ -111,6 +116,7 @@ impl Default for DataPathState {
             force_port: 0,
             force_tun: false,
             started_at: None,
+            profile_id: None,
         }
     }
 }
@@ -191,6 +197,7 @@ mod tests {
             force_port: 10810,
             force_tun: true,
             started_at: Some(1_700_000_000),
+            profile_id: Some("p1".into()),
         }
     }
 
@@ -210,6 +217,15 @@ mod tests {
         assert_eq!(v["tun"], serde_json::json!({ "engine": "tun2socks" }));
         let no_tun = serde_json::to_value(TunSelection::NoTun).unwrap();
         assert_eq!(no_tun, serde_json::json!("no-tun"));
+    }
+
+    #[test]
+    fn a_document_without_a_profile_names_none() {
+        let doc = sample();
+        let mut v = serde_json::to_value(&doc).unwrap();
+        v.as_object_mut().unwrap().remove("profile_id");
+        let read = DataPathState::from_json(v.to_string().as_bytes()).unwrap();
+        assert!(read.profile_id.is_none());
     }
 
     #[test]

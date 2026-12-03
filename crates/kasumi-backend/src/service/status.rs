@@ -69,16 +69,19 @@ impl Service {
         };
         let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
         let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
-        let saved_active = state.and_then(|s| s.active_id);
-        let active_id = saved_active.clone();
+        let active_id = state.and_then(|s| s.active_id);
         // A core that outlived the process which started it leaves no in-memory
-        // baseline here; the profile it dials is then the selection it was started
-        // with, the same fallback `probed_profile` uses. `None` only while nothing
-        // runs, so a client is never told "some unknown profile is running".
-        let running_id = match self.running_profile_id() {
-            Some(id) => Some(id),
-            None if service.engine.is_some() => saved_active,
-            None => None,
+        // baseline here: what it dials is then whatever the data-path record says it
+        // was started with. Nothing running means no profile to name, whatever a
+        // stale baseline holds, and a document that predates the field leaves it
+        // unknown rather than pretending the saved selection is running.
+        let running_id = if service.engine.is_none() {
+            None
+        } else {
+            match self.running_profile_id() {
+                Some(id) => Some(id),
+                None => self.platform.running_profile_id().await,
+            }
         };
         let mut latency_ms = None;
         // The platform reports process-truth (Connecting once the core is up). Refine

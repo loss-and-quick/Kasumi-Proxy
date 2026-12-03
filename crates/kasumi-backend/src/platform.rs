@@ -272,6 +272,14 @@ pub trait Platform: Send + Sync {
     /// Current data-path status (liveness + traffic counters).
     async fn service_state(&self) -> anyhow::Result<ServiceState>;
 
+    /// The profile the recorded data path was started with — what its core dials,
+    /// for a process that did not start it. `None` when the record is absent or
+    /// predates the field, so an older document reads as "unknown", never as the
+    /// saved selection. Default: no record to read.
+    async fn running_profile_id(&self) -> Option<String> {
+        None
+    }
+
     /// Probe installed cores and runtime features.
     async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities>;
 
