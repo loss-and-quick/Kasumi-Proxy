@@ -4,7 +4,12 @@
 
 use serde_json::Value;
 
-use crate::core::resolve_core;
+use crate::app_process::sees_processes;
+use crate::contract::{CoreResolution, resolve_tls_probe_descriptor};
+use crate::core::{
+    chain_forced_core, core_conflict, forced_core, preferred_core, resolve_core,
+    rule_target_fallbacks, xray_only_settings,
+};
 use crate::data_path_plan::{DataPathPlan, HostTraits, TunPlan};
 use crate::enums::{CoreEngine, TunEngine};
 use crate::profile::Profile;
@@ -103,6 +108,55 @@ pub fn mutation_effect(running: &CoreConfig, next: &CoreConfig) -> MutationEffec
     } else {
         MutationEffect::SetPending(config_changed || tunness_changed)
     }
+}
+
+/// Resolve core selection, conflicts, fallbacks, and TLS probe descriptors for
+/// `profiles` (which may be unsaved drafts standing in for their stored copies).
+pub fn resolve_core_resolutions(
+    profiles: &[Profile],
+    stored_profiles: &[Profile],
+    settings: &AdvancedSettings,
+) -> Vec<CoreResolution> {
+    let draft_ids: std::collections::HashSet<&str> =
+        profiles.iter().map(|p| p.meta().id.as_str()).collect();
+    let mut all: Vec<Profile> = stored_profiles
+        .iter()
+        .filter(|s| !draft_ids.contains(s.meta().id.as_str()))
+        .cloned()
+        .collect();
+    all.extend(profiles.iter().cloned());
+    profiles
+        .iter()
+        .map(|p| {
+            let (resolved, forced, forced_by_hop, conflict) = match chain_forced_core(p, &all) {
+                Ok(Some((engine, by))) => (
+                    engine,
+                    Some(engine),
+                    (by.meta().id != p.meta().id).then(|| by.meta().remarks.clone()),
+                    core_conflict(p),
+                ),
+                Ok(None) => (preferred_core(p, settings), None, None, core_conflict(p)),
+                Err(c) => {
+                    let own = forced_core(p);
+                    let resolved = own.unwrap_or_else(|| preferred_core(p, settings));
+                    (resolved, own, None, Some(c))
+                }
+            };
+            let tls_descriptor = p
+                .tls()
+                .map(|_| resolve_tls_probe_descriptor(p, settings, &all));
+            CoreResolution {
+                resolved,
+                forced,
+                forced_by_hop,
+                conflict,
+                sees_processes: sees_processes(resolved, settings),
+                rule_target_fallback: rule_target_fallbacks(p, &all),
+                xray_only_settings: xray_only_settings(p),
+                tls_descriptor,
+            }
+        })
+        .collect()
 }
 #[cfg(test)]
 mod tests {

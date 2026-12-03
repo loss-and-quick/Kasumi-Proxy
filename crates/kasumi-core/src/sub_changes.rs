@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 use crate::import_input::is_encrypted_url;
-use crate::profile::{CustomOrigin, Profile};
+use crate::profile::Profile;
 use crate::route::{PackageBlock, Route, RouteBlockRef, RoutePackage, RuleBlock, upsert_route};
 use crate::state::{
     AdvancedSettings, AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, ChangeAction,
@@ -559,12 +559,12 @@ pub fn offer_provider_configs(sub: &mut Subscription, now: &str) -> bool {
 }
 
 /// The full Xray configs `sub` imported that withdrawing the permission removes.
-fn provider_configs_of<'a>(
+pub fn provider_configs_of<'a>(
     profiles: &'a [Profile],
     sub: &'a Subscription,
 ) -> impl Iterator<Item = &'a Profile> {
     profiles.iter().filter(|p| {
-        matches!(p, Profile::Custom(c) if c.origin == CustomOrigin::Provider)
+        crate::sub_apply::provider_config_profile(p)
             && owned_by_sub(p, &sub.id, sub.group_id.as_deref())
     })
 }
@@ -582,14 +582,25 @@ pub fn withdraw_provider_configs(state: &mut AppState, sub_id: &str) {
         .map(|p| p.meta().id.clone())
         .collect();
     if let Some(active) = state.active_id.as_deref().filter(|id| gone.contains(*id)) {
+        let gone_profiles: Vec<Profile> = state
+            .profiles
+            .iter()
+            .filter(|p| gone.contains(&p.meta().id))
+            .cloned()
+            .collect();
         let left: Vec<Profile> = state
             .profiles
             .iter()
             .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id) && !gone.contains(&p.meta().id))
             .cloned()
             .collect();
-        state.active_id =
-            next_active_id_after_subscription_update(&state.profiles, Some(active), sub_id, &left);
+        state.active_id = next_active_id_after_subscription_update(
+            &gone_profiles,
+            Some(active),
+            sub_id,
+            sub.group_id.as_deref(),
+            &left,
+        );
     }
     state.profiles.retain(|p| !gone.contains(&p.meta().id));
 }
@@ -851,6 +862,7 @@ pub fn remove_provider_routing(state: &mut AppState, sub_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::CustomOrigin;
     use crate::route::DEFAULT_ROUTE_ID;
     use crate::state::{MetaRisk, default_app_state};
 

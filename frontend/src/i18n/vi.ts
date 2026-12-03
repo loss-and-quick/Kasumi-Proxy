@@ -433,8 +433,8 @@ const vi = {
   "groups.picker.newNamed": "Nhóm mới “{name}”",
   "groups.picker.nameLabel": "Tên nhóm mới",
   "groups.picker.namePh": "Tên nhóm",
-  "groups.picker.reuse": "“{name}” đã có và sẽ được dùng",
-  "groups.picker.willCreate": "Nhóm được tạo khi lưu",
+  "groups.picker.createOrReuse":
+    "Nhóm có tên này sẽ được tạo khi lưu, hoặc dùng lại nếu đã tồn tại",
   "groups.picker.needName": "Đặt tên cho nhóm mới",
   "subs.edit.remarksHint": "Không bắt buộc: mặc định là host của URL",
   "subs.edit.addAndUpdate": "Thêm và cập nhật",

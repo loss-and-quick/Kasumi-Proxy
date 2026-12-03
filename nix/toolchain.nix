@@ -10,14 +10,18 @@
   # rustup for a bare `cargo`), so the version lives in exactly one place. Every
   # consumer below — the host dev-shell tools, the android cross-build, the crane
   # desktop build, `nix flake check` — derives from this single derivation; bump the
-  # file to move them all. See that file for why the release is pinned exactly.
+  # file to move them all. See that file for why the release is pinned exactly, and
+  # for the `wasm32-unknown-unknown` target the dev mock bridge builds with.
   rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ../rust-toolchain.toml;
 
   # The pinned toolchain + the android std targets, for cargo-ndk daemon builds.
+  # `targets` replaces the file's list, so the wasm std is repeated here to keep the
+  # android shell able to run the frontend checks too.
   rustAndroid = rustToolchain.override {
     targets = [
       "aarch64-linux-android"
       "x86_64-linux-android"
+      "wasm32-unknown-unknown"
     ];
   };
 

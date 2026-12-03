@@ -1,8 +1,18 @@
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ZodError } from "zod";
+import { wasmPath } from "../../../scripts/build-wasm";
+import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
 import type { AppState_Serialize, Profile } from "../../generated/bindings";
+import { SCHEMA_VERSION } from "../../generated/defaults";
 import { AppStateSchema } from "../../generated/schemas";
+import {
+  applyMutation,
+  applySubscriptionProfiles,
+  normalizeRoutes,
+  resolveRouteAssignments,
+} from "../kasumi-wasm";
 import { mockBridge } from "../mock-bridge";
+import { emptyProfile, type ProfileOf } from "../profile-utils";
 
 const flat = { protocol: "trojan", id: "t1", remarks: "Home", address: "ex.com", port: 443 };
 
@@ -28,39 +38,85 @@ describe("mockBridge", () => {
     expect(restored.state.profiles).toEqual(before.profiles);
   });
 
-  it("refuses an import intent it would have to migrate", async () => {
+  it("applies an import intent the way the backend does, dropping a stale profile", async () => {
     const before = await mockBridge.readState();
-    const incoming = await backupWith([flat]);
+    try {
+      const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+      const validNew: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "valid-new", remarks: "Valid New", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "9.9.9.9", port: 443 },
+        uuid: "u-valid-new",
+      };
+      const incoming = await backupWith([flat, validNew]);
+      const next = await mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" });
+      expect(next.profiles.some((p) => p.meta.id === "valid-new")).toBe(true);
+      expect(next.profiles.some((p) => p.meta.id === "t1")).toBe(false);
+      expect(next.profiles).toHaveLength(before.profiles.length + 1);
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("refuses a backup written by a newer schema", async () => {
+    const before = await mockBridge.readState();
+    const incoming = { ...(await backupWith([])), schemaVersion: SCHEMA_VERSION + 1 };
     await expect(
       mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" }),
-    ).rejects.toBeInstanceOf(ZodError);
+    ).rejects.toThrow("newer app version");
     expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
   });
 
+  it("lets two overlapping mutations both land", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const [first, second] = await Promise.all([
+        mockBridge.mutate({ kind: "ensureGroup", id: "g-one", name: "One", subId: null }),
+        mockBridge.mutate({ kind: "ensureGroup", id: "g-two", name: "Two", subId: null }),
+      ]);
+      // The first intent's reply cannot know about the second; the second runs on top
+      // of it, and the state keeps both.
+      expect(first.groups.some((g) => g.id === "g-one")).toBe(true);
+      expect(first.groups.some((g) => g.id === "g-two")).toBe(false);
+      expect(second.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
+      const after = await mockBridge.readState();
+      expect(after.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
   it("exports unpinned profile and refuses pinned tuic or spki profile", async () => {
-    const unpinnedTuic = {
-      protocol: "tuic",
-      meta: { id: "t1", remarks: "TuicNode" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-    } as Profile;
+    const tuicBase = emptyProfile("tuic") as ProfileOf<"tuic">;
+    const unpinnedTuic: ProfileOf<"tuic"> = {
+      ...tuicBase,
+      meta: { ...tuicBase.meta, id: "t1", remarks: "TuicNode" },
+      endpoint: { ...tuicBase.endpoint, address: "1.2.3.4", port: 443 },
+    };
     expect(await mockBridge.buildShareLink(unpinnedTuic)).toContain("tuic://");
 
-    const pinnedTuic = {
-      protocol: "tuic",
-      meta: { id: "t2", remarks: "PinnedTuic" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { pcs: "abcdef" },
-    } as unknown as Profile;
+    const pinnedTuic: ProfileOf<"tuic"> = {
+      ...unpinnedTuic,
+      meta: { ...unpinnedTuic.meta, id: "t2", remarks: "PinnedTuic" },
+      tls: { ...unpinnedTuic.tls, pcs: "abcdef" },
+    };
     await expect(mockBridge.buildShareLink(pinnedTuic)).rejects.toThrow(
       "tuic share links do not support TLS pinning",
     );
 
-    const spkiVless = {
-      protocol: "vless",
-      meta: { id: "v1", remarks: "SpkiVless" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "tls", pcs: "abcdef", pcsKind: "spki" },
-    } as unknown as Profile;
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const spkiVless: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: { ...vlessBase.meta, id: "v1", remarks: "SpkiVless" },
+      endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...vlessBase.tls, security: "tls", pcs: "abcdef", pcsKind: "spki" },
+    };
     await expect(mockBridge.buildShareLink(spkiVless)).rejects.toThrow(
       "vless share links do not support public key (SPKI) pinning",
     );
@@ -68,54 +124,966 @@ describe("mockBridge", () => {
 
   it("uses the same effective pin and validation as share export", async () => {
     const validPin = "0123456789abcdef".repeat(4);
-    const malformedVless = {
-      protocol: "vless",
-      meta: { id: "v2", remarks: "Malformed" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "tls", pcs: "bad", pcsKind: "cert" },
-    } as unknown as Profile;
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const malformedVless: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: { ...vlessBase.meta, id: "v2", remarks: "Malformed" },
+      endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...vlessBase.tls, security: "tls", pcs: "bad", pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(malformedVless)).rejects.toThrow(
       "vless share link has an unreadable TLS pin",
     );
 
-    const noncanonicalVless = {
+    const noncanonicalVless: ProfileOf<"vless"> = {
       ...malformedVless,
-      tls: { security: "tls", pcs: `${"A".repeat(42)}B=`, pcsKind: "cert" },
-    } as unknown as Profile;
+      tls: { ...malformedVless.tls, security: "tls", pcs: `${"A".repeat(42)}B=`, pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(noncanonicalVless)).rejects.toThrow(
       "vless share link has an unreadable TLS pin",
     );
 
-    const prefixedBase64 = {
+    const prefixedBase64: ProfileOf<"vless"> = {
       ...malformedVless,
-      tls: { security: "tls", pcs: `sha256- ${"A".repeat(43)}=`, pcsKind: "cert" },
-    } as unknown as Profile;
+      tls: {
+        ...malformedVless.tls,
+        security: "tls",
+        pcs: `sha256- ${"A".repeat(43)}=`,
+        pcsKind: "cert",
+      },
+    };
     await expect(mockBridge.buildShareLink(prefixedBase64)).resolves.toContain("vless://");
 
-    const dormantLeaf = {
+    const dormantLeaf: ProfileOf<"vless"> = {
       ...malformedVless,
-      meta: { id: "v3", remarks: "Dormant" },
-      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
-    } as unknown as Profile;
+      meta: { ...malformedVless.meta, id: "v3", remarks: "Dormant" },
+      tls: { ...malformedVless.tls, security: "none", pcs: validPin, pcsKind: "leafcert" },
+    };
     await expect(mockBridge.buildShareLink(dormantLeaf)).resolves.toContain("vless://");
 
-    const hysteria = {
-      protocol: "hysteria2",
-      meta: { id: "h1", remarks: "Hysteria" },
-      endpoint: { address: "1.2.3.4", port: 443 },
+    const hysteriaBase = emptyProfile("hysteria2") as ProfileOf<"hysteria2">;
+    const hysteria: ProfileOf<"hysteria2"> = {
+      ...hysteriaBase,
+      meta: { ...hysteriaBase.meta, id: "h1", remarks: "Hysteria" },
+      endpoint: { ...hysteriaBase.endpoint, address: "1.2.3.4", port: 443 },
       pinSha256: validPin,
-      tls: { security: "none", pcs: validPin, pcsKind: "leafcert" },
-    } as unknown as Profile;
+      tls: { ...hysteriaBase.tls, security: "none", pcs: validPin, pcsKind: "leafcert" },
+    };
     await expect(mockBridge.buildShareLink(hysteria)).resolves.toContain("hysteria2://");
 
-    const shadowtls = {
-      protocol: "shadowtls",
-      meta: { id: "s1", remarks: "ShadowTLS" },
-      endpoint: { address: "1.2.3.4", port: 443 },
-      tls: { security: "none", pcs: validPin, pcsKind: "cert" },
-    } as unknown as Profile;
+    const shadowtlsBase = emptyProfile("shadowtls") as ProfileOf<"shadowtls">;
+    const shadowtls: ProfileOf<"shadowtls"> = {
+      ...shadowtlsBase,
+      meta: { ...shadowtlsBase.meta, id: "s1", remarks: "ShadowTLS" },
+      endpoint: { ...shadowtlsBase.endpoint, address: "1.2.3.4", port: 443 },
+      tls: { ...shadowtlsBase.tls, security: "none", pcs: validPin, pcsKind: "cert" },
+    };
     await expect(mockBridge.buildShareLink(shadowtls)).rejects.toThrow(
       "shadowtls share links do not support TLS pinning",
     );
+  });
+
+  it("resolves route assignments and subscription ownership from mock state", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const next = await mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-prov",
+        name: "  Provider  ",
+        subId: "s-test",
+      });
+      expect(next.groups.some((g) => g.id === "g-prov" && g.name === "Provider")).toBe(true);
+
+      const reused = await mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-dup",
+        name: "provider",
+        subId: "s-other",
+      });
+      expect(reused.groups.some((g) => g.id === "g-dup")).toBe(false);
+
+      const assignments = await mockBridge.resolveRoutes();
+      for (const p of reused.profiles) {
+        expect(assignments[p.meta.id]).toBeDefined();
+      }
+
+      const ownership = await mockBridge.subOwnership("missing-sub");
+      expect(ownership).toEqual({ emptyOwnedGroup: null, providerConfigCount: 0 });
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("handles __proto__ profile IDs, Rust whitespace trimming, empty sourceSubId, immutable legacy routes, and duplicate profile IDs", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+      const protoProfile: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "__proto__", remarks: "Proto", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      };
+      const assignments = await resolveRouteAssignments([protoProfile], before.routes);
+      expect(Object.keys(assignments)).toEqual(["__proto__"]);
+      expect(Object.entries(assignments)).toEqual([
+        ["__proto__", { routeId: "route-default", reason: "default" }],
+      ]);
+      expect(Object.getOwnPropertyDescriptor(assignments, "__proto__")?.value).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+
+      const inputRoutes = [...before.routes];
+      const initialBlocks = [...(inputRoutes[0].blocks ?? [])];
+      const normalized = await normalizeRoutes({
+        ...before,
+        routes: inputRoutes,
+        routingRules: [
+          {
+            id: "r1",
+            remarks: "",
+            enabled: true,
+            outboundTag: "direct",
+            domain: ["example.com"],
+            ip: null,
+            port: null,
+            network: null,
+            protocol: null,
+            process: null,
+            packageName: null,
+            sourceIp: null,
+          },
+        ],
+      });
+      expect(inputRoutes[0].blocks).toEqual(initialBlocks);
+      expect(normalized.routes[0].blocks).toHaveLength(initialBlocks.length + 1);
+
+      let state = await applyMutation(before, {
+        kind: "ensureGroup",
+        id: "g-prov",
+        name: "Provider",
+        subId: null,
+      });
+      state = await applyMutation(state, {
+        kind: "ensureGroup",
+        id: "g-bom",
+        name: "\uFEFFProvider",
+        subId: null,
+      });
+      expect(state.groups.some((g) => g.id === "g-bom")).toBe(true);
+      const unchanged = await applyMutation(state, {
+        kind: "ensureGroup",
+        id: "g-ws",
+        name: " \t\n ",
+        subId: null,
+      });
+      expect(unchanged.groups).toHaveLength(state.groups.length);
+
+      const withEmptyOwner = {
+        ...state,
+        ruleBlocks: [
+          {
+            id: "b-empty-owner",
+            name: "Pkg",
+            rules: [],
+            sourceSubId: "",
+          },
+        ],
+      };
+      const imported = await applyMutation(withEmptyOwner, {
+        kind: "importRoutePackage",
+        id: "r-pkg",
+        package: {
+          name: "Pkg Route",
+          finalOutbound: "proxy",
+          blocks: [{ name: "Pkg", rules: [], enabled: true }],
+        },
+      });
+      expect(imported.ruleBlocks).toHaveLength(2);
+      expect(imported.routes.find((r) => r.id === "r-pkg")?.blocks).toEqual([
+        { blockId: "block", enabled: true },
+      ]);
+
+      const p1: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "dup-1", remarks: "One", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      };
+      const withP1 = await applyMutation(before, { kind: "addProfiles", profiles: [p1] });
+      await expect(
+        applyMutation(withP1, {
+          kind: "addProfiles",
+          profiles: [{ ...p1, meta: { ...p1.meta, groupId: "g-other" } }],
+        }),
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
+        applyMutation(before, {
+          kind: "replaceState",
+          state: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
+        }),
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
+        applyMutation(withP1, {
+          kind: "cloneProfile",
+          id: "dup-1",
+          newId: "dup-1",
+          remarks: "Copy",
+        }),
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "merge",
+          incoming: { ...before, profiles: [p1, p1], schemaVersion: 0 } as AppState_Serialize,
+        }),
+      ).rejects.toThrow("duplicate profile id: dup-1");
+      await expect(
+        mockBridge.mutate({
+          kind: "cloneProfile",
+          id: before.profiles[0].meta.id,
+          newId: before.profiles[0].meta.id,
+          remarks: "Copy",
+        }),
+      ).rejects.toThrow(`duplicate profile id: ${before.profiles[0].meta.id}`);
+
+      // Duplicate profile IDs keep the first route assignment (matching Rust route_for).
+      const dupFirst: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "dup-route", remarks: "First", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.4", port: 443 },
+        uuid: "u1",
+      };
+      const dupSecond: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "dup-route", remarks: "Second", groupId: "g-team" },
+        endpoint: { ...vlessBase.endpoint, address: "1.2.3.5", port: 443 },
+        uuid: "u2",
+      };
+      const dupAssignments = await resolveRouteAssignments(
+        [dupFirst, dupSecond],
+        [
+          ...before.routes,
+          {
+            id: "r-team",
+            name: "Team",
+            enabled: true,
+            profiles: [],
+            groups: ["g-team"],
+            blocks: [],
+            finalOutbound: "proxy",
+            sourceSubId: null,
+          },
+        ],
+      );
+      expect(dupAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+
+      // Duplicate profile IDs keep the first absent route when the first entry has no route.
+      const absentAssignments = await resolveRouteAssignments(
+        [dupFirst, dupSecond],
+        [
+          {
+            id: "r-team",
+            name: "Team",
+            enabled: true,
+            profiles: [],
+            groups: ["g-team"],
+            blocks: [],
+            finalOutbound: "proxy",
+            sourceSubId: null,
+          },
+        ],
+      );
+      expect(absentAssignments["dup-route"]).toBeUndefined();
+
+      // Unnormalized state with a profile listed on a disabled default route reports "default"
+      // fallback, while an enabled default route pin reports "profile".
+      const disabledDefaultAssignments = await resolveRouteAssignments(
+        [dupFirst],
+        [
+          {
+            ...before.routes[0],
+            enabled: false,
+            profiles: ["dup-route"],
+          },
+        ],
+      );
+      expect(disabledDefaultAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "default",
+      });
+      const enabledDefaultAssignments = await resolveRouteAssignments(
+        [dupFirst],
+        [
+          {
+            ...before.routes[0],
+            enabled: true,
+            profiles: ["dup-route"],
+          },
+        ],
+      );
+      expect(enabledDefaultAssignments["dup-route"]).toEqual({
+        routeId: "route-default",
+        reason: "profile",
+      });
+
+      // importBackup allows duplicate entries for already-existing profile IDs (discarded on restore)
+      // while still rejecting duplicate IDs among newly added profiles, including in merge mode
+      // when the first entry matches an existing profile by identity.
+      const newProfile: ProfileOf<"vless"> = {
+        ...vlessBase,
+        meta: { ...vlessBase.meta, id: "new-unique", remarks: "New", groupId: "g-main" },
+        endpoint: { ...vlessBase.endpoint, address: "9.9.9.9", port: 443 },
+        uuid: "u-new",
+      };
+      const restored = await applyMutation(before, {
+        kind: "importBackup",
+        mode: "replace",
+        incoming: {
+          ...before,
+          profiles: [before.profiles[0], before.profiles[0], newProfile],
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      const existingMatches = restored.profiles.filter(
+        (p) => p.meta.id === before.profiles[0].meta.id,
+      );
+      expect(existingMatches).toHaveLength(1);
+      expect(existingMatches[0]).toEqual(before.profiles[0]);
+      expect(restored.profiles.some((p) => p.meta.id === "new-unique")).toBe(true);
+      await expect(
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "replace",
+          incoming: {
+            ...before,
+            profiles: [before.profiles[0], newProfile, newProfile],
+            schemaVersion: 0,
+          } as AppState_Serialize,
+        }),
+      ).rejects.toThrow("duplicate profile id: new-unique");
+      const sameIdentityDup = {
+        ...before.profiles[0],
+        meta: { ...before.profiles[0].meta, id: "dup-after-identity" },
+      } as Profile;
+      const distinctDup = {
+        ...newProfile,
+        meta: { ...newProfile.meta, id: "dup-after-identity" },
+      } as Profile;
+      await expect(
+        applyMutation(before, {
+          kind: "importBackup",
+          mode: "merge",
+          incoming: {
+            ...before,
+            profiles: [sameIdentityDup, distinctDup],
+            schemaVersion: 0,
+          } as AppState_Serialize,
+        }),
+      ).rejects.toThrow("duplicate profile id: dup-after-identity");
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("preserves state.activeId on stop and rejects port collisions in mutate and importBackup", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const targetId = before.profiles[0].meta.id;
+      await mockBridge.start(targetId);
+      await mockBridge.mutate({
+        kind: "setSettings",
+        settings: { ...before.settings, localSocksPort: 10808, localHttpPort: 10809 },
+      });
+      expect((await mockBridge.status()).pendingRestart).toBe(true);
+
+      const stopped = await mockBridge.stop();
+      expect(stopped.state).toBe("stopped");
+      expect(stopped.activeId).toBeNull();
+      expect(stopped.pendingRestart).toBe(false);
+      expect((await mockBridge.readState()).activeId).toBe(targetId);
+
+      const restarted = await mockBridge.restart();
+      expect(restarted.state).toBe("connected");
+      expect(restarted.activeId).toBe(targetId);
+
+      const collidingSettings = {
+        ...before.settings,
+        localSocksPort: 10808,
+        localHttpPort: 10808,
+      };
+      await expect(
+        mockBridge.mutate({ kind: "setSettings", settings: collidingSettings }),
+      ).rejects.toThrow("SOCKS and HTTP ports are both 10808");
+
+      const collidingBackup = {
+        ...before,
+        settings: collidingSettings,
+        schemaVersion: 0,
+      } as AppState_Serialize;
+      await expect(mockBridge.importBackup(collidingBackup, "replace")).rejects.toThrow(
+        "SOCKS and HTTP ports are both 10808",
+      );
+
+      // An existing SOCKS/HTTP collision must not mask a newly introduced PAC collision
+      // when PAC is enabled, while leaving PAC disabled allows unrelated PAC port edits.
+      const existingCollisionState = {
+        ...before,
+        settings: {
+          ...before.settings,
+          localSocksPort: 10808,
+          localHttpPort: 10808,
+          localPacPort: 10811,
+        },
+      };
+      const addedPacCollision = {
+        ...existingCollisionState.settings,
+        localPacPort: 10808,
+      };
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          { kind: "setSettings", settings: addedPacCollision },
+          true,
+        ),
+      ).rejects.toThrow("SOCKS and PAC ports are both 10808");
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          { kind: "setSettings", settings: addedPacCollision },
+          false,
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        applyMutation(
+          existingCollisionState,
+          {
+            kind: "setSettings",
+            settings: {
+              ...existingCollisionState.settings,
+              localSocksPort: 10809,
+              localHttpPort: 10809,
+            },
+          },
+          false,
+        ),
+      ).rejects.toThrow("SOCKS and HTTP ports are both 10809");
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("reconciles serviceState.activeId across applySubscription replacement, disappearance, via change, and unrelated profiles", async () => {
+    const before = await mockBridge.readState();
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
+    const subUrl = "https://sub.example/test";
+    const tag = subUrl.slice(0, 20);
+    const sub = {
+      id: "s-reconcile",
+      remarks: "Reconcile",
+      url: subUrl,
+      enabled: true,
+      groupId: "g-main",
+      autoUpdate: false,
+      interval: 360,
+      allowInsecure: false,
+      userAgent: "",
+      filter: "",
+      updateMode: "auto" as const,
+      lastUpdated: "",
+      count: 0,
+      lastError: null,
+      prevProfile: null,
+      nextProfile: null,
+      provider: null,
+      manualTitle: false,
+      providerIntervalHours: null,
+      intervalOverride: false,
+      requestTimeoutSecs: null,
+      bodyEncrypted: false,
+      warnings: [],
+      lastErrorKind: null,
+      request: {},
+      client: "happ" as const,
+      pendingChanges: [],
+      decisions: [],
+      audit: [],
+      fallbackUrl: null,
+      insecureByProvider: false,
+      allowProviderConfigs: false,
+    };
+    const oldSubProfile: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: {
+        ...vlessBase.meta,
+        id: "p-sub-old",
+        remarks: `Fetched #1 (${tag})`,
+        groupId: "g-main",
+        subId: sub.id,
+      },
+      endpoint: { ...vlessBase.endpoint, address: "old.example.com", port: 443 },
+      uuid: "u-old",
+    };
+    const goneSubProfile: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: {
+        ...trojanBase.meta,
+        id: "p-sub-gone",
+        remarks: "Removed Node",
+        groupId: "g-main",
+        subId: sub.id,
+      },
+      endpoint: { ...trojanBase.endpoint, address: "gone.example.com", port: 443 },
+      password: "pw",
+    };
+    const manualProfile: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: {
+        ...vlessBase.meta,
+        id: "p-manual",
+        remarks: "Manual",
+        groupId: "g-main",
+        subId: null,
+      },
+      endpoint: { ...vlessBase.endpoint, address: "manual.example.com", port: 443 },
+      uuid: "u-manual",
+    };
+    const chainedManual: ProfileOf<"vless"> = {
+      ...manualProfile,
+      meta: {
+        ...manualProfile.meta,
+        id: "p-chained",
+        remarks: "Chained",
+        via: "p-sub-old",
+      },
+    };
+
+    try {
+      // 1. Replaced active subscription profile restarts on the replacement id.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [oldSubProfile, manualProfile],
+          activeId: oldSubProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(oldSubProfile.meta.id);
+      const afterReplace = await mockBridge.applySubscription(sub.id);
+      expect(afterReplace.activeId).toBeTruthy();
+      expect(afterReplace.activeId).not.toBe(oldSubProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: afterReplace.activeId,
+      });
+
+      // 2. Disappeared running subscription profile stops the service.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [goneSubProfile, manualProfile],
+          activeId: goneSubProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(goneSubProfile.meta.id);
+      const afterGone = await mockBridge.applySubscription(sub.id);
+      expect(afterGone.activeId).toBeNull();
+      expect(await mockBridge.status()).toMatchObject({
+        state: "stopped",
+        activeId: null,
+      });
+
+      // 3. Unrelated running profile stays connected without interruption or clearing pendingRestart.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [oldSubProfile, manualProfile],
+          activeId: manualProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(manualProfile.meta.id);
+      await mockBridge.mutate({
+        kind: "setSettings",
+        settings: { ...before.settings, fragment: !before.settings.fragment },
+      });
+      expect((await mockBridge.status()).pendingRestart).toBe(true);
+      await mockBridge.applySubscription(sub.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: manualProfile.meta.id,
+        pendingRestart: true,
+      });
+
+      // 4. Running profile whose via hop was replaced restarts on itself, clears pendingRestart,
+      // and preserves a distinct saved state.activeId.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [oldSubProfile, manualProfile, chainedManual],
+          activeId: chainedManual.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(chainedManual.meta.id);
+      await mockBridge.mutate({
+        kind: "setSettings",
+        settings: { ...before.settings, fragment: !before.settings.fragment },
+      });
+      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
+      expect((await mockBridge.status()).pendingRestart).toBe(true);
+      const afterVia = await mockBridge.applySubscription(sub.id);
+      const updatedChained = afterVia.profiles.find((p) => p.meta.id === chainedManual.meta.id);
+      expect(updatedChained?.meta.via).toBeTruthy();
+      expect(updatedChained?.meta.via).not.toBe(oldSubProfile.meta.id);
+      expect(afterVia.activeId).toBe(manualProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: chainedManual.meta.id,
+        pendingRestart: false,
+      });
+
+      // 5. A running subscription profile that is not the saved selection restarts on its
+      // own replacement, and the saved selection stays what the WASM refresh made it.
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [oldSubProfile, manualProfile],
+          activeId: manualProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(oldSubProfile.meta.id);
+      // The saved selection moves elsewhere while the subscription profile keeps running.
+      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
+      const afterRunningReplace = await mockBridge.applySubscription(sub.id);
+      const runningReplacement = afterRunningReplace.profiles.find((p) =>
+        p.meta.remarks.startsWith("Fetched #1"),
+      );
+      expect(runningReplacement).toBeDefined();
+      expect(afterRunningReplace.activeId).toBe(manualProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: runningReplacement?.meta.id,
+      });
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  }, 15_000);
+
+  it("writes the intent it was handed, even if the caller mutates it afterwards", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const ids = [before.profiles[0].meta.id];
+      const pending = mockBridge.mutate({ kind: "removeProfiles", ids });
+      ids[0] = "someone-else";
+      const next = await pending;
+      expect(next.profiles.some((p) => p.meta.id === before.profiles[0].meta.id)).toBe(false);
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("imports the backup it was handed, even if the caller mutates it while queued", async () => {
+    const before = await mockBridge.readState();
+    try {
+      // The import queues behind this edit, so the caller has time to change the backup.
+      const blocker = mockBridge.mutate({
+        kind: "ensureGroup",
+        id: "g-blocker",
+        name: "Blocker",
+        subId: null,
+      });
+      const backup = {
+        ...before,
+        profiles: [before.profiles[0]],
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "g-imported", name: "Imported" },
+        ],
+        schemaVersion: 0,
+      } as AppState_Serialize;
+      const pending = mockBridge.importBackup(backup, "replace");
+      backup.groups = [];
+      backup.profiles = [];
+      await blocker;
+      const restored = await pending;
+      // The clone's content landed: the import did not see the emptied backup.
+      expect(restored.state.groups.map((g) => g.id)).toContain("g-imported");
+      expect(restored.state.profiles).toHaveLength(before.profiles.length);
+    } finally {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("returns a detached state from importBackup", async () => {
+    const before = await mockBridge.readState();
+    try {
+      const backup = {
+        ...before,
+        activeId: before.profiles[0].meta.id,
+        schemaVersion: 0,
+      } as AppState_Serialize;
+      const restored = await mockBridge.importBackup(backup, "replace");
+      const originalRemarks = restored.state.profiles[0].meta.remarks;
+      const originalPort = restored.state.settings.localSocksPort;
+
+      restored.state.activeId = "mutated-by-caller";
+      restored.state.profiles[0].meta.remarks = "Mutated By Caller";
+      restored.state.settings.localSocksPort = 19999;
+
+      const internalAfterCallerEdit = await mockBridge.readState();
+      expect(internalAfterCallerEdit.activeId).toBe(before.profiles[0].meta.id);
+      expect(internalAfterCallerEdit.profiles[0].meta.remarks).toBe(originalRemarks);
+      expect(internalAfterCallerEdit.settings.localSocksPort).toBe(originalPort);
+
+      const secondId = before.profiles[1]?.meta.id ?? before.profiles[0].meta.id;
+      await mockBridge.start(secondId);
+      expect(restored.state.activeId).toBe("mutated-by-caller");
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("resolves CARGO_BUILD_TARGET_DIR and CARGO_TARGET_DIR to the same wasm path", () => {
+    const repoRoot = resolve(__dirname, "../../../..");
+    const fromTargetDir = wasmPath(repoRoot, { ...process.env, CARGO_TARGET_DIR: "custom-target" });
+    const fromBuildTargetDir = wasmPath(repoRoot, {
+      ...process.env,
+      CARGO_TARGET_DIR: undefined,
+      CARGO_BUILD_TARGET_DIR: "custom-target",
+    });
+    expect(fromTargetDir).toBe(fromBuildTargetDir);
+    expect(fromTargetDir).toBe(
+      resolve(repoRoot, "custom-target/wasm32-unknown-unknown/release/kasumi_wasm.wasm"),
+    );
+
+    const failingExec = () => {
+      throw new Error("cargo unavailable");
+    };
+    const expectedFallback = resolve(
+      repoRoot,
+      "fallback-target/wasm32-unknown-unknown/release/kasumi_wasm.wasm",
+    );
+    const fromFallbackTargetDir = resolveCargoWasmPath(
+      repoRoot,
+      { CARGO_TARGET_DIR: "fallback-target" },
+      { execFileSync: failingExec, resolve },
+    );
+    const fromFallbackBuildTargetDir = resolveCargoWasmPath(
+      repoRoot,
+      { CARGO_BUILD_TARGET_DIR: "fallback-target" },
+      { execFileSync: failingExec, resolve },
+    );
+    expect(fromFallbackTargetDir).toBe(expectedFallback);
+    expect(fromFallbackBuildTargetDir).toBe(expectedFallback);
+  });
+
+  it("honors dedupOnUpdate in applySubscriptionProfiles", async () => {
+    const before = await mockBridge.readState();
+    const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
+    const sub = {
+      id: "s-dedup",
+      remarks: "Dedup",
+      url: "https://sub.example/dedup",
+      enabled: true,
+      groupId: "g-main",
+      autoUpdate: false,
+      interval: 360,
+      allowInsecure: false,
+      userAgent: "",
+      filter: "",
+      updateMode: "auto" as const,
+      lastUpdated: "",
+      count: 0,
+      lastError: null,
+      prevProfile: null,
+      nextProfile: null,
+      provider: null,
+      manualTitle: false,
+      providerIntervalHours: null,
+      intervalOverride: false,
+      requestTimeoutSecs: null,
+      bodyEncrypted: false,
+      warnings: [],
+      lastErrorKind: null,
+      request: {},
+      client: "happ" as const,
+      pendingChanges: [],
+      decisions: [],
+      audit: [],
+      fallbackUrl: null,
+      insecureByProvider: false,
+      allowProviderConfigs: false,
+    };
+    const dupA: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: { ...trojanBase.meta, id: "dup-a", remarks: "Dup A", groupId: "g-main" },
+      endpoint: { ...trojanBase.endpoint, address: "dup.example.com", port: 443 },
+      password: "pw",
+    };
+    const dupB: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: { ...trojanBase.meta, id: "dup-b", remarks: "Dup B", groupId: "g-main" },
+      endpoint: { ...trojanBase.endpoint, address: "dup.example.com", port: 443 },
+      password: "pw",
+    };
+    const baseState = {
+      ...before,
+      subscriptions: [sub],
+      profiles: [],
+      activeId: null,
+    };
+
+    const deduped = await applySubscriptionProfiles(
+      { ...baseState, settings: { ...before.settings, dedupOnUpdate: true } },
+      sub.id,
+      [dupA, dupB],
+      "2026-06-14T00:00:00Z",
+    );
+    expect(deduped.profiles).toHaveLength(1);
+
+    const keptBoth = await applySubscriptionProfiles(
+      { ...baseState, settings: { ...before.settings, dedupOnUpdate: false } },
+      sub.id,
+      [dupA, dupB],
+      "2026-06-14T00:00:00Z",
+    );
+    expect(keptBoth.profiles).toHaveLength(2);
+  });
+
+  it("rejects a queued start when an overlapping subscription refresh removes the profile", async () => {
+    const before = await mockBridge.readState();
+    const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
+    const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
+    const sub = {
+      id: "s-race",
+      remarks: "Race",
+      url: "https://sub.example/race",
+      enabled: true,
+      groupId: "g-main",
+      autoUpdate: false,
+      interval: 360,
+      allowInsecure: false,
+      userAgent: "",
+      filter: "",
+      updateMode: "auto" as const,
+      lastUpdated: "",
+      count: 0,
+      lastError: null,
+      prevProfile: null,
+      nextProfile: null,
+      provider: null,
+      manualTitle: false,
+      providerIntervalHours: null,
+      intervalOverride: false,
+      requestTimeoutSecs: null,
+      bodyEncrypted: false,
+      warnings: [],
+      lastErrorKind: null,
+      request: {},
+      client: "happ" as const,
+      pendingChanges: [],
+      decisions: [],
+      audit: [],
+      fallbackUrl: null,
+      insecureByProvider: false,
+      allowProviderConfigs: false,
+    };
+    const goneSubProfile: ProfileOf<"trojan"> = {
+      ...trojanBase,
+      meta: {
+        ...trojanBase.meta,
+        id: "p-sub-gone",
+        remarks: "Removed Node",
+        groupId: "g-main",
+        subId: sub.id,
+      },
+      endpoint: { ...trojanBase.endpoint, address: "gone.example.com", port: 443 },
+      password: "pw",
+    };
+    const manualProfile: ProfileOf<"vless"> = {
+      ...vlessBase,
+      meta: {
+        ...vlessBase.meta,
+        id: "p-manual",
+        remarks: "Manual",
+        groupId: "g-main",
+        subId: null,
+      },
+      endpoint: { ...vlessBase.endpoint, address: "manual.example.com", port: 443 },
+      uuid: "u-manual",
+    };
+
+    try {
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: {
+          ...before,
+          subscriptions: [sub],
+          profiles: [goneSubProfile, manualProfile],
+          activeId: manualProfile.meta.id,
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await mockBridge.start(manualProfile.meta.id);
+
+      const refreshPromise = mockBridge.applySubscription(sub.id);
+      const startPromise = mockBridge.start(goneSubProfile.meta.id);
+      await expect(refreshPromise).resolves.toBeDefined();
+      await expect(startPromise).rejects.toThrow(`profile not found: ${goneSubProfile.meta.id}`);
+
+      expect((await mockBridge.readState()).activeId).toBe(manualProfile.meta.id);
+      expect(await mockBridge.status()).toMatchObject({
+        state: "connected",
+        activeId: manualProfile.meta.id,
+      });
+    } finally {
+      await mockBridge.stop();
+      await mockBridge.mutate({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
   });
 });

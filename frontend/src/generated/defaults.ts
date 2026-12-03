@@ -539,6 +539,75 @@ export const EMPTY_PROFILES = {
   }
 } as unknown as Record<Protocol, Profile>;
 
+/** Per-network default transport templates, single-sourced from Rust `Transport`. */
+export const EMPTY_TRANSPORTS = {
+  "grpc": {
+    "authority": "",
+    "healthCheckTimeout": 0,
+    "idleTimeout": 0,
+    "initialWindowSize": 0,
+    "kind": "grpc",
+    "mode": "",
+    "permitWithoutStream": false,
+    "pingTimeout": 0,
+    "serviceName": "",
+    "userAgent": ""
+  },
+  "h2": {
+    "host": "",
+    "idleTimeout": 0,
+    "kind": "h2",
+    "path": "",
+    "pingTimeout": 0
+  },
+  "httpupgrade": {
+    "acceptProxyProtocol": false,
+    "earlyData": 0,
+    "headers": {},
+    "host": "",
+    "kind": "httpupgrade",
+    "path": ""
+  },
+  "kcp": {
+    "cwndMultiplier": 0,
+    "downlink": 0,
+    "headerType": "none",
+    "kind": "kcp",
+    "maxSendingWindow": 0,
+    "mtu": 0,
+    "seed": "",
+    "tti": 0,
+    "uplink": 0
+  },
+  "quic": {
+    "headerType": "none",
+    "kind": "quic"
+  },
+  "tcp": {
+    "headerType": "none",
+    "host": "",
+    "kind": "tcp",
+    "path": ""
+  },
+  "ws": {
+    "acceptProxyProtocol": false,
+    "earlyData": 0,
+    "earlyDataHeader": "",
+    "headers": {},
+    "heartbeatPeriod": 0,
+    "host": "",
+    "kind": "ws",
+    "path": ""
+  },
+  "xhttp": {
+    "extra": "",
+    "host": "",
+    "kind": "xhttp",
+    "mode": "",
+    "path": ""
+  }
+} satisfies { [K in Transport["kind"]]: Extract<Transport, { kind: K }> };
+
 /** Default advanced settings (serde defaults; the single source of settings defaults). */
 export const DEFAULT_ADVANCED_SETTINGS = {
   "allowNonLocalhost": false,

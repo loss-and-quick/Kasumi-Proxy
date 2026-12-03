@@ -20,8 +20,15 @@ type BridgeMock = {
 };
 
 import { SCHEMA_VERSION } from "../generated/defaults";
-import { applyMutation, routingPackage } from "../lib/apply-mutation";
-import { DEFAULT_ROUTE_ID, exportRoutePackage, newRoute, parseRoutePackage } from "../lib/routes";
+import {
+  applyMutation,
+  buildRouteShare,
+  parseRoutePackage,
+  resolveRouteAssignments,
+  routingPackage,
+  subOwnership,
+} from "../lib/kasumi-wasm";
+import { DEFAULT_ROUTE_ID, newRoute } from "../lib/routes";
 import { uid } from "../lib/utils";
 import { EMPTY_SETTINGS } from "./defaults";
 
@@ -206,6 +213,11 @@ function createBridgeMock(): BridgeMock {
     catchAllRules: vi.fn(async (rules: RoutingRule[]) =>
       rules.map((r) => r.enabled && r.port === "1-65535"),
     ),
+    resolveRoutes: vi.fn<Bridge["resolveRoutes"]>(async () => ({})),
+    subOwnership: vi.fn<Bridge["subOwnership"]>(async () => ({
+      emptyOwnedGroup: null,
+      providerConfigCount: 0,
+    })),
     validateAssetDraft: vi.fn<Bridge["validateAssetDraft"]>(async () => []),
     analyzeRuleBlocks: vi.fn<Bridge["analyzeRuleBlocks"]>(async (blocks) =>
       blocks.map((b) => ({
@@ -296,6 +308,14 @@ beforeEach(async () => {
     return applyMutation(prev, intent);
   };
   bridge.mutate.mockImplementation(emulate);
+  bridge.resolveRoutes.mockImplementation(async () => {
+    const s = useAppStore.getState();
+    return resolveRouteAssignments(s.profiles, s.routes);
+  });
+  bridge.subOwnership.mockImplementation(async (subId) => {
+    const s = useAppStore.getState();
+    return subOwnership(s.groups, s.profiles, s.subscriptions, subId);
+  });
   // The restore command applies the same intent and reports nothing left out.
   bridge.importBackup.mockImplementation(async (incoming, mode) => ({
     state: {
@@ -547,8 +567,14 @@ describe("useAppStore", () => {
       activeId: null,
     });
     const { saveSubscription } = useAppStore.getState();
-    // An empty name stands for the subscription's own.
+    // An empty name stands for the subscription's own, dispatched in one atomic upsertSub.
     await saveSubscription(makeSub({ id: "s1", remarks: "Provider" }), { newName: "" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate.mock.calls[0][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s1", groupId: null },
+      createGroup: { name: "Provider" },
+    });
     let { groups, subscriptions } = useAppStore.getState();
     const made = groups.find((g) => g.name === "Provider");
     expect(made?.subId).toBe("s1");
@@ -556,9 +582,36 @@ describe("useAppStore", () => {
 
     // The same name, in another case, lands in that group instead of a twin.
     await saveSubscription(makeSub({ id: "s2", remarks: "Other" }), { newName: "provider" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(2);
     ({ groups, subscriptions } = useAppStore.getState());
     expect(groups).toHaveLength(2);
     expect(subscriptions[1].groupId).toBe(made?.id);
+
+    // When both newName and remarks are empty, falls back to g-main without createGroup.
+    await saveSubscription(makeSub({ id: "s3", remarks: "   " }), { newName: "  " });
+    expect(bridge.mutate).toHaveBeenCalledTimes(3);
+    expect(bridge.mutate.mock.calls[2][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s3", groupId: "g-main" },
+    });
+    expect(bridge.mutate.mock.calls[2][0]).not.toHaveProperty("createGroup");
+    expect(useAppStore.getState().subscriptions[2].groupId).toBe("g-main");
+
+    // U+FEFF-only newName is treated as blank and falls back to sub.remarks (or g-main if blank).
+    await saveSubscription(makeSub({ id: "s4", remarks: "BomFallback" }), { newName: "\uFEFF" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(4);
+    expect(bridge.mutate.mock.calls[3][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s4", groupId: null },
+      createGroup: { name: "BomFallback" },
+    });
+    await saveSubscription(makeSub({ id: "s5", remarks: "   " }), { newName: "\uFEFF" });
+    expect(bridge.mutate).toHaveBeenCalledTimes(5);
+    expect(bridge.mutate.mock.calls[4][0]).toMatchObject({
+      kind: "upsertSub",
+      subscription: { id: "s5", groupId: "g-main" },
+    });
+    expect(bridge.mutate.mock.calls[4][0]).not.toHaveProperty("createGroup");
   });
 
   it("removeSub takes the group made for it only when asked and left empty", async () => {
@@ -606,7 +659,7 @@ describe("useAppStore", () => {
     it("removes them on save and stops the core that ran one", async () => {
       setUp("c1");
       await save(false);
-      expect(kinds()).toEqual(["upsertSub", "withdrawProviderConfigs"]);
+      expect(kinds()).toEqual(["upsertSub"]);
       const s = useAppStore.getState();
       expect(s.profiles.map((p) => p.meta.id)).toEqual(["v1"]);
       expect(s.subscriptions[0].allowProviderConfigs).toBe(false);
@@ -614,9 +667,28 @@ describe("useAppStore", () => {
       expect(bridge.stop).toHaveBeenCalled();
     });
 
+    it("leaves allowProviderConfigs and provider configs intact when upsertSub fails so Save can be retried", async () => {
+      setUp("c1");
+      bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
+      await expect(save(false)).rejects.toThrow();
+      let s = useAppStore.getState();
+      expect(s.subscriptions[0].allowProviderConfigs).toBe(true);
+      expect(s.profiles.map((p) => p.meta.id)).toEqual(["c1", "v1"]);
+      expect(s.activeId).toBe("c1");
+      expect(bridge.stop).not.toHaveBeenCalled();
+
+      await save(false);
+      s = useAppStore.getState();
+      expect(s.subscriptions[0].allowProviderConfigs).toBe(false);
+      expect(s.profiles.map((p) => p.meta.id)).toEqual(["v1"]);
+      expect(s.activeId).toBeNull();
+      expect(bridge.stop).toHaveBeenCalledTimes(1);
+    });
+
     it("leaves the running core alone when the active profile stays", async () => {
       setUp("v1");
       await save(false);
+      expect(kinds()).toEqual(["upsertSub"]);
       expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["v1"]);
       expect(useAppStore.getState().activeId).toBe("v1");
       expect(bridge.stop).not.toHaveBeenCalled();
@@ -826,12 +898,11 @@ describe("useAppStore", () => {
   it("an imported route reuses a block that is already here", async () => {
     const rule = { id: "r1", remarks: "Ads", enabled: true, outboundTag: "block" };
     useAppStore.setState({ ...withBlock([rule]) });
-    const pkg = parseRoutePackage(
-      exportRoutePackage(
-        { ...newRoute("x", "Shared"), blocks: [{ blockId: "b1", enabled: true }] },
-        useAppStore.getState().ruleBlocks,
-      ),
+    const share = await buildRouteShare(
+      { ...newRoute("x", "Shared"), blocks: [{ blockId: "b1", enabled: true }] },
+      useAppStore.getState().ruleBlocks,
     );
+    const pkg = await parseRoutePackage(share.exportJson);
     expect(pkg).not.toBeNull();
     if (!pkg) return;
     const id = await useAppStore.getState().importRoutePackage(pkg);
@@ -1345,7 +1416,7 @@ describe("useAppStore", () => {
     );
     const s = useAppStore.getState();
     expect(s.settings.mux).toBe(true);
-    expect(s.subscriptions[0].pendingChanges).toEqual([]);
+    expect(s.subscriptions[0].pendingChanges ?? []).toEqual([]);
     expect(s.subscriptions[0].decisions?.[0]).toMatchObject({ digest: "d1", accepted: true });
   });
 
@@ -1378,7 +1449,7 @@ describe("useAppStore", () => {
   it("a Happ routing profile comes in as a route package and reuses an identical block", async () => {
     bridge.readState.mockResolvedValue(makeState());
     await useAppStore.getState().hydrate();
-    const pkg = routingPackage(SCANNED);
+    const pkg = await routingPackage(SCANNED);
 
     const first = await useAppStore.getState().importRoutePackage(pkg);
     const second = await useAppStore.getState().importRoutePackage(pkg);
@@ -1402,7 +1473,7 @@ describe("useAppStore", () => {
   });
 
   it("a route package never shares a provider's block", async () => {
-    const pkg = routingPackage(SCANNED);
+    const pkg = await routingPackage(SCANNED);
     const provider = {
       id: "sub-block-s1",
       name: "Scanned",
@@ -1524,9 +1595,594 @@ describe("useAppStore", () => {
       id: "s1",
       message: "socket closed",
     });
-    expect(useAppStore.getState().subscriptions[0]).toMatchObject({
-      lastError: "socket closed",
-      lastErrorKind: null,
+    expect(useAppStore.getState().subscriptions[0].lastError).toBe("socket closed");
+    expect(useAppStore.getState().subscriptions[0].lastErrorKind ?? null).toBeNull();
+  });
+
+  it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "g-prov", name: "Provider" },
+        ],
+        subscriptions: [makeSub({ id: "s1" })],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+
+    const reusedId = await useAppStore.getState().resolveGroup({ newName: "  provider  " }, "");
+    expect(reusedId).toBe("g-prov");
+    expect(bridge.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "ensureGroup", name: "provider" }),
+    );
+
+    const createdId = await useAppStore.getState().resolveGroup({ newName: "Work" }, "", "s1");
+    expect(createdId).not.toBe("g-main");
+    expect(useAppStore.getState().groups.find((g) => g.id === createdId)).toMatchObject({
+      name: "Work",
+      subId: "s1",
     });
+
+    const orphanId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: "Orphan" }, "", "missing-sub");
+    expect(useAppStore.getState().groups.find((g) => g.id === orphanId)).toEqual({
+      id: orphanId,
+      name: "Orphan",
+    });
+
+    const fallbackId = await useAppStore.getState().resolveGroup({ newName: "   " }, "");
+    expect(fallbackId).toBe("g-main");
+
+    // U+FEFF is not Rust White_Space, so "\uFEFFProvider" creates a distinct group.
+    const bomId = await useAppStore.getState().resolveGroup({ newName: "\uFEFFProvider" }, "");
+    expect(bomId).not.toBe("g-prov");
+    expect(useAppStore.getState().groups.find((g) => g.id === bomId)?.name).toBe("\uFEFFProvider");
+
+    // A U+FEFF-only name is blank to the UI, so the fallback name is used instead —
+    // both parts of a mixed import then land in the same group.
+    const bomOnlyId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: "\uFEFF" }, "Fallback", "s1");
+    expect(useAppStore.getState().groups.find((g) => g.id === bomOnlyId)?.name).toBe("Fallback");
+    const bomOnlyAgainId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: " \uFEFF " }, "Fallback");
+    expect(bomOnlyAgainId).toBe(bomOnlyId);
+  });
+
+  it("refreshes routeAssignments and uses them for routingEditTouchesRunningPath", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bUsed = { id: "b-used", name: "Used", rules: [] };
+    const bOther = { id: "b-other", name: "Other", rules: [] };
+    const rDefault = {
+      ...newRoute(DEFAULT_ROUTE_ID, "Default"),
+      blocks: [{ blockId: "b-used", enabled: true }],
+    };
+    const rWork = {
+      ...newRoute("r-work", "Work"),
+      blocks: [{ blockId: "b-other", enabled: true }],
+    };
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        activeId: "p1",
+        ruleBlocks: [bUsed, bOther],
+        routes: [rDefault, rWork],
+      }),
+    );
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    useAppStore.setState({ toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed");
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+      "The running profile's route is untouched — no restart needed",
+    ]);
+
+    useAppStore.setState({ toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-used", "Used Renamed");
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Switching the active profile's route touches the running path (no "untouched" toast).
+    await useAppStore.getState().setProfileRoute("p1", "r-work");
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-work",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Even when prevActiveRoute exists (default route), if resolveRoutes fails or omits activeId
+    // after saving an unrelated route edit, do not fall back to prevActiveRoute and emit a false
+    // "no restart needed" toast.
+    await useAppStore.getState().setProfileRoute("p1", null);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    useAppStore.setState({ toasts: [] });
+    bridge.resolveRoutes.mockRejectedValueOnce(new Error("read failed"));
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    await useAppStore.getState().setProfileRoute("p1", null);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    useAppStore.setState({ toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({});
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated 2" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // When routeAssignments is unavailable for an active profile, assume rule-block edits touch the running path.
+    useAppStore.setState({ routeAssignments: {}, toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({});
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Again");
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // When no profile is active, unknown routes do not touch a running path.
+    useAppStore.setState({ activeId: null, routeAssignments: {}, toasts: [] });
+    await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Idle");
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+      "The running profile's route is untouched — no restart needed",
+    ]);
+  });
+
+  it("removeSub deletes empty owned group only when deleteGroup is true", async () => {
+    const sub = makeSub({ id: "s1", remarks: "Sub", groupId: "gs" });
+    const ownedGroup = { id: "gs", name: "Sub", subId: "s1" };
+    const p1 = makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } });
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+        subscriptions: [sub],
+        profiles: [p1],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    expect(await bridge.subOwnership("s1")).toEqual({
+      emptyOwnedGroup: ownedGroup,
+      providerConfigCount: 0,
+    });
+
+    await useAppStore.getState().removeSub("s1", false);
+    expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main", "gs"]);
+    expect(useAppStore.getState().groups[1].subId).toBeUndefined();
+
+    // Re-hydrate and delete with deleteGroup: true.
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+        subscriptions: [sub],
+        profiles: [p1],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    await useAppStore.getState().removeSub("s1", true);
+    expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main"]);
+  });
+
+  it("saveSubscription withdraws provider configs when allowProviderConfigs is turned off", async () => {
+    const sub = makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: true });
+    const prov = {
+      ...emptyProfile("custom", "gs"),
+      origin: "provider" as const,
+      raw: '{"outbounds":[]}',
+      meta: { id: "c1", remarks: "Prov", groupId: "gs", subId: "s1", coreType: null, via: null },
+    };
+    bridge.readState.mockResolvedValue(
+      makeState({
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "gs", name: "Sub", subId: "s1" },
+        ],
+        subscriptions: [sub],
+        profiles: [prov],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+    expect(await bridge.subOwnership("s1")).toMatchObject({ providerConfigCount: 1 });
+    bridge.mutate.mockClear();
+
+    await useAppStore
+      .getState()
+      .saveSubscription({ ...sub, allowProviderConfigs: false }, { id: "gs" }, sub);
+
+    expect(bridge.mutate).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "upsertSub",
+      subscription: { ...sub, allowProviderConfigs: false, groupId: "gs" },
+      original: sub,
+    });
+    expect(useAppStore.getState().profiles).toEqual([]);
+    expect(useAppStore.getState().subscriptions[0].allowProviderConfigs).toBe(false);
+  });
+
+  it("suppresses no-restart toast when previous route assignment or route is unknown", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bOther = { id: "b-other", name: "Other", rules: [] };
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    const rOther = {
+      id: "r-other",
+      name: "Other",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b-other", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        ruleBlocks: [bOther],
+        routes: [rDefault, rOther],
+        activeId: "p1",
+      }),
+    );
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: "p1",
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    // Simulate an earlier resolveRoutes failure leaving routeAssignments empty:
+    // even when resolveRoutes succeeds on the edit, prevRouteId was unknown so no false
+    // "no restart needed" toast is emitted.
+    useAppStore.setState({ routeAssignments: {}, toasts: [] });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Also when prevRouteId points to a route missing from state (prevActiveRoute undefined),
+    // no false "no restart needed" toast is emitted.
+    useAppStore.setState({
+      routeAssignments: { p1: { routeId: "r-missing", reason: "profile" } },
+      toasts: [],
+    });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated 2" });
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
+  it("waits for the latest overlapping resolveRoutes refresh before evaluating routingEditTouchesRunningPath", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const bOther = { id: "b-other", name: "Other", rules: [] };
+    const bWork = {
+      id: "b-work",
+      name: "Work",
+      rules: [
+        {
+          id: "r1",
+          remarks: "R1",
+          enabled: true,
+          outboundTag: "direct",
+          domain: ["example.com"],
+        },
+      ],
+    };
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    const rOther = {
+      id: "r-other",
+      name: "Other",
+      enabled: true,
+      profiles: ["p1"],
+      groups: [],
+      blocks: [{ blockId: "b-other", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    const rWork = {
+      id: "r-work",
+      name: "Work",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b-work", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        ruleBlocks: [bOther, bWork],
+        routes: [rDefault, rOther, rWork],
+        activeId: "p1",
+      }),
+    );
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: "p1",
+    });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: "r-other", reason: "profile" },
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-other",
+        reason: "profile",
+      }),
+    );
+
+    const deferred = <T>() => {
+      let resolve!: (v: T) => void;
+      let reject!: (e: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    // Stale-success case: edit starts refreshEdit, then a newer refresh starts before
+    // refreshEdit settles. Settling refreshEdit with stale r-other must keep the edit
+    // pending across a full task turn until refreshNewer resolves with r-work.
+    const editRefreshStarted = deferred<void>();
+    const refreshEdit =
+      deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    const refreshNewer =
+      deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    bridge.resolveRoutes
+      .mockImplementationOnce(() => {
+        editRefreshStarted.resolve();
+        return refreshEdit.promise;
+      })
+      .mockReturnValueOnce(refreshNewer.promise);
+
+    useAppStore.setState({ toasts: [] });
+    let editSettled = false;
+    const editPromise = useAppStore
+      .getState()
+      .saveRoute({ ...rWork, name: "Work 2" })
+      .then(() => {
+        editSettled = true;
+      });
+
+    await editRefreshStarted.promise;
+    useAppStore.setState({ groups: [...useAppStore.getState().groups] });
+
+    refreshEdit.resolve({ p1: { routeId: "r-other", reason: "profile" } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(editSettled).toBe(false);
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    refreshNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
+    await editPromise;
+    expect(editSettled).toBe(true);
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-work",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Stale-failure case: reset initial assignment to r-other, start edit refresh,
+    // supersede it, reject the stale refresh, and verify the edit stays pending across
+    // a full task turn without clearing routeAssignments or emitting a false toast.
+    const resetDone = deferred<void>();
+    bridge.resolveRoutes.mockImplementationOnce(() => {
+      resetDone.resolve();
+      return Promise.resolve({ p1: { routeId: "r-other", reason: "profile" } });
+    });
+    useAppStore.setState({ groups: [...useAppStore.getState().groups], toasts: [] });
+    await resetDone.promise;
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-other",
+        reason: "profile",
+      }),
+    );
+
+    const failRefreshStarted = deferred<void>();
+    const failEdit = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    const okNewer = deferred<Record<string, { routeId: string; reason: "default" | "profile" }>>();
+    bridge.resolveRoutes
+      .mockImplementationOnce(() => {
+        failRefreshStarted.resolve();
+        return failEdit.promise;
+      })
+      .mockReturnValueOnce(okNewer.promise);
+
+    let edit2Settled = false;
+    const edit2Promise = useAppStore
+      .getState()
+      .saveRoute({ ...rWork, name: "Work 3" })
+      .then(() => {
+        edit2Settled = true;
+      });
+
+    await failRefreshStarted.promise;
+    useAppStore.setState({ groups: [...useAppStore.getState().groups] });
+
+    failEdit.reject(new Error("stale failure"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(edit2Settled).toBe(false);
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-other",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    okNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
+    await edit2Promise;
+    expect(edit2Settled).toBe(true);
+    expect(useAppStore.getState().routeAssignments.p1).toEqual({
+      routeId: "r-work",
+      reason: "profile",
+    });
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
+  it("saveSubscription stops or switches when the running service profile is removed even if activeId stayed unchanged", async () => {
+    const config = (id: string): Profile => {
+      const p = emptyProfile("custom", "gs");
+      return { ...p, origin: "provider", meta: { ...p.meta, id, subId: "s1" } } as Profile;
+    };
+    // Simulate service running c1 while store activeId was already switched to v1 (or null).
+    useAppStore.setState({
+      profiles: [config("c1"), makeVless({ meta: { id: "v1", groupId: "gs", subId: "s1" } })],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs", name: "Sub", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: true })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "v1",
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "c1" },
+    });
+
+    await useAppStore
+      .getState()
+      .saveSubscription(makeSub({ id: "s1", groupId: "gs", allowProviderConfigs: false }), {
+        id: "gs",
+      });
+
+    expect(bridge.start).toHaveBeenCalledWith("v1");
+  });
+
+  it("saveSubscription leaves the service alone when the save changes nothing it runs", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [makeSub({ id: "s1" }), makeSub({ id: "s2", remarks: "Other" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+    });
+    // The save returns the state it produced: p1 is still there, still running.
+    bridge.mutate.mockResolvedValue(makeState({ profiles: [p1], activeId: null }));
+    bridge.start.mockClear();
+    bridge.stop.mockClear();
+
+    await useAppStore
+      .getState()
+      .saveSubscription(makeSub({ id: "s2", remarks: "Renamed" }), { id: "g-main" });
+
+    expect(bridge.start).not.toHaveBeenCalled();
+    expect(bridge.stop).not.toHaveBeenCalled();
+  });
+
+  it("addRoutingRule issues reorderRoutingRules immediately after upsertRoutingRule while resolveRoutes is pending", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const catchAllRule = {
+      id: "r-all",
+      remarks: "All",
+      enabled: true,
+      outboundTag: "direct",
+      domain: ["example.com"],
+    };
+    const bWork = { id: "b-work", name: "Work", rules: [catchAllRule] };
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b-work", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1],
+        ruleBlocks: [bWork],
+        routes: [rDefault],
+        activeId: "p1",
+      }),
+    );
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: "p1",
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    let releaseRoutes!: (v: Record<string, { routeId: string; reason: "default" }>) => void;
+    const pendingRoutes = new Promise<Record<string, { routeId: string; reason: "default" }>>(
+      (r) => {
+        releaseRoutes = r;
+      },
+    );
+    bridge.resolveRoutes.mockReturnValueOnce(pendingRoutes);
+    bridge.catchAllRules.mockResolvedValueOnce([false]);
+    useAppStore.setState({
+      catchAllRules: { "b-work": ["r-all"] },
+      toasts: [],
+    });
+    bridge.mutate.mockClear();
+
+    const addPromise = useAppStore.getState().addRoutingRule("b-work", {
+      id: "r-new",
+      remarks: "New",
+      enabled: true,
+      outboundTag: "block",
+      domain: ["ads.example"],
+    });
+
+    // Even while the refresh the first mutation reply started is still pending, both
+    // upsertRoutingRule and reorderRoutingRules must be dispatched without blocking on
+    // routeAssignmentsPromise.
+    await vi.waitFor(() =>
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+        "upsertRoutingRule",
+        "reorderRoutingRules",
+      ]),
+    );
+
+    releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
+    await addPromise;
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
   });
 });

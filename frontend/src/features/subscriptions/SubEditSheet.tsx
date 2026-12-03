@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -25,16 +25,11 @@ import {
 } from "../../lib/add-input";
 import type { Subscription, SubscriptionUrlSecurity } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
-import {
-  BASE_GROUP_ID,
-  type GroupChoice,
-  groupChoiceReady,
-  providerConfigsOf,
-} from "../../lib/groups";
+import { BASE_GROUP_ID, type GroupChoice, groupChoiceReady } from "../../lib/groups";
 import { errorMessage } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { SubIdentitySection } from "./SubIdentitySection";
-import { savedName } from "./sub-edit";
+import { runExclusiveSessionAction, savedName } from "./sub-edit";
 
 export function SubEditSheet({
   open,
@@ -52,12 +47,14 @@ export function SubEditSheet({
 }) {
   const t = useT();
   const groups = useAppStore((s) => s.groups);
-  const profiles = useAppStore((s) => s.profiles);
   const identityDefaults = useAppStore((s) => s.settings.requestIdentity);
   const [d, setD] = useState<Subscription | null>(null);
   const [group, setGroup] = useState<GroupChoice>({ newName: "" });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const sessionRef = useRef(0);
+  const actionRef = useRef(false);
   // Whether the saved URL is an encrypted link (`null` while the backend checks),
   // and the address behind it once the user asks to see it.
   const [encrypted, setEncrypted] = useState<boolean | null>(false);
@@ -111,23 +108,28 @@ export function SubEditSheet({
   }, [open, sub]);
 
   useEffect(() => {
+    sessionRef.current += 1;
+    actionRef.current = false;
+    setWithdrawing(false);
+    setSaving(false);
     if (!open) return;
     setErrors({});
-    setSaving(false);
     if (sub) {
       setD({ ...sub });
       setGroup({ id: sub.groupId ?? BASE_GROUP_ID });
-      return;
-    }
-    if (draft) {
+    } else if (draft) {
       setD({ ...draft.sub });
       setGroup(draft.group);
-      return;
+    } else {
+      // A new subscription gets a group of its own, named after it, unless the
+      // user picks an existing one.
+      setGroup({ newName: "" });
+      setD(makeSubscription({ url: "" }, NEW_SUB_DEFAULTS));
     }
-    // A new subscription gets a group of its own, named after it, unless the
-    // user picks an existing one.
-    setGroup({ newName: "" });
-    setD(makeSubscription({ url: "" }, NEW_SUB_DEFAULTS));
+    return () => {
+      sessionRef.current += 1;
+      actionRef.current = false;
+    };
   }, [open, sub, draft]);
 
   // A typed `happ://` or `incy://` address is read by the backend before it can name anything.
@@ -164,51 +166,53 @@ export function SubEditSheet({
   const name = d.remarks.trim() || defaultName;
   const providerHours = d.providerIntervalHours ?? null;
   const ownInterval = providerHours == null || d.intervalOverride;
-  const submit = async () => {
-    const nextErrors: Record<string, string> = {};
-    let url = d.url.trim();
-    let saveName = name;
-    // A new address is read the way the add sheet reads it.
-    if (url && url !== sub?.url.trim()) {
-      setSaving(true);
-      const checked = await checkSubscriptionUrl(url, bridge);
-      setSaving(false);
-      if (checked.kind === "routing") nextErrors.url = t("subs.edit.routingLink");
-      else if (checked.kind === "unsupported") nextErrors.url = t(UNSUPPORTED_TEXT[checked.reason]);
-      else if (checked.kind === "url") {
-        url = checked.url;
-        if (!d.remarks.trim())
-          saveName = d.provider?.title || subscriptionNameFrom(url, checked, encryptedName);
+  const submit = () =>
+    runExclusiveSessionAction(actionRef, sessionRef, setSaving, async (isCurrent) => {
+      const nextErrors: Record<string, string> = {};
+      let url = d.url.trim();
+      let saveName = name;
+      // A new address is read the way the add sheet reads it.
+      if (url && url !== sub?.url.trim()) {
+        const checked = await checkSubscriptionUrl(url, bridge);
+        if (!isCurrent()) return;
+        if (checked.kind === "routing") nextErrors.url = t("subs.edit.routingLink");
+        else if (checked.kind === "unsupported")
+          nextErrors.url = t(UNSUPPORTED_TEXT[checked.reason]);
+        else if (checked.kind === "url") {
+          url = checked.url;
+          if (!d.remarks.trim())
+            saveName = d.provider?.title || subscriptionNameFrom(url, checked, encryptedName);
+        }
       }
-    }
-    if (!url) nextErrors.url = t("subs.edit.validationUrl");
-    if (d.autoUpdate && ownInterval && (!Number.isFinite(d.interval) || d.interval <= 0))
-      nextErrors.interval = t("subs.edit.validationInterval");
-    if (d.filter.trim()) {
-      let valid: boolean;
-      try {
-        valid = await bridge.validateFilterRegex(d.filter);
-      } catch (e) {
-        setSaving(false);
-        notify(errorMessage(e));
-        return;
+      if (!url) nextErrors.url = t("subs.edit.validationUrl");
+      if (d.autoUpdate && ownInterval && (!Number.isFinite(d.interval) || d.interval <= 0))
+        nextErrors.interval = t("subs.edit.validationInterval");
+      if (d.filter.trim()) {
+        let valid: boolean;
+        try {
+          valid = await bridge.validateFilterRegex(d.filter);
+        } catch (e) {
+          if (!isCurrent()) return;
+          notify(errorMessage(e));
+          return;
+        }
+        if (!isCurrent()) return;
+        if (!valid) {
+          nextErrors.filter = t("subs.edit.validationFilter");
+        }
       }
-      if (!valid) {
-        nextErrors.filter = t("subs.edit.validationFilter");
-      }
-    }
-    if (!groupChoiceReady(group, saveName)) nextErrors.group = t("groups.picker.needName");
-    setErrors(nextErrors);
-    if (Object.keys(nextErrors).length) return;
-    setSaving(true);
-    try {
+      if (!groupChoiceReady(group, saveName)) nextErrors.group = t("groups.picker.needName");
+      setErrors(nextErrors);
+      if (Object.keys(nextErrors).length) return;
       let sec: SubscriptionUrlSecurity;
       try {
         sec = await bridge.checkSubscriptionUrlSecurity(url);
       } catch (e) {
+        if (!isCurrent()) return;
         notify(errorMessage(e));
         return;
       }
+      if (!isCurrent()) return;
       // TLS verification is skipped only for localhost / private hosts (self-signed
       // certs are normal there); public URLs are always verified strictly.
       await onSave(
@@ -221,10 +225,7 @@ export function SubEditSheet({
         },
         group,
       );
-    } finally {
-      setSaving(false);
-    }
-  };
+    });
 
   // Refused full Xray configs with no question left open: the user rejected it once.
   const configsRefused =
@@ -232,18 +233,30 @@ export function SubEditSheet({
     d.lastErrorKind?.kind === "unsupportedPayload" &&
     !(d.pendingChanges ?? []).some((p) => p.action.kind === "allowProviderConfigs");
   // Saving the withdrawal removes the configs the provider already sent.
-  const withdrawConfigs = async () => {
-    const count = sub ? providerConfigsOf(profiles, sub).length : 0;
-    const ok =
-      count === 0 ||
-      (await confirm({
-        icon: "data_object",
-        title: t("subs.edit.withdrawConfigsTitle"),
-        body: t("subs.edit.withdrawConfigsBody", { count }),
-        confirmLabel: t("subs.edit.stopUsing"),
-      }));
-    if (ok) set("allowProviderConfigs", false);
-  };
+  const withdrawConfigs = () =>
+    runExclusiveSessionAction(actionRef, sessionRef, setWithdrawing, async (isCurrent) => {
+      let count = 0;
+      if (sub) {
+        try {
+          count = (await bridge.subOwnership(sub.id)).providerConfigCount;
+        } catch (e) {
+          if (!isCurrent()) return;
+          notify(errorMessage(e));
+          return;
+        }
+        if (!isCurrent()) return;
+      }
+      const ok =
+        count === 0 ||
+        (await confirm({
+          icon: "data_object",
+          title: t("subs.edit.withdrawConfigsTitle"),
+          body: t("subs.edit.withdrawConfigsBody", { count }),
+          confirmLabel: t("subs.edit.stopUsing"),
+        }));
+      if (!isCurrent()) return;
+      if (ok) set("allowProviderConfigs", false);
+    });
   const reveal = async () => {
     if (!sub) return;
     try {
@@ -395,6 +408,7 @@ export function SubEditSheet({
               icon="data_object"
               title={t("subs.edit.providerConfigs")}
               action={t("subs.edit.stopUsing")}
+              disabled={saving || withdrawing}
               onAction={() => void withdrawConfigs()}
             />
           )}
@@ -429,7 +443,12 @@ export function SubEditSheet({
         <Btn variant="text" onClick={onClose}>
           {t("subs.confirmDel.cancel")}
         </Btn>
-        <Btn variant="filled" icon="check" disabled={saving} onClick={() => void submit()}>
+        <Btn
+          variant="filled"
+          icon="check"
+          disabled={saving || withdrawing}
+          onClick={() => void submit()}
+        >
           {sub ? t("subs.edit.save") : t("subs.edit.addAndUpdate")}
         </Btn>
       </div>
@@ -438,17 +457,19 @@ export function SubEditSheet({
 }
 
 /** A setting an accepted provider change made, with the way to undo it. */
-function ProviderSetting({
+export function ProviderSetting({
   icon,
   title,
   value,
   action,
+  disabled,
   onAction,
 }: {
   icon: string;
   title: string;
   value?: string;
   action: string;
+  disabled?: boolean;
   onAction: () => void;
 }) {
   return (
@@ -469,7 +490,7 @@ function ProviderSetting({
           </div>
         )}
       </div>
-      <Btn variant="text" sm onClick={onAction}>
+      <Btn variant="text" sm disabled={disabled} onClick={onAction}>
         {action}
       </Btn>
     </div>

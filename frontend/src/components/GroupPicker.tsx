@@ -1,7 +1,7 @@
 import { type CSSProperties, useState } from "react";
 import { useT } from "../i18n";
 import type { Group } from "../lib/bridge";
-import { type GroupChoice, groupNamed } from "../lib/groups";
+import type { GroupChoice } from "../lib/groups";
 import { Select } from "./forms";
 
 /** Select value standing for "a group that doesn't exist yet"; generated ids
@@ -39,7 +39,6 @@ export function GroupPicker({
   const [focusName, setFocusName] = useState(false);
   const pending = "newName" in value ? value.newName : null;
   const effective = pending === null ? "" : pending.trim() || (suggestedName ?? "").trim();
-  const reused = pending === null ? undefined : groupNamed(groups, effective);
 
   const newLabel =
     pending !== null && effective
@@ -79,11 +78,7 @@ export function GroupPicker({
             onChange={(e) => onChange({ newName: e.target.value })}
           />
           <div className="hint" style={{ marginTop: 5 }}>
-            {reused
-              ? t("groups.picker.reuse", { name: reused.name })
-              : effective
-                ? t("groups.picker.willCreate")
-                : t("groups.picker.needName")}
+            {effective ? t("groups.picker.createOrReuse") : t("groups.picker.needName")}
           </div>
         </div>
       )}

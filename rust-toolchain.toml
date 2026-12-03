@@ -6,3 +6,6 @@
 [toolchain]
 channel = "1.95.0"
 components = ["rustfmt", "clippy"]
+# The dev mock bridge runs the domain logic as a `wasm32-unknown-unknown` build of
+# `crates/kasumi-wasm` (frontend/scripts/build-wasm.ts, wired into `predev` / `pretest`).
+targets = ["wasm32-unknown-unknown"]

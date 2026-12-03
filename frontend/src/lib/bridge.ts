@@ -29,12 +29,14 @@ import type {
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
   Route,
+  RouteAssignment,
   RoutePackage_Serialize as RoutePackage,
   RouteSharePayload,
   RoutingRule,
   RuleBlock_Serialize as RuleBlock,
   RunState,
   SubAppliedEvent,
+  SubOwnershipInfo,
   TestKind,
   ServiceStatus as WireServiceStatus,
 } from "../generated/bindings";
@@ -71,12 +73,15 @@ export type {
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
   Route,
+  RouteAssignment,
   RoutePackage_Serialize as RoutePackage,
+  RouteReason,
   RouteSharePayload,
   RoutingImport_Serialize as RoutingImport,
   RoutingRule,
   RuleBlock_Serialize as RuleBlock,
   SubAppliedEvent,
+  SubOwnershipInfo,
   SubRequestOverrides_Serialize as SubRequestOverrides,
   Subscription_Serialize as Subscription,
   TestKind,
@@ -245,6 +250,12 @@ export interface Bridge {
   // Which of `rules` match every connection once built, by the backend's rule
   // builder; one flag per rule, in order.
   catchAllRules(rules: RoutingRule[]): Promise<boolean[]>;
+
+  // Active route and assignment reason per profile id, resolved by the backend.
+  resolveRoutes(): Promise<Record<string, RouteAssignment>>;
+
+  // Subscription ownership details (empty owned group and provider config count).
+  subOwnership(subId: string): Promise<SubOwnershipInfo>;
 
   // Profile validation and protocol switching
   validateProfile(profile: Profile): Promise<ProfileFieldIssue[]>;

@@ -17,14 +17,11 @@ use serde::{Deserialize, Serialize};
 use kasumi_core::asset::{AssetDraftInput, AssetDraftIssue, validate_asset_draft};
 use kasumi_core::chain::chain_candidates;
 use kasumi_core::contract::{
-    Capabilities, ConnectionProbe, CoreConflict, CoreResolution, FetchMode, HopConflict, LogTarget,
-    ServiceState, TestKind, WsInfo,
+    Capabilities, ConnectionProbe, CoreResolution, FetchMode, HopConflict, LogTarget, ServiceState,
+    TestKind, WsInfo,
 };
-use kasumi_core::core::{
-    chain_conflicts, chain_forced_core, core_conflict, forced_core, preferred_core,
-    rule_target_fallbacks, xray_only_settings,
-};
-use kasumi_core::core_config::{CoreConfig, build_core_config};
+use kasumi_core::core::chain_conflicts;
+use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
 use kasumi_core::data_path_plan::AppRouting;
 use kasumi_core::enums::{CoreEngine, wire_value};
 use kasumi_core::import_input::{
@@ -37,8 +34,9 @@ use kasumi_core::profile::{
 };
 use kasumi_core::request_identity::{IdentityInput, ResolvedIdentity};
 use kasumi_core::route::{
-    BlockCatchAllReport, Route, RoutePackage, RouteSharePayload, RuleBlock, analyze_rule_block,
-    build_route_share, parse_route_package, parse_routing_rules_json,
+    BlockCatchAllReport, Route, RouteAssignment, RoutePackage, RouteSharePayload, RuleBlock,
+    analyze_rule_block, build_route_share, parse_route_package, parse_routing_rules_json,
+    resolve_route_assignments,
 };
 use kasumi_core::share::{export_share_link, parse_share_links};
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
@@ -244,6 +242,13 @@ pub enum Command {
     CatchAllRules {
         rules: Vec<RoutingRule>,
     },
+    /// Resolve the active route and assignment reason for every stored profile.
+    ResolveRoutes,
+    /// Ownership details for a subscription (empty owned group and provider config count).
+    #[serde(rename_all = "camelCase")]
+    SubOwnership {
+        sub_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     Ping {
         profile_id: String,
@@ -363,36 +368,13 @@ pub enum Response {
     FilterRegexValid(bool),
     SubscriptionUrlSecurity(kasumi_core::sub_policy::SubscriptionUrlSecurity),
     TlsCert(Box<TlsCertInfo>),
+    RouteAssignments(std::collections::HashMap<String, RouteAssignment>),
+    SubOwnership(SubOwnershipInfo),
 }
 
-/// A restored backup: the new state and how many of its profiles were left out.
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupRestored {
-    pub state: AppState,
-    pub skipped_profiles: u32,
-}
-
-/// A condition preventing or impeding proxy startup.
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ReadinessIssue {
-    NoActiveProfile,
-    CoreConflict { conflict: CoreConflict },
-    PortCollision(PortCollision),
-    MissingGeoAssets { assets: Vec<String> },
-    ConfigError { message: String },
-}
-
-/// Unified startup readiness report for a profile under current settings and routes.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadinessReport {
-    pub profile_id: Option<String>,
-    pub engine: Option<CoreEngine>,
-    pub ok: bool,
-    pub issues: Vec<ReadinessIssue>,
-}
+pub use kasumi_core::contract::{
+    BackupRestored, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
+};
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
 pub(crate) use kasumi_core::asset::safe_filename;
@@ -863,6 +845,27 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             rules.iter().map(matches_every_connection).collect(),
         )),
 
+        Command::ResolveRoutes => {
+            let state = crate::state::try_read_app_state(platform)
+                .await
+                .map_err(err)?
+                .unwrap_or_else(default_app_state);
+            Ok(Response::RouteAssignments(resolve_route_assignments(
+                &state,
+            )))
+        }
+
+        Command::SubOwnership { sub_id } => {
+            let state = crate::state::try_read_app_state(platform)
+                .await
+                .map_err(err)?
+                .unwrap_or_else(default_app_state);
+            Ok(Response::SubOwnership(SubOwnershipInfo {
+                empty_owned_group: kasumi_core::mutate::owned_group_left_empty(&state, &sub_id),
+                provider_config_count: kasumi_core::mutate::provider_configs_count(&state, &sub_id),
+            }))
+        }
+
         Command::ResolveCores { profiles } => {
             let settings = crate::state::read_state_shell(&paths.app_state)
                 .await
@@ -870,54 +873,10 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let mut all: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
-            all.retain(|s| !profiles.iter().any(|p| p.meta().id == s.meta().id));
-            all.extend(profiles.iter().cloned());
-            Ok(Response::CoreResolutions(
-                profiles
-                    .iter()
-                    .map(|p| {
-                        let (resolved, forced, forced_by_hop, conflict) =
-                            match chain_forced_core(p, &all) {
-                                Ok(Some((engine, by))) => (
-                                    engine,
-                                    Some(engine),
-                                    (by.meta().id != p.meta().id)
-                                        .then(|| by.meta().remarks.clone()),
-                                    core_conflict(p),
-                                ),
-                                Ok(None) => {
-                                    (preferred_core(p, &settings), None, None, core_conflict(p))
-                                }
-                                Err(c) => {
-                                    let own = forced_core(p);
-                                    let resolved =
-                                        own.unwrap_or_else(|| preferred_core(p, &settings));
-                                    (resolved, own, None, Some(c))
-                                }
-                            };
-                        let tls_descriptor = if p.tls().is_some() {
-                            Some(kasumi_core::contract::resolve_tls_probe_descriptor(
-                                p, &settings, &all,
-                            ))
-                        } else {
-                            None
-                        };
-                        CoreResolution {
-                            resolved,
-                            forced,
-                            forced_by_hop,
-                            conflict,
-                            sees_processes: kasumi_core::app_process::sees_processes(
-                                resolved, &settings,
-                            ),
-                            rule_target_fallback: rule_target_fallbacks(p, &all),
-                            xray_only_settings: xray_only_settings(p),
-                            tls_descriptor,
-                        }
-                    })
-                    .collect(),
-            ))
+            let stored: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
+            Ok(Response::CoreResolutions(resolve_core_resolutions(
+                &profiles, &stored, &settings,
+            )))
         }
 
         Command::Ping { profile_id } => Ok(Response::Ping(
@@ -972,18 +931,18 @@ pub(crate) async fn run_mutation(
     platform: &dyn Platform,
     intent: &MutationIntent,
 ) -> Result<AppState, CommandError> {
-    let prev = crate::state::read_app_state(platform)
+    let prev = crate::state::try_read_app_state(platform)
         .await
+        .map_err(err)?
         .unwrap_or_else(default_app_state);
+    kasumi_core::mutate::validate_mutation(&prev, intent).map_err(err)?;
     let mut next = prev.clone();
     apply_mutation(&mut next, intent);
     // A write may not introduce a port clash: the core (or the PAC server) would
     // fail to bind only at the next start. A clash already on disk doesn't block
     // unrelated edits.
     let pac = platform.supports_proxy_modes();
-    if let Some(clash) = next.settings.port_collision(pac)
-        && prev.settings.port_collision(pac) != Some(clash)
-    {
+    if let Some(clash) = next.settings.new_port_collision(&prev.settings, pac) {
         return Err(err(clash.to_string()));
     }
     persist_with_chain(platform, &prev, &mut next)
@@ -2415,5 +2374,397 @@ mod tests {
         assert_eq!(info.sha256_hex.len(), 64);
         assert_eq!(info.sha256_base64.len(), 44);
         assert!(info.subject.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn resolve_routes_and_sub_ownership_commands_dispatch() {
+        use kasumi_core::route::{DEFAULT_ROUTE_ID, RouteReason};
+        use kasumi_core::state::{Group, Subscription};
+
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.groups.push(Group {
+            id: "gs".into(),
+            name: "Sub".into(),
+            sub_id: Some("s1".into()),
+        });
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            group_id: Some("gs".into()),
+            ..Default::default()
+        });
+        let mut prof = vless();
+        prof.meta_mut().id = "p1".into();
+        prof.meta_mut().group_id = "gs".into();
+        prof.meta_mut().sub_id = Some("s1".into());
+        let custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "C1", "groupId": "gs", "subId": "s1" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        state.routes.push(Route {
+            id: "r-sub".into(),
+            name: "Sub Route".into(),
+            groups: vec!["gs".into()],
+            ..kasumi_core::route::default_route()
+        });
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        write_json_atomic(&p.paths().profiles, &vec![prof, custom])
+            .await
+            .unwrap();
+
+        let Response::RouteAssignments(assignments) =
+            dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert_eq!(assignments["p1"].route_id, "r-sub");
+        assert_eq!(assignments["p1"].reason, RouteReason::Group);
+        assert_ne!(assignments["c1"].route_id, DEFAULT_ROUTE_ID);
+
+        let Response::SubOwnership(info) = dispatch(
+            &p,
+            Command::SubOwnership {
+                sub_id: "s1".into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected SubOwnership response");
+        };
+        assert_eq!(info.empty_owned_group.map(|g| g.id), Some("gs".into()));
+        assert_eq!(info.provider_config_count, 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_routes_and_sub_ownership_propagate_state_read_errors() {
+        let (p, _d) = TestPlatform::new();
+
+        // Verified empty state (no files on disk) succeeds with empty assignments.
+        let Response::RouteAssignments(empty) = dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert!(empty.is_empty());
+
+        // Corrupt app-state.json fails both ResolveRoutes and SubOwnership.
+        crate::fs::write_text(&p.paths().app_state, "{ not json")
+            .await
+            .unwrap();
+        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
+        assert!(
+            dispatch(
+                &p,
+                Command::SubOwnership {
+                    sub_id: "s1".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid app-state.json with corrupt profiles.json also fails both commands.
+        write_json_atomic(&p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        crate::fs::write_text(&p.paths().profiles, "{ not json")
+            .await
+            .unwrap();
+        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
+        assert!(
+            dispatch(
+                &p,
+                Command::SubOwnership {
+                    sub_id: "s1".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid empty profiles.json succeeds with empty assignments.
+        write_json_atomic(&p.paths().profiles, &Vec::<Profile>::new())
+            .await
+            .unwrap();
+        let Response::RouteAssignments(verified_empty) =
+            dispatch(&p, Command::ResolveRoutes).await.unwrap()
+        else {
+            panic!("expected RouteAssignments response");
+        };
+        assert!(verified_empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_mutation_rejects_duplicate_profile_ids() {
+        let (p, _d) = TestPlatform::new();
+        let mut first = vless();
+        first.meta_mut().id = "dup-id".into();
+        first.meta_mut().group_id = "g-main".into();
+        run_mutation(
+            &p,
+            &MutationIntent::AddProfiles {
+                profiles: vec![first],
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut second = vless();
+        second.meta_mut().id = "dup-id".into();
+        second.meta_mut().group_id = "g-other".into();
+        let err = run_mutation(
+            &p,
+            &MutationIntent::AddProfiles {
+                profiles: vec![second],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("dup-id"), "{err}");
+
+        let mut replacement = default_app_state();
+        let mut r1 = vless();
+        r1.meta_mut().id = "r-dup".into();
+        let mut r2 = vless();
+        r2.meta_mut().id = "r-dup".into();
+        replacement.profiles = vec![r1, r2];
+        let err = run_mutation(
+            &p,
+            &MutationIntent::ReplaceState {
+                state: Box::new(replacement),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("r-dup"), "{err}");
+
+        let err = run_mutation(
+            &p,
+            &MutationIntent::CloneProfile {
+                id: "dup-id".into(),
+                new_id: "dup-id".into(),
+                remarks: "Copy".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("dup-id"), "{err}");
+
+        let mut backup = default_app_state();
+        let mut b1 = vless();
+        b1.meta_mut().id = "b-dup".into();
+        b1.meta_mut().remarks = "Backup 1".into();
+        let mut b2 = vless();
+        b2.meta_mut().id = "b-dup".into();
+        b2.meta_mut().remarks = "Backup 2".into();
+        backup.profiles = vec![b1, b2];
+        let err = run_mutation(
+            &p,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(backup),
+                mode: kasumi_core::mutate::ImportMode::Merge,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("b-dup"), "{err}");
+
+        let stored = crate::state::read_app_state(&p).await.unwrap();
+        assert_eq!(stored.profiles.len(), 1);
+        assert_eq!(stored.profiles[0].meta().group_id, "g-main");
+    }
+
+    #[tokio::test]
+    async fn run_mutation_fails_closed_and_preserves_files_when_state_is_corrupt() {
+        let (p, _d) = TestPlatform::new();
+        let mut initial = default_app_state();
+        let mut prof = vless();
+        prof.meta_mut().id = "keep-me".into();
+        initial.profiles = vec![prof];
+        crate::state::write_app_state(&p, &initial).await.unwrap();
+
+        // Corrupt profiles.json: run_mutation must fail and leave both files untouched.
+        let corrupt_profiles = "{ not valid json";
+        crate::fs::write_text(&p.paths().profiles, corrupt_profiles)
+            .await
+            .unwrap();
+        let app_state_before = crate::fs::read_text(&p.paths().app_state).await.unwrap();
+
+        let err = run_mutation(
+            &p,
+            &MutationIntent::SetActive {
+                id: Some("keep-me".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert_eq!(
+            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            corrupt_profiles
+        );
+        assert_eq!(
+            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            app_state_before
+        );
+
+        // Restore valid profiles.json and corrupt app-state.json: run_mutation must fail
+        // and leave both files untouched.
+        write_json_atomic(&p.paths().profiles, &initial.profiles)
+            .await
+            .unwrap();
+        let corrupt_state = "{ not valid json";
+        crate::fs::write_text(&p.paths().app_state, corrupt_state)
+            .await
+            .unwrap();
+        let profiles_before = crate::fs::read_text(&p.paths().profiles).await.unwrap();
+
+        let err = run_mutation(
+            &p,
+            &MutationIntent::SetActive {
+                id: Some("keep-me".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert_eq!(
+            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            corrupt_state
+        );
+        assert_eq!(
+            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            profiles_before
+        );
+    }
+
+    #[tokio::test]
+    async fn run_mutation_upsert_sub_create_group_preserves_ownership_across_fixup() {
+        use kasumi_core::mutate::NewGroup;
+        use kasumi_core::state::Subscription;
+
+        let (p, _d) = TestPlatform::new();
+        let created = run_mutation(
+            &p,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s1".into(),
+                    remarks: "Provider".into(),
+                    url: "https://sub.example/1".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov".into(),
+                    name: "  Provider  ".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let g = created.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(g.name, "Provider");
+        assert_eq!(g.sub_id.as_deref(), Some("s1"));
+        assert_eq!(created.subscriptions[0].group_id.as_deref(), Some("g-prov"));
+
+        let persisted = crate::state::read_app_state(&p).await.unwrap();
+        let persisted_g = persisted.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(persisted_g.sub_id.as_deref(), Some("s1"));
+
+        // Reusing an existing group case-insensitively preserves its existing sub_id.
+        let reused = run_mutation(
+            &p,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s2".into(),
+                    remarks: "Other".into(),
+                    url: "https://sub.example/2".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-unused".into(),
+                    name: "provider".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!reused.groups.iter().any(|g| g.id == "g-unused"));
+        assert_eq!(
+            reused
+                .groups
+                .iter()
+                .find(|g| g.id == "g-prov")
+                .unwrap()
+                .sub_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert_eq!(
+            reused
+                .subscriptions
+                .iter()
+                .find(|s| s.id == "s2")
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some("g-prov")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_mutation_matches_kasumi_wasm_for_upsert_sub_and_ensure_group() {
+        use kasumi_core::mutate::NewGroup;
+        use kasumi_core::state::Subscription;
+        use kasumi_wasm::{WasmRequest, dispatch_request};
+
+        let (p, _d) = TestPlatform::new();
+        let mut wasm_state = default_app_state();
+
+        let intents = vec![
+            MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s1".into(),
+                    remarks: "Provider".into(),
+                    url: "https://sub.example/1".into(),
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov".into(),
+                    name: "  Provider  ".into(),
+                }),
+            },
+            MutationIntent::EnsureGroup {
+                id: "g-standalone".into(),
+                name: "  Standalone  ".into(),
+                sub_id: Some("missing-sub".into()),
+            },
+            MutationIntent::EnsureGroup {
+                id: "g-dup".into(),
+                name: "provider".into(),
+                sub_id: Some("s2".into()),
+            },
+        ];
+
+        for intent in intents {
+            let native = run_mutation(&p, &intent).await.unwrap();
+            let wasm_val = dispatch_request(WasmRequest::ApplyMutation {
+                state: Box::new(wasm_state),
+                intent: Box::new(intent),
+                supports_proxy_modes: Some(p.supports_proxy_modes()),
+            })
+            .unwrap();
+            wasm_state = serde_json::from_value(wasm_val).unwrap();
+            assert_eq!(native, wasm_state);
+        }
     }
 }

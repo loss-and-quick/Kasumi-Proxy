@@ -1280,6 +1280,13 @@ export const RoutePackage_SerializeSchema = z.object({
 export type RoutePackage_Serialize = z.infer<typeof RoutePackage_SerializeSchema>;
 
 
+export const NewGroupSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+});
+export type NewGroup = z.infer<typeof NewGroupSchema>;
+
+
 export const ImportModeSchema = z.union([z.literal("merge"), z.literal("replace")]);
 export type ImportMode = z.infer<typeof ImportModeSchema>;
 
@@ -1301,6 +1308,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("deduplicateProfiles"),
 	activeId: z.string().nullable(),
 	groupId: z.string().nullable(),
+}), z.object({
+	kind: z.literal("ensureGroup"),
+	id: z.string(),
+	name: z.string(),
+	subId: z.string().nullable(),
 }), z.object({
 	kind: z.literal("importBackup"),
 	incoming: AppState_SerializeSchema,
@@ -1403,6 +1415,7 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("upsertSub"),
 	subscription: Subscription_SerializeSchema,
 	original: Subscription_SerializeSchema.nullable().optional(),
+	createGroup: NewGroupSchema.nullable().optional(),
 }), z.object({
 	kind: z.literal("withdrawProviderConfigs"),
 	subId: z.string(),
@@ -1536,6 +1549,8 @@ export const Command_SerializeSchema = z.union([z.object({
 	subId: z.string().nullable(),
 	input: IdentityInput_SerializeSchema.nullable(),
 }), z.object({
+	cmd: z.literal("resolveRoutes"),
+}), z.object({
 	cmd: z.literal("restart"),
 	profileId: z.string().nullable(),
 }), z.object({
@@ -1554,6 +1569,9 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("status"),
 }), z.object({
 	cmd: z.literal("stop"),
+}), z.object({
+	cmd: z.literal("subOwnership"),
+	subId: z.string(),
 }), z.object({
 	cmd: z.literal("switchProfileProtocol"),
 	profile: ProfileSchema,
@@ -1611,6 +1629,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("deduplicateProfiles"),
 	activeId: z.string().nullable().optional(),
 	groupId: z.string().nullable().optional(),
+}), z.object({
+	kind: z.literal("ensureGroup"),
+	id: z.string(),
+	name: z.string(),
+	subId: z.string().nullable().optional(),
 }), z.object({
 	kind: z.literal("importBackup"),
 	incoming: AppState_DeserializeSchema,
@@ -1713,6 +1736,7 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("upsertSub"),
 	subscription: Subscription_DeserializeSchema,
 	original: Subscription_DeserializeSchema.nullable().optional(),
+	createGroup: NewGroupSchema.nullable().optional(),
 }), z.object({
 	kind: z.literal("withdrawProviderConfigs"),
 	subId: z.string(),
@@ -1842,6 +1866,8 @@ export const Command_DeserializeSchema = z.union([z.object({
 	subId: z.string().nullable().optional(),
 	input: IdentityInput_DeserializeSchema.nullable().optional(),
 }), z.object({
+	cmd: z.literal("resolveRoutes"),
+}), z.object({
 	cmd: z.literal("restart"),
 	profileId: z.string().nullable().optional(),
 }), z.object({
@@ -1860,6 +1886,9 @@ export const Command_DeserializeSchema = z.union([z.object({
 	cmd: z.literal("status"),
 }), z.object({
 	cmd: z.literal("stop"),
+}), z.object({
+	cmd: z.literal("subOwnership"),
+	subId: z.string(),
 }), z.object({
 	cmd: z.literal("switchProfileProtocol"),
 	profile: ProfileSchema,
@@ -2220,6 +2249,13 @@ export const SubscriptionUrlSecuritySchema = z.object({
 export type SubscriptionUrlSecurity = z.infer<typeof SubscriptionUrlSecuritySchema>;
 
 
+export const SubOwnershipInfo_SerializeSchema = z.object({
+	emptyOwnedGroup: Group_SerializeSchema.nullable(),
+	providerConfigCount: z.number(),
+});
+export type SubOwnershipInfo_Serialize = z.infer<typeof SubOwnershipInfo_SerializeSchema>;
+
+
 export const RunStateSchema = z.union([z.literal("connected"), z.literal("connecting"), z.literal("failed"), z.literal("noInternet"), z.literal("stopped")]);
 export type RunState = z.infer<typeof RunStateSchema>;
 
@@ -2242,6 +2278,17 @@ export const RouteSharePayloadSchema = z.object({
 	namesProfiles: z.boolean(),
 });
 export type RouteSharePayload = z.infer<typeof RouteSharePayloadSchema>;
+
+
+export const RouteReasonSchema = z.union([z.literal("default"), z.literal("group"), z.literal("profile")]);
+export type RouteReason = z.infer<typeof RouteReasonSchema>;
+
+
+export const RouteAssignmentSchema = z.object({
+	routeId: z.string(),
+	reason: RouteReasonSchema,
+});
+export type RouteAssignment = z.infer<typeof RouteAssignmentSchema>;
 
 
 export const Response_SerializeSchema = z.union([z.object({
@@ -2310,6 +2357,9 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("requestIdentity"),
 	value: ResolvedIdentity_SerializeSchema,
 }), z.object({
+	kind: z.literal("routeAssignments"),
+	value: z.record(z.string(), RouteAssignmentSchema),
+}), z.object({
 	kind: z.literal("routePackage"),
 	value: RoutePackage_SerializeSchema.nullable(),
 }), z.object({
@@ -2328,6 +2378,9 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("status"),
 	value: ServiceState_SerializeSchema,
 }), z.object({
+	kind: z.literal("subOwnership"),
+	value: SubOwnershipInfo_SerializeSchema,
+}), z.object({
 	kind: z.literal("subscriptionUrlSecurity"),
 	value: SubscriptionUrlSecuritySchema,
 }), z.object({
@@ -2341,6 +2394,13 @@ export const Response_SerializeSchema = z.union([z.object({
 	value: WsInfoSchema.nullable(),
 })]);
 export type Response_Serialize = z.infer<typeof Response_SerializeSchema>;
+
+
+export const SubOwnershipInfo_DeserializeSchema = z.object({
+	emptyOwnedGroup: Group_DeserializeSchema.nullable(),
+	providerConfigCount: z.number(),
+});
+export type SubOwnershipInfo_Deserialize = z.infer<typeof SubOwnershipInfo_DeserializeSchema>;
 
 
 export const ServiceState_DeserializeSchema = z.object({
@@ -2421,6 +2481,9 @@ export const Response_DeserializeSchema = z.union([z.object({
 	kind: z.literal("requestIdentity"),
 	value: ResolvedIdentity_DeserializeSchema,
 }), z.object({
+	kind: z.literal("routeAssignments"),
+	value: z.record(z.string(), RouteAssignmentSchema),
+}), z.object({
 	kind: z.literal("routePackage"),
 	value: RoutePackage_DeserializeSchema.nullable(),
 }), z.object({
@@ -2438,6 +2501,9 @@ export const Response_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("status"),
 	value: ServiceState_DeserializeSchema,
+}), z.object({
+	kind: z.literal("subOwnership"),
+	value: SubOwnershipInfo_DeserializeSchema,
 }), z.object({
 	kind: z.literal("subscriptionUrlSecurity"),
 	value: SubscriptionUrlSecuritySchema,
@@ -2514,6 +2580,10 @@ export const SubAppliedEventSchema = z.object({
 	count: z.number(),
 });
 export type SubAppliedEvent = z.infer<typeof SubAppliedEventSchema>;
+
+
+export const SubOwnershipInfoSchema = z.union([SubOwnershipInfo_DeserializeSchema, SubOwnershipInfo_SerializeSchema]);
+export type SubOwnershipInfo = z.infer<typeof SubOwnershipInfoSchema>;
 
 
 export const SubRequestOverridesSchema = z.union([SubRequestOverrides_DeserializeSchema, SubRequestOverrides_SerializeSchema]);

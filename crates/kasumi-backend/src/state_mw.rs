@@ -25,9 +25,7 @@
 //! place — the [`default_chain`] constructor — so it is visible at a glance and
 //! not scattered across init sites.
 
-use kasumi_core::chain::fixup_dangling_via;
-use kasumi_core::route::normalize_routes;
-use kasumi_core::state::{AppState, fixup_active_id, fixup_dangling_groups};
+use kasumi_core::state::{AppState, apply_write_fixups};
 
 /// A single write-side rule. Pure: no I/O, deterministic, trivially unit-testable.
 ///
@@ -80,66 +78,17 @@ impl Default for WriteChain {
     }
 }
 
-/// Null a dangling `active_id` after the edit. The single invariant
-/// [`kasumi_core::core_config`] depends on (it looks the active profile up by id and
-/// fails when it's missing); enforced here so backup imports, headless sub-updates
-/// that drop the active, and direct `profiles.json` edits can't leave it pointing at
-/// a profile that no longer exists. Runs last, after any rule that removes profiles.
-pub struct FixupDanglingActiveId;
+/// Run every write-side state invariant in dependency order:
+/// dangling groups -> dangling active_id -> dangling via -> route normalization.
+pub struct ApplyWriteFixups;
 
-impl WriteMiddleware for FixupDanglingActiveId {
+impl WriteMiddleware for ApplyWriteFixups {
     fn name(&self) -> &'static str {
-        "fixup-dangling-active-id"
+        "apply-write-fixups"
     }
 
     fn apply(&self, _prev: &AppState, next: &mut AppState) {
-        fixup_active_id(next);
-    }
-}
-
-/// Null every proxy-chain `via` whose hop profile no longer exists, for the same
-/// sources of removal as the active id. A deleted hop turns the chain back into a
-/// direct connection; left dangling, the profile would refuse to start.
-pub struct FixupDanglingVia;
-
-impl WriteMiddleware for FixupDanglingVia {
-    fn name(&self) -> &'static str {
-        "fixup-dangling-via"
-    }
-
-    fn apply(&self, _prev: &AppState, next: &mut AppState) {
-        fixup_dangling_via(next);
-    }
-}
-
-/// Point profiles and subscriptions that name a missing group at the base group,
-/// and forget a group's owner once that subscription is gone. A backup restore or
-/// a hand edit can leave such references; left alone, the profiles would be
-/// listed nowhere.
-pub struct FixupDanglingGroups;
-
-impl WriteMiddleware for FixupDanglingGroups {
-    fn name(&self) -> &'static str {
-        "fixup-dangling-groups"
-    }
-
-    fn apply(&self, _prev: &AppState, next: &mut AppState) {
-        fixup_dangling_groups(next);
-    }
-}
-
-/// Keep routes in shape: the default route first, no route naming a deleted
-/// block, profile or group, each profile and group in one route, and a flat
-/// rule list from an old backup folded into a block.
-pub struct FixupRoutes;
-
-impl WriteMiddleware for FixupRoutes {
-    fn name(&self) -> &'static str {
-        "fixup-routes"
-    }
-
-    fn apply(&self, _prev: &AppState, next: &mut AppState) {
-        normalize_routes(next);
+        apply_write_fixups(next);
     }
 }
 
@@ -150,13 +99,7 @@ impl WriteMiddleware for FixupRoutes {
 /// the sequence. Add new rules here as the dependency graph grows.
 pub fn default_chain() -> WriteChain {
     let mut chain = WriteChain::new();
-    chain.push(FixupDanglingGroups);
-    // Runs last so it sees the final profile set; add profile-removing rules before
-    // it as the graph grows.
-    chain.push(FixupDanglingActiveId);
-    chain.push(FixupDanglingVia);
-    // After every rule that removes profiles or groups.
-    chain.push(FixupRoutes);
+    chain.push(ApplyWriteFixups);
     chain
 }
 
@@ -241,7 +184,7 @@ mod tests {
 
     #[test]
     fn default_chain_has_the_fixup_rules() {
-        assert_eq!(default_chain().len(), 4);
+        assert_eq!(default_chain().len(), 1);
     }
 
     #[test]

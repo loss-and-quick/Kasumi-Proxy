@@ -49,6 +49,7 @@ strum = { version = "0.26", features = ["derive"] }
 kasumi-core = { path = "../crates/kasumi-core" }
 base64 = "0.22"
 kasumi-backend = { path = "../crates/kasumi-backend" }
+kasumi-wasm = { path = "../crates/kasumi-wasm" }
 # Opens provider links in the default browser (desktop/platform.rs `open_url`).
 open = "5"
 

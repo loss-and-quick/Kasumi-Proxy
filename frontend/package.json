@@ -5,6 +5,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "build:wasm": "bun run scripts/build-wasm.ts",
+    "predev": "bun run build:wasm",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
@@ -14,6 +16,7 @@
     "check": "bunx @biomejs/biome check src",
     "check:i18n": "bun run scripts/check-i18n.ts",
     "typecheck": "tsc -b --noEmit",
+    "pretest": "bun run build:wasm",
     "test": "vitest run"
   },
   "dependencies": {

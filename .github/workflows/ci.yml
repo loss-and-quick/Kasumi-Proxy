@@ -51,9 +51,9 @@ jobs:
           files=$(git diff --name-only "$base...$head")
           match() { printf '%s\n' "$files" | grep -Eq "$1"; }
           fe=false; rs=false; dk=false; nx=false
-          match '^(frontend/|package\.json|bun\.lock|biome\.json)' && fe=true
-          match '^(crates/|\.github/actions/setup-rust/|src-tauri/|Cargo\.(toml|lock)|rust-toolchain\.toml|flake\.(nix|lock)|scripts/(fetch-binaries\.sh|binary-versions\.sh|binaries\.json))' && rs=true
-          match '^(crates/|src-tauri/|frontend/|Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/actions/setup-rust/)' && dk=true
+          match '^(frontend/|crates/kasumi-core/|crates/kasumi-wasm/|\.cargo/config\.toml|Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/actions/setup-rust/|package\.json|bun\.lock|biome\.json)' && fe=true
+          match '^(crates/|\.github/actions/setup-rust/|src-tauri/|\.cargo/config\.toml|Cargo\.(toml|lock)|rust-toolchain\.toml|flake\.(nix|lock)|scripts/(fetch-binaries\.sh|binary-versions\.sh|binaries\.json))' && rs=true
+          match '^(crates/|src-tauri/|frontend/|\.cargo/config\.toml|Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/actions/setup-rust/)' && dk=true
           match '^(nix/|flake\.(nix|lock))' && nx=true
           {
             echo "frontend=$fe"
@@ -73,6 +73,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache kasumi-wasm build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target
+          key: cargo-wasm-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-wasm-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -86,6 +110,10 @@ jobs:
       - name: Build (tsc + vite)
         working-directory: frontend
         run: bun run build
+
+      - name: Build kasumi-wasm
+        working-directory: frontend
+        run: bun run build:wasm
 
       - name: Unit tests
         working-directory: frontend

@@ -15,7 +15,7 @@ regex-syntax = "0.8"
 fancy-regex = "0.14"
 percent-encoding = "2"
 base64 = "0.22"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "rng-getrandom"] }
 strum = { version = "0.26", features = ["derive"] }
 yaml_serde = "0.10.4"
 happ-sub = { workspace = true, features = ["url-crypt", "builtin-url-keys", "incy-crypt", "builtin-incy-keys", "happ-request", "incy-request"] }

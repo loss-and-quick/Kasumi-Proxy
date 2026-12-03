@@ -309,6 +309,7 @@ impl Service {
                     &*this.platform,
                     this.as_ref(),
                     &this.serialize,
+                    &this.state_write,
                     &this.sub_cookies,
                     &mut attempts,
                     &on_applied,

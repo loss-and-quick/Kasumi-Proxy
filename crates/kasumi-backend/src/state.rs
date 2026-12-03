@@ -5,32 +5,63 @@
 use std::path::Path;
 
 use kasumi_core::state::{AppState, LogLevel};
+use kasumi_log::{Area, ks_warn};
 use log::LevelFilter;
 use serde_json::Value;
 
-use crate::fsjson::{read_json, write_json_atomic};
+use crate::fsjson::{read_json, try_read_json, write_json_atomic};
 use crate::platform::Platform;
 
-/// Read the split app-state + profiles pair as one [`AppState`], or `None` when no
-/// app-state file exists. Old on-disk data is upgraded by [`kasumi_core::migrate`]
-/// before it is deserialized.
-pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
+/// Read the split app-state + profiles pair as one [`AppState`], returning
+/// `Ok(None)` only when neither file exists on disk, and `Err` when either file
+/// cannot be read, is invalid JSON, or fails schema migration/deserialization.
+pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppState>, String> {
     let paths = platform.paths();
-    let mut doc: Value = read_json(&paths.app_state).await?;
+    let doc = try_read_json::<Value>(&paths.app_state).await?;
+    let profiles = try_read_json::<Value>(&paths.profiles).await?;
+    let Some(mut doc) = doc else {
+        if profiles.is_some() {
+            return Err(format!(
+                "{} is missing while {} exists",
+                paths.app_state.display(),
+                paths.profiles.display()
+            ));
+        }
+        return Ok(None);
+    };
     // Profiles live in their own file; fold them into the one document the
     // migration ladder operates on. The legacy layout kept them inline in
     // app-state.json, so only override when profiles.json actually has some.
-    if let Some(profiles) = read_json::<Value>(&paths.profiles).await
-        && profiles.as_array().is_some_and(|a| !a.is_empty())
-        && let Some(obj) = doc.as_object_mut()
-    {
-        obj.insert("profiles".into(), profiles);
+    if let Some(profiles) = profiles {
+        let Some(arr) = profiles.as_array() else {
+            return Err(format!("{} must be a JSON array", paths.profiles.display()));
+        };
+        if !arr.is_empty()
+            && let Some(obj) = doc.as_object_mut()
+        {
+            obj.insert("profiles".into(), profiles);
+        }
     }
-    let mut state = migrated(doc)?;
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let mut state: AppState =
+        serde_json::from_value(doc).map_err(|e| format!("invalid app-state: {e}"))?;
     // Typed read-side normalization (g-main, legacy assets, dangling active_id) — the
     // load-time counterpart to the write-side chain, so callers get canonical state.
     kasumi_core::normalize::normalize_app_state(&mut state);
-    Some(state)
+    Ok(Some(state))
+}
+
+/// Read the split app-state + profiles pair as one [`AppState`], or `None` when no
+/// app-state file exists or cannot be read. Old on-disk data is upgraded by
+/// [`kasumi_core::migrate`] before it is deserialized.
+pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
+    match try_read_app_state(platform).await {
+        Ok(state) => state,
+        Err(e) => {
+            ks_warn!(Area::State, "{e}");
+            None
+        }
+    }
 }
 
 /// `app-state.json` alone, upgraded the same way, for readers that want the

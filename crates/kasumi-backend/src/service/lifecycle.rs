@@ -183,12 +183,25 @@ impl Service {
         let Some(running) = self.running_config.lock().unwrap().clone() else {
             return;
         };
+        let running_missing = !state
+            .profiles
+            .iter()
+            .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
+            if self.set_pending_restart(true) {
+                self.emit_status().await;
+            }
             return;
         };
-        // A state that can't build (e.g. the active profile was just removed) says
-        // nothing about the running path — leave the flag as it is.
+        // A state that can't build (e.g. the active profile was just removed or
+        // switched to an unbuildable fallback) still leaves the running core stale
+        // when the running profile is gone or no longer active.
         let Ok(next_cfg) = commands::build_profile_config(&*self.platform, active_id).await else {
+            if (running_missing || active_id != running.profile_id)
+                && self.set_pending_restart(true)
+            {
+                self.emit_status().await;
+            }
             return;
         };
         let effect = mutation_effect(&running.config, &next_cfg);
@@ -210,13 +223,28 @@ impl Service {
                 if let Some(running) = self.running_config.lock().unwrap().as_mut() {
                     running.config.plan.mode = mode;
                 }
+                // The live re-point applies what was outstanding too (an earlier save
+                // left no active profile), so nothing is pending any more.
+                if self.set_pending_restart(false) {
+                    self.emit_status().await;
+                }
             }
             MutationEffect::SetPending(pending) => {
-                if self.pending_restart.swap(pending, Ordering::SeqCst) != pending {
+                if self.set_pending_restart(pending) {
                     self.emit_status().await;
                 }
             }
         }
+    }
+
+    /// Flip `pending_restart` under the running-path lock and answer whether it
+    /// changed. A concurrent `note_data_path_stopped` clears the baseline and the flag
+    /// under that same lock, so re-checking it here keeps the two consistent: with
+    /// nothing running there is nothing stale to flag, and the stop's clear stands.
+    pub(super) fn set_pending_restart(&self, pending: bool) -> bool {
+        let running = self.running_config.lock().unwrap();
+        let target = pending && running.is_some();
+        self.pending_restart.swap(target, Ordering::SeqCst) != target
     }
 
     /// The saved active profile builds exactly what runs, under another id: a

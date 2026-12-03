@@ -8,6 +8,7 @@ members = [
   "crates/kasumi-core",
   "crates/kasumi-backend",
   "crates/kasumi-daemon",
+  "crates/kasumi-wasm",
   "src-tauri",
 ]
 

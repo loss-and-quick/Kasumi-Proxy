@@ -2,15 +2,15 @@
 // features/subscriptions/Subscriptions.tsx
 // Manage remote profile sources.
 // ============================================================
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { AppBar, Btn, Card, Dialog, Icon, IconBtn, Sheet, SheetAction } from "../../components";
 import type { SubWarning } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { SubDraft } from "../../lib/add-input";
-import type { Subscription } from "../../lib/bridge";
+import type { Group, Subscription } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
-import { BASE_GROUP_ID, type GroupChoice, ownedGroupLeftEmpty } from "../../lib/groups";
-import { wasReported } from "../../store/errors";
+import { BASE_GROUP_ID, type GroupChoice } from "../../lib/groups";
+import { errorMessage, wasReported } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import { copyText } from "../profiles/clipboard";
@@ -20,6 +20,7 @@ import { ProposedChangesSheet } from "./ProposedChangesSheet";
 import { SubCard, WarningsSheet } from "./SubCard";
 import { SubEditSheet } from "./SubEditSheet";
 import { displayTitle } from "./sub-display";
+import { saveSubEditorSession } from "./sub-edit";
 
 const ManageGroupsSheet = lazy(() =>
   import("../profiles/ManageGroupsSheet").then((module) => ({
@@ -35,6 +36,7 @@ export default function Subscriptions({
 }) {
   const subs = useAppStore((s) => s.subscriptions);
   const groups = useAppStore((s) => s.groups);
+  const profiles = useAppStore((s) => s.profiles);
   const notify = useAppStore((s) => s.notify);
   const upsertSub = useAppStore((s) => s.upsertSub);
   const saveSubscription = useAppStore((s) => s.saveSubscription);
@@ -47,16 +49,62 @@ export default function Subscriptions({
   const [addOpen, setAddOpen] = useState(false);
   const addDefaultGroup = useMemo<GroupChoice>(() => ({ id: BASE_GROUP_ID }), []);
   const [edit, setEdit] = useState<Subscription | "new" | null>(null);
+  const editSessionRef = useRef(0);
+  const openEditor = (target: Subscription | "new" | null) => {
+    editSessionRef.current += 1;
+    setEdit(target);
+  };
   // What the Add sheet handed the editor; the sheet stays open beneath it.
   const [newDraft, setNewDraft] = useState<SubDraft | undefined>(undefined);
   const [confirmDel, setConfirmDel] = useState<Subscription | null>(null);
   const [delGroupToo, setDelGroupToo] = useState(true);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
-  const profiles = useAppStore((s) => s.profiles);
   // The group made for the subscription being deleted, when it would be left empty.
-  const groupLeftEmpty = confirmDel
-    ? ownedGroupLeftEmpty({ groups, profiles, subscriptions: subs }, confirmDel.id)
-    : undefined;
+  const [groupLeftEmpty, setGroupLeftEmpty] = useState<Group | null>(null);
+  const [ownershipLoading, setOwnershipLoading] = useState(false);
+  const [ownershipError, setOwnershipError] = useState<string | null>(null);
+  const confirmDelId = confirmDel?.id ?? null;
+  const prevConfirmDelIdRef = useRef<string | null>(null);
+  // Revalidate ownership when profiles, groups, or subs change while the dialog is open,
+  // keeping the previous result visible until the fresh lookup resolves.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query backend ownership when profiles, groups, or subs change while the dialog is open.
+  useEffect(() => {
+    const idChanged = prevConfirmDelIdRef.current !== confirmDelId;
+    prevConfirmDelIdRef.current = confirmDelId;
+    if (!confirmDelId) {
+      setGroupLeftEmpty(null);
+      setOwnershipLoading(false);
+      setOwnershipError(null);
+      return;
+    }
+    let alive = true;
+    if (idChanged) {
+      setGroupLeftEmpty(null);
+      setOwnershipError(null);
+    }
+    // Every recheck disables the confirmation until its own answer lands, so the
+    // dialog cannot be confirmed against an ownership verdict that just went stale.
+    setOwnershipLoading(true);
+    bridge
+      .subOwnership(confirmDelId)
+      .then((info) => {
+        if (alive) {
+          setGroupLeftEmpty(info.emptyOwnedGroup);
+          setOwnershipError(null);
+          setOwnershipLoading(false);
+        }
+      })
+      .catch((e: unknown) => {
+        if (alive) {
+          setGroupLeftEmpty(null);
+          setOwnershipError(errorMessage(e));
+          setOwnershipLoading(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [confirmDelId, profiles, groups, subs]);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [exportOpen, setExportOpen] = useState(false);
   const [warningsOf, setWarningsOf] = useState<SubWarning[] | null>(null);
@@ -158,7 +206,7 @@ export default function Subscriptions({
               onToggle={(enabled) => upsertSub({ ...s, enabled }, s)}
               updating={updatingSubs.has(s.id)}
               onUpdate={() => void updateSub(s.id)}
-              onEdit={() => setEdit(s)}
+              onEdit={() => openEditor(s)}
               onMore={() => setMenuOf(s.id)}
               onOpenUrl={(url) => void openUrl(url)}
               onShowWarnings={() => setWarningsOf(s.warnings ?? [])}
@@ -195,7 +243,7 @@ export default function Subscriptions({
         defaultGroup={addDefaultGroup}
         onManualSub={(draft) => {
           setNewDraft(draft);
-          setEdit("new");
+          openEditor("new");
         }}
         onDone={({ subs: added, profiles, profileGroup, routes }) => {
           if (added) notify(t("subs.imported", { count: added }));
@@ -223,25 +271,29 @@ export default function Subscriptions({
         open={!!edit}
         sub={edit === "new" ? null : edit}
         draft={edit === "new" ? newDraft : undefined}
-        onClose={() => setEdit(null)}
+        onClose={() => openEditor(null)}
         onSave={async (data, group) => {
           const isNew = edit === "new";
-          try {
-            await saveSubscription(data, group, edit && edit !== "new" ? edit : undefined);
-          } catch (e) {
-            if (!wasReported(e))
-              notify(
-                t("store.service.error", { error: String(e instanceof Error ? e.message : e) }),
-              );
-            return;
-          }
-          setEdit(null);
-          if (isNew) {
-            // Opened from the Add sheet beneath: saving completes the add.
-            setAddOpen(false);
-            // A new subscription is fetched straight away; the card shows the result.
-            void updateSub(data.id);
-          } else notify(t("subs.saved"));
+          const original = edit && edit !== "new" ? edit : undefined;
+          await saveSubEditorSession({
+            editSessionRef,
+            isNew,
+            save: () => saveSubscription(data, group, original),
+            closeEditor: () => openEditor(null),
+            closeAddSheet: () => setAddOpen(false),
+            onSaved: () => {
+              if (isNew) {
+                // A new subscription is fetched straight away; the card shows the result.
+                void updateSub(data.id);
+              } else notify(t("subs.saved"));
+            },
+            onError: (e) => {
+              if (!wasReported(e))
+                notify(
+                  t("store.service.error", { error: String(e instanceof Error ? e.message : e) }),
+                );
+            },
+          });
         }}
       />
 
@@ -281,6 +333,9 @@ export default function Subscriptions({
               onClick={() => {
                 setMenuOf(null);
                 setDelGroupToo(true);
+                setGroupLeftEmpty(null);
+                setOwnershipError(null);
+                setOwnershipLoading(true);
                 setConfirmDel(menuSub);
               }}
             />
@@ -301,6 +356,7 @@ export default function Subscriptions({
             </Btn>
             <Btn
               variant="error"
+              disabled={ownershipLoading}
               onClick={() => {
                 if (confirmDel) void removeSub(confirmDel.id, !!groupLeftEmpty && delGroupToo);
                 setConfirmDel(null);
@@ -315,6 +371,11 @@ export default function Subscriptions({
         {t("subs.confirmDel.prefix")}{" "}
         <b style={{ color: "var(--on-surface)" }}>{confirmDel?.remarks}</b>?{" "}
         {t("subs.confirmDel.body")}
+        {ownershipError && (
+          <div className="hint" style={{ marginTop: 10, color: "var(--error)" }}>
+            {ownershipError}
+          </div>
+        )}
         {groupLeftEmpty && (
           <label style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
             <input
