@@ -537,7 +537,7 @@ export const EMPTY_PROFILES = {
     "secretKey": "",
     "workers": 0
   }
-} as unknown as Record<Protocol, Profile>;
+} satisfies { [K in Protocol]: Extract<Profile, { protocol: K }> };
 
 /** Per-network default transport templates, single-sourced from Rust `Transport`. */
 export const EMPTY_TRANSPORTS = {
