@@ -2339,6 +2339,58 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().service.runningId).toBe("p3");
   });
 
+  it("removeSub stops a core whose running profile the daemon cannot name", async () => {
+    // A core that outlived the process which started it, with no selection to recover
+    // its profile from: the frame names no running profile, so the removal's own
+    // deletion is the only evidence of what is no longer there.
+    const owned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [owned],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: null, runningId: null },
+    });
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: null,
+      runningId: null,
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().profiles).toEqual([]);
+  });
+
+  it("removeSub leaves a core the daemon cannot name alone when nothing was removed", async () => {
+    const untouched = makeVless({ meta: { id: "p2", groupId: "g-main", subId: null } });
+    useAppStore.setState({
+      profiles: [untouched],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [makeSub({ id: "s1", groupId: "g-main" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: null, runningId: null },
+    });
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      activeId: null,
+      runningId: null,
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
+  });
+
   it("removeSub does not stop a profile started while the removal was in flight", async () => {
     const removedOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
     const started = makeVless({ meta: { id: "p2", groupId: "g-main", subId: null } });

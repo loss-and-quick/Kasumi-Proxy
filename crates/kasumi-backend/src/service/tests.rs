@@ -946,6 +946,24 @@ async fn status_names_the_running_profile_not_the_saved_one() {
 }
 
 #[tokio::test]
+async fn a_core_that_outlived_the_process_still_names_the_profile_it_dials() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_two(&platform).await;
+    // The previous process started the core; this one has no in-memory baseline for
+    // it, only the platform's word that a core is up.
+    platform.running.store(true, Ordering::SeqCst);
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("a"));
+    assert_eq!(status.running_id.as_deref(), Some("a"));
+
+    // Nothing runs: there is no profile to name, whatever the saved selection says.
+    platform.running.store(false, Ordering::SeqCst);
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(svc.current_status().await.unwrap().running_id.is_none());
+}
+
+#[tokio::test]
 async fn reachable_verdict_carries_latency_until_restart() {
     let (_d, svc, _core) = running_first_of_two().await;
 

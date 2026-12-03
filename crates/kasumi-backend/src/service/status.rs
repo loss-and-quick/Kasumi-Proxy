@@ -69,7 +69,17 @@ impl Service {
         };
         let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
         let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
-        let active_id = state.and_then(|s| s.active_id);
+        let saved_active = state.and_then(|s| s.active_id);
+        let active_id = saved_active.clone();
+        // A core that outlived the process which started it leaves no in-memory
+        // baseline here; the profile it dials is then the selection it was started
+        // with, the same fallback `probed_profile` uses. `None` only while nothing
+        // runs, so a client is never told "some unknown profile is running".
+        let running_id = match self.running_profile_id() {
+            Some(id) => Some(id),
+            None if service.engine.is_some() => saved_active,
+            None => None,
+        };
         let mut latency_ms = None;
         // The platform reports process-truth (Connecting once the core is up). Refine
         // it with the latest connectivity probe of the active profile: a running core
@@ -107,7 +117,7 @@ impl Service {
         Some(ServiceStatus {
             service,
             active_id,
-            running_id: self.running_profile_id(),
+            running_id,
             core,
             pending_restart: self.pending_restart.load(Ordering::SeqCst)
                 || self.assets_stale.load(Ordering::SeqCst),

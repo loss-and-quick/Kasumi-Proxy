@@ -235,10 +235,10 @@ pub struct ServiceStatus {
     /// The profile the user picked. A saved switch is written before the restart
     /// that runs it, so this can name a profile the core is not dialing yet.
     pub active_id: Option<String>,
-    /// The profile the running core was started with — what is actually dialing —
-    /// `null` while nothing runs and while a core outlives the process that started
-    /// it. A client acting on the running core (stopping it, say) must read this,
-    /// not `active_id`.
+    /// The profile the running core was started with — what is actually dialing. A
+    /// core that outlived the process which started it is named by the selection it
+    /// was started with; `null` only while nothing runs. A client acting on the
+    /// running core (stopping it, say) must read this, not `active_id`.
     #[serde(default)]
     pub running_id: Option<String>,
     /// e.g. `"Xray 25.5.16"`.
