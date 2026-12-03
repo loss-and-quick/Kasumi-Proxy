@@ -2272,6 +2272,16 @@ export const ServiceState_SerializeSchema = z.object({
 export type ServiceState_Serialize = z.infer<typeof ServiceState_SerializeSchema>;
 
 
+export const ServiceStatus_SerializeSchema = z.object({
+	activeId: z.string().nullable(),
+	runningId: z.string().nullable(),
+	core: z.string(),
+	pendingRestart: z.boolean(),
+	latencyMs: z.number().nullable(),
+}).and(ServiceState_SerializeSchema);
+export type ServiceStatus_Serialize = z.infer<typeof ServiceStatus_SerializeSchema>;
+
+
 export const RouteSharePayloadSchema = z.object({
 	exportJson: z.string(),
 	flatJson: z.string(),
@@ -2376,7 +2386,7 @@ export const Response_SerializeSchema = z.union([z.object({
 	value: AppState_SerializeSchema,
 }), z.object({
 	kind: z.literal("status"),
-	value: ServiceState_SerializeSchema,
+	value: ServiceStatus_SerializeSchema,
 }), z.object({
 	kind: z.literal("subOwnership"),
 	value: SubOwnershipInfo_SerializeSchema,
@@ -2413,6 +2423,16 @@ export const ServiceState_DeserializeSchema = z.object({
 	tetherOffloadBypass: z.boolean().optional(),
 });
 export type ServiceState_Deserialize = z.infer<typeof ServiceState_DeserializeSchema>;
+
+
+export const ServiceStatus_DeserializeSchema = z.object({
+	activeId: z.string().nullable(),
+	runningId: z.string().nullable().optional(),
+	core: z.string(),
+	pendingRestart: z.boolean().optional(),
+	latencyMs: z.number().nullable().optional(),
+}).and(ServiceState_DeserializeSchema);
+export type ServiceStatus_Deserialize = z.infer<typeof ServiceStatus_DeserializeSchema>;
 
 
 export const Response_DeserializeSchema = z.union([z.object({
@@ -2500,7 +2520,7 @@ export const Response_DeserializeSchema = z.union([z.object({
 	value: AppState_DeserializeSchema,
 }), z.object({
 	kind: z.literal("status"),
-	value: ServiceState_DeserializeSchema,
+	value: ServiceStatus_DeserializeSchema,
 }), z.object({
 	kind: z.literal("subOwnership"),
 	value: SubOwnershipInfo_DeserializeSchema,
@@ -2550,26 +2570,6 @@ export type RuleBlock = z.infer<typeof RuleBlockSchema>;
 
 export const ServiceStateSchema = z.union([ServiceState_DeserializeSchema, ServiceState_SerializeSchema]);
 export type ServiceState = z.infer<typeof ServiceStateSchema>;
-
-
-export const ServiceStatus_SerializeSchema = z.object({
-	activeId: z.string().nullable(),
-	runningId: z.string().nullable(),
-	core: z.string(),
-	pendingRestart: z.boolean(),
-	latencyMs: z.number().nullable(),
-}).and(ServiceState_SerializeSchema);
-export type ServiceStatus_Serialize = z.infer<typeof ServiceStatus_SerializeSchema>;
-
-
-export const ServiceStatus_DeserializeSchema = z.object({
-	activeId: z.string().nullable(),
-	runningId: z.string().nullable().optional(),
-	core: z.string(),
-	pendingRestart: z.boolean().optional(),
-	latencyMs: z.number().nullable().optional(),
-}).and(ServiceState_DeserializeSchema);
-export type ServiceStatus_Deserialize = z.infer<typeof ServiceStatus_DeserializeSchema>;
 
 
 export const ServiceStatusSchema = z.union([ServiceStatus_DeserializeSchema, ServiceStatus_SerializeSchema]);

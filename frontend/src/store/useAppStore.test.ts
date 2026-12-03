@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppState_Serialize, AssetFile, Profile, RoutingRule } from "../generated/bindings";
+import type {
+  AppState_Serialize,
+  AssetFile,
+  Profile,
+  Response_Serialize,
+  RoutingRule,
+} from "../generated/bindings";
 import type {
   AdvancedSettings,
   AppState,
@@ -11,6 +17,7 @@ import type {
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
+import { createBridge, type Dispatch } from "../lib/dispatch-bridge";
 import { emptyProfile } from "../lib/profile-utils";
 
 type Vless = Extract<Profile, { protocol: "vless" }>;
@@ -2388,6 +2395,55 @@ describe("useAppStore", () => {
     await useAppStore.getState().removeSub("s1");
 
     expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
+  });
+
+  it("removeSub stops the core whose start push never reached the client", async () => {
+    // The start completed but its push frame never arrived, so anything reading a push
+    // cache would still name the profile that ran before. `removeSub` now asks the
+    // daemon, which answers with the profile it dials.
+    const owned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const survivor = makeVless({ meta: { id: "p2", groupId: "g-main", subId: null } });
+    useAppStore.setState({
+      profiles: [owned, survivor],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    let deliverPush: ((raw: unknown) => void) | undefined;
+    const real = createBridge(
+      (async (cmd) =>
+        cmd.cmd === "status"
+          ? ({
+              kind: "status",
+              value: { ...runningStatus("p1"), runningId: "p1", activeId: "p1" },
+            } as Response_Serialize)
+          : ({ kind: "ok" } as Response_Serialize)) as Dispatch,
+      {
+        subscribeStatus: (cb) => {
+          deliverPush = cb;
+          return () => {};
+        },
+        subscribeSubApplied: () => () => {},
+        subscribeAssetsUpdated: () => () => {},
+      },
+    );
+    // The client listens to pushes, and its last frame predates the start of p1: it
+    // still names `p2`, which survives the removal.
+    real.onStatus(() => {});
+    bridge.status.mockImplementation(() => {
+      deliverPush?.(runningStatus("p2"));
+      return real.status();
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
     expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
   });
 

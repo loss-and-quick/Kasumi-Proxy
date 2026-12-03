@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use kasumi_core::asset::{AssetDraftInput, AssetDraftIssue, validate_asset_draft};
 use kasumi_core::chain::chain_candidates;
 use kasumi_core::contract::{
-    Capabilities, ConnectionProbe, CoreResolution, FetchMode, HopConflict, LogTarget, ServiceState,
-    TestKind, WsInfo,
+    Capabilities, ConnectionProbe, CoreResolution, FetchMode, HopConflict, LogTarget,
+    ServiceStatus, TestKind, WsInfo,
 };
 use kasumi_core::core::chain_conflicts;
 use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
@@ -335,7 +335,9 @@ pub enum Response {
     Assets(Vec<String>),
     Capabilities(Capabilities),
     Apps(Vec<AppInfo>),
-    Status(ServiceState),
+    /// The same full frame a status push carries, so a client never has to stitch the
+    /// running profile, the selection and the core label out of two sources.
+    Status(Box<ServiceStatus>),
     WsInfo(Option<WsInfo>),
     /// Per-profile core resolutions, in the request's profile order.
     CoreResolutions(Vec<CoreResolution>),
@@ -699,12 +701,29 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             Ok(Response::Ok)
         }
 
-        Command::Status => Ok(Response::Status(
-            platform
+        Command::Status => {
+            let service = platform
                 .service_state()
                 .await
-                .map_err(|e| err(e.to_string()))?,
-        )),
+                .map_err(|e| err(e.to_string()))?;
+            let state = crate::state::read_state_shell(&paths.app_state).await;
+            let running_id = if service.engine.is_some() {
+                platform.running_profile_id().await
+            } else {
+                None
+            };
+            // No `Service` here (the one-shot CLI path): the core label, the pending
+            // flag and the probe verdict live in the daemon, which answered the `status`
+            // itself whenever it is up.
+            Ok(Response::Status(Box::new(ServiceStatus {
+                service,
+                active_id: state.and_then(|s| s.active_id),
+                running_id,
+                core: String::new(),
+                pending_restart: false,
+                latency_ms: None,
+            })))
+        }
 
         Command::WsInfo => Ok(Response::WsInfo(read_json(&paths.ws_info).await)),
 
@@ -1403,8 +1422,8 @@ mod tests {
         let Response::Status(s) = dispatch(&p, Command::Status).await.unwrap() else {
             panic!()
         };
-        assert_eq!(s.state, RunState::Connecting);
-        assert_eq!(s.upload_bytes, 1);
+        assert_eq!(s.service.state, RunState::Connecting);
+        assert_eq!(s.service.upload_bytes, 1);
     }
 
     #[tokio::test]

@@ -1301,7 +1301,7 @@ async fn probe_connection_without_a_running_proxy_is_no_result() {
 async fn status_request_carries_the_probe_verdict() {
     let (_d, svc, _core) = running_first_of_two().await;
     let state_of = |r: Response| match r {
-        Response::Status(s) => s.state,
+        Response::Status(s) => s.service.state,
         other => panic!("expected status, got {other:?}"),
     };
 

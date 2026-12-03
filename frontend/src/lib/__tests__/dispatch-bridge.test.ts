@@ -200,11 +200,16 @@ describe("dispatch-bridge status stream", () => {
     uptimeSec: 1,
     engine: "xray",
     activeId: "p1",
+    runningId: "p1",
     core: "Xray 1.0",
+    pendingRestart: false,
     ...extra,
   });
 
-  it("carries pendingRestart from pushes into composed status() replies", async () => {
+  const statusReply = (extra: Record<string, unknown>) =>
+    ({ kind: "status", value: statusFrame(extra) }) as Response_Serialize;
+
+  const pushStreams = () => {
     let pushStatus: ((raw: unknown) => void) | undefined;
     const push: PushStreams = {
       subscribeStatus: (cb) => {
@@ -214,70 +219,68 @@ describe("dispatch-bridge status stream", () => {
       subscribeSubApplied: () => () => {},
       subscribeAssetsUpdated: () => () => {},
     };
-    // The status command replies with the bare ServiceState — no pendingRestart —
-    // so status() must fill it from the last push.
-    const dispatch: Dispatch = vi.fn(async (cmd) => {
-      if (cmd.cmd === "status") {
-        return {
-          kind: "status",
-          value: {
-            state: "connected",
-            uploadBytes: 0,
-            downloadBytes: 0,
-            uptimeSec: 1,
-            engine: "xray",
-          },
-        } as Response_Serialize;
-      }
-      throw new Error(`unexpected command ${cmd.cmd}`);
-    });
+    return { push, deliver: (raw: unknown) => pushStatus?.(raw) };
+  };
+
+  it("reads the running profile from the reply, not from a stale push", async () => {
+    // A start finished but its push frame has not arrived: the cache still names the
+    // profile that ran before. Acting on it would leave a deleted profile dialing.
+    const { push, deliver } = pushStreams();
+    deliver(statusFrame({ runningId: "old", activeId: "old" }));
+    const dispatch: Dispatch = vi.fn(async () =>
+      statusReply({ runningId: "fresh", activeId: "fresh" }),
+    ) as unknown as Dispatch;
     const bridge = createBridge(dispatch, push);
 
-    const seen: boolean[] = [];
-    bridge.onStatus((s) => seen.push(s.pendingRestart));
-
-    pushStatus?.(statusFrame({ pendingRestart: true }));
-    expect(seen).toEqual([true]);
-    expect((await bridge.status()).pendingRestart).toBe(true);
-
-    // A frame without the field (an older sender) parses as not pending.
-    pushStatus?.(statusFrame({}));
-    expect(seen).toEqual([true, false]);
-    expect((await bridge.status()).pendingRestart).toBe(false);
+    const status = await bridge.status();
+    expect(status.runningId).toBe("fresh");
+    expect(status.activeId).toBe("fresh");
   });
 
-  it("reads the tethering offload flag from status replies and pushes", async () => {
-    let pushStatus: ((raw: unknown) => void) | undefined;
-    const push: PushStreams = {
-      subscribeStatus: (cb) => {
-        pushStatus = cb;
-        return () => {};
-      },
-      subscribeSubApplied: () => () => {},
-      subscribeAssetsUpdated: () => () => {},
-    };
-    // Unlike pendingRestart, the flag is part of the platform's ServiceState, so
-    // the bare status reply carries it.
-    const dispatch: Dispatch = vi.fn(async () => ({
+  it("keeps reading the whole status from the reply when a push agrees", async () => {
+    const { push, deliver } = pushStreams();
+    deliver(statusFrame({ pendingRestart: true, tetherOffloadBypass: true }));
+    const dispatch: Dispatch = vi.fn(async () =>
+      statusReply({ pendingRestart: true, tetherOffloadBypass: true }),
+    ) as unknown as Dispatch;
+    const bridge = createBridge(dispatch, push);
+
+    const status = await bridge.status();
+    expect(status).toMatchObject({
+      state: "connected",
+      activeId: "p1",
+      runningId: "p1",
+      core: "Xray 1.0",
+      pendingRestart: true,
+      tetherOffloadBypass: true,
+    });
+
+    // A reply from an older sender without the fields parses as not pending.
+    const older: Dispatch = vi.fn(async () => ({
       kind: "status",
       value: {
         state: "connected",
         uploadBytes: 0,
         downloadBytes: 0,
         uptimeSec: 1,
-        engine: "sing-box",
-        tetherOffloadBypass: true,
+        engine: "xray",
+        activeId: "p1",
+        core: "Xray 1.0",
       },
-    })) as Dispatch;
-    const bridge = createBridge(dispatch, push);
-    expect((await bridge.status()).tetherOffloadBypass).toBe(true);
+    })) as unknown as Dispatch;
+    const olderBridge = createBridge(older, push);
+    expect((await olderBridge.status()).pendingRestart).toBe(false);
+    expect((await olderBridge.status()).runningId).toBe(null);
+  });
 
-    const seen: boolean[] = [];
-    bridge.onStatus((s) => seen.push(s.tetherOffloadBypass));
-    pushStatus?.(statusFrame({ tetherOffloadBypass: true }));
-    // An older sender omits it: no warning.
-    pushStatus?.(statusFrame({}));
-    expect(seen).toEqual([true, false]);
+  it("delivers pushed frames as they arrive", () => {
+    const { push, deliver } = pushStreams();
+    const bridge = createBridge(vi.fn() as unknown as Dispatch, push);
+    const seen: (string | null | undefined)[] = [];
+    bridge.onStatus((s) => seen.push(s.runningId));
+    deliver(statusFrame({ runningId: "p1" }));
+    deliver(statusFrame({ runningId: "p2" }));
+    expect(seen).toEqual(["p1", "p2"]);
   });
 });
 
