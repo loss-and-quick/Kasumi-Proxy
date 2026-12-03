@@ -222,7 +222,7 @@ impl Service {
     }
 
     /// The profile the running core was started with, `None` while nothing runs.
-    fn running_profile_id(&self) -> Option<String> {
+    pub(super) fn running_profile_id(&self) -> Option<String> {
         self.running_config
             .lock()
             .unwrap()

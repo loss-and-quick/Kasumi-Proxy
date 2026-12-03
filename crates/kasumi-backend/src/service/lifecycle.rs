@@ -275,6 +275,9 @@ impl LifecycleControl for Service {
     async fn reload_app_filter(&self) -> Result<(), String> {
         self.run_lifecycle(LifecycleCmd::ReloadAppFilter).await
     }
+    async fn running_profile_id(&self) -> Option<String> {
+        Service::running_profile_id(self)
+    }
     async fn note_assets_changed(&self) {
         if !self.assets_stale.swap(true, Ordering::SeqCst) {
             self.emit_status().await;
