@@ -1273,6 +1273,8 @@ async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
         .await
         .unwrap();
 
+    // The seam is global: a test arming it must not race another one.
+    let _seam = crate::sub_update::APPLY_PAUSE_TESTS.lock().await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     svc.dispatch(Command::Start { profile_id: None })
         .await

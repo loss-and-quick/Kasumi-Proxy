@@ -521,6 +521,11 @@ pub(crate) struct ApplyPause {
 #[cfg(test)]
 pub(crate) static APPLY_PAUSE: std::sync::Mutex<Option<ApplyPause>> = std::sync::Mutex::new(None);
 
+/// Serializes the tests that arm [`APPLY_PAUSE`]: two armers at once would replace
+/// each other's channels, and one would wait for a signal the other holds.
+#[cfg(test)]
+pub(crate) static APPLY_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 async fn pause_after_state_read(sub_id: &str) {
     let pause = {
@@ -2255,15 +2260,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_pause_seam_waits_for_its_own_subscription() {
+        // The seam is global: a test arming it must not race another one.
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
         let (p, _d) = TestPlatform::new();
+        // An id no other test ever applies, so a parallel apply cannot consume it.
+        let armed_id = "pause-seam-sub";
         let mut state = default_app_state();
-        state.subscriptions = vec![sub("s1", "u"), sub("s2", "u")];
+        state.subscriptions = vec![sub("s1", "u"), sub(armed_id, "u")];
         write_app_state(&p, &state).await.unwrap();
 
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
-            sub_id: "s2".into(),
+            sub_id: armed_id.into(),
             reached,
             release: release_rx,
         });
@@ -2271,7 +2280,7 @@ mod tests {
         let lc = || RecordingLifecycle {
             calls: StdMutex::new(vec![]),
         };
-        // Another subscription's apply leaves the seam armed for "s2".
+        // Another subscription's apply leaves the seam armed for `armed_id`.
         let mut node = sample_vless();
         node.meta_mut().id = "node-1".into();
         let other = sub("s1", "u");
@@ -2287,7 +2296,7 @@ mod tests {
         );
 
         // The armed subscription does pause, and only its release lets it through.
-        let armed = sub("s2", "u");
+        let armed = sub(armed_id, "u");
         let mut node2 = sample_vless();
         node2.meta_mut().id = "node-2".into();
         let mapped2 =
