@@ -236,9 +236,13 @@ pub struct ServiceStatus {
     /// that runs it, so this can name a profile the core is not dialing yet.
     pub active_id: Option<String>,
     /// The profile the running core was started with — what is actually dialing. A
-    /// core that outlived the process which started it is named by the selection it
-    /// was started with; `null` only while nothing runs. A client acting on the
-    /// running core (stopping it, say) must read this, not `active_id`.
+    /// core that outlived the process which started it is named from the data-path
+    /// record, which older records do not carry.
+    ///
+    /// `null` means **nothing runs or the running profile is unknown** — never treat it
+    /// as "the core is stopped". A client acting on the running core (stopping it,
+    /// say) must read this rather than `active_id`, and decide the unknown case from
+    /// `service.engine` plus what its own edit removed.
     #[serde(default)]
     pub running_id: Option<String>,
     /// e.g. `"Xray 25.5.16"`.

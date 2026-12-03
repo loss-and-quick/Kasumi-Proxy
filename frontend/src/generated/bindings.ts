@@ -1948,9 +1948,13 @@ export type ServiceStatus_Deserialize = {
 	activeId: string | null,
 	/**
 	 *  The profile the running core was started with — what is actually dialing. A
-	 *  core that outlived the process which started it is named by the selection it
-	 *  was started with; `null` only while nothing runs. A client acting on the
-	 *  running core (stopping it, say) must read this, not `active_id`.
+	 *  core that outlived the process which started it is named from the data-path
+	 *  record, which older records do not carry.
+	 * 
+	 *  `null` means **nothing runs or the running profile is unknown** — never treat it
+	 *  as "the core is stopped". A client acting on the running core (stopping it,
+	 *  say) must read this rather than `active_id`, and decide the unknown case from
+	 *  `service.engine` plus what its own edit removed.
 	 */
 	runningId?: string | null,
 	/**  e.g. `"Xray 25.5.16"`. */
@@ -1977,9 +1981,13 @@ export type ServiceStatus_Serialize = {
 	activeId: string | null,
 	/**
 	 *  The profile the running core was started with — what is actually dialing. A
-	 *  core that outlived the process which started it is named by the selection it
-	 *  was started with; `null` only while nothing runs. A client acting on the
-	 *  running core (stopping it, say) must read this, not `active_id`.
+	 *  core that outlived the process which started it is named from the data-path
+	 *  record, which older records do not carry.
+	 * 
+	 *  `null` means **nothing runs or the running profile is unknown** — never treat it
+	 *  as "the core is stopped". A client acting on the running core (stopping it,
+	 *  say) must read this rather than `active_id`, and decide the unknown case from
+	 *  `service.engine` plus what its own edit removed.
 	 */
 	runningId: string | null,
 	/**  e.g. `"Xray 25.5.16"`. */
