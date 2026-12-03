@@ -590,17 +590,33 @@ fn specta_builder() -> Builder<tauri::Wry> {
 /// point so the debug build, the `codegen` example, and the drift test stay in
 /// lock-step (run it with `cargo run -p kasumi-desktop --example codegen`).
 pub fn export_generated() {
+    let bindings = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../frontend/src/generated/bindings.ts"
+    );
     specta_builder()
-        .export(
-            specta_typescript::Typescript::default(),
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../frontend/src/generated/bindings.ts"
-            ),
-        )
+        .export(specta_typescript::Typescript::default(), bindings)
         .expect("export typescript bindings");
+    // specta wraps long unions with a trailing " | " before the line break; a
+    // trailing space is noise in a diff, so the committed file has none.
+    if let Ok(text) = std::fs::read_to_string(bindings) {
+        let trimmed = trim_trailing_space(&text);
+        if trimmed != text {
+            std::fs::write(bindings, trimmed).expect("trim generated bindings");
+        }
+    }
     std::fs::write(schemas::SCHEMAS_PATH, schemas::render()).expect("export zod schemas");
     std::fs::write(defaults::DEFAULTS_PATH, defaults::render()).expect("export defaults");
+}
+
+/// `text` with every line's trailing whitespace removed, keeping its line endings.
+fn trim_trailing_space(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| match line.strip_suffix("\n") {
+            Some(body) => format!("{}\n", body.trim_end()),
+            None => line.trim_end().to_string(),
+        })
+        .collect()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

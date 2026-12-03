@@ -70,6 +70,19 @@ impl Service {
         let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
         let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
         let active_id = state.and_then(|s| s.active_id);
+        // A core that outlived the process which started it leaves no in-memory
+        // baseline here: what it dials is then whatever the data-path record says it
+        // was started with. Nothing running means no profile to name, whatever a
+        // stale baseline holds, and a document that predates the field leaves it
+        // unknown rather than pretending the saved selection is running.
+        let running_id = if service.engine.is_none() {
+            None
+        } else {
+            match self.running_profile_id() {
+                Some(id) => Some(id),
+                None => self.platform.running_profile_id().await,
+            }
+        };
         let mut latency_ms = None;
         // The platform reports process-truth (Connecting once the core is up). Refine
         // it with the latest connectivity probe of the active profile: a running core
@@ -107,6 +120,7 @@ impl Service {
         Some(ServiceStatus {
             service,
             active_id,
+            running_id,
             core,
             pending_restart: self.pending_restart.load(Ordering::SeqCst)
                 || self.assets_stale.load(Ordering::SeqCst),
@@ -202,18 +216,21 @@ impl Service {
     /// running core with, else (a core still coming up, or one that outlived the
     /// process that started it) the saved active one.
     async fn probed_profile(&self) -> Option<String> {
-        let running = self
-            .running_config
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|r| r.profile_id.clone());
-        match running {
+        match self.running_profile_id() {
             Some(id) => Some(id),
             None => crate::state::read_state_shell(&self.platform.paths().app_state)
                 .await
                 .and_then(|s| s.active_id),
         }
+    }
+
+    /// The profile the running core was started with, `None` while nothing runs.
+    pub(super) fn running_profile_id(&self) -> Option<String> {
+        self.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.profile_id.clone())
     }
 
     /// Forget the last verdict (the data path went down or is being replaced). Bumps

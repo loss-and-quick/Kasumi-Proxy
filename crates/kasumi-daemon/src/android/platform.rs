@@ -718,6 +718,10 @@ impl Platform for AndroidPlatform {
         Ok(())
     }
 
+    async fn running_profile_id(&self) -> Option<String> {
+        read_state().await.and_then(|s| s.profile_id)
+    }
+
     async fn service_state(&self) -> anyhow::Result<ServiceState> {
         // The recorded document is authoritative for the base state; the Service's
         // connectivity probe later refines a running Connecting → Connected / NoInternet.

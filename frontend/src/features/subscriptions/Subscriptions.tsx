@@ -15,6 +15,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import { copyText } from "../profiles/clipboard";
 import { AuditSheet } from "./AuditSheet";
+import { deleteSubscription } from "./delete-sub";
 import { IdentityNotice } from "./IdentityNotice";
 import { ProposedChangesSheet } from "./ProposedChangesSheet";
 import { SubCard, WarningsSheet } from "./SubCard";
@@ -358,9 +359,14 @@ export default function Subscriptions({
               variant="error"
               disabled={ownershipLoading}
               onClick={() => {
-                if (confirmDel) void removeSub(confirmDel.id, !!groupLeftEmpty && delGroupToo);
+                const target = confirmDel;
+                const withGroup = !!groupLeftEmpty && delGroupToo;
                 setConfirmDel(null);
-                notify(t("subs.deleted"));
+                if (!target) return;
+                void deleteSubscription(() => removeSub(target.id, withGroup), notify, {
+                  deleted: t("subs.deleted"),
+                  error: (error) => t("store.service.error", { error }),
+                });
               }}
             >
               {t("subs.confirmDel.delete")}

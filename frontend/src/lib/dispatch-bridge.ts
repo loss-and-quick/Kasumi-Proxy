@@ -9,14 +9,7 @@
 // ============================================================
 
 import type { Command_Deserialize, Profile, Response_Serialize } from "../generated/bindings";
-import type {
-  AppEntry,
-  AppState,
-  Bridge,
-  ConnectionProbe,
-  ResourceUpdateMode,
-  ServiceStatus,
-} from "./bridge";
+import type { AppEntry, AppState, Bridge, ConnectionProbe, ResourceUpdateMode } from "./bridge";
 import { parseCapabilities, parseServiceStatus } from "./bridge";
 import { profileAddress, profilePort } from "./profile-utils";
 
@@ -62,27 +55,9 @@ const asProbe = (r: Response_Serialize): ConnectionProbe =>
 /** Build a Bridge over a dispatcher + push streams. The on-disk split (state file
  *  without profiles, profiles file) and the UI's status shaping live here. */
 export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
-  // The status command returns only the ServiceState (no activeId/core); the push
-  // stream carries the full ServiceStatus. Cache the last of each so status() can
-  // compose the full shape between pushes.
-  let lastState: AppState | null = null;
-  let lastStatus: ServiceStatus | null = null;
-
-  /** Compose the UI ServiceStatus from a status-command ServiceState + the cached
-   *  push-only fields (active id, core label, pending-restart flag). */
-  function composeStatus(raw: unknown): ServiceStatus {
-    const s = (raw && typeof raw === "object" ? { ...(raw as object) } : {}) as Record<
-      string,
-      unknown
-    >;
-    return parseServiceStatus({
-      ...s,
-      activeId: lastStatus?.activeId ?? lastState?.activeId ?? null,
-      core: lastStatus?.core ?? "",
-      pendingRestart: lastStatus?.pendingRestart ?? false,
-      latencyMs: lastStatus?.latencyMs ?? null,
-    });
-  }
+  // The status command answers with the same full frame the push stream carries, so
+  // `status()` reads one reply and never a push cache: a frame not yet delivered says
+  // nothing about which profile the core dials now.
 
   const bridge: Bridge = {
     async start(profileId) {
@@ -100,14 +75,10 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async status() {
       const r = await dispatch({ cmd: "status" });
       if (r.kind !== "status") wrongKind(r, "status");
-      return composeStatus(r.value);
+      return parseServiceStatus(r.value);
     },
     onStatus(cb) {
-      return push.subscribeStatus((raw) => {
-        const s = parseServiceStatus(raw);
-        lastStatus = s;
-        cb(s);
-      });
+      return push.subscribeStatus((raw) => cb(parseServiceStatus(raw)));
     },
     async capabilities() {
       const r = await dispatch({ cmd: "capabilities" });
@@ -228,14 +199,10 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // schema-migrated and normalized (base group ensured, legacy assets dropped,
       // dangling active_id nulled). The UI renders it as-is; no client-side merge,
       // ensure, or persist (the read counterpart of the single Mutate write path).
-      const state = asState(await dispatch({ cmd: "readState" }));
-      lastState = state;
-      return state;
+      return asState(await dispatch({ cmd: "readState" }));
     },
     async mutate(intent) {
-      const next = asState(await dispatch({ cmd: "mutate", intent }));
-      lastState = next;
-      return next;
+      return asState(await dispatch({ cmd: "mutate", intent }));
     },
 
     async fetchSubscription(url, opts) {
@@ -252,9 +219,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // Returns the canonical state — refresh the cache like readState/mutate do, so
       // the next cache reader (e.g. ping's address/port lookup) can't drift after a
       // subscription apply swaps the profile set out from under it.
-      const next = asState(await dispatch({ cmd: "applySubscription", subId }));
-      lastState = next;
-      return next;
+      return asState(await dispatch({ cmd: "applySubscription", subId }));
     },
     async openUrl(url) {
       await dispatch({ cmd: "openUrl", url });
@@ -435,7 +400,6 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async importBackup(backup, mode) {
       const r = await dispatch({ cmd: "importBackup", backup, mode });
       if (r.kind !== "backupRestored") wrongKind(r, "backupRestored");
-      lastState = r.value.state;
       return r.value;
     },
   };

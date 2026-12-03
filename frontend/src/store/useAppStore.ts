@@ -582,6 +582,7 @@ export const useAppStore = create<Store>((set, get) => {
     service: {
       state: "stopped",
       activeId: null,
+      runningId: null,
       uploadBytes: 0,
       downloadBytes: 0,
       uptimeSec: 0,
@@ -1079,11 +1080,33 @@ export const useAppStore = create<Store>((set, get) => {
       else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
     },
     async removeSub(id, deleteGroup = false) {
-      const { profiles, activeId } = get();
-      const activeProfile = profiles.find((p) => p.meta.id === activeId);
-      if (activeProfile?.meta.subId === id)
-        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      // Nothing is stopped before the removal is written: a write that fails must
+      // leave the tunnel exactly as it was.
+      const had = new Set(get().profiles.map((p) => p.meta.id));
       await mutate({ kind: "removeSub", id, deleteGroup });
+      // Which profile the core dials now, read from the daemon rather than the saved
+      // selection: a saved switch names a profile the core may not run yet.
+      await get().refreshStatus();
+      const after = get();
+      if (!isServiceUp(after.service.state)) return;
+      const running = after.service.runningId;
+      // A profile the daemon cannot name (a core that outlived the process that
+      // started it, with no selection to recover it from) cannot be checked against
+      // the list: the removal's own deletions are the only evidence there is, and
+      // leaving a deleted profile dialing is worse than stopping a core we can't
+      // attribute.
+      const lost = running
+        ? !after.profiles.some((p) => p.meta.id === running)
+        : [...had].some((id) => !after.profiles.some((p) => p.meta.id === id));
+      if (!lost) return;
+      try {
+        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      } catch (e) {
+        // The subscription is gone but its core still runs a profile that no longer
+        // exists: a removal to act on, not one to report as done.
+        get().notify(translateCurrent("store.service.error", { error: errorMessage(e) }));
+        throw new ReportedError(e);
+      }
     },
     async resolveSubChange(subId, digests, accept, activate) {
       if (!digests.length) return;

@@ -123,6 +123,10 @@ pub struct DataPathPlan {
     pub mode: ProxyMode,
     pub tun: TunPlan,
     pub ports: LocalPorts,
+    /// The profile this plan runs; a shell records it with the data path so a later
+    /// process can tell what the core dials. `None` in a plan built without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 impl DataPathPlan {
@@ -154,7 +158,14 @@ impl DataPathPlan {
             mode,
             tun,
             ports: LocalPorts::from_settings(s),
+            profile_id: None,
         }
+    }
+
+    /// The plan for `profile_id`: the same build, naming the profile it runs.
+    pub fn for_profile(mut self, profile_id: &str) -> Self {
+        self.profile_id = Some(profile_id.to_owned());
+        self
     }
 
     pub fn external(&self) -> Option<&ExternalTun> {
@@ -180,6 +191,7 @@ impl DataPathPlan {
             http_port: self.ports.http,
             force_port: self.ports.force,
             force_tun: self.external().is_some_and(|e| e.force_tun),
+            profile_id: self.profile_id.clone(),
             ..Default::default()
         }
     }

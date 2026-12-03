@@ -191,12 +191,11 @@ impl Service {
                 }
                 Ok(Response::Ok)
             }
-            Command::Status => Ok(Response::Status(
+            Command::Status => Ok(Response::Status(Box::new(
                 self.current_status()
                     .await
-                    .ok_or_else(|| CommandError("service state unavailable".into()))?
-                    .service,
-            )),
+                    .ok_or_else(|| CommandError("service state unavailable".into()))?,
+            ))),
             Command::ProbeConnection => {
                 // An explicit check through the running core — also when the
                 // background check is off.

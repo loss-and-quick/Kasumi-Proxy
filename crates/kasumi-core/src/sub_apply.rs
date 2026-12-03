@@ -250,11 +250,37 @@ pub fn remove_profiles_by_sub_id(
         .collect()
 }
 
-/// `p` came from `sub_id` and still sits in its group; one the user moved
-/// elsewhere is theirs.
+/// `p` came from `sub_id` and still sits in its effective group (`None` is
+/// [`BASE_GROUP_ID`]); one the user moved elsewhere is theirs.
 pub fn owned_by_sub(p: &Profile, sub_id: &str, sub_group_id: Option<&str>) -> bool {
     let m = p.meta();
-    m.sub_id.as_deref() == Some(sub_id) && sub_group_id.is_none_or(|g| m.group_id == g)
+    m.sub_id.as_deref() == Some(sub_id) && m.group_id == sub_group_id.unwrap_or(BASE_GROUP_ID)
+}
+
+/// Whether the active profile, or any hop its `via` chain dials through, comes from
+/// `sub_id`: the running core is affected by a refresh even when the selection
+/// itself belongs to someone else. Cycle-safe, like [`crate::chain::chain_hops`].
+pub fn active_chain_uses_sub(
+    profiles: &[Profile],
+    active_id: Option<&str>,
+    sub_id: &str,
+    sub_group_id: Option<&str>,
+) -> bool {
+    let mut cur = active_id;
+    let mut seen = HashSet::new();
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(p) = profiles.iter().find(|p| p.meta().id == id) else {
+            break;
+        };
+        if owned_by_sub(p, sub_id, sub_group_id) {
+            return true;
+        }
+        cur = p.meta().via.as_deref();
+    }
+    false
 }
 
 /// Move a subscription's profiles from `old_group` to `new_group` in place,
@@ -481,7 +507,10 @@ pub fn apply_subscription_profiles(
         .iter()
         .find(|p| Some(p.meta().id.as_str()) == active_id)
         .filter(|p| owned_by_sub(p, &sub.id, sub.group_id.as_deref()));
-    let active_affected = old_active.is_some();
+    // A hop the active profile's chain dials through is enough: the running core
+    // then depends on this subscription's profiles as much as on the selection.
+    let active_affected =
+        active_chain_uses_sub(profiles, active_id, &sub.id, sub.group_id.as_deref());
     // One resolution for the whole apply: the selection and every chain reference are
     // the same question asked of the same batch, and resolving it repeatedly could
     // answer differently for a reference that the active id already claimed.
@@ -1027,6 +1056,66 @@ mod tests {
         let kept = remove_profiles_by_sub_id(&[in_group, moved, other_sub], "s1", Some("g1"));
         let ids: Vec<&str> = kept.iter().map(|x| x.meta().id.as_str()).collect();
         assert_eq!(ids, vec!["moved", "other"]);
+    }
+
+    #[test]
+    fn a_groupless_subscription_owns_the_base_group_only() {
+        // Legacy states kept `sub_id` on a copy the user had already moved out: the
+        // subscription owns what sits in its effective group (the base one), not that.
+        let mut in_base = p("trojan://pw@a.com:443#A");
+        in_base.meta_mut().id = "in".into();
+        in_base.meta_mut().sub_id = Some("s1".into());
+        in_base.meta_mut().group_id = BASE_GROUP_ID.into();
+
+        let mut moved = p("trojan://pw@b.com:443#B");
+        moved.meta_mut().id = "moved".into();
+        moved.meta_mut().sub_id = Some("s1".into());
+        moved.meta_mut().group_id = "g2".into();
+
+        assert!(owned_by_sub(&in_base, "s1", None));
+        assert!(!owned_by_sub(&moved, "s1", None));
+
+        // A refresh therefore re-creates the base copy and leaves the moved one be.
+        let kept = remove_profiles_by_sub_id(&[in_base, moved.clone()], "s1", None);
+        let ids: Vec<&str> = kept.iter().map(|x| x.meta().id.as_str()).collect();
+        assert_eq!(ids, vec!["moved"]);
+    }
+
+    #[test]
+    fn active_chain_uses_sub_follows_hops_and_survives_cycles() {
+        let mut hop = p("trojan://pw@hop.ex:443#Hop");
+        hop.meta_mut().id = "hop".into();
+        hop.meta_mut().sub_id = Some("s1".into());
+        hop.meta_mut().group_id = "g1".into();
+
+        let mut manual = p("vless://u@exit.ex:443?type=tcp#Exit");
+        manual.meta_mut().id = "manual".into();
+        manual.meta_mut().via = Some("hop".into());
+
+        let profiles = vec![hop.clone(), manual.clone()];
+        // The selection is manual's; the hop two steps down is the sub's.
+        assert!(active_chain_uses_sub(
+            &profiles,
+            Some("manual"),
+            "s1",
+            Some("g1")
+        ));
+        assert!(!active_chain_uses_sub(
+            &profiles,
+            Some("manual"),
+            "s2",
+            Some("g1")
+        ));
+
+        // A loop through profiles answers instead of spinning.
+        let mut looped = manual.clone();
+        looped.meta_mut().via = Some("manual".into());
+        assert!(!active_chain_uses_sub(
+            &[looped],
+            Some("manual"),
+            "s1",
+            Some("g1")
+        ));
     }
 
     #[test]

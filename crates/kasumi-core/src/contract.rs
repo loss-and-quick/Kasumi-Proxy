@@ -232,7 +232,19 @@ pub struct ServiceState {
 pub struct ServiceStatus {
     #[serde(flatten)]
     pub service: ServiceState,
+    /// The profile the user picked. A saved switch is written before the restart
+    /// that runs it, so this can name a profile the core is not dialing yet.
     pub active_id: Option<String>,
+    /// The profile the running core was started with — what is actually dialing. A
+    /// core that outlived the process which started it is named from the data-path
+    /// record, which older records do not carry.
+    ///
+    /// `null` means **nothing runs or the running profile is unknown** — never treat it
+    /// as "the core is stopped". A client acting on the running core (stopping it,
+    /// say) must read this rather than `active_id`, and decide the unknown case from
+    /// `service.engine` plus what its own edit removed.
+    #[serde(default)]
+    pub running_id: Option<String>,
     /// e.g. `"Xray 25.5.16"`.
     pub core: String,
     /// The running data path was started from settings that have since changed;
@@ -402,6 +414,7 @@ mod tests {
                 tether_offload_bypass: false,
             },
             active_id: Some("p1".into()),
+            running_id: Some("p0".into()),
             core: "Xray 25.5.16".into(),
             pending_restart: true,
             latency_ms: Some(42),
@@ -414,6 +427,7 @@ mod tests {
         assert_eq!(v["uptimeSec"], 5);
         assert_eq!(v["engine"], "xray");
         assert_eq!(v["activeId"], "p1");
+        assert_eq!(v["runningId"], "p0");
         assert_eq!(v["core"], "Xray 25.5.16");
         assert_eq!(v["pendingRestart"], true);
         assert_eq!(v["latencyMs"], 42);
@@ -437,6 +451,7 @@ mod tests {
         let status = serde_json::from_value::<ServiceStatus>(v).unwrap();
         assert!(!status.pending_restart);
         assert!(status.latency_ms.is_none());
+        assert!(status.running_id.is_none());
     }
 
     #[test]

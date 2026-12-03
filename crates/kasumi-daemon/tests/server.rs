@@ -15,7 +15,7 @@ use kasumi_backend::net::ProxyStatus;
 use kasumi_backend::platform::{
     BackendPaths, Engine, InstalledCores, Platform, PlatformCapabilities, StopDataPath,
 };
-use kasumi_core::contract::{RunState, ServiceState, WsInfo};
+use kasumi_core::contract::{RunState, ServiceState, ServiceStatus, WsInfo};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
 
 struct StubPlatform {
@@ -167,15 +167,22 @@ async fn ws_typed_request_response() {
     assert!(groups.iter().any(|g| g["id"] == "g-main"));
 }
 
-fn status_with(state: RunState) -> ServiceState {
-    ServiceState {
-        state,
-        error: None,
-        upload_bytes: 0,
-        download_bytes: 0,
-        uptime_sec: 0,
-        engine: None,
-        tether_offload_bypass: false,
+fn status_with(state: RunState) -> ServiceStatus {
+    ServiceStatus {
+        service: ServiceState {
+            state,
+            error: None,
+            upload_bytes: 0,
+            download_bytes: 0,
+            uptime_sec: 0,
+            engine: None,
+            tether_offload_bypass: false,
+        },
+        active_id: None,
+        running_id: None,
+        core: String::new(),
+        pending_restart: false,
+        latency_ms: None,
     }
 }
 
@@ -204,7 +211,7 @@ async fn fake_daemon_answering_connected(platform: &StubPlatform) {
         let req = ws.next().await.unwrap().unwrap();
         let req: serde_json::Value = serde_json::from_str(req.to_text().unwrap()).unwrap();
         assert_eq!(req["cmd"], "status");
-        let value = kasumi_backend::Response::Status(status_with(RunState::Connected));
+        let value = kasumi_backend::Response::Status(Box::new(status_with(RunState::Connected)));
         let reply = serde_json::json!({ "id": req["id"], "ok": true, "value": value });
         ws.send(Message::Text(reply.to_string())).await.unwrap();
     });
@@ -221,7 +228,7 @@ async fn cli_status_uses_the_daemon_answer() {
     let kasumi_backend::Response::Status(s) = resp else {
         panic!("expected status")
     };
-    assert_eq!(s.state, RunState::Connected);
+    assert_eq!(s.service.state, RunState::Connected);
 }
 
 #[tokio::test]
@@ -233,7 +240,7 @@ async fn cli_status_falls_back_to_the_platform_without_a_daemon() {
         .unwrap();
     assert!(matches!(
         resp,
-        kasumi_backend::Response::Status(s) if s.state == RunState::Stopped
+        kasumi_backend::Response::Status(s) if s.service.state == RunState::Stopped
     ));
 
     // A stale wsInfo whose daemon is gone.
@@ -256,6 +263,6 @@ async fn cli_status_falls_back_to_the_platform_without_a_daemon() {
         .unwrap();
     assert!(matches!(
         resp,
-        kasumi_backend::Response::Status(s) if s.state == RunState::Stopped
+        kasumi_backend::Response::Status(s) if s.service.state == RunState::Stopped
     ));
 }

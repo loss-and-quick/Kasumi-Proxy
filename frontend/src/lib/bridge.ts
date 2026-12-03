@@ -312,6 +312,7 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     state,
     error: typeof s.error === "string" ? s.error : undefined,
     activeId: typeof s.activeId === "string" ? s.activeId : null,
+    runningId: typeof s.runningId === "string" ? s.runningId : null,
     uploadBytes: typeof s.uploadBytes === "number" ? s.uploadBytes : 0,
     downloadBytes: typeof s.downloadBytes === "number" ? s.downloadBytes : 0,
     uptimeSec: typeof s.uptimeSec === "number" ? s.uptimeSec : 0,

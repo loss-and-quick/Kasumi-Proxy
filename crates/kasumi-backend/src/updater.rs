@@ -33,6 +33,12 @@ pub trait LifecycleControl: Send + Sync {
     async fn stop(&self) -> Result<(), String>;
     async fn restart(&self, profile_id: Option<String>) -> Result<(), String>;
     async fn reload_app_filter(&self) -> Result<(), String>;
+    /// The profile the running core was started with — what is dialing — so a caller
+    /// can decide about that core instead of the saved selection. `None` while nothing
+    /// runs, and when a core outlived the process which started it.
+    async fn running_profile_id(&self) -> Option<String> {
+        None
+    }
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}
