@@ -189,17 +189,20 @@ mod tests {
 
     /// The chain must stay the shared helper: a second copy of the step order here
     /// would let the persisted write path drift from what the parity harness and the
-    /// WASM mock run.
+    /// WASM mock run. The input carries one defect per fixup, so dropping any step —
+    /// from the chain or from the helper — shows up in the assertions below instead of
+    /// comparing two no-ops.
     #[test]
     fn the_chain_runs_the_same_fixups_as_the_shared_helper() {
         let mut a = p("vless://u1@e.x:443?type=tcp#A");
         a.meta_mut().id = "a".into();
         a.meta_mut().group_id = "gone".into();
-        a.meta_mut().via = Some("gone-too".into());
+        a.meta_mut().via = Some("gone-hop".into());
         let prev = default_app_state();
         let mut next = default_app_state();
         next.profiles = vec![a];
-        next.active_id = Some("a".into());
+        // No profile has this id, so only `fixup_active_id` clears it.
+        next.active_id = Some("ghost".into());
         next.subscriptions = vec![kasumi_core::state::Subscription {
             id: "s1".into(),
             group_id: Some("gone".into()),
@@ -213,10 +216,40 @@ mod tests {
         next.routes[0].groups.push("gone".into());
         next.routes[0].profiles.push("missing".into());
 
+        // One defect per fixup, so a fixup that does nothing cannot make this pass.
+        assert_eq!(next.active_id.as_deref(), Some("ghost"));
+        assert_eq!(next.profiles[0].meta().group_id, "gone");
+        assert_eq!(next.profiles[0].meta().via.as_deref(), Some("gone-hop"));
+        assert_eq!(next.subscriptions[0].group_id.as_deref(), Some("gone"));
+        assert_eq!(next.routes[0].groups, ["gone"]);
+        assert_eq!(next.routes[0].profiles, ["missing"]);
+
         let mut via_chain = next.clone();
         default_chain().run(&prev, &mut via_chain);
         kasumi_core::state::apply_write_fixups(&mut next);
-        assert_eq!(via_chain, next);
+        assert_eq!(via_chain, next, "the chain must run exactly the helper");
+
+        // What each step leaves behind, named so a missing step says which one.
+        assert_eq!(via_chain.active_id, None, "fixup-dangling-active-id");
+        assert_eq!(via_chain.profiles[0].meta().via, None, "fixup-dangling-via");
+        assert_eq!(
+            via_chain.profiles[0].meta().group_id,
+            kasumi_core::state::BASE_GROUP_ID,
+            "fixup-dangling-groups"
+        );
+        assert_eq!(
+            via_chain.subscriptions[0].group_id.as_deref(),
+            Some(kasumi_core::state::BASE_GROUP_ID),
+            "fixup-dangling-groups"
+        );
+        assert!(
+            via_chain.groups.iter().all(|g| g.sub_id.is_none()),
+            "fixup-dangling-groups"
+        );
+        assert!(
+            via_chain.routes[0].groups.is_empty() && via_chain.routes[0].profiles.is_empty(),
+            "fixup-routes"
+        );
     }
 
     #[test]
