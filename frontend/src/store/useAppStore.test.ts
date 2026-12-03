@@ -633,6 +633,40 @@ describe("useAppStore", () => {
     expect(bridge.mutate.mock.calls[4][0]).not.toHaveProperty("createGroup");
   });
 
+  it("saveSubscription takes every profile along when the subscription had no group", async () => {
+    // A subscription saved before groups existed has none of its own: `null`, not the
+    // base group. Its first real group takes all of its profiles, wherever they sit —
+    // Rust's `UpsertSub` pulls them all on a `None` to `Some` assignment, and only the
+    // ones still in the old group on a real move. A fixture that defaulted the null to
+    // the base group would silently test the second case instead.
+    const inMain = makeVless({ meta: { id: "p1", groupId: "g-main", subId: "s1" } });
+    const elsewhere = makeVless({ meta: { id: "p2", groupId: "g-alt", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [inMain, elsewhere],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "g-alt", name: "Alt" },
+        { id: "g-prov", name: "Provider" },
+      ],
+      subscriptions: [makeSub({ id: "s1", remarks: "Provider", groupId: null })],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+    });
+
+    await useAppStore
+      .getState()
+      .saveSubscription(makeSub({ id: "s1", remarks: "Provider", groupId: null }), {
+        id: "g-prov",
+      });
+
+    const s = useAppStore.getState();
+    expect(s.profiles.map((p) => [p.meta.id, p.meta.groupId])).toEqual([
+      ["p1", "g-prov"],
+      ["p2", "g-prov"],
+    ]);
+    expect(s.subscriptions[0].groupId).toBe("g-prov");
+  });
+
   it("removeSub takes the group made for it only when asked and left empty", async () => {
     useAppStore.setState({
       profiles: [makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } })],
