@@ -107,6 +107,7 @@ impl Service {
         Some(ServiceStatus {
             service,
             active_id,
+            running_id: self.running_profile_id(),
             core,
             pending_restart: self.pending_restart.load(Ordering::SeqCst)
                 || self.assets_stale.load(Ordering::SeqCst),
@@ -202,18 +203,21 @@ impl Service {
     /// running core with, else (a core still coming up, or one that outlived the
     /// process that started it) the saved active one.
     async fn probed_profile(&self) -> Option<String> {
-        let running = self
-            .running_config
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|r| r.profile_id.clone());
-        match running {
+        match self.running_profile_id() {
             Some(id) => Some(id),
             None => crate::state::read_state_shell(&self.platform.paths().app_state)
                 .await
                 .and_then(|s| s.active_id),
         }
+    }
+
+    /// The profile the running core was started with, `None` while nothing runs.
+    fn running_profile_id(&self) -> Option<String> {
+        self.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.profile_id.clone())
     }
 
     /// Forget the last verdict (the data path went down or is being replaced). Bumps

@@ -487,11 +487,27 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             }
         }
         MutationIntent::MoveProfiles { ids, group_id } => {
+            let sub_target: std::collections::HashMap<&str, &str> = state
+                .subscriptions
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.as_str(),
+                        s.group_id.as_deref().unwrap_or(BASE_GROUP_ID),
+                    )
+                })
+                .collect();
             let selected: std::collections::HashSet<&str> =
                 ids.iter().map(String::as_str).collect();
             for p in state.profiles.iter_mut() {
                 if selected.contains(p.meta().id.as_str()) {
-                    p.meta_mut().group_id = group_id.clone();
+                    let m = p.meta_mut();
+                    m.group_id = group_id.clone();
+                    if let Some(sid) = m.sub_id.as_deref()
+                        && sub_target.get(sid).copied() != Some(group_id.as_str())
+                    {
+                        m.sub_id = None;
+                    }
                 }
             }
         }
@@ -1348,6 +1364,167 @@ mod tests {
         );
         assert_eq!(s.profiles[0].meta().group_id, "g2");
         assert_eq!(s.profiles[1].meta().group_id, "g-main");
+    }
+
+    #[test]
+    fn move_profiles_detaches_sub_id_unless_destination_is_subs_effective_group() {
+        let mut s = base();
+        owned_group(&mut s, "gs1", "Sub 1", "s1");
+        owned_group(&mut s, "gs1-alt", "Sub 1 Alt", "s1");
+        owned_group(&mut s, "gs2", "Sub 2", "s2");
+        s.subscriptions = vec![
+            mksub("s1", Some("gs1")),
+            mksub("s2", Some("gs2")),
+            mksub("s-none", None),
+            mksub("s-manual", Some("g2")),
+        ];
+        s.profiles = vec![
+            owned("trojan://pw@a.com:443#A", "a", "gs1", "s1"),
+            owned("trojan://pw@b.com:443#B", "b", "gs1", "s1"),
+            owned("trojan://pw@c.com:443#C", "c", "gs1", "s1"),
+            owned("trojan://pw@d.com:443#D", "d", "gs1", "s1"),
+            owned("trojan://pw@e.com:443#E", "e", "gs1", "s1"),
+            owned("trojan://pw@f.com:443#F", "f", "g2", "s1"),
+            owned("trojan://pw@g.com:443#G", "g", "g2", "s-none"),
+            owned("trojan://pw@h.com:443#H", "h", "g-main", "s-none"),
+            owned("trojan://pw@i.com:443#I", "i", "g-main", "s-manual"),
+            owned("trojan://pw@j.com:443#J", "j", "g-main", "s-missing"),
+            with_id("trojan://pw@u.com:443#U", "u", "g-main"),
+        ];
+
+        // Hand-made group (not s1's target) clears sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["a".into()],
+                group_id: "g2".into(),
+            },
+        );
+        // Base group g-main (not s1's target) clears sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["b".into()],
+                group_id: "g-main".into(),
+            },
+        );
+        // Missing group clears sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["c".into()],
+                group_id: "missing".into(),
+            },
+        );
+        // Another subscription's group clears sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["d".into()],
+                group_id: "gs2".into(),
+            },
+        );
+        // Another group with g.sub_id == Some("s1") that is NOT s1's effective group clears sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["e".into()],
+                group_id: "gs1-alt".into(),
+            },
+        );
+        // Moving back into s1's effective group gs1 keeps sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["f".into()],
+                group_id: "gs1".into(),
+            },
+        );
+        // s-none (group_id: None -> effective g-main): moving into g-main keeps sub_id; into g2 clears it.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["g".into()],
+                group_id: "g-main".into(),
+            },
+        );
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["h".into()],
+                group_id: "g2".into(),
+            },
+        );
+        // s-manual (group_id: Some("g2"), manual group with g2.sub_id == None): moving into g2 keeps sub_id.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["i".into()],
+                group_id: "g2".into(),
+            },
+        );
+        // Missing subscription clears sub_id even when moving into g-main.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["j".into()],
+                group_id: "g-main".into(),
+            },
+        );
+        // Untagged profile moved into a subscription's group stays untagged.
+        apply_mutation(
+            &mut s,
+            &MutationIntent::MoveProfiles {
+                ids: vec!["u".into()],
+                group_id: "gs1".into(),
+            },
+        );
+
+        let meta_of = |state: &AppState, id: &str| {
+            state
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == id)
+                .unwrap()
+                .meta()
+                .clone()
+        };
+        assert_eq!(meta_of(&s, "a").group_id, "g2");
+        assert_eq!(meta_of(&s, "a").sub_id, None);
+        assert_eq!(meta_of(&s, "b").group_id, "g-main");
+        assert_eq!(meta_of(&s, "b").sub_id, None);
+        assert_eq!(meta_of(&s, "c").group_id, "missing");
+        assert_eq!(meta_of(&s, "c").sub_id, None);
+        assert_eq!(meta_of(&s, "d").group_id, "gs2");
+        assert_eq!(meta_of(&s, "d").sub_id, None);
+        assert_eq!(meta_of(&s, "e").group_id, "gs1-alt");
+        assert_eq!(meta_of(&s, "e").sub_id, None);
+        assert_eq!(meta_of(&s, "f").group_id, "gs1");
+        assert_eq!(meta_of(&s, "f").sub_id.as_deref(), Some("s1"));
+        assert_eq!(meta_of(&s, "g").group_id, "g-main");
+        assert_eq!(meta_of(&s, "g").sub_id.as_deref(), Some("s-none"));
+        assert_eq!(meta_of(&s, "h").group_id, "g2");
+        assert_eq!(meta_of(&s, "h").sub_id, None);
+        assert_eq!(meta_of(&s, "i").group_id, "g2");
+        assert_eq!(meta_of(&s, "i").sub_id.as_deref(), Some("s-manual"));
+        assert_eq!(meta_of(&s, "j").group_id, "g-main");
+        assert_eq!(meta_of(&s, "j").sub_id, None);
+        assert_eq!(meta_of(&s, "u").group_id, "gs1");
+        assert_eq!(meta_of(&s, "u").sub_id, None);
+
+        // Assigning a group to a subscription that previously had None does not
+        // pull profiles that were moved out and detached.
+        s.subscriptions[0].group_id = None;
+        apply_mutation(
+            &mut s,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(mksub("s1", Some("gs1"))),
+                original: None,
+                create_group: None,
+            },
+        );
+        assert_eq!(meta_of(&s, "a").group_id, "g2");
+        assert_eq!(meta_of(&s, "b").group_id, "g-main");
     }
 
     #[test]

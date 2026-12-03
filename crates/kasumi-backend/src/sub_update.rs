@@ -22,11 +22,11 @@ use kasumi_core::profile::Profile;
 use kasumi_core::request_identity::{IdentityInput, RequestIdentityDefaults};
 use kasumi_core::route::{repoint_profile_ids, resolve_route};
 use kasumi_core::state::{
-    AppState, AuditEntry, AuditOutcome, SubErrorKind, SubWarning, Subscription,
+    AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, SubErrorKind, SubWarning, Subscription,
 };
 use kasumi_core::sub_apply::{
     ProfileFilter, apply_subscription_profiles, deduplicate_profiles_scoped_with_map,
-    map_fetched_subscription_profiles, owned_by_sub, profile_filter_regex, provider_config_profile,
+    map_fetched_subscription_profiles, profile_filter_regex, provider_config_profile,
     refreshed_ids, repoint_dropped_via,
 };
 use kasumi_core::sub_changes::{
@@ -592,11 +592,13 @@ async fn apply(
             .collect()
     };
 
+    // The selection as saved, whatever it belongs to: a manual profile whose chain
+    // dials through this subscription is affected by the refresh too, and its config
+    // is what the restart decision compares.
     let old_active = current
         .profiles
         .iter()
         .find(|p| Some(p.meta().id.as_str()) == current.active_id.as_deref())
-        .filter(|p| owned_by_sub(p, &cur_sub.id, cur_sub.group_id.as_deref()))
         .cloned();
     let res = apply_subscription_profiles(
         &current.profiles,
@@ -661,10 +663,12 @@ async fn apply(
         }
     }
     if current.settings.dedup_on_update {
+        // A subscription with no group of its own lives in the base one: scoping the
+        // dedup to those profiles leaves a copy the user moved elsewhere alone.
         let (kept, replaced) = deduplicate_profiles_scoped_with_map(
             &next.profiles,
             next.active_id.as_deref(),
-            cur_sub.group_id.as_deref(),
+            Some(cur_sub.group_id.as_deref().unwrap_or(BASE_GROUP_ID)),
         );
         next.profiles = kept;
         // A dropped copy of a hop must not silently turn a chain direct: the dedup's
@@ -2365,5 +2369,154 @@ mod tests {
             .find(|x| x.meta().id == "chained")
             .unwrap();
         assert_eq!(chained.meta().via.as_deref(), Some("manual-hop"));
+    }
+
+    #[tokio::test]
+    async fn dedup_on_update_scopes_a_groupless_subscription_to_the_base_group() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        state.groups.push(kasumi_core::state::Group {
+            id: "g2".into(),
+            name: "Two".into(),
+            sub_id: None,
+        });
+        let mut stored = sub("s1", "u");
+        stored.group_id = None;
+        state.subscriptions = vec![stored.clone()];
+        // The user moved a copy of the node out of the subscription's group: the
+        // refresh fetches the same endpoint into g-main and dedup must not eat either.
+        let mut moved = sample_vless();
+        moved.meta_mut().id = "moved".into();
+        moved.meta_mut().remarks = "Moved".into();
+        moved.meta_mut().sub_id = Some("s1".into());
+        moved.meta_mut().group_id = "g2".into();
+        state.profiles = vec![moved];
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh = sample_vless();
+        fresh.meta_mut().id = "fresh".into();
+        fresh.meta_mut().remarks = "Fresh".into();
+        let mapped =
+            map_fetched_subscription_profiles(&[fresh], &stored, &profile_filter_regex(""));
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+        };
+        let after = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
+            .await
+            .expect("apply succeeds");
+        let ids: Vec<&str> = after
+            .profiles
+            .iter()
+            .map(|x| x.meta().id.as_str())
+            .collect();
+        assert!(ids.contains(&"moved"), "{ids:?}");
+        assert!(ids.contains(&"fresh"), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn active_manual_profile_chaining_through_a_sub_hop_restarts_only_on_change() {
+        let (p, _d) = TestPlatform::new();
+        let mut hop = sample_vless();
+        hop.meta_mut().id = "hop-old".into();
+        hop.meta_mut().remarks = "Hop".into();
+        hop.meta_mut().sub_id = Some("s1".into());
+        hop.meta_mut().group_id = BASE_GROUP_ID.into();
+
+        let mut manual = crate::testutil::vless_at(8443);
+        manual.meta_mut().id = "manual".into();
+        manual.meta_mut().remarks = "Exit".into();
+        manual.meta_mut().via = Some("hop-old".into());
+
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        state.profiles = vec![hop.clone(), manual];
+        state.active_id = Some("manual".into());
+        write_app_state(&p, &state).await.unwrap();
+
+        // 1. The hop unchanged under the same id: the chain is untouched, no restart.
+        let lc0 = lifecycle();
+        let next0 = apply(
+            &p,
+            &lc0,
+            &Mutex::new(()),
+            &stored,
+            vec![hop.clone()],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
+        let manual0 = next0
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "manual")
+            .unwrap();
+        assert_eq!(manual0.meta().via.as_deref(), Some("hop-old"));
+        assert_eq!(*lc0.calls.lock().unwrap(), ["saved:manual"]);
+
+        // 2. Re-created under a new id: the chain follows it, so the core restarts.
+        let mut hop_same = hop.clone();
+        hop_same.meta_mut().id = "hop-same".into();
+        let lc1 = lifecycle();
+        let next1 = apply(
+            &p,
+            &lc1,
+            &Mutex::new(()),
+            &stored,
+            vec![hop_same],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
+        let manual1 = next1
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "manual")
+            .unwrap();
+        assert_eq!(manual1.meta().via.as_deref(), Some("hop-same"));
+        assert_eq!(*lc1.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+
+        // 3. A changed port on the hop: restarts the profile whose chain dials it.
+        let mut hop_changed = crate::testutil::vless_at(9443);
+        hop_changed.meta_mut().id = "hop-changed".into();
+        hop_changed.meta_mut().remarks = "Hop".into();
+        let lc2 = lifecycle();
+        let next2 = apply(
+            &p,
+            &lc2,
+            &Mutex::new(()),
+            &stored,
+            vec![hop_changed],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
+        let manual2 = next2
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "manual")
+            .unwrap();
+        assert_eq!(manual2.meta().via.as_deref(), Some("hop-changed"));
+        assert_eq!(*lc2.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+
+        // 4. The hop gone: the chain is cleared and the core restarts direct.
+        let mut other = crate::testutil::vless_at(9555);
+        other.meta_mut().id = "other".into();
+        other.meta_mut().remarks = "Other".into();
+        let lc3 = lifecycle();
+        let next3 = apply(&p, &lc3, &Mutex::new(()), &stored, vec![other], None, false)
+            .await
+            .expect("apply succeeds");
+        let manual3 = next3
+            .profiles
+            .iter()
+            .find(|x| x.meta().id == "manual")
+            .unwrap();
+        assert_eq!(manual3.meta().via, None);
+        assert_eq!(*lc3.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
     }
 }

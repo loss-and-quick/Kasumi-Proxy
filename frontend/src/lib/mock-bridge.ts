@@ -66,6 +66,7 @@ let state: AppState = seedAppState();
 let serviceState: ServiceStatus = {
   state: "stopped",
   activeId: null,
+  runningId: null,
   uploadBytes: 0,
   downloadBytes: 0,
   uptimeSec: 0,
@@ -132,6 +133,7 @@ async function simStart(
     ...serviceState,
     state: "connecting",
     activeId: profileId,
+    runningId: profileId,
   };
   await new Promise((r) => setTimeout(r, 600));
   serviceState = {
@@ -161,6 +163,7 @@ async function simStop(): Promise<ServiceStatus> {
     ...serviceState,
     state: "stopped",
     activeId: null,
+    runningId: null,
     pendingRestart: false,
     uploadBytes: 0,
     downloadBytes: 0,
@@ -230,7 +233,7 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      const activeId = state.activeId ?? serviceState.activeId;
+      const activeId = state.activeId ?? serviceState.runningId;
       await simStop();
       return activeId ? simStart(activeId) : cloneServiceStatus();
     });
@@ -291,7 +294,7 @@ export const mockBridge: Bridge = {
   async probeConnection(): Promise<ConnectionProbe> {
     await new Promise((r) => setTimeout(r, 300 + Math.random() * 500));
     return {
-      profileId: serviceState.activeId,
+      profileId: serviceState.runningId ?? null,
       latencyMs: serviceState.state === "connected" ? simPing() : null,
     };
   },
@@ -384,7 +387,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return serialized(async () => {
       const sub = state.subscriptions.find((x) => x.id === subId);
       if (!sub) throw new Error(`subscription not found: ${subId}`);
-      const runningId = serviceState.activeId;
+      const runningId = serviceState.runningId;
       const prevProfiles = state.profiles;
       await new Promise((r) => setTimeout(r, 800));
       const fresh = simFetchSub(sub.url);

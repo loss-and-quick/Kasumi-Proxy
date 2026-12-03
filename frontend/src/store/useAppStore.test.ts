@@ -62,6 +62,17 @@ const DEFAULT_STATUS: ServiceStatus = {
   tetherOffloadBypass: false,
 };
 
+/** The daemon's status frame: a core dialing `runningId`, the saved choice `activeId`. */
+const runningStatus = (
+  runningId: string | null,
+  activeId: string | null = runningId,
+): ServiceStatus => ({
+  ...DEFAULT_STATUS,
+  state: runningId ? "connected" : "stopped",
+  activeId,
+  runningId,
+});
+
 // Nested-model builder: Vless is `meta`/`endpoint`/`transport`/`tls`/ root
 // fields. Built from `emptyProfile("vless")` so every serde default is present;
 // overrides accept any of those groups plus root credentials. `meta` is
@@ -97,7 +108,7 @@ function makeSub(overrides: Partial<Subscription> = {}): Subscription {
     remarks: overrides.remarks ?? "Sub",
     url: overrides.url ?? "https://example.com/sub",
     enabled: overrides.enabled ?? true,
-    groupId: overrides.groupId ?? "g-main",
+    groupId: overrides.groupId === undefined ? "g-main" : overrides.groupId,
     autoUpdate: overrides.autoUpdate ?? false,
     interval: overrides.interval ?? 6,
     allowInsecure: overrides.allowInsecure ?? false,
@@ -2184,5 +2195,313 @@ describe("useAppStore", () => {
     releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
     await addPromise;
     expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
+  });
+
+  it("moveProfiles detaches subId unless moving into the subscription's effective group", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const p2 = makeVless({ meta: { id: "p2", groupId: "gs1", subId: "s1" } });
+    const p3 = makeVless({ meta: { id: "p3", groupId: "gs1", subId: "s1" } });
+    const p4 = makeVless({ meta: { id: "p4", groupId: "g2", subId: "s1" } });
+    const p5 = makeVless({ meta: { id: "p5", groupId: "g2", subId: "s-none" } });
+    const p6 = makeVless({ meta: { id: "p6", groupId: "g-main", subId: "s-none" } });
+    const p7 = makeVless({ meta: { id: "p7", groupId: "g-main", subId: "s-manual" } });
+    const p8 = makeVless({ meta: { id: "p8", groupId: "g-main", subId: "s-missing" } });
+    const p9 = makeVless({ meta: { id: "p9", groupId: "g-main", subId: null } });
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [p1, p2, p3, p4, p5, p6, p7, p8, p9],
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "g2", name: "Manual" },
+          { id: "gs1", name: "Sub 1", subId: "s1" },
+          { id: "gs1-alt", name: "Sub 1 Alt", subId: "s1" },
+          { id: "gs2", name: "Sub 2", subId: "s2" },
+        ],
+        subscriptions: [
+          makeSub({ id: "s1", groupId: "gs1" }),
+          makeSub({ id: "s2", groupId: "gs2" }),
+          makeSub({ id: "s-none", groupId: null }),
+          makeSub({ id: "s-manual", groupId: "g2" }),
+        ],
+      }),
+    );
+    await useAppStore.getState().hydrate();
+
+    await useAppStore.getState().moveProfiles(["p1"], "g-main");
+    await useAppStore.getState().moveProfiles(["p2"], "gs2");
+    await useAppStore.getState().moveProfiles(["p3"], "gs1-alt");
+    await useAppStore.getState().moveProfiles(["p4"], "gs1");
+    await useAppStore.getState().moveProfiles(["p5"], "g-main");
+    await useAppStore.getState().moveProfiles(["p6"], "g2");
+    await useAppStore.getState().moveProfiles(["p7"], "g2");
+    await useAppStore.getState().moveProfiles(["p8"], "g-main");
+    await useAppStore.getState().moveProfiles(["p9"], "gs1");
+
+    const metaOf = (id: string) =>
+      useAppStore.getState().profiles.find((p) => p.meta.id === id)?.meta;
+    expect(metaOf("p1")).toMatchObject({ groupId: "g-main", subId: null });
+    expect(metaOf("p2")).toMatchObject({ groupId: "gs2", subId: null });
+    expect(metaOf("p3")).toMatchObject({ groupId: "gs1-alt", subId: null });
+    expect(metaOf("p4")).toMatchObject({ groupId: "gs1", subId: "s1" });
+    expect(metaOf("p5")).toMatchObject({ groupId: "g-main", subId: "s-none" });
+    expect(metaOf("p6")).toMatchObject({ groupId: "g2", subId: null });
+    expect(metaOf("p7")).toMatchObject({ groupId: "g2", subId: "s-manual" });
+    expect(metaOf("p8")).toMatchObject({ groupId: "g-main", subId: null });
+    expect(metaOf("p9")).toMatchObject({ groupId: "gs1", subId: null });
+  });
+
+  it("removeSub does not stop the service when the active profile has a stale subId in another group", async () => {
+    const staleMoved = makeVless({ meta: { id: "p1", groupId: "g-main", subId: "s1" } });
+    const owned = makeVless({ meta: { id: "p2", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [staleMoved, owned],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().activeId).toBe("p1");
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p1"]);
+  });
+
+  it("removeSub stops the service when the active profile is owned by the subscription", async () => {
+    const ownedInMain = makeVless({ meta: { id: "p1", groupId: "g-main", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [ownedInMain],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [makeSub({ id: "s1", groupId: null })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalled();
+    expect(useAppStore.getState().activeId).toBeNull();
+    expect(useAppStore.getState().profiles).toEqual([]);
+  });
+
+  it("removeSub stops the core dialing a deleted profile when the saved selection points elsewhere", async () => {
+    const runningOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const selectedOther = makeVless({ meta: { id: "p2", groupId: "g-main", subId: null } });
+    useAppStore.setState({
+      profiles: [runningOwned, selectedOther],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p2",
+      service: runningStatus("p1", "p2"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1", "p2"));
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().activeId).toBe("p2");
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
+  });
+
+  it("removeSub leaves the core dialing a profile the removal did not take", async () => {
+    const deletedOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const runningOther = makeVless({ meta: { id: "p3", groupId: "g-main", subId: null } });
+    useAppStore.setState({
+      profiles: [deletedOwned, runningOther],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      // The saved selection is the profile the removal takes; the core dials p3.
+      activeId: "p1",
+      service: runningStatus("p3", "p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p3", "p1"));
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p3"]);
+    expect(useAppStore.getState().service.runningId).toBe("p3");
+  });
+
+  it("removeSub does not stop a profile started while the removal was in flight", async () => {
+    const removedOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const started = makeVless({ meta: { id: "p2", groupId: "g-main", subId: null } });
+    useAppStore.setState({
+      profiles: [removedOwned, started],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    // The user starts another profile while the removal is being written: from then
+    // on the daemon reports p2 as the one dialing.
+    const emulate = bridge.mutate.getMockImplementation();
+    if (!emulate) throw new Error("mutate is not wired to applyMutation");
+    bridge.mutate.mockImplementationOnce(async (intent) => {
+      const next = await emulate(intent);
+      bridge.status.mockResolvedValue(runningStatus("p2"));
+      return next;
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().service.activeId).toBe("p2");
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
+  });
+
+  it("removeSub stops a core that took a deleted profile while the removal was in flight", async () => {
+    const first = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    const second = makeVless({ meta: { id: "p2", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [first, second],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    // The core moves to p2 while the removal is being written, and the same removal
+    // deletes p2: nothing is left for it to run.
+    const emulate = bridge.mutate.getMockImplementation();
+    if (!emulate) throw new Error("mutate is not wired to applyMutation");
+    bridge.mutate.mockImplementationOnce(async (intent) => {
+      const next = await emulate(intent);
+      bridge.status.mockResolvedValue(runningStatus("p2"));
+      return next;
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().profiles).toEqual([]);
+  });
+
+  it("removeSub reports a failed stop instead of a finished removal", async () => {
+    const runningOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [runningOwned],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+    bridge.stop.mockRejectedValueOnce(new Error("stop failed"));
+
+    await expect(useAppStore.getState().removeSub("s1")).rejects.toThrow("stop failed");
+
+    expect(useAppStore.getState().toasts.map((t) => t.msg)).toContainEqual(
+      expect.stringContaining("stop failed"),
+    );
+    expect(useAppStore.getState().profiles).toEqual([]);
+  });
+
+  it("removeSub leaves the tunnel running when the removal fails", async () => {
+    const runningOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [runningOwned],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+    bridge.mutate.mockRejectedValueOnce(new Error("write failed"));
+
+    await expect(useAppStore.getState().removeSub("s1")).rejects.toThrow("write failed");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().service.state).toBe("connected");
+    expect(useAppStore.getState().subscriptions.map((s) => s.id)).toEqual(["s1"]);
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p1"]);
+  });
+
+  it("removeSub keeps running a profile that outlives the removal", async () => {
+    // Moved out of the subscription's group earlier: the backend leaves it alone,
+    // so the core still runs a profile that is still in the store.
+    const movedOut = makeVless({ meta: { id: "p1", groupId: "g-alt", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [movedOut],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "g-alt", name: "Alt" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).not.toHaveBeenCalled();
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p1"]);
+    expect(useAppStore.getState().service.runningId).toBe("p1");
+  });
+
+  it("removeSub stops the service after mutate when stale store sub.groupId hid ownership of the running profile", async () => {
+    const runningOwned = makeVless({ meta: { id: "p1", groupId: "gs1", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [runningOwned],
+      groups: [
+        { id: "g-main", name: "Main" },
+        { id: "gs1", name: "Sub 1", subId: "s1" },
+      ],
+      subscriptions: [makeSub({ id: "s1", groupId: "g-main" })],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      service: runningStatus("p1"),
+    });
+    bridge.status.mockResolvedValue(runningStatus("p1"));
+    bridge.mutate.mockResolvedValueOnce(
+      makeState({
+        profiles: [],
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "gs1", name: "Sub 1" },
+        ],
+        subscriptions: [],
+        activeId: null,
+      }),
+    );
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().profiles).toEqual([]);
   });
 });

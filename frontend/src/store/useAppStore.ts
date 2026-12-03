@@ -585,6 +585,7 @@ export const useAppStore = create<Store>((set, get) => {
     service: {
       state: "stopped",
       activeId: null,
+      runningId: null,
       uploadBytes: 0,
       downloadBytes: 0,
       uptimeSec: 0,
@@ -1082,11 +1083,30 @@ export const useAppStore = create<Store>((set, get) => {
       else await stopServiceIfRunning(translateCurrent("store.service.stoppedProviderConfigs"));
     },
     async removeSub(id, deleteGroup = false) {
-      const { profiles, activeId } = get();
-      const activeProfile = profiles.find((p) => p.meta.id === activeId);
-      if (activeProfile?.meta.subId === id)
-        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      // Nothing is stopped before the removal is written: a write that fails must
+      // leave the tunnel exactly as it was. Afterwards a core still running a profile
+      // that is no longer listed has nothing left to run — however and whenever it
+      // started — so it is stopped; one still listed is the user's and stays.
       await mutate({ kind: "removeSub", id, deleteGroup });
+      // Which profile the core is dialing now, read from the daemon rather than the
+      // saved selection: a saved switch names a profile the core may not run yet.
+      await get().refreshStatus();
+      const after = get();
+      const running = after.service.runningId;
+      if (
+        !running ||
+        !isServiceUp(after.service.state) ||
+        after.profiles.some((p) => p.meta.id === running)
+      )
+        return;
+      try {
+        await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));
+      } catch (e) {
+        // The subscription is gone but its core still runs a profile that no longer
+        // exists: a removal to act on, not one to report as done.
+        get().notify(translateCurrent("store.service.error", { error: errorMessage(e) }));
+        throw new ReportedError(e);
+      }
     },
     async resolveSubChange(subId, digests, accept, activate) {
       if (!digests.length) return;

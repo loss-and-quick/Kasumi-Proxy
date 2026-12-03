@@ -69,7 +69,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
   let lastStatus: ServiceStatus | null = null;
 
   /** Compose the UI ServiceStatus from a status-command ServiceState + the cached
-   *  push-only fields (active id, core label, pending-restart flag). */
+   *  push-only fields (active id, running id, core label, pending-restart flag). */
   function composeStatus(raw: unknown): ServiceStatus {
     const s = (raw && typeof raw === "object" ? { ...(raw as object) } : {}) as Record<
       string,
@@ -78,6 +78,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     return parseServiceStatus({
       ...s,
       activeId: lastStatus?.activeId ?? lastState?.activeId ?? null,
+      runningId: lastStatus?.runningId ?? null,
       core: lastStatus?.core ?? "",
       pendingRestart: lastStatus?.pendingRestart ?? false,
       latencyMs: lastStatus?.latencyMs ?? null,

@@ -1941,7 +1941,18 @@ export type ServiceStatus = ServiceStatus_Serialize | ServiceStatus_Deserialize;
 
 /**  Full status frame pushed to clients: runtime facts + active profile + core label. */
 export type ServiceStatus_Deserialize = {
+	/**
+	 *  The profile the user picked. A saved switch is written before the restart
+	 *  that runs it, so this can name a profile the core is not dialing yet.
+	 */
 	activeId: string | null,
+	/**
+	 *  The profile the running core was started with — what is actually dialing —
+	 *  `null` while nothing runs and while a core outlives the process that started
+	 *  it. A client acting on the running core (stopping it, say) must read this,
+	 *  not `active_id`.
+	 */
+	runningId?: string | null,
 	/**  e.g. `"Xray 25.5.16"`. */
 	core: string,
 	/**
@@ -1959,7 +1970,18 @@ export type ServiceStatus_Deserialize = {
 
 /**  Full status frame pushed to clients: runtime facts + active profile + core label. */
 export type ServiceStatus_Serialize = {
+	/**
+	 *  The profile the user picked. A saved switch is written before the restart
+	 *  that runs it, so this can name a profile the core is not dialing yet.
+	 */
 	activeId: string | null,
+	/**
+	 *  The profile the running core was started with — what is actually dialing —
+	 *  `null` while nothing runs and while a core outlives the process that started
+	 *  it. A client acting on the running core (stopping it, say) must read this,
+	 *  not `active_id`.
+	 */
+	runningId: string | null,
 	/**  e.g. `"Xray 25.5.16"`. */
 	core: string,
 	/**

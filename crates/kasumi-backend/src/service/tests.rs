@@ -927,6 +927,25 @@ async fn profile_switch_restart_never_shows_pending_restart() {
 }
 
 #[tokio::test]
+async fn status_names_the_running_profile_not_the_saved_one() {
+    let (_d, svc, _core) = running_first_of_two().await;
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("a"));
+    assert_eq!(status.running_id.as_deref(), Some("a"));
+
+    // A switch is saved before the restart that runs it: the frame keeps naming the
+    // profile the core actually dials, which is what a client acting on it needs.
+    save_active(&svc, "b").await;
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("b"));
+    assert_eq!(status.running_id.as_deref(), Some("a"));
+
+    svc.dispatch(Command::Stop).await.unwrap();
+    let stopped = svc.current_status().await.unwrap();
+    assert!(stopped.running_id.is_none());
+}
+
+#[tokio::test]
 async fn reachable_verdict_carries_latency_until_restart() {
     let (_d, svc, _core) = running_first_of_two().await;
 
