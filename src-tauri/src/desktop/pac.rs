@@ -24,14 +24,16 @@ fn build_pac(http_port: u16, socks_port: u16) -> String {
 }
 
 /// Start (replacing any prior) the PAC server on `pac_port` and return the URL to
-/// hand the OS, or `None` if the port could not be bound.
+/// hand the OS, or `None` if the port could not be bound. The URL carries the port the
+/// listener actually holds, so a `pac_port` of 0 lets the OS pick one.
 pub async fn start(pac_port: u16, http_port: u16, socks_port: u16) -> Option<String> {
     stop().await;
     let listener = TcpListener::bind(("127.0.0.1", pac_port)).await.ok()?;
+    let port = listener.local_addr().ok()?.port();
     let pac = build_pac(http_port, socks_port);
     let handle = tokio::spawn(serve(listener, pac));
     *SERVER.lock().unwrap() = Some(handle);
-    Some(format!("http://127.0.0.1:{pac_port}/proxy.pac"))
+    Some(format!("http://127.0.0.1:{port}/proxy.pac"))
 }
 
 /// Stop the PAC server if running. Idempotent. Awaits the aborted task so the
@@ -76,26 +78,46 @@ async fn serve(listener: TcpListener, pac: String) {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn serves_the_pac_and_stops() {
-        let url = start(10811, 10809, 10808).await.expect("pac server binds");
-        assert_eq!(url, "http://127.0.0.1:10811/proxy.pac");
-
-        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", 10811))
+    /// GET the PAC from `port` and return the raw response.
+    async fn fetch_pac(port: u16) -> String {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
-            .unwrap();
+            .expect("connect to the pac server");
         sock.write_all(b"GET /proxy.pac HTTP/1.0\r\n\r\n")
             .await
             .unwrap();
         let mut out = String::new();
         sock.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    /// The bound port out of a PAC server URL.
+    fn pac_port(url: &str) -> u16 {
+        url.strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix("/proxy.pac"))
+            .and_then(|port| port.parse().ok())
+            .expect("pac URL carries the bound port")
+    }
+
+    #[tokio::test]
+    async fn serves_the_pac_and_stops() {
+        // Port 0: the OS picks a free port and the URL reports it, so nothing else on
+        // the machine (a dev instance, another test binary) can collide with a literal
+        // one.
+        let url = start(0, 10809, 10808).await.expect("pac server starts");
+        let port = pac_port(&url);
+        assert_eq!(url, format!("http://127.0.0.1:{port}/proxy.pac"));
+
+        let out = fetch_pac(port).await;
         assert!(out.starts_with("HTTP/1.0 200 OK"));
         assert!(out.contains("PROXY 127.0.0.1:10809; SOCKS5 127.0.0.1:10808; DIRECT"));
 
-        // Stop frees the port for a re-bind (restart with new ports).
+        // Stopped, then started again: the server comes back and serves the new ports.
         stop().await;
-        let again = start(10811, 1081, 1080).await.expect("rebind after stop");
-        assert!(again.ends_with("/proxy.pac"));
+        let url = start(0, 1081, 1080).await.expect("restart after stop");
+        let out = fetch_pac(pac_port(&url)).await;
+        assert!(out.starts_with("HTTP/1.0 200 OK"));
+        assert!(out.contains("PROXY 127.0.0.1:1081; SOCKS5 127.0.0.1:1080; DIRECT"));
         stop().await;
     }
 }
