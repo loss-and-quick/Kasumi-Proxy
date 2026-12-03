@@ -1011,7 +1011,9 @@ export const useAppStore = create<Store>((set, get) => {
       if ("id" in choice) return choice.id;
       const typed = trimRustWhitespace(choice.newName);
       const fallback = trimRustWhitespace(fallbackName);
-      const name = typed.trim() ? typed : fallback.trim() ? fallback : "";
+      // Emptiness is Rust's: `trimRustWhitespace` already ran, and `String.trim` here
+      // would drop a name that is only U+FEFF — which the backend keeps.
+      const name = typed || fallback;
       if (!name) return BASE_GROUP_ID;
       const id = uid();
       const next = await mutateState({ kind: "ensureGroup", id, name, subId: subId ?? null });
@@ -1053,7 +1055,7 @@ export const useAppStore = create<Store>((set, get) => {
       } else {
         const typedName = trimRustWhitespace(group.newName);
         const fallbackName = trimRustWhitespace(sub.remarks);
-        const name = typedName.trim() ? typedName : fallbackName.trim() ? fallbackName : "";
+        const name = typedName || fallbackName;
         if (!name) {
           await mutate({
             kind: "upsertSub",

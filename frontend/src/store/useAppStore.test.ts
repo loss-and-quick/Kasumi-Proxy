@@ -615,15 +615,16 @@ describe("useAppStore", () => {
     expect(bridge.mutate.mock.calls[2][0]).not.toHaveProperty("createGroup");
     expect(useAppStore.getState().subscriptions[2].groupId).toBe("g-main");
 
-    // U+FEFF-only newName is treated as blank and falls back to sub.remarks (or g-main if blank).
+    // A U+FEFF-only newName is a real name to the backend, so it is used as typed.
     await saveSubscription(makeSub({ id: "s4", remarks: "BomFallback" }), { newName: "\uFEFF" });
     expect(bridge.mutate).toHaveBeenCalledTimes(4);
     expect(bridge.mutate.mock.calls[3][0]).toMatchObject({
       kind: "upsertSub",
       subscription: { id: "s4", groupId: null },
-      createGroup: { name: "BomFallback" },
+      createGroup: { name: "\uFEFF" },
     });
-    await saveSubscription(makeSub({ id: "s5", remarks: "   " }), { newName: "\uFEFF" });
+    // Real white space (including NBSP) is blank, so neither name nor remarks survive.
+    await saveSubscription(makeSub({ id: "s5", remarks: "   " }), { newName: " \u00A0\t" });
     expect(bridge.mutate).toHaveBeenCalledTimes(5);
     expect(bridge.mutate.mock.calls[4][0]).toMatchObject({
       kind: "upsertSub",
@@ -1658,16 +1659,23 @@ describe("useAppStore", () => {
     expect(bomId).not.toBe("g-prov");
     expect(useAppStore.getState().groups.find((g) => g.id === bomId)?.name).toBe("\uFEFFProvider");
 
-    // A U+FEFF-only name is blank to the UI, so the fallback name is used instead —
-    // both parts of a mixed import then land in the same group.
+    // U+FEFF alone is a name the backend keeps (it is not Rust White_Space), so the
+    // fallback must not replace it — otherwise the picker's "will create" hint and the
+    // group that actually appears would disagree.
     const bomOnlyId = await useAppStore
       .getState()
       .resolveGroup({ newName: "\uFEFF" }, "Fallback", "s1");
-    expect(useAppStore.getState().groups.find((g) => g.id === bomOnlyId)?.name).toBe("Fallback");
+    expect(useAppStore.getState().groups.find((g) => g.id === bomOnlyId)?.name).toBe("\uFEFF");
     const bomOnlyAgainId = await useAppStore
       .getState()
       .resolveGroup({ newName: " \uFEFF " }, "Fallback");
     expect(bomOnlyAgainId).toBe(bomOnlyId);
+
+    // Real white space is still blank, so the fallback name wins there.
+    const spacedId = await useAppStore
+      .getState()
+      .resolveGroup({ newName: " \u00A0\t" }, "Fallback");
+    expect(useAppStore.getState().groups.find((g) => g.id === spacedId)?.name).toBe("Fallback");
   });
 
   it("refreshes routeAssignments and uses them for routingEditTouchesRunningPath", async () => {
