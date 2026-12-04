@@ -445,6 +445,9 @@ pub trait Platform: Send + Sync {
     /// symlink path components so a caller cannot redirect a privileged write.
     async fn write_test_config(&self, port: u16, cfg: &str) -> std::io::Result<()> {
         let path = self.paths().test_config(port);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         crate::proc::reject_symlink_components(&path)?;
         crate::fsjson::write_text_atomic(&path, cfg).await
     }

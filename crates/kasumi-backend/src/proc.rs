@@ -494,6 +494,9 @@ pub(crate) fn reject_symlink_components(path: &Path) -> std::io::Result<()> {
 /// final component (ELOOP) and the opened fd is verified to be a regular file.
 /// On Windows, a reparse point is rejected before writing.
 fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     reject_symlink_components(path)?;
     #[cfg(unix)]
     {
@@ -3133,6 +3136,7 @@ mod tests {
         panic!("child {pid} outlived its killed parent");
     }
 
+    #[cfg(unix)]
     fn test_true_bin() -> String {
         for p in [
             "/run/current-system/sw/bin/true",

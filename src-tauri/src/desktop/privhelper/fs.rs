@@ -256,11 +256,11 @@ mod imp {
             .unwrap_or(&final_path)
             .to_string();
         let final_path = PathBuf::from(final_path);
-        if let Some(parent) = path.parent() {
-            if let Err(e) = ensure_inside(parent, &final_path) {
-                unsafe { CloseHandle(handle) };
-                return Err(e);
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = ensure_inside(parent, &final_path)
+        {
+            unsafe { CloseHandle(handle) };
+            return Err(e);
         }
         // Reject reparse points: with FILE_FLAG_OPEN_REPARSE_POINT the handle
         // refers to the reparse point itself; we must not write through it.

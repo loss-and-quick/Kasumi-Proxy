@@ -8,6 +8,7 @@
 //! exercised without a socket.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(any(target_os = "windows", test))]
