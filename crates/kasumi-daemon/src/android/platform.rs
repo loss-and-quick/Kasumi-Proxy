@@ -317,6 +317,7 @@ async fn bring_up_tun_helper(
         log_path: Path::new(&log),
         cfg_path: Path::new(spec.cfg),
         opts,
+        trust: kasumi_backend::proc::ExecTrust::Privileged,
     };
     let mut child = spawn_tun_engine(helper.engine, &spawn)
         .await
@@ -475,7 +476,15 @@ async fn start_inner(
     loop {
         // stopDataPath always runs before a start/restart (Service), so the pidfile is
         // clean here — that teardown is what fixes engine-switch orphans.
-        let mut child = spawn_core(bin, cfg, Path::new(log), DATADIR, false).await?;
+        let mut child = spawn_core(
+            bin,
+            cfg,
+            Path::new(log),
+            DATADIR,
+            false,
+            kasumi_backend::proc::ExecTrust::Privileged,
+        )
+        .await?;
         let core_pid = child.id().unwrap_or(0) as i32;
         if let Err(e) = write_pidfile(PIDFILE, core_pid).await {
             let _ = child.kill().await;

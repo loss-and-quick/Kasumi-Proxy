@@ -99,7 +99,7 @@ fn run_transient_inner() -> anyhow::Result<()> {
         .to_owned();
 
     tokio::runtime::Runtime::new()?.block_on(async {
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::new()?);
+        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
         ks_info!(Area::Helper, "transient helper starting: pipe={pipe}");
@@ -172,7 +172,7 @@ fn run_service(arguments: Vec<OsString>) -> anyhow::Result<()> {
 
     report(ServiceState::Running, ServiceControlAccept::STOP)?;
     let result = tokio::runtime::Runtime::new()?.block_on(async {
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::new()?);
+        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
         ks_info!(Area::Helper, "service starting");

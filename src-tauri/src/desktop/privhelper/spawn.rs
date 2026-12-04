@@ -27,10 +27,12 @@ fn bundled_sibling_bin() -> anyhow::Result<PathBuf> {
     Ok(dir.join("kasumi-helper"))
 }
 
-/// Path of the helper binary shipped beside the GUI (`KASUMI_HELPER_BIN` overrides
-/// for dev).
+/// Path of the helper binary shipped beside the GUI. `KASUMI_HELPER_BIN` is a dev
+/// override; release builds ignore it so a privileged launch cannot be redirected.
 fn helper_bin() -> anyhow::Result<PathBuf> {
-    if let Some(p) = std::env::var_os("KASUMI_HELPER_BIN") {
+    if cfg!(debug_assertions)
+        && let Some(p) = std::env::var_os("KASUMI_HELPER_BIN")
+    {
         return Ok(PathBuf::from(p));
     }
     bundled_sibling_bin()
@@ -96,6 +98,9 @@ struct RealSystem;
 
 impl HelperEnv for RealSystem {
     fn get_override(&self) -> Option<PathBuf> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
         std::env::var_os("KASUMI_HELPER_BIN").map(PathBuf::from)
     }
 
@@ -248,7 +253,8 @@ fn has_file_caps(path: &Path) -> bool {
 /// uses the wrapper), inside an AppImage mount (FUSE + nosuid — caps wouldn't
 /// persist), or a dev `KASUMI_HELPER_BIN` override.
 fn self_setcap_target() -> Option<PathBuf> {
-    if std::env::var_os("KASUMI_HELPER_BIN").is_some() || std::env::var_os("APPIMAGE").is_some() {
+    let dev_override = cfg!(debug_assertions) && std::env::var_os("KASUMI_HELPER_BIN").is_some();
+    if dev_override || std::env::var_os("APPIMAGE").is_some() {
         return None;
     }
     let bin = helper_bin().ok()?;

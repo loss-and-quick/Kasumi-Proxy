@@ -84,6 +84,7 @@ impl TestPlatform {
         let d = dir.path().to_path_buf();
         std::fs::create_dir_all(d.join("dat")).unwrap();
         std::fs::create_dir_all(d.join("srs")).unwrap();
+        std::fs::create_dir_all(d.join("run")).unwrap();
         let paths = BackendPaths {
             data_dir: d.clone(),
             srs_dir: d.join("srs"),

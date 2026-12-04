@@ -187,10 +187,16 @@ pub(crate) fn dir_of(path: &str) -> String {
 #[cfg(target_os = "linux")]
 impl DesktopPaths {
     pub fn resolve() -> anyhow::Result<Self> {
-        // Cores/tun2socks ship next to the app binary; KASUMI_BIN_DIR overrides for dev.
+        // Cores/tun2socks ship next to the app binary. KASUMI_BIN_DIR is a dev
+        // override; release builds ignore it so a privileged helper cannot be
+        // pointed at user-writable executables.
         let exe = std::env::current_exe()?.to_string_lossy().into_owned();
         let exe_dir = dir_of(&exe);
-        let bin = env(ENV_BIN_DIR).unwrap_or_else(|| exe_dir.clone());
+        let bin = if cfg!(debug_assertions) {
+            env(ENV_BIN_DIR).unwrap_or_else(|| exe_dir.clone())
+        } else {
+            exe_dir.clone()
+        };
         let webroot = env("KASUMI_WEBROOT");
 
         // Portable build: a marker next to the exe pins all state beside the app
@@ -290,10 +296,16 @@ impl DesktopPaths {
 #[cfg(target_os = "windows")]
 impl DesktopPaths {
     pub fn resolve() -> anyhow::Result<Self> {
-        // Cores/tun2socks ship next to the app exe; KASUMI_BIN_DIR overrides for dev
-        // and is how the GUI hands the service its bin dir across the service boundary.
+        // Cores/tun2socks ship next to the app exe. KASUMI_BIN_DIR is a dev
+        // override; release builds ignore it so a privileged helper cannot be
+        // pointed at user-writable executables.
         let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-        let bin = env(ENV_BIN_DIR).unwrap_or_else(|| dir_of(&exe));
+        let exe_dir = dir_of(&exe);
+        let bin = if cfg!(debug_assertions) {
+            env(ENV_BIN_DIR).unwrap_or_else(|| exe_dir.clone())
+        } else {
+            exe_dir.clone()
+        };
         let webroot = env("KASUMI_WEBROOT");
 
         // Portable build: a marker next to the exe pins all state beside the app

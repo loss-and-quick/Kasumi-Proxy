@@ -463,6 +463,7 @@ pub async fn spawn_core(
     log_path: &Path,
     dat_dir: &str,
     kill_on_drop: bool,
+    trust: crate::proc::ExecTrust,
 ) -> std::io::Result<Child> {
     // Every spawn truncates its log (proc::build_logged_command), which erases the
     // previous run's output — worth a record, or a core that keeps dying looks
@@ -477,6 +478,7 @@ pub async fn spawn_core(
         &core_env(dat_dir),
         log_path,
         kill_on_drop,
+        trust,
     )
     .await
 }
@@ -492,7 +494,14 @@ async fn spawn_tun2socks(s: &TunSpawn<'_>) -> std::io::Result<Child> {
         "--config".into(),
         s.cfg_path.to_string_lossy().into_owned(),
     ];
-    spawn_logged(&argv, &std::collections::HashMap::new(), s.log_path, false).await
+    spawn_logged(
+        &argv,
+        &std::collections::HashMap::new(),
+        s.log_path,
+        false,
+        s.trust,
+    )
+    .await
 }
 
 /// Everything needed to bring up one external TUN engine, gathered so adding an
@@ -509,6 +518,7 @@ pub struct TunSpawn<'a> {
     pub log_path: &'a Path,
     pub cfg_path: &'a Path,
     pub opts: &'a TunOptions,
+    pub trust: crate::proc::ExecTrust,
 }
 
 /// The single place that knows how to launch an external TUN engine. Every shell
@@ -531,7 +541,14 @@ async fn spawn_hev(s: &TunSpawn<'_>) -> std::io::Result<Child> {
     let yaml = build_hev_config(s.iface, s.slot.ipv4(), ipv6, s.socks_port, s.opts);
     write_text(s.cfg_path, &yaml).await?;
     let argv = [s.bin.to_owned(), s.cfg_path.to_string_lossy().into_owned()];
-    spawn_logged(&argv, &std::collections::HashMap::new(), s.log_path, false).await
+    spawn_logged(
+        &argv,
+        &std::collections::HashMap::new(),
+        s.log_path,
+        false,
+        s.trust,
+    )
+    .await
 }
 
 /// A sidecar sing-box in tun→socks bridge mode (`SingboxTun` on a non-sing-box core):
@@ -550,7 +567,7 @@ async fn spawn_singbox_bridge(s: &TunSpawn<'_>) -> std::io::Result<Child> {
     write_text(s.cfg_path, &cfg).await?;
     // `sing-box run -c <cfg>`; the bridge config references no geo assets, so no env.
     let argv = core_argv(s.bin, &s.cfg_path.to_string_lossy());
-    spawn_logged(&argv, &HashMap::new(), s.log_path, false).await
+    spawn_logged(&argv, &HashMap::new(), s.log_path, false, s.trust).await
 }
 
 /// Confirm the core stayed up: a bad config makes it exit within ~1s.

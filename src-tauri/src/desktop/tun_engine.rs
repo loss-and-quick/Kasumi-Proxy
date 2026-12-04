@@ -46,6 +46,7 @@ pub async fn spawn(
     socks_port: u16,
     log: &Path,
     opts: &TunOptions,
+    trust: kasumi_backend::proc::ExecTrust,
 ) -> std::io::Result<Child> {
     let bin = helper_bin(tun, p).ok_or_else(|| {
         std::io::Error::new(
@@ -62,6 +63,7 @@ pub async fn spawn(
         log_path: log,
         cfg_path: Path::new(cfg_path(tun, p)),
         opts,
+        trust,
     };
     spawn_tun_engine(tun, &spawn).await
 }

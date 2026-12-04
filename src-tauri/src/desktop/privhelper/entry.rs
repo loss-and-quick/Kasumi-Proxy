@@ -174,7 +174,7 @@ fn run() -> anyhow::Result<()> {
         // self-setcap path); CAP_DAC_OVERRIDE covers a dir a prior root run left.
         tokio::fs::create_dir_all(&args.rundir).await?;
 
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::new()?);
+        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
         tokio::spawn(watch_gui(args.gui_pid, platform.clone()));
         server::serve(platform, &args.socket, Some(args.owner_uid)).await
     })

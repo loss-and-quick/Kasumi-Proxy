@@ -7,7 +7,7 @@
 //! `paths`: the GUI owns `datadir`, the helper owns `run_dir`, and data-path state
 //! comes back in RPC replies rather than through root-owned files.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -320,17 +320,18 @@ impl Platform for RemotePlatform {
     async fn spawn_test_core(
         &self,
         engine: Engine,
-        cfg_path: &Path,
-        log_path: &Path,
+        port: u16,
+        config: &str,
     ) -> anyhow::Result<Box<dyn TestCore>> {
         // Always run test cores in the root helper: it binds their outbound to the
         // physical uplink so they escape an active tun (needs CAP_NET_RAW), the same
         // way the active core already runs as root. No tun up ⇒ binding the uplink is
         // a no-op (it *is* the default route), so this one path covers both states.
+        // The helper writes config/log in its own runtime dir, derived from `port`.
         let req = PrivRequest::SpawnTestCore {
             engine,
-            cfg_path: cfg_path.to_string_lossy().into_owned(),
-            log_path: log_path.to_string_lossy().into_owned(),
+            port,
+            config: config.to_owned(),
         };
         #[cfg(unix)]
         let (reply, client) = (self.client.call(req).await?, self.client.clone());

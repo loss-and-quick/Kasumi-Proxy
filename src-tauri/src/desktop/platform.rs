@@ -82,31 +82,56 @@ pub struct DesktopPlatform {
     /// [`Platform::start_data_path`]); the helper-backed and skip-elevation instances
     /// leave this `false` and behave exactly as before.
     gated_unprivileged: bool,
+    /// Constructed for the privileged helper/service (Windows LocalSystem service or
+    /// the Linux helper process). This drives executable trust independently of the
+    /// target OS so a service-launched core is still verified as privileged.
+    privileged_service: bool,
 }
 
 impl DesktopPlatform {
     pub fn new() -> anyhow::Result<Self> {
-        Self::build(false)
+        Self::build(false, false)
     }
 
     /// An in-process platform for a session that came up with no privileged helper
     /// (the saved proxy mode needs none). It serves the non-tun modes fully but
     /// refuses a live switch to tun, which the helper-less process can't bring up.
     pub fn new_gated() -> anyhow::Result<Self> {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(gated_unprivileged: bool) -> anyhow::Result<Self> {
-        Self::with_paths(DesktopPaths::resolve()?, gated_unprivileged)
+    /// Platform for the privileged helper/service process (Windows LocalSystem
+    /// service, Linux helper). Executable launches use the Privileged trust policy.
+    pub fn privileged() -> anyhow::Result<Self> {
+        Self::build(false, true)
+    }
+
+    fn build(gated_unprivileged: bool, privileged_service: bool) -> anyhow::Result<Self> {
+        Self::with_paths_mode(
+            DesktopPaths::resolve()?,
+            gated_unprivileged,
+            privileged_service,
+        )
     }
 
     /// Construct over prebuilt paths, bypassing the env/exe reads in
     /// [`DesktopPaths::resolve`] (tests inject a tempdir layout).
+    #[cfg(test)]
     pub(crate) fn with_paths(p: DesktopPaths, gated_unprivileged: bool) -> anyhow::Result<Self> {
+        Self::with_paths_mode(p, gated_unprivileged, false)
+    }
+
+    /// Construct over prebuilt paths with an explicit privileged-service flag.
+    pub(crate) fn with_paths_mode(
+        p: DesktopPaths,
+        gated_unprivileged: bool,
+        privileged_service: bool,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             p,
             os: OsSeam::new()?,
             gated_unprivileged,
+            privileged_service,
         })
     }
 
@@ -220,7 +245,7 @@ impl DesktopPlatform {
     /// stayed up. Shared by the native and external-tun bring-ups.
     async fn spawn_core_verify(&self, bin: &str, cfg: &str, log: &Path) -> anyhow::Result<()> {
         let dat_dir = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        let mut child = spawn_core(bin, cfg, log, &dat_dir, false).await?;
+        let mut child = spawn_core(bin, cfg, log, &dat_dir, false, self.exec_trust()).await?;
         let pid = child.id().unwrap_or(0) as i32;
         if let Err(e) = write_pidfile(&self.p.pidfile, pid).await {
             let _ = child.kill().await;
@@ -362,6 +387,7 @@ impl DesktopPlatform {
             plan.ports.socks,
             &helper_log,
             &ext.opts,
+            self.exec_trust(),
         )
         .await?;
         if let Err(e) =
@@ -406,6 +432,28 @@ impl Default for DesktopPlatform {
 /// the helper is launched as root (pkexec) or as the GUI uid with file caps (NixOS
 /// wrappers). Fails closed on a query error (see
 /// [`capabilities::has_effective_net_raw`]).
+/// The trust policy for executables this platform launches. A platform
+/// constructed for the privileged service or the Linux capability helper uses
+/// Privileged; a plain in-process GUI platform falls back to the Linux
+/// capability check (for the in-process cap-run case) and is otherwise UserOwned.
+pub(crate) fn exec_trust_for(privileged_service: bool) -> kasumi_backend::proc::ExecTrust {
+    if privileged_service {
+        return kasumi_backend::proc::ExecTrust::Privileged;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::desktop::capabilities::is_privileged_data_path() {
+            kasumi_backend::proc::ExecTrust::Privileged
+        } else {
+            kasumi_backend::proc::ExecTrust::UserOwned
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    }
+}
+
 fn can_bind_uplink() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -446,6 +494,10 @@ impl AppFilterCapability for DesktopPlatform {
 impl Platform for DesktopPlatform {
     fn paths(&self) -> &BackendPaths {
         &self.p.backend
+    }
+
+    fn exec_trust(&self) -> kasumi_backend::proc::ExecTrust {
+        exec_trust_for(self.privileged_service)
     }
 
     fn host_traits(&self) -> HostTraits {
@@ -709,9 +761,26 @@ impl Platform for DesktopPlatform {
     async fn spawn_test_core(
         &self,
         engine: Engine,
-        cfg_path: &Path,
-        log_path: &Path,
+        port: u16,
+        config: &str,
     ) -> anyhow::Result<Box<dyn TestCore>> {
+        // The helper owns the test config/log: derive paths inside its runtime dir,
+        // never use a caller-supplied path. Write the config before spawning so the
+        // core reads what the caller asked for.
+        let cfg_path = self.p.backend.test_config(port);
+        let log_path = self.p.backend.test_log(port);
+        if let Some(parent) = cfg_path.parent() {
+            // Validate before and after creation: reject_symlink_components
+            // ignores missing components, so a pre-existing symlinked ancestor is
+            // caught before create_dir_all follows it, and the post-check catches
+            // a race where the path became a symlink during creation.
+            kasumi_backend::proc::reject_symlink_components(parent)
+                .map_err(|e| anyhow::anyhow!("refusing unsafe test config dir: {e}"))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("failed to prepare test config dir: {e}"))?;
+            kasumi_backend::proc::reject_symlink_components(parent)
+                .map_err(|e| anyhow::anyhow!("refusing unsafe test config dir: {e}"))?;
+        }
         // Running privileged (the helper), bind the test core's outbound to the
         // physical uplink so it escapes an active tun at the socket layer
         // (SO_BINDTODEVICE / bind_interface) — no per-test OS routing, no collision
@@ -724,10 +793,16 @@ impl Platform for DesktopPlatform {
         // once at startup), so there's no per-spawn cap handling here: under root the
         // child already has every cap; under the caps-only launcher it gets NET_RAW
         // from the ambient set; unprivileged dev skips the bind entirely (above).
-        let _bound = can_bind_uplink() && inject_uplink_bind(engine, cfg_path).await;
+        //
+        // Transform in memory and write once so a failure cannot leave a protected
+        // config behind that was never uplink-bound, and so there is no read/rewrite
+        // window on the helper-owned path.
+        let cfg_text = bound_test_config_text(engine, config).await;
+        crate::desktop::privhelper::fs::write_regular_nofollow(&cfg_path, cfg_text.as_bytes())
+            .map_err(|e| anyhow::anyhow!("failed to write test config: {e}"))?;
         let bin = self.core_bin(engine).to_owned();
         let dat = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        spawn_local_test_core(&bin, cfg_path, log_path, &dat).await
+        spawn_local_test_core(&bin, &cfg_path, &log_path, &dat, self.exec_trust()).await
     }
 
     async fn probe_tls_dial(
@@ -779,6 +854,24 @@ fn can_escape_tun() -> bool {
     {
         can_bind_uplink()
     }
+}
+
+/// Compute the test-core config with uplink binding applied in memory, so the
+/// caller can write the final config once without a read/rewrite window. Returns
+/// the original config when no uplink bind is available or applicable.
+async fn bound_test_config_text(engine: Engine, config: &str) -> String {
+    if !can_bind_uplink() {
+        return config.to_owned();
+    }
+    let Some(dev) = routing::uplink_device().await else {
+        return config.to_owned();
+    };
+    let source = routing::uplink_source(&dev).await;
+    let Ok(mut cfg) = serde_json::from_str::<Value>(config) else {
+        return config.to_owned();
+    };
+    kasumi_core::outbound_bind::bind_uplink_outbounds(engine, &mut cfg, &dev, &source);
+    serde_json::to_string(&cfg).unwrap_or_else(|_| config.to_owned())
 }
 
 /// Rewrite a core's config to bind every outbound that dials the network (see
@@ -862,6 +955,31 @@ mod tests {
     #[test]
     fn now_secs_is_nonzero() {
         assert!(now_secs() > 0);
+    }
+
+    #[test]
+    fn privileged_service_platform_uses_privileged_exec_trust_on_every_target() {
+        assert_eq!(
+            exec_trust_for(true),
+            kasumi_backend::proc::ExecTrust::Privileged
+        );
+    }
+
+    #[test]
+    fn plain_gui_platform_does_not_use_privileged_exec_trust() {
+        // The privileged-service flag is what grants Privileged trust. A plain GUI
+        // platform on Windows is never the privileged owner; on Linux it follows the
+        // in-process capability check, and the test binary runs unprivileged.
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            exec_trust_for(false),
+            kasumi_backend::proc::ExecTrust::UserOwned
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            exec_trust_for(false) == kasumi_backend::proc::ExecTrust::Privileged,
+            crate::desktop::capabilities::is_privileged_data_path()
+        );
     }
 
     /// A start must not go on with a core it could not mark (it would loop).
@@ -979,5 +1097,71 @@ mod tests {
             assert!(cfg["inbounds"][0].get("stack").is_none(), "{stack}");
             assert_eq!(cfg["inbounds"][1]["type"], "mixed");
         }
+    }
+
+    /// A symlinked run_dir must not be followed by the privileged config write;
+    /// a genuinely missing run_dir must still be created.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_test_core_refuses_symlinked_run_dir_and_creates_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // Symlinked run_dir -> refused before any write into the target.
+        let real = dir.path().join("real-run");
+        std::fs::create_dir_all(&real).unwrap();
+        let run = dir.path().join("run-link");
+        std::os::unix::fs::symlink(&real, &run).unwrap();
+        let p = DesktopPaths::from_bases(
+            data.to_string_lossy().into_owned(),
+            run.to_string_lossy().into_owned(),
+            bin.to_string_lossy().as_ref(),
+            false,
+            None,
+        );
+        let platform = DesktopPlatform::with_paths(p, false).unwrap();
+        let err = match platform
+            .spawn_test_core(CoreEngine::Xray, 12345, "{}")
+            .await
+        {
+            Ok(_) => panic!("expected symlinked run_dir to be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unsafe test config dir") || msg.contains("symlink"),
+            "unexpected: {msg}"
+        );
+        assert!(
+            !real.join("test-12345.json").exists(),
+            "config must not be written into symlink target"
+        );
+
+        // Missing run_dir -> created, then fail only on missing binary (not on dir validation).
+        let run2 = dir.path().join("run-missing");
+        let p2 = DesktopPaths::from_bases(
+            data.to_string_lossy().into_owned(),
+            run2.to_string_lossy().into_owned(),
+            bin.to_string_lossy().as_ref(),
+            false,
+            None,
+        );
+        let platform2 = DesktopPlatform::with_paths(p2, false).unwrap();
+        let err2 = match platform2
+            .spawn_test_core(CoreEngine::Xray, 12346, "{}")
+            .await
+        {
+            Ok(_) => panic!("expected missing-dir case to fail only on missing binary"),
+            Err(e) => e,
+        };
+        let msg2 = err2.to_string();
+        assert!(run2.is_dir(), "missing run_dir should have been created");
+        assert!(
+            !msg2.contains("unsafe test config dir"),
+            "missing dir should not be rejected as unsafe: {msg2}"
+        );
     }
 }

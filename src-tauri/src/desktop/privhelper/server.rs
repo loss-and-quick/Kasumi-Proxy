@@ -8,6 +8,7 @@
 //! exercised without a socket.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(any(target_os = "windows", test))]
@@ -150,13 +151,9 @@ impl Server {
             },
             PrivRequest::SpawnTestCore {
                 engine,
-                cfg_path,
-                log_path,
-            } => match self
-                .platform
-                .spawn_test_core(engine, Path::new(&cfg_path), Path::new(&log_path))
-                .await
-            {
+                port,
+                config,
+            } => match self.platform.spawn_test_core(engine, port, &config).await {
                 Ok(core) => {
                     let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                     self.test_cores.lock().await.insert(handle, core);
@@ -226,9 +223,9 @@ enum Handoff {
     /// The ephemeral run-dir state, engine configs and core logs of a data-path
     /// start/stop (the fixed [`DesktopPaths::helper_owned_files`] list).
     RuntimeFiles,
-    /// A single test core's log, at the GUI-chosen path carried in the request (its
-    /// port is dynamic, so it can't be part of the fixed list).
-    TestLog(std::path::PathBuf),
+    /// A single test core's config and log, derived from its port inside the
+    /// helper-owned runtime directory (never a caller-chosen path).
+    TestFiles(u16),
 }
 
 #[cfg(target_os = "linux")]
@@ -238,9 +235,7 @@ impl Handoff {
             PrivRequest::StartDataPath { .. } | PrivRequest::StopDataPath { .. } => {
                 Handoff::RuntimeFiles
             }
-            PrivRequest::SpawnTestCore { log_path, .. } => {
-                Handoff::TestLog(std::path::PathBuf::from(log_path))
-            }
+            PrivRequest::SpawnTestCore { port, .. } => Handoff::TestFiles(*port),
             _ => Handoff::None,
         }
     }
@@ -253,6 +248,136 @@ fn hand_off_target(owner_uid: Option<u32>, euid: u32) -> Option<u32> {
     owner_uid.filter(|&uid| uid != euid)
 }
 
+/// Chown `path` to `uid` without following any symlink component. When
+/// `trusted_root` is provided and `path` is under it, the path is resolved
+/// descriptor-relative with `openat` + `O_NOFOLLOW` at each component so a
+/// symlinked ancestor (not just a symlinked leaf) cannot redirect the chown
+/// outside the helper-owned runtime directory. Missing files and type/symlink
+/// errors are ignored — handoff is best-effort per file.
+#[cfg(target_os = "linux")]
+fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    fn open_nofollow_path(c_path: &CString, dir: bool) -> Result<std::fs::File, std::io::Error> {
+        let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn openat_nofollow(
+        dirfd: i32,
+        name: &std::ffi::OsStr,
+        dir: bool,
+    ) -> Result<std::fs::File, std::io::Error> {
+        let Ok(c_name) = CString::new(name.as_bytes()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid path component",
+            ));
+        };
+        let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(dirfd, c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    // If we have a trusted root and the path is under it, resolve relative to the
+    // root so no intermediate symlink is followed.
+    if let Some(root) = trusted_root
+        && let Ok(rel) = path.strip_prefix(root)
+    {
+        let Ok(c_root) = CString::new(root.as_os_str().as_bytes()) else {
+            return;
+        };
+        let root_file = match open_nofollow_path(&c_root, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    ks_warn!(
+                        Area::Helper,
+                        "refusing to chown symlinked helper runtime dir"
+                    );
+                }
+                return;
+            }
+        };
+        let components: Vec<_> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if components.is_empty() {
+            let _ = unsafe { libc::fchown(root_file.as_raw_fd(), uid, u32::MAX) };
+            return;
+        }
+        let mut cur = root_file;
+        for (i, comp) in components.iter().enumerate() {
+            let last = i + 1 == components.len();
+            match openat_nofollow(cur.as_raw_fd(), comp, false) {
+                Ok(f) => {
+                    if last {
+                        let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+                        return;
+                    }
+                    cur = f;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                    return;
+                }
+                Err(_) if last => {
+                    // Maybe a directory leaf.
+                    match openat_nofollow(cur.as_raw_fd(), comp, true) {
+                        Ok(f) => {
+                            let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                            ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                        }
+                        Err(_) => {}
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        return;
+    }
+
+    // Fallback (no trusted root): open by full path with O_NOFOLLOW (leaf only).
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    match open_nofollow_path(&c_path, false) {
+        Ok(f) => {
+            let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+        }
+        Err(_) => {
+            if let Ok(f) = open_nofollow_path(&c_path, true) {
+                let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Server {
     /// Chown the files a just-handled request left behind to the GUI owner, so an
@@ -260,19 +385,41 @@ impl Server {
     /// EACCES. Missing files and per-file errors are ignored (a file the run didn't
     /// create is normal); only the exact known paths are touched — the regular-file
     /// list plus the app-owned run-dir inodes (create/unlink rights live on the
-    /// containing directory, not the files) — never anything recursive.
+    /// containing directory, not the files) — never anything recursive. Each file
+    /// is opened with `O_NOFOLLOW` so a planted symlink cannot redirect the chown.
     async fn hand_files_to_owner(&self, handoff: Handoff) {
         let Some(uid) = hand_off_target(self.owner_uid, unsafe { libc::geteuid() }) else {
             return;
         };
-        let files = match handoff {
+        let (files, run_dir, data_dir) = match handoff {
             Handoff::None => return,
-            Handoff::TestLog(path) => vec![path],
+            Handoff::TestFiles(port) => match crate::desktop::paths::DesktopPaths::resolve() {
+                Ok(paths) => {
+                    let run_dir = paths.backend.run_dir.clone();
+                    (
+                        vec![
+                            paths.backend.test_config(port),
+                            paths.backend.test_log(port),
+                        ],
+                        run_dir,
+                        paths.backend.data_dir.clone(),
+                    )
+                }
+                Err(e) => {
+                    ks_warn!(
+                        Area::Helper,
+                        "could not resolve paths to hand test files to the owner: {e}"
+                    );
+                    return;
+                }
+            },
             Handoff::RuntimeFiles => match crate::desktop::paths::DesktopPaths::resolve() {
                 Ok(paths) => {
+                    let run_dir = paths.backend.run_dir.clone();
+                    let data_dir = paths.backend.data_dir.clone();
                     let mut all = paths.helper_owned_files();
                     all.extend(paths.helper_owned_dirs());
-                    all
+                    (all, run_dir, data_dir)
                 }
                 Err(e) => {
                     ks_warn!(
@@ -284,7 +431,14 @@ impl Server {
             },
         };
         for path in files {
-            let _ = std::os::unix::fs::chown(&path, Some(uid), None);
+            let root = if path.starts_with(&run_dir) {
+                Some(run_dir.as_path())
+            } else if path.starts_with(&data_dir) {
+                Some(data_dir.as_path())
+            } else {
+                None
+            };
+            chown_nofollow(&path, root, uid);
         }
     }
 }
@@ -744,6 +898,69 @@ mod serve_conn_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use kasumi_backend::net::ProxyStatus;
+    use kasumi_backend::platform::{BackendPaths, Engine, PlatformCapabilities};
+    use kasumi_core::contract::ServiceState;
+    use kasumi_core::data_path_plan::{DataPathPlan, HostTraits};
+    use std::sync::Mutex;
+
+    /// Minimal platform that records SpawnTestCore calls and returns a dummy core.
+    struct RecordingPlatform {
+        spawned: Mutex<Vec<(u16, String)>>,
+    }
+
+    impl RecordingPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                spawned: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    struct DummyTestCore;
+
+    #[async_trait]
+    impl TestCore for DummyTestCore {
+        async fn kill(&mut self) {}
+    }
+
+    #[async_trait]
+    impl Platform for RecordingPlatform {
+        fn paths(&self) -> &BackendPaths {
+            unimplemented!()
+        }
+        fn host_traits(&self) -> HostTraits {
+            unimplemented!()
+        }
+        async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn service_state(&self) -> anyhow::Result<ServiceState> {
+            unimplemented!()
+        }
+        async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+            unimplemented!()
+        }
+        fn core_path(&self, _engine: Engine) -> std::path::PathBuf {
+            unimplemented!()
+        }
+        async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+            unimplemented!()
+        }
+        async fn spawn_test_core(
+            &self,
+            _engine: Engine,
+            port: u16,
+            config: &str,
+        ) -> anyhow::Result<Box<dyn TestCore>> {
+            self.spawned.lock().unwrap().push((port, config.to_owned()));
+            Ok(Box::new(DummyTestCore))
+        }
+    }
 
     #[test]
     fn hand_off_skips_a_same_user_run() {
@@ -762,18 +979,42 @@ mod tests {
             }),
             Handoff::RuntimeFiles
         ));
-        let log = "/run/kasumi/test-43210.log";
         assert!(matches!(
             Handoff::for_request(&PrivRequest::SpawnTestCore {
                 engine: kasumi_backend::platform::Engine::Xray,
-                cfg_path: "/run/kasumi/test-43210.json".into(),
-                log_path: log.into(),
+                port: 43210,
+                config: "{}".into(),
             }),
-            Handoff::TestLog(p) if p == std::path::Path::new(log)
+            Handoff::TestFiles(43210)
         ));
         assert!(matches!(
             Handoff::for_request(&PrivRequest::Ping),
             Handoff::None
         ));
+    }
+
+    /// Acceptance #1: no caller-selected path crosses the boundary. The helper
+    /// derives test config/log from the port inside its own runtime directory;
+    /// the protocol carries only (engine, port, config), never a filesystem path.
+    #[tokio::test]
+    async fn spawn_test_core_uses_helper_owned_port_paths() {
+        let platform = RecordingPlatform::new();
+        let server = Server::new(platform.clone(), None);
+        let reply = server
+            .dispatch(PrivRequest::SpawnTestCore {
+                engine: kasumi_backend::platform::Engine::Xray,
+                port: 43210,
+                config: r#"{"log":{}}"#.into(),
+            })
+            .await;
+        assert!(
+            matches!(reply, PrivReply::TestCoreSpawned { handle: 1 }),
+            "valid port-based spawn should succeed, got: {reply:?}"
+        );
+        assert_eq!(
+            *platform.spawned.lock().unwrap(),
+            vec![(43210u16, r#"{"log":{}}"#.to_string())],
+            "platform must receive only the port/config, never caller paths"
+        );
     }
 }

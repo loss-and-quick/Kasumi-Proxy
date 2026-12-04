@@ -206,18 +206,11 @@ where
         );
         return Err("test core binary missing".into());
     }
-    let cfg_path = platform.paths().test_config(port);
-    let log_path = platform.paths().test_log(port);
-    if platform.write_test_config(port, &cfg.text).await.is_err() {
-        return Err("failed to write test config".into());
-    }
-
-    // On desktop the core runs behind the privileged helper (so it can bind the
-    // uplink and escape an active tun); it reads this config and writes this log as
-    // root. Both live in the shared data_dir, which the GUI owns, so it can still
-    // clean them up afterwards.
+    // The platform writes the config and log under its own runtime dir (the
+    // privileged helper owns them) so no caller-chosen path crosses the privilege
+    // boundary. The GUI can still read/clean them up afterwards.
     ks_debug!(Area::Jobs, "test core {engine:?} starting on port {port}");
-    let mut core = match platform.spawn_test_core(engine, &cfg_path, &log_path).await {
+    let mut core = match platform.spawn_test_core(engine, port, &cfg.text).await {
         Ok(c) => c,
         Err(e) => {
             ks_warn!(Area::Jobs, "test core spawn failed on port {port}: {e}");
