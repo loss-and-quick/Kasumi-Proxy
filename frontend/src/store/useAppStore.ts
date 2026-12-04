@@ -1769,12 +1769,18 @@ export const useAppStore = create<Store>((set, get) => {
         // One-time client migration: patch only the migrated fields on the
         // current state. A full ReplaceState snapshot would overwrite concurrent
         // writes (e.g. a group rename) that landed after this snapshot was read.
-        await mutate({
-          kind: "migrateState",
-          assetFiles,
-          settings,
-          version: __MODULE_VERSION__,
-        });
+        // The migration is idempotent, so it does not need a durable pending-write
+        // record: blocking on an unwritable (e.g. quota-exceeded) store would break
+        // in-session startup for a mutation that is safe to re-apply.
+        await mutate(
+          {
+            kind: "migrateState",
+            assetFiles,
+            settings,
+            version: __MODULE_VERSION__,
+          },
+          { requestId: uid() },
+        );
       }
     },
     refreshReadiness() {

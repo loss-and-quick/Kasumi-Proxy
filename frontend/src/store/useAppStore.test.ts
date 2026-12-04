@@ -490,9 +490,10 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().subscriptions[0].interval).toBe(360);
   });
 
-  it("registers daemon push handlers when migration write is blocked", async () => {
+  it("registers daemon push handlers and still migrates when storage writes are blocked", async () => {
     bridge.readState.mockResolvedValue(makeState()); // no version => needsMigration
     bridge.status.mockResolvedValue({ ...DEFAULT_STATUS });
+    bridge.mutate.mockResolvedValue(makeState({ version: "1.0.0" }));
     const original = globalThis.localStorage;
     const data = new Map<string, string>();
     const storage = {
@@ -517,9 +518,7 @@ describe("useAppStore", () => {
       writable: true,
     });
     try {
-      await expect(useAppStore.getState().hydrate()).rejects.toMatchObject({
-        name: "ReportedError",
-      });
+      await expect(useAppStore.getState().hydrate()).resolves.toBeUndefined();
     } finally {
       if (original === undefined) {
         Reflect.deleteProperty(globalThis, "localStorage");
@@ -533,6 +532,10 @@ describe("useAppStore", () => {
     }
     expect(bridge.onSubApplied).toHaveBeenCalledTimes(1);
     expect(bridge.onAssetsUpdated).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "migrateState" }),
+      expect.any(String),
+    );
   });
 
   it("setActive flushes and restarts when service is running", async () => {
