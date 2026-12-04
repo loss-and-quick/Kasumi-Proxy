@@ -85,15 +85,14 @@ where
         .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
 
     let mut mapped: Vec<Profile> = mapped_profiles.to_vec();
-    let unavailable_profiles_withheld = options
-        .withhold_unavailable
-        .then(|| {
-            mapped
-                .iter()
-                .filter(|p| options.unavailable_protocols.contains(&p.protocol()))
-                .count()
-        })
-        .unwrap_or_default();
+    let unavailable_profiles_withheld = if options.withhold_unavailable {
+        mapped
+            .iter()
+            .filter(|p| options.unavailable_protocols.contains(&p.protocol()))
+            .count()
+    } else {
+        0
+    };
     apply_profile_safety_filters(
         &mut mapped,
         options.unavailable_protocols,
