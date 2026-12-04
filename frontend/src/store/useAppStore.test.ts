@@ -388,10 +388,12 @@ describe("useAppStore", () => {
     });
 
     const nowSpy = vi.spyOn(Date, "now");
-    nowSpy.mockReturnValueOnce(1_000).mockReturnValueOnce(2_000);
+    let now = 1_000;
+    nowSpy.mockImplementation(() => now);
 
     try {
       await useAppStore.getState().hydrate();
+      now = 2_000;
       statusListener?.({
         ...DEFAULT_STATUS,
         state: "connected",
@@ -421,14 +423,16 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().settings.routingMode).toBe("global");
     expect(bridge.mutate).toHaveBeenCalledWith(
       expect.objectContaining({
-        kind: "replaceState",
-        state: expect.objectContaining({
-          settings: expect.objectContaining({ routingMode: "global" }),
-        }),
+        kind: "migrateState",
+        settings: expect.objectContaining({ routingMode: "global" }),
+        version: expect.any(String),
       }),
-
       expect.any(String),
     );
+    const migrate = bridge.mutate.mock.calls
+      .map((c) => c[0])
+      .find((i) => i.kind === "migrateState");
+    expect(migrate).not.toHaveProperty("state");
   });
 
   it("hydrate does not touch subscription intervals of an unversioned state", async () => {
@@ -440,12 +444,40 @@ describe("useAppStore", () => {
     await useAppStore.getState().hydrate();
 
     expect(useAppStore.getState().subscriptions[0].interval).toBe(6);
-    const replaces = bridge.mutate.mock.calls
+    const migration = bridge.mutate.mock.calls
       .map((c) => c[0])
-      .filter((i): i is Extract<typeof i, { kind: "replaceState" }> => i.kind === "replaceState");
-    const replace = replaces[replaces.length - 1];
-    expect(replace?.state.subscriptions[0].interval).toBe(6);
-    expect(replace?.state.version).toBeTruthy();
+      .find((i) => i.kind === "migrateState");
+    expect(migration).toMatchObject({ kind: "migrateState", version: expect.any(String) });
+    // The migration must not replay the whole state snapshot.
+    expect(migration).not.toHaveProperty("state");
+  });
+
+  it("hydrate migration patches current state fields without replaying a stale snapshot", async () => {
+    bridge.readState.mockResolvedValue(
+      makeState({
+        version: undefined, // needsMigration
+        groups: [
+          { id: "g-main", name: "Default", subId: null },
+          { id: "g1", name: "Renamed elsewhere", subId: null },
+        ],
+      }),
+    );
+
+    await useAppStore.getState().hydrate();
+
+    const migration = bridge.mutate.mock.calls
+      .map((c) => c[0])
+      .find((i) => i.kind === "migrateState");
+    expect(migration).toMatchObject({
+      kind: "migrateState",
+      assetFiles: expect.any(Array),
+      settings: expect.any(Object),
+      version: expect.any(String),
+    });
+    // A whole-state replacement would overwrite concurrent writes (e.g. a rename).
+    expect(migration).not.toHaveProperty("state");
+    expect(migration).not.toHaveProperty("profiles");
+    expect(migration).not.toHaveProperty("groups");
   });
 
   it("hydrate leaves versioned state intact (no re-migration)", async () => {
@@ -3419,7 +3451,9 @@ describe("pending write ids across a reload", () => {
     expect(requestId).toBeTruthy();
 
     const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(stored.edits).toEqual({ '{"kind":"setActive","id":"p1"}': requestId });
+    expect(stored.edits).toEqual({
+      '{"kind":"setActive","id":"p1"}': { requestId, at: expect.any(Number) },
+    });
   });
 
   it("reuses the same request id after the store is reloaded", async () => {
@@ -3443,7 +3477,9 @@ describe("pending write ids across a reload", () => {
 
     await useAppStore.getState().setActive("p1");
     const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(Object.values(stored.edits ?? {})).toEqual([second]);
+    expect(Object.values(stored.edits ?? {})).toEqual([
+      { requestId: second, at: expect.any(Number) },
+    ]);
     expect(first).not.toBe(second);
 
     // The loaned record still retries as itself.
@@ -3547,7 +3583,9 @@ describe("pending write ids across a reload", () => {
     // before: p2's id belongs to storage, which now says otherwise.
     bridge.mutate.mockRejectedValue(new Error("disk full"));
     await expect(page.getState().setActive("p3")).rejects.toThrow();
-    expect(JSON.parse(store.getItem(STORAGE) ?? "{}").edits[key("p2")]).toBe(replaced);
+    expect(JSON.parse(store.getItem(STORAGE) ?? "{}").edits[key("p2")]).toMatchObject({
+      requestId: replaced,
+    });
 
     // And the retry of p2 uses the id storage holds.
     bridge.mutate.mockResolvedValue(makeState());
@@ -3591,7 +3629,9 @@ describe("pending write ids across a reload", () => {
     // This page makes a successful write; it must not drop Q just because it retired P.
     bridge.mutate.mockRejectedValue(new Error("disk full"));
     await expect(page.getState().setActive("p2")).rejects.toThrow();
-    expect(JSON.parse(store.getItem(STORAGE) ?? "{}").edits[key("p1")]).toBe(q);
+    expect(JSON.parse(store.getItem(STORAGE) ?? "{}").edits[key("p1")]).toMatchObject({
+      requestId: q,
+    });
 
     bridge.mutate.mockResolvedValue(makeState());
     await page.getState().setActive("p1");
@@ -3639,6 +3679,46 @@ describe("pending write ids across a reload", () => {
 
     // The tombstone was for P; Q is still the record this source should retry with.
     expect(pReq).toBeTruthy();
+  });
+
+  it("does not overwrite a durable clone record with an unsent overlay clone on an unrelated write", async () => {
+    const STORAGE = "kasumi-proxy.pending-writes";
+    const page = await reload();
+    page.setState({
+      profiles: [makeVless({ meta: { id: "p1", remarks: "One" } })],
+      groups: [],
+      subscriptions: [],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+    });
+
+    // Webview A: storage refuses writes, so clone Q is kept only in the overlay (unsent).
+    const realSetItem = store.setItem.bind(store);
+    const realRemoveItem = store.removeItem.bind(store);
+    store.setItem = () => {
+      throw new Error("quota");
+    };
+    store.removeItem = () => {
+      throw new Error("quota");
+    };
+    await expect(page.getState().cloneProfile("p1")).rejects.toMatchObject({
+      name: "ReportedError",
+    });
+    // Q never reached storage.
+    expect(store.getItem(STORAGE)).toBeNull();
+
+    // Webview B: saves durable clone record P for the same source and commits it but loses reply.
+    store.setItem = realSetItem;
+    store.removeItem = realRemoveItem;
+    const pRecord = { newId: "other-new", requestId: "other-req", remarks: "Other" };
+    realSetItem(STORAGE, JSON.stringify({ edits: {}, clones: { p1: pRecord }, routes: {} }));
+
+    // Webview A makes an unrelated edit; this must not publish unsent Q over durable P.
+    bridge.mutate.mockResolvedValue(makeState());
+    await page.getState().setActive("p1");
+
+    const stored = JSON.parse(store.getItem(STORAGE) ?? "{}");
+    expect(stored.clones?.p1).toEqual(pRecord);
   });
 
   it("does not let a deferred route tombstone delete a newer route for the same name", async () => {
@@ -3778,15 +3858,15 @@ describe("pending write ids across a reload", () => {
     expect(second).toBeTruthy();
 
     const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(stored.edits[key("p1")]).toBe(first);
+    expect(stored.edits[key("p1")]).toMatchObject({ requestId: first });
     // p2 failed after storage became readable, so its id is recorded there.
-    expect(stored.edits[key("p2")]).toBe(second);
+    expect(stored.edits[key("p2")]).toMatchObject({ requestId: second });
 
     // Once storage is readable again, the next write keeps the surviving record.
     bridge.mutate.mockResolvedValueOnce(makeState());
     await useAppStore.getState().setActive("p2");
     const merged = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(merged.edits[key("p1")]).toBe(first);
+    expect(merged.edits[key("p1")]).toMatchObject({ requestId: first });
     expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(second);
   });
 
@@ -3894,7 +3974,9 @@ describe("pending write ids across a reload", () => {
     const inFlight = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1];
     expect(inFlight).toBeTruthy();
     const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(Object.values(stored.edits ?? {})).toContain(inFlight);
+    expect(Object.values(stored.edits ?? {})).toEqual([
+      { requestId: inFlight, at: expect.any(Number) },
+    ]);
 
     const reloaded = await reload();
     await reloaded.getState().setActive("p1");
@@ -3927,8 +4009,9 @@ describe("pending write ids across a reload", () => {
     finish(makeState());
     await inFlight;
     const after = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
-    expect(after.edits?.[editKey]).toBe("later-request");
-    expect(after.edits?.[editKey]).not.toBe(first);
+    const afterId = after.edits?.[editKey]?.requestId ?? after.edits?.[editKey];
+    expect(afterId).toBe("later-request");
+    expect(afterId).not.toBe(first);
   });
 
   it("keeps a failed clone's remarks so its retry is the same edit", async () => {
@@ -4310,7 +4393,7 @@ describe("pending write ids across a reload", () => {
       subscriptions: [],
       ruleBlocks: [],
       routes: makeState().routes,
-      settings: DEFAULT_SETTINGS,
+      settings: { ...DEFAULT_SETTINGS, autoUpdateSub: true },
     });
     useAppStore.setState({
       service: {
@@ -4321,18 +4404,29 @@ describe("pending write ids across a reload", () => {
         runningId: "p1",
       },
     });
-    bridge.stop.mockClear();
+    let resolveStop!: (status: ServiceStatus) => void;
+    bridge.stop.mockImplementation(
+      () =>
+        new Promise<ServiceStatus>((resolve) => {
+          resolveStop = resolve;
+        }),
+    );
     bridge.importBackup.mockResolvedValueOnce({
       state: { ...makeState(), schemaVersion: SCHEMA_VERSION },
       skippedProfiles: 0,
     });
 
-    await useAppStore.getState().importBackup(json, "replace");
+    const restore = useAppStore.getState().importBackup(json, "replace");
 
-    expect(bridge.stop).toHaveBeenCalledTimes(1);
-    const stopOrder = bridge.stop.mock.invocationCallOrder[0];
-    const importOrder = bridge.importBackup.mock.invocationCallOrder[0];
-    expect(stopOrder).toBeLessThan(importOrder);
+    await vi.waitFor(() => {
+      expect(bridge.stop).toHaveBeenCalledTimes(1);
+    });
+    expect(bridge.importBackup).not.toHaveBeenCalled();
+
+    resolveStop({ ...DEFAULT_STATUS, state: "stopped" });
+    await restore;
+
+    expect(bridge.importBackup).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a running service up when a Replace retry lookup is temporarily unreadable", async () => {
@@ -4375,6 +4469,43 @@ describe("pending write ids across a reload", () => {
     expect(bridge.stop).not.toHaveBeenCalled();
     expect(bridge.importBackup).toHaveBeenCalledTimes(1);
     expect(bridge.importBackup.mock.calls[0]?.[2]).toBe(requestId);
+  });
+
+  it("does not silently replay a Replace after its receipt window expires", async () => {
+    const now = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const json = JSON.stringify({
+        schemaVersion: SCHEMA_VERSION,
+        profiles: [],
+        groups: makeState().groups,
+        subscriptions: [],
+        ruleBlocks: [],
+        routes: makeState().routes,
+        settings: DEFAULT_SETTINGS,
+      });
+
+      bridge.importBackup.mockRejectedValueOnce(new Error("disk full"));
+      await expect(useAppStore.getState().importBackup(json, "replace")).rejects.toThrow();
+      const requestId =
+        bridge.importBackup.mock.calls[bridge.importBackup.mock.calls.length - 1]?.[2];
+      expect(requestId).toBeTruthy();
+
+      // The backend keeps Replace receipts for 120 s; after that the outcome is
+      // unverifiable and the same id must not be replayed silently.
+      nowSpy.mockReturnValue(now + 121_000);
+      bridge.importBackup.mockClear();
+      bridge.stop.mockClear();
+
+      await useAppStore.getState().importBackup(json, "replace");
+
+      expect(bridge.stop).not.toHaveBeenCalled();
+      expect(bridge.importBackup).not.toHaveBeenCalled();
+      const toasts = useAppStore.getState().toasts;
+      expect(JSON.stringify(toasts[toasts.length - 1])).toContain("no longer be verified");
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("builds Replace incoming after pending-write lookup resolves", async () => {

@@ -1519,6 +1519,8 @@ const ar = {
   "store.backup.invalidStructure": "بنية النسخة الاحتياطية غير صالحة",
   "store.backup.newerVersion":
     "هذه النسخة الاحتياطية من إصدار أحدث من التطبيق. حدّث التطبيق لاستعادتها",
+  "store.backup.replaceOutcomeUnverifiable":
+    "ربما تكون عملية الاستعادة السابقة قد طُبّقت بالفعل، لكن لم يعد بالإمكان التحقق من نتيجتها. أكّد الاستبدال مرة أخرى لبدء استعادة جديدة.",
   "store.backup.restored": "تمت استعادة النسخة الاحتياطية",
   "store.backup.merged": "تم دمج النسخة الاحتياطية",
   "store.backup.profilesSkipped": plural("count", {

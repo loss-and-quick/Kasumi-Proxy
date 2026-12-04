@@ -1287,6 +1287,8 @@ const pt = {
   "store.backup.invalidStructure": "Estrutura de backup inválida",
   "store.backup.newerVersion":
     "Este backup é de uma versão mais recente do app. Atualize o app para restaurá-lo",
+  "store.backup.replaceOutcomeUnverifiable":
+    "A restauração anterior pode já ter sido aplicada, mas o resultado dela não pode mais ser verificado. Confirme Substituir novamente para iniciar uma nova restauração.",
   "store.backup.restored": "Backup restaurado",
   "store.backup.merged": "Backup mesclado",
   "store.backup.profilesSkipped": plural("count", {

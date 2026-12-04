@@ -279,6 +279,15 @@ pub enum MutationIntent {
     ReplaceState {
         state: Box<AppState>,
     },
+    /// Apply the client migration to the current state in place. Unlike
+    /// ReplaceState this patches only the migrated fields, so writes made by
+    /// another client after the migration snapshot was read are not overwritten.
+    #[serde(rename_all = "camelCase")]
+    MigrateState {
+        asset_files: Vec<AssetFile>,
+        settings: Box<AdvancedSettings>,
+        version: String,
+    },
 }
 
 /// A backup read for a restore: migrated like stored state and typed. A profile
@@ -840,6 +849,15 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         },
         MutationIntent::ReplaceState { state: replacement } => {
             *state = (**replacement).clone();
+        }
+        MutationIntent::MigrateState {
+            asset_files,
+            settings,
+            version,
+        } => {
+            state.asset_files = asset_files.clone();
+            state.settings = (**settings).clone();
+            state.version = Some(version.clone());
         }
     }
 }

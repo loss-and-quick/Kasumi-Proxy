@@ -1332,6 +1332,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	rules: z.array(RoutingRule_SerializeSchema),
 	mode: ImportModeSchema,
 }), z.object({
+	kind: z.literal("migrateState"),
+	assetFiles: z.array(AssetFileSchema),
+	settings: AdvancedSettings_SerializeSchema,
+	version: z.string(),
+}), z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),
 	groupId: z.string(),
@@ -1654,6 +1659,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	blockId: z.string(),
 	rules: z.array(RoutingRule_DeserializeSchema),
 	mode: ImportModeSchema,
+}), z.object({
+	kind: z.literal("migrateState"),
+	assetFiles: z.array(AssetFileSchema),
+	settings: AdvancedSettings_DeserializeSchema,
+	version: z.string(),
 }), z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),

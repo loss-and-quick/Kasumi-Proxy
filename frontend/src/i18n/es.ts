@@ -1292,6 +1292,8 @@ const es = {
   "store.backup.invalidStructure": "Estructura de copia no válida",
   "store.backup.newerVersion":
     "Esta copia es de una versión más reciente de la app. Actualiza la app para restaurarla",
+  "store.backup.replaceOutcomeUnverifiable":
+    "Es posible que la restauración anterior ya se haya aplicado, pero su resultado ya no se puede verificar. Confirma Reemplazar otra vez para iniciar una nueva restauración.",
   "store.backup.restored": "Copia restaurada",
   "store.backup.merged": "Copia combinada",
   "store.backup.profilesSkipped": plural("count", {
