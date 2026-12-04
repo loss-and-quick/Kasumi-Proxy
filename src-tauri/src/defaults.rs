@@ -73,8 +73,10 @@ fn opts_type(name: &str) -> &'static str {
 pub fn render() -> String {
     let mut out = String::from(HEADER);
 
-    // Per-protocol blank profile templates (Record<Protocol, Profile>). Built
-    // from `empty_profile` so the per-field defaults come from the structs.
+    // Per-protocol blank profile templates. Built from `empty_profile` so the
+    // per-field defaults come from the structs; the emitted `satisfies` clause
+    // ties each key to its own protocol variant, so a key emitted under the wrong
+    // name (or a missing one) is a compile error in the frontend.
     let mut empties = serde_json::Map::new();
     for proto in Protocol::iter() {
         let wire = serde_json::to_value(proto)
@@ -89,7 +91,7 @@ pub fn render() -> String {
     out.push_str("/** Per-protocol blank profile templates; `meta.id`/`meta.groupId` are filled per draft. */\n");
     out.push_str("export const EMPTY_PROFILES = ");
     out.push_str(&empties_json);
-    out.push_str(" as unknown as Record<Protocol, Profile>;\n\n");
+    out.push_str(" satisfies { [K in Protocol]: Extract<Profile, { protocol: K }> };\n\n");
 
     let mut transports = serde_json::Map::new();
     for net in Network::iter() {

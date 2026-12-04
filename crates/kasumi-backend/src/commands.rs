@@ -2786,4 +2786,109 @@ mod tests {
             assert_eq!(native, wasm_state);
         }
     }
+
+    /// A subscription save is two writes: the group it lands in is asked for first,
+    /// while no subscription owns it yet, and the subscription row follows. The core
+    /// parity corpus proves one intent at a time against a state it built in memory, so
+    /// it cannot see that ordering — nor the write chain the real save runs. This plays
+    /// both steps through the persisted entrypoint ([`run_mutation`]) and checks every
+    /// intermediate state against the harness's own chain (reducer plus fixups): a
+    /// middleware rule on one side only makes the comparison fail instead of letting
+    /// the two save paths drift apart.
+    #[tokio::test]
+    async fn native_save_path_matches_the_harness_across_both_subscription_save_steps() {
+        use kasumi_core::mutate::{NewGroup, apply_mutation, validate_mutation};
+        use kasumi_core::state::{Subscription, apply_write_fixups, default_app_state};
+
+        let sub = |group_id: Option<&str>| Subscription {
+            id: "s1".into(),
+            remarks: "Provider".into(),
+            url: "https://sub.example/1".into(),
+            group_id: group_id.map(str::to_owned),
+            ..Default::default()
+        };
+        // Shared by both paths, so a step can only pass if the two agree on it.
+        let steps = [
+            // Step one: the group, asked for by name before any subscription owns it.
+            MutationIntent::EnsureGroup {
+                id: "g-prov".into(),
+                name: "  Provider  ".into(),
+                sub_id: Some("s1".into()),
+            },
+            // Step two: the subscription, reusing that group by name.
+            MutationIntent::UpsertSub {
+                subscription: Box::new(sub(None)),
+                original: None,
+                create_group: Some(NewGroup {
+                    id: "g-prov-new".into(),
+                    name: "Provider".into(),
+                }),
+            },
+        ];
+
+        let (p, _d) = TestPlatform::new();
+        let mut harness = default_app_state();
+        for (step, intent) in steps.iter().enumerate() {
+            validate_mutation(&harness, intent).unwrap();
+            apply_mutation(&mut harness, intent);
+            apply_write_fixups(&mut harness);
+
+            let native = run_mutation(&p, intent).await.unwrap();
+            assert_eq!(
+                native, harness,
+                "step {step} diverges from the harness: {intent:?}"
+            );
+            // The next step reads what was persisted, not the reply.
+            assert_eq!(
+                crate::state::read_app_state(&p).await.unwrap(),
+                harness,
+                "step {step} persisted a state the harness does not produce"
+            );
+        }
+
+        // The chain clears the group's `sub_id` at step one, because no subscription
+        // owns it yet, and reuse by name does not claim it back: the saved subscription
+        // points at a group that does not name it. Both paths agree on that, so the
+        // assertions above hold either way.
+        let after = crate::state::read_app_state(&p).await.unwrap();
+        let group = after.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(group.sub_id, None, "the clear must survive the second save");
+        assert_eq!(
+            after.subscriptions[0].group_id.as_deref(),
+            Some("g-prov"),
+            "the subscription keeps the group it was saved into"
+        );
+
+        // The atomic save — the one the UI sends — creates the group and the
+        // subscription in one mutation, so the chain sees the owner and the group keeps
+        // it. Without `create_group` in `apply_mutation` this loses the ownership.
+        let (p, _d) = TestPlatform::new();
+        harness = default_app_state();
+        let atomic = MutationIntent::UpsertSub {
+            subscription: Box::new(sub(None)),
+            original: None,
+            create_group: Some(NewGroup {
+                id: "g-prov".into(),
+                name: "  Provider  ".into(),
+            }),
+        };
+        validate_mutation(&harness, &atomic).unwrap();
+        apply_mutation(&mut harness, &atomic);
+        apply_write_fixups(&mut harness);
+        let native = run_mutation(&p, &atomic).await.unwrap();
+        assert_eq!(native, harness, "the atomic save diverges from the harness");
+        let owned = native.groups.iter().find(|g| g.id == "g-prov").unwrap();
+        assert_eq!(owned.sub_id.as_deref(), Some("s1"));
+        assert_eq!(owned.name, "Provider");
+        assert_eq!(
+            native
+                .subscriptions
+                .iter()
+                .find(|s| s.id == "s1")
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some("g-prov")
+        );
+    }
 }
