@@ -60,6 +60,8 @@ export interface ProfileTest {
 
 const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
 const TEST_RESULTS_STORAGE_VERSION = 2;
+const TEST_RESULTS_STORAGE_KEY_V1 = "kasumi-proxy.test-results.v1";
+const TEST_RESULTS_STORAGE_VERSION_V1 = 1;
 const MAX_PERSISTED_TEST_RESULTS = 500;
 
 interface StoredProfileTest {
@@ -94,6 +96,59 @@ function isStoredProfileTest(value: unknown): value is StoredProfileTest {
   if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
   if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
   return true;
+}
+
+interface StoredProfileTestV1 {
+  ping: number | null;
+  speed: number | null;
+  measuredAt: number;
+}
+
+function isStoredProfileTestV1(value: unknown): value is StoredProfileTestV1 {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  const pingOk = r.ping === null || isFiniteNumber(r.ping);
+  const speedOk = r.speed === null || isFiniteNumber(r.speed);
+  return pingOk && speedOk && isFiniteNumber(r.measuredAt) && r.measuredAt > 0;
+}
+
+function parseStoredTestResultsV1(raw: string): Record<string, StoredProfileTestV1> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.v !== TEST_RESULTS_STORAGE_VERSION_V1) return null;
+  if (typeof obj.results !== "object" || obj.results === null || Array.isArray(obj.results)) {
+    return null;
+  }
+  const results = obj.results as Record<string, unknown>;
+  const out: Record<string, StoredProfileTestV1> = {};
+  for (const [id, value] of Object.entries(results)) {
+    if (!isStoredProfileTestV1(value)) return null;
+    out[id] = { ping: value.ping, speed: value.speed, measuredAt: value.measuredAt };
+  }
+  return out;
+}
+
+function migrateStoredTestResultsV1(
+  v1: Record<string, StoredProfileTestV1>,
+): Record<string, ProfileTest> {
+  const out: Record<string, ProfileTest> = {};
+  for (const [id, value] of Object.entries(v1)) {
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.ping !== null ? value.measuredAt : null,
+      speedMeasuredAt: value.speed !== null ? value.measuredAt : null,
+      pingRestored: value.ping !== null,
+      speedRestored: value.speed !== null,
+    };
+  }
+  return out;
 }
 
 function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> | null {
@@ -139,29 +194,52 @@ function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeas
   return Math.max(value.pingMeasuredAt ?? 0, value.speedMeasuredAt ?? 0);
 }
 
+function storedToProfileTests(
+  parsed: Record<string, StoredProfileTest>,
+): Record<string, ProfileTest> {
+  const out: Record<string, ProfileTest> = {};
+  for (const [id, value] of Object.entries(parsed)) {
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.pingMeasuredAt,
+      speedMeasuredAt: value.speedMeasuredAt,
+      pingRestored: value.pingMeasuredAt !== null,
+      speedRestored: value.speedMeasuredAt !== null,
+    };
+  }
+  return out;
+}
+
 export function readStoredTestResults(): Record<string, ProfileTest> {
   const storage = availableLocalStorage();
   if (!storage) return {};
   try {
     const raw = storage.getItem(TEST_RESULTS_STORAGE_KEY);
-    if (raw === null) return {};
-    const parsed = parseStoredTestResults(raw);
-    if (parsed === null) {
+    if (raw !== null) {
+      const parsed = parseStoredTestResults(raw);
+      if (parsed === null) {
+        logWarn("test results in storage are corrupt or unreadable, ignoring", {});
+        return {};
+      }
+      return storedToProfileTests(parsed);
+    }
+
+    const rawV1 = storage.getItem(TEST_RESULTS_STORAGE_KEY_V1);
+    if (rawV1 === null) return {};
+    const parsedV1 = parseStoredTestResultsV1(rawV1);
+    if (parsedV1 === null) {
       logWarn("test results in storage are corrupt or unreadable, ignoring", {});
       return {};
     }
-    const out: Record<string, ProfileTest> = {};
-    for (const [id, value] of Object.entries(parsed)) {
-      out[id] = {
-        ping: value.ping,
-        speed: value.speed,
-        pingMeasuredAt: value.pingMeasuredAt,
-        speedMeasuredAt: value.speedMeasuredAt,
-        pingRestored: value.pingMeasuredAt !== null,
-        speedRestored: value.speedMeasuredAt !== null,
-      };
+    const migrated = migrateStoredTestResultsV1(parsedV1);
+    persistTestResults(migrated);
+    try {
+      storage.removeItem(TEST_RESULTS_STORAGE_KEY_V1);
+    } catch {
+      // Best-effort cleanup; v2 is already persisted.
     }
-    return out;
+    return migrated;
   } catch (e: unknown) {
     logWarn("test results in storage are unreadable, ignoring", {}, errorStack(e));
     return {};

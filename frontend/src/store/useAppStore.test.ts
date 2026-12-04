@@ -2903,5 +2903,43 @@ describe("useAppStore", () => {
       expect(reloaded?.pingRestored).toBe(true);
       expect(reloaded?.speedMeasuredAt).toEqual(afterSpeed?.speedMeasuredAt);
     });
+
+    it("migrates v1 stored results to v2 and keeps restored age", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const measuredAt = 1_700_000_000_000;
+      localStorage.setItem(
+        "kasumi-proxy.test-results.v1",
+        JSON.stringify({
+          v: 1,
+          results: {
+            p1: { ping: 123, speed: 4567, measuredAt },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.p1).toEqual({
+        ping: 123,
+        speed: 4567,
+        pingMeasuredAt: measuredAt,
+        speedMeasuredAt: measuredAt,
+        pingRestored: true,
+        speedRestored: true,
+      });
+      expect(localStorage.getItem("kasumi-proxy.test-results.v1")).toBeNull();
+      const migrated = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as {
+        v: number;
+        results: Record<string, unknown>;
+      } | null;
+      expect(migrated?.v).toBe(2);
+      expect(migrated?.results.p1).toEqual({
+        ping: 123,
+        speed: 4567,
+        pingMeasuredAt: measuredAt,
+        speedMeasuredAt: measuredAt,
+      });
+    });
   });
 });

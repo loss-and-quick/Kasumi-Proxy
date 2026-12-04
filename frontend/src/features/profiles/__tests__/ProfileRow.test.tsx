@@ -1,13 +1,10 @@
-// @vitest-environment jsdom
-
-import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Profile } from "../../../generated/bindings";
 import { emptyProfile } from "../../../lib/profile-utils";
 import { syncMinuteNow } from "../../../lib/useMinuteNow";
 import { useAppStore } from "../../../store/useAppStore";
+import { ProfileRow } from "../ProfileRow";
 
 type ProfileTest = {
   ping: number | null;
@@ -17,8 +14,6 @@ type ProfileTest = {
   pingRestored: boolean;
   speedRestored: boolean;
 };
-
-import { ProfileRow } from "../ProfileRow";
 
 vi.mock("../../../store/useAppStore", () => {
   const state = {
@@ -67,6 +62,10 @@ function renderRow(profile: Profile) {
   );
 }
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("ProfileRow", () => {
   it("shows age for a restored result and no age for a fresh result", () => {
     const store = useAppStore as unknown as MockStoreWithState;
@@ -106,7 +105,7 @@ describe("ProfileRow", () => {
     expect(freshHtml).not.toMatch(/>time\.(ago|now)</);
   });
 
-  it("updates restored age on the minute clock tick without an external re-render", () => {
+  it("updates restored age from the shared minute clock without depending on render time", () => {
     vi.useFakeTimers();
     const base = 1_700_000_000_000 - (1_700_000_000_000 % 60_000);
     vi.setSystemTime(base);
@@ -128,40 +127,13 @@ describe("ProfileRow", () => {
       },
     };
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    try {
-      act(() => {
-        root.render(
-          <ProfileRow
-            profile={profile}
-            active={false}
-            bulkMode={false}
-            selected={false}
-            onToggleSelected={() => {}}
-            onUse={() => {}}
-            onEdit={() => {}}
-            onMore={() => {}}
-            onShowTestLog={() => {}}
-          />,
-        );
-      });
+    const beforeTick = renderRow(profile);
+    expect(beforeTick).toContain("time.now");
 
-      expect(container.textContent).toContain("time.now");
+    syncMinuteNow(base + 60_000);
+    const afterTick = renderRow(profile);
 
-      act(() => {
-        vi.advanceTimersByTime(60_000);
-      });
-
-      expect(container.textContent).toContain("time.ago");
-      expect(container.textContent).not.toContain("time.now");
-    } finally {
-      act(() => {
-        root.unmount();
-      });
-      container.remove();
-      vi.useRealTimers();
-    }
+    expect(afterTick).toContain("time.ago");
+    expect(afterTick).not.toContain("time.now");
   });
 });
