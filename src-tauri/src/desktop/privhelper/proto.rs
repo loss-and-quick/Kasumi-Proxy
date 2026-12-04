@@ -27,7 +27,7 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Wire envelope for a request sent from the GUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,12 +80,13 @@ pub enum PrivRequest {
     /// Whether every data-path process is still alive (drives the watchdog).
     DataPathHealthy,
     /// Spawn a throwaway test core (as root, so it can bind the uplink and escape an
-    /// active tun) from a GUI-written config, logging to `log_path`. Returns a handle
-    /// to kill it with.
+    /// active tun). The helper writes the config and log under its own runtime
+    /// directory, derived from `port`, so a caller cannot name an arbitrary path.
+    /// Returns a handle to kill it with.
     SpawnTestCore {
         engine: CoreEngine,
-        cfg_path: String,
-        log_path: String,
+        port: u16,
+        config: String,
     },
     /// Kill a test core spawned by `SpawnTestCore`. Idempotent (a handle the helper's
     /// orphan-sweep already reaped is silently ignored).
@@ -308,8 +309,8 @@ mod tests {
             PrivRequest::DataPathHealthy,
             PrivRequest::SpawnTestCore {
                 engine: CoreEngine::Xray,
-                cfg_path: "/run/test-43210.json".into(),
-                log_path: "/run/test-43210.log".into(),
+                port: 43210,
+                config: r#"{"inbounds":[]}"#.into(),
             },
             PrivRequest::KillTestCore { handle: 7 },
             PrivRequest::TcpPing {

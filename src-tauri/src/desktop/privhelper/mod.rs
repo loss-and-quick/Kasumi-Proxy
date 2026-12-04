@@ -8,6 +8,7 @@
 //! shared; only the transport and the launch/lifecycle differ per OS.
 
 pub mod client;
+pub mod fs;
 pub mod proto;
 pub mod remote;
 pub mod server;

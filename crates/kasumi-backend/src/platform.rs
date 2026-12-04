@@ -140,13 +140,17 @@ impl BackendPaths {
     }
 
     /// Temporary SOCKS-only config file for an on-demand test core on `port`.
+    /// Kept in the runtime dir (the privileged helper owns it) rather than the
+    /// GUI's data dir, so the helper never acts on a caller-chosen path.
     pub fn test_config(&self, port: u16) -> PathBuf {
-        self.data_dir.join(format!("test-{port}.json"))
+        self.run_dir.join(format!("test-{port}.json"))
     }
 
     /// Temporary log file written by an on-demand test core on `port`.
+    /// Kept in the runtime dir (the privileged helper owns it) rather than the
+    /// GUI's data dir, so the helper never acts on a caller-chosen path.
     pub fn test_log(&self, port: u16) -> PathBuf {
-        self.data_dir.join(format!("test-{port}.log"))
+        self.run_dir.join(format!("test-{port}.log"))
     }
 
     /// Stable path of the retained test-core log for one (profile, kind). Overwritten
@@ -363,21 +367,28 @@ pub trait Platform: Send + Sync {
         None
     }
 
-    /// Spawn a throwaway test core for `cfg_path`, logging to `log_path`. A platform
-    /// that splits privilege overrides this to run the core in its root helper — so
-    /// the core can bind its outbound to the physical uplink (`SO_BINDTODEVICE`,
-    /// which needs `CAP_NET_RAW`) and escape an active tun. The default is the plain
-    /// in-process spawn (kill-on-drop): right for the Android root daemon (its
-    /// iptables mark chain already spares root test traffic) and in-process dev.
+    /// Spawn a throwaway test core for `port`, logging to the helper-owned test
+    /// log path. The platform writes `config` to the helper-owned config path for
+    /// `port` (never a caller-chosen path) before spawning. A platform that splits
+    /// privilege overrides this to run the core in its root helper — so the core
+    /// can bind its outbound to the physical uplink (`SO_BINDTODEVICE`, which needs
+    /// `CAP_NET_RAW`) and escape an active tun. The default is the plain in-process
+    /// spawn (kill-on-drop): right for the Android root daemon (its iptables mark
+    /// chain already spares root test traffic) and in-process dev.
     async fn spawn_test_core(
         &self,
         engine: Engine,
-        cfg_path: &Path,
-        log_path: &Path,
+        port: u16,
+        config: &str,
     ) -> anyhow::Result<Box<dyn TestCore>> {
+        self.write_test_config(port, config)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to write test config: {e}"))?;
         let bin = self.core_path(engine);
         let dat = self.paths().dat_dir.to_string_lossy().into_owned();
-        spawn_local_test_core(&bin.to_string_lossy(), cfg_path, log_path, &dat).await
+        let cfg_path = self.paths().test_config(port);
+        let log_path = self.paths().test_log(port);
+        spawn_local_test_core(&bin.to_string_lossy(), &cfg_path, &log_path, &dat).await
     }
 
     /// TCP-connect latency to `host:port` in ms, `None` when unreachable. The
@@ -430,22 +441,33 @@ pub trait Platform: Send + Sync {
         crate::fs::exists(self.core_path(engine)).await
     }
 
-    /// Write the temporary SOCKS-only config for a test core on `port`.
+    /// Write the temporary SOCKS-only config for a test core on `port`. Rejects
+    /// symlink path components so a caller cannot redirect a privileged write.
     async fn write_test_config(&self, port: u16, cfg: &str) -> std::io::Result<()> {
         let path = self.paths().test_config(port);
+        crate::proc::reject_symlink_components(&path)?;
         crate::fsjson::write_text_atomic(&path, cfg).await
     }
 
     /// Read the temporary log of a test core on `port`, if present.
     async fn read_temp_test_log(&self, port: u16) -> Option<String> {
         let path = self.paths().test_log(port);
+        if crate::proc::reject_symlink_components(&path).is_err() {
+            return None;
+        }
         crate::fs::read_text(&path).await
     }
 
     /// Clean up the temporary config and log files of a test core on `port`.
     async fn cleanup_test_core(&self, port: u16) {
-        crate::fs::remove_file(self.paths().test_config(port)).await;
-        crate::fs::remove_file(self.paths().test_log(port)).await;
+        let cfg = self.paths().test_config(port);
+        let log = self.paths().test_log(port);
+        if crate::proc::reject_symlink_components(&cfg).is_ok() {
+            crate::fs::remove_file(cfg).await;
+        }
+        if crate::proc::reject_symlink_components(&log).is_ok() {
+            crate::fs::remove_file(log).await;
+        }
     }
 
     /// Read the retained test-core log for a profile's last failed real-ping/speed-test,
@@ -551,8 +573,12 @@ mod tests {
             p.retained_test_log("p/1:x", TestKind::Speed),
             PathBuf::from("/data/test-last-speed-p_1_x.log")
         );
-        assert_eq!(p.test_config(10808), PathBuf::from("/data/test-10808.json"));
-        assert_eq!(p.test_log(10808), PathBuf::from("/data/test-10808.log"));
+        // Temp test config/log live in the helper-owned runtime dir, not data_dir.
+        assert_eq!(
+            p.test_config(10808),
+            PathBuf::from("/data/run/test-10808.json")
+        );
+        assert_eq!(p.test_log(10808), PathBuf::from("/data/run/test-10808.log"));
     }
 
     /// A minimal implementor: proves the trait is object-safe and the defaulted

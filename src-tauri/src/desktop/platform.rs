@@ -709,9 +709,21 @@ impl Platform for DesktopPlatform {
     async fn spawn_test_core(
         &self,
         engine: Engine,
-        cfg_path: &Path,
-        log_path: &Path,
+        port: u16,
+        config: &str,
     ) -> anyhow::Result<Box<dyn TestCore>> {
+        // The helper owns the test config/log: derive paths inside its runtime dir,
+        // never use a caller-supplied path. Write the config before spawning so the
+        // core reads what the caller asked for.
+        let cfg_path = self.p.backend.test_config(port);
+        let log_path = self.p.backend.test_log(port);
+        if let Some(parent) = cfg_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("failed to prepare test config dir: {e}"))?;
+        }
+        crate::desktop::privhelper::fs::write_regular_nofollow(&cfg_path, config.as_bytes())
+            .map_err(|e| anyhow::anyhow!("failed to write test config: {e}"))?;
+
         // Running privileged (the helper), bind the test core's outbound to the
         // physical uplink so it escapes an active tun at the socket layer
         // (SO_BINDTODEVICE / bind_interface) — no per-test OS routing, no collision
@@ -724,10 +736,10 @@ impl Platform for DesktopPlatform {
         // once at startup), so there's no per-spawn cap handling here: under root the
         // child already has every cap; under the caps-only launcher it gets NET_RAW
         // from the ambient set; unprivileged dev skips the bind entirely (above).
-        let _bound = can_bind_uplink() && inject_uplink_bind(engine, cfg_path).await;
+        let _bound = can_bind_uplink() && inject_uplink_bind(engine, &cfg_path).await;
         let bin = self.core_bin(engine).to_owned();
         let dat = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        spawn_local_test_core(&bin, cfg_path, log_path, &dat).await
+        spawn_local_test_core(&bin, &cfg_path, &log_path, &dat).await
     }
 
     async fn probe_tls_dial(
