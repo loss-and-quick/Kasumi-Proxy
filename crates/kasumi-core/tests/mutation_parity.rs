@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
 use kasumi_core::mutate::{
-    MutationIntent, apply_mutation, owned_group_left_empty, provider_configs_count,
-    validate_mutation,
+    MutationIntent, owned_group_left_empty, provider_configs_count, run_mutation_in_memory,
 };
 use kasumi_core::route::{RouteAssignment, resolve_route_assignments};
-use kasumi_core::state::{AppState, Group, apply_write_fixups, default_app_state};
+use kasumi_core::state::{AppState, Group, default_app_state};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -29,6 +28,8 @@ struct ParityCase {
     name: String,
     state: Value,
     intent: MutationIntent,
+    #[serde(default)]
+    supports_proxy_modes: bool,
     #[serde(default)]
     expected: Option<Value>,
     #[serde(default)]
@@ -72,7 +73,7 @@ fn mutation_parity_corpus() {
     assert!(!corpus.cases.is_empty());
 
     for case in corpus.cases {
-        let mut actual = build_state(&case.state);
+        let actual = build_state(&case.state);
         if let Some(check) = &case.expected_sub_ownership {
             assert_eq!(
                 owned_group_left_empty(&actual, &check.sub_id),
@@ -88,10 +89,11 @@ fn mutation_parity_corpus() {
             );
         }
 
+        let result = run_mutation_in_memory(&actual, &case.intent, case.supports_proxy_modes);
         if let Some(expected_err) = &case.expected_error {
-            let err = validate_mutation(&actual, &case.intent)
+            let err = result
                 .err()
-                .unwrap_or_else(|| panic!("expected validation error in case: {}", case.name));
+                .unwrap_or_else(|| panic!("expected error in case: {}", case.name));
             assert!(
                 err.contains(expected_err),
                 "error mismatch in case {}: got {err:?}, expected substring {expected_err:?}",
@@ -99,10 +101,8 @@ fn mutation_parity_corpus() {
             );
             continue;
         }
-        validate_mutation(&actual, &case.intent)
-            .unwrap_or_else(|e| panic!("unexpected validation error in case {}: {e}", case.name));
-        apply_mutation(&mut actual, &case.intent);
-        apply_write_fixups(&mut actual);
+        let actual =
+            result.unwrap_or_else(|e| panic!("unexpected error in case {}: {e}", case.name));
 
         let expected = build_state(
             case.expected
@@ -120,4 +120,24 @@ fn mutation_parity_corpus() {
             );
         }
     }
+}
+
+#[test]
+fn import_backup_stamps_current_schema_version() {
+    let mut prev = default_app_state();
+    prev.schema_version = 0;
+    let mut incoming = default_app_state();
+    incoming.schema_version = 0;
+
+    let next = run_mutation_in_memory(
+        &prev,
+        &MutationIntent::ImportBackup {
+            incoming: Box::new(incoming),
+            mode: kasumi_core::mutate::ImportMode::Replace,
+        },
+        false,
+    )
+    .expect("import backup should succeed");
+
+    assert_eq!(next.schema_version, kasumi_core::migrate::SCHEMA_VERSION);
 }

@@ -2938,6 +2938,23 @@
           }
         ]
       }
+    },
+    {
+      "name": "setSettings rejects a newly introduced local port collision",
+      "state": {
+        "settings": {
+          "localSocksPort": 10808,
+          "localHttpPort": 10809
+        }
+      },
+      "intent": {
+        "kind": "setSettings",
+        "settings": {
+          "localSocksPort": 10808,
+          "localHttpPort": 10808
+        }
+      },
+      "expectedError": "ports are both 10808"
     }
   ]
 }
