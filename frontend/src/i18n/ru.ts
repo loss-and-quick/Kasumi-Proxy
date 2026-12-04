@@ -126,6 +126,7 @@ const ru = {
   "profiles.pingSheet.deleteUnreachableSub": "Удалить профили с ошибкой пинга",
   "profiles.pingSheet.selectBest": "Активировать лучший",
   "profiles.pingSheet.selectBestSub": "Переключиться на профиль с наименьшей задержкой",
+  "profiles.ping.storedResult": "Сохранённый результат",
   "profiles.bulk": "Массово",
   "profiles.closeBulk": "Закрыть массовый режим",
   "profiles.newProfile": "Новый",

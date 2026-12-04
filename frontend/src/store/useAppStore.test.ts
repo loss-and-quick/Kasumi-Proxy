@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppState_Serialize,
   AssetFile,
@@ -993,7 +993,7 @@ describe("useAppStore", () => {
       subscriptions: [],
       settings: DEFAULT_SETTINGS,
       activeId: null,
-      testResults: { p1: { ping: 123, speed: 9_000 } },
+      testResults: { p1: { ping: 123, speed: 9_000, measuredAt: 1, restored: false } },
     });
 
     await useAppStore.getState().cloneProfile("p1");
@@ -1315,7 +1315,10 @@ describe("useAppStore", () => {
       );
       await useAppStore.getState().hydrate();
       useAppStore.setState({
-        testResults: { p1: { ping: 10, speed: null }, p2: { ping: 200, speed: null } },
+        testResults: {
+          p1: { ping: 10, speed: null, measuredAt: 1, restored: false },
+          p2: { ping: 200, speed: null, measuredAt: 1, restored: false },
+        },
       });
 
       useAppStore.getState().selectBest();
@@ -1365,7 +1368,9 @@ describe("useAppStore", () => {
       const alive = makeVless({ meta: { id: "p2" } });
       bridge.readState.mockResolvedValue(makeState({ profiles: [dead, alive] }));
       await useAppStore.getState().hydrate();
-      useAppStore.setState({ testResults: { p1: { ping: -1, speed: null } } });
+      useAppStore.setState({
+        testResults: { p1: { ping: -1, speed: null, measuredAt: 1, restored: false } },
+      });
 
       await useAppStore.getState().removeUnreachable();
 
@@ -1381,7 +1386,10 @@ describe("useAppStore", () => {
       bridge.readState.mockResolvedValue(makeState({ profiles: [dead, alive] }));
       await useAppStore.getState().hydrate();
       useAppStore.setState({
-        testResults: { p1: { ping: -1, speed: null }, p2: { ping: 20, speed: null } },
+        testResults: {
+          p1: { ping: -1, speed: null, measuredAt: 1, restored: false },
+          p2: { ping: 20, speed: null, measuredAt: 1, restored: false },
+        },
       });
       // The unreachable set is resolved from testResults (the backend never sees it),
       // so the store removes by id; the canonical echo only prunes the dropped id.
@@ -2653,5 +2661,139 @@ describe("useAppStore", () => {
 
     expect(bridge.stop).toHaveBeenCalledTimes(1);
     expect(useAppStore.getState().profiles).toEqual([]);
+  });
+
+  describe("persisted test results", () => {
+    const STORAGE_KEY = "kasumi-proxy.test-results.v1";
+    const originalLocalStorage = globalThis.localStorage;
+
+    beforeEach(() => {
+      const store = new Map<string, string>();
+      const storage = {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+        clear: () => {
+          store.clear();
+        },
+        key: (i: number) => [...store.keys()][i] ?? null,
+        get length() {
+          return store.size;
+        },
+      } as Storage;
+      Object.defineProperty(globalThis, "localStorage", {
+        value: storage,
+        configurable: true,
+        writable: true,
+      });
+      localStorage.removeItem(STORAGE_KEY);
+    });
+
+    afterEach(() => {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalLocalStorage,
+        configurable: true,
+        writable: true,
+      });
+    });
+
+    it("rehydrate restores results", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 1,
+          results: {
+            p1: { ping: 123, speed: 4567, measuredAt: 1_700_000_000_000 },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.p1).toEqual({
+        ping: 123,
+        speed: 4567,
+        measuredAt: 1_700_000_000_000,
+        restored: true,
+      });
+    });
+
+    it("a profile id that disappeared is dropped", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 1,
+          results: {
+            p1: { ping: 123, speed: null, measuredAt: 1_700_000_000_000 },
+            gone: { ping: 42, speed: null, measuredAt: 1_700_000_000_001 },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.gone).toBeUndefined();
+      expect(useAppStore.getState().testResults.p1?.restored).toBe(true);
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
+      expect(stored.results?.gone).toBeUndefined();
+      expect(stored.results?.p1).toBeDefined();
+    });
+
+    it("a corrupt value restores nothing and does not throw", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(STORAGE_KEY, "{not json");
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      await expect(useAppStore.getState().hydrate()).resolves.toBeUndefined();
+
+      expect(useAppStore.getState().testResults).toEqual({});
+    });
+
+    it("a partial parse restores nothing rather than half a set", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 1,
+          results: {
+            p1: { ping: 123, speed: null, measuredAt: 1_700_000_000_000 },
+            broken: { ping: "nope", speed: null, measuredAt: 1_700_000_000_001 },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults).toEqual({});
+    });
+
+    it("storage failure keeps the in-session results working", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      const originalSetItem = localStorage.setItem;
+      localStorage.setItem = () => {
+        throw new Error("quota exceeded");
+      };
+
+      try {
+        await useAppStore.getState().hydrate();
+        bridge.ping.mockResolvedValueOnce(77);
+        await useAppStore.getState().testProfile("p1", "tcpPing");
+
+        expect(useAppStore.getState().testResults.p1?.ping).toBe(77);
+        expect(useAppStore.getState().testResults.p1?.restored).toBe(false);
+      } finally {
+        localStorage.setItem = originalSetItem;
+      }
+    });
   });
 });

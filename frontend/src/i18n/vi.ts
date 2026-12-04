@@ -113,6 +113,7 @@ const vi = {
   "profiles.pingSheet.deleteUnreachableSub": "Xóa hồ sơ ping thất bại",
   "profiles.pingSheet.selectBest": "Kích hoạt tốt nhất",
   "profiles.pingSheet.selectBestSub": "Chuyển sang hồ sơ độ trễ thấp nhất",
+  "profiles.ping.storedResult": "Kết quả đã lưu",
   "profiles.bulk": "Hàng loạt",
   "profiles.closeBulk": "Đóng chế độ hàng loạt",
   "profiles.newProfile": "Mới",

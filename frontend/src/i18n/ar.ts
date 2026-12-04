@@ -152,6 +152,7 @@ const ar = {
   "profiles.pingSheet.deleteUnreachableSub": "حذف الملفات ذات فشل Ping",
   "profiles.pingSheet.selectBest": "تفعيل الأفضل",
   "profiles.pingSheet.selectBestSub": "التبديل إلى الملف ذي أقل تأخير",
+  "profiles.ping.storedResult": "نتيجة محفوظة",
   "profiles.bulk": "إجراءات جماعية",
   "profiles.closeBulk": "إغلاق الوضع الجماعي",
   "profiles.newProfile": "جديد",

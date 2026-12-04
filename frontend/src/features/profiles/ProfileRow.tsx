@@ -51,6 +51,17 @@ export function ProfileRow({
   const t = useT();
   const conflict = useAppStore((s) => s.coreResolutions[profile.meta.id]?.conflict);
   const conflictText = conflict ? coreConflictText(t, conflict) : "";
+  const restoredAge =
+    test?.restored && test.measuredAt != null
+      ? (() => {
+          const sec = Math.floor((Date.now() - test.measuredAt) / 1000);
+          if (sec < 60) return t("time.now");
+          const min = Math.floor(sec / 60);
+          if (min < 60) return t("time.ago", { n: min, unit: t("time.unit.m") });
+          const hr = Math.floor(min / 60);
+          return t("time.ago", { n: hr, unit: t("time.unit.h") });
+        })()
+      : null;
 
   return (
     <Card
@@ -147,7 +158,14 @@ export function ProfileRow({
           padding: "0 8px",
         }}
       >
-        <div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: 4,
+          }}
+        >
           {isPinging ? (
             <Spinner />
           ) : (
@@ -158,6 +176,19 @@ export function ProfileRow({
             >
               <Ping value={test?.ping ?? null} animate={pingJustFinished} />
             </ErrTrigger>
+          )}
+          {!isPinging && restoredAge && (
+            <span
+              title={t("profiles.ping.storedResult")}
+              style={{
+                fontSize: 11,
+                color: "var(--on-surface-variant)",
+                opacity: 0.8,
+                whiteSpace: "nowrap",
+              }}
+            >
+              {restoredAge}
+            </span>
           )}
           {(isSpeedTesting || test?.speed != null) && (
             <div style={{ marginTop: 2 }}>

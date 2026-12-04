@@ -116,6 +116,7 @@ const es = {
   "profiles.pingSheet.deleteUnreachableSub": "Eliminar perfiles con ping fallido",
   "profiles.pingSheet.selectBest": "Activar el mejor",
   "profiles.pingSheet.selectBestSub": "Cambiar al perfil de menor latencia",
+  "profiles.ping.storedResult": "Resultado guardado",
   "profiles.bulk": "Lote",
   "profiles.closeBulk": "Cerrar modo por lotes",
   "profiles.newProfile": "Nuevo",

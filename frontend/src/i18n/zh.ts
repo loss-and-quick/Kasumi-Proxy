@@ -112,6 +112,7 @@ const zh = {
   "profiles.pingSheet.deleteUnreachableSub": "删除 ping 失败的配置",
   "profiles.pingSheet.selectBest": "激活最优节点",
   "profiles.pingSheet.selectBestSub": "切换到延迟最低的配置",
+  "profiles.ping.storedResult": "已保存的结果",
   "profiles.bulk": "批量",
   "profiles.closeBulk": "关闭批量模式",
   "profiles.newProfile": "新建",
