@@ -1,9 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { Profile } from "../../../generated/bindings";
-type ProfileTest = { ping: number | null; speed: number | null; measuredAt: number | null; restored: boolean };
 import { emptyProfile } from "../../../lib/profile-utils";
-import { useAppStore } from "../../../store/useAppStore";
+import { type ProfileTest, useAppStore } from "../../../store/useAppStore";
 import { ProfileRow } from "../ProfileRow";
 
 vi.mock("../../../store/useAppStore", () => {
@@ -18,7 +17,7 @@ vi.mock("../../../store/useAppStore", () => {
   return { useAppStore };
 });
 
-type MockStore = (selector: (s: any) => unknown) => unknown;
+type MockStore = (selector: (s: Record<string, unknown>) => unknown) => unknown;
 type MockStoreWithState = MockStore & {
   __state: {
     pinging: Set<string>;
