@@ -12,6 +12,7 @@ use crate::profile::{CustomOrigin, Profile};
 use crate::state::{BASE_GROUP_ID, Subscription};
 
 /// A compiled profile filter (a leading `(?i)` selects case-insensitive).
+#[derive(Debug)]
 pub struct ProfileFilter(Option<Regex>);
 
 impl ProfileFilter {
@@ -46,6 +47,16 @@ pub fn profile_filter_regex(filter: &str) -> ProfileFilter {
         source.to_string()
     };
     ProfileFilter(Regex::new(&pattern).ok())
+}
+
+/// Compile a subscription filter, rejecting a non-empty pattern that does not
+/// compile so a typo never silently imports the whole subscription.
+pub fn compile_subscription_filter(filter: &str) -> Result<ProfileFilter, String> {
+    let compiled = profile_filter_regex(filter);
+    if !filter.trim().is_empty() && compiled.is_unfiltered() {
+        return Err("invalid profile filter".into());
+    }
+    Ok(compiled)
 }
 
 /// Validate whether a filter string compiles under the linear `regex` engine using
@@ -195,15 +206,35 @@ pub fn deduplicate_profiles_with_map(
     (kept, replaced)
 }
 
-/// Dedup only within `group_id` (or everything when it's `None`/`"all"`), keeping
-/// profiles outside the scope untouched. Returns the surviving profiles and the ids
-/// that were dropped.
+/// Which profiles a scoped dedup compares. Making this explicit at the call site
+/// avoids the old `Option<&str>` trap where `None` silently meant "every group",
+/// which is wrong for a subscription that simply has no explicit group id (its
+/// profiles live in the base group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupScope<'a> {
+    /// Only profiles whose `group_id` equals this value.
+    Group(&'a str),
+    /// Every profile in the state.
+    All,
+}
+
+impl<'a> DedupScope<'a> {
+    /// The dedup scope for a subscription: its own group, or the base group when
+    /// it has none. A groupless subscription's profiles are stamped into the base
+    /// group, so scoping to `All` would wrongly dedup copies in unrelated groups.
+    pub fn for_subscription_group(group_id: Option<&'a str>) -> Self {
+        Self::Group(group_id.unwrap_or(BASE_GROUP_ID))
+    }
+}
+
+/// Dedup only within `scope`, keeping profiles outside the scope untouched.
+/// Returns the surviving profiles and the ids that were dropped.
 pub fn deduplicate_profiles_scoped(
     profiles: &[Profile],
     active_id: Option<&str>,
-    group_id: Option<&str>,
+    scope: DedupScope<'_>,
 ) -> (Vec<Profile>, HashSet<String>) {
-    let (kept, replaced) = deduplicate_profiles_scoped_with_map(profiles, active_id, group_id);
+    let (kept, replaced) = deduplicate_profiles_scoped_with_map(profiles, active_id, scope);
     (kept, replaced.into_keys().collect())
 }
 
@@ -212,11 +243,11 @@ pub fn deduplicate_profiles_scoped(
 pub fn deduplicate_profiles_scoped_with_map(
     profiles: &[Profile],
     active_id: Option<&str>,
-    group_id: Option<&str>,
+    scope: DedupScope<'_>,
 ) -> (Vec<Profile>, HashMap<String, String>) {
-    let affected: Vec<Profile> = match group_id {
-        None | Some("all") => profiles.to_vec(),
-        Some(g) => profiles
+    let affected: Vec<Profile> = match scope {
+        DedupScope::All => profiles.to_vec(),
+        DedupScope::Group(g) => profiles
             .iter()
             .filter(|p| p.meta().group_id == g)
             .cloned()
@@ -320,6 +351,34 @@ pub fn map_fetched_subscription_profiles(
             p
         })
         .collect()
+}
+
+/// Compile the subscription's filter and map fresh profiles into its group.
+/// Rejects an invalid non-empty filter so a typo never silently imports the whole
+/// subscription.
+pub fn map_subscription_profiles(
+    sub: &Subscription,
+    fresh_raw: &[Profile],
+) -> Result<Vec<Profile>, String> {
+    let filter = compile_subscription_filter(&sub.filter)?;
+    Ok(map_fetched_subscription_profiles(fresh_raw, sub, &filter))
+}
+
+/// Apply the shared safety filters to mapped subscription profiles: drop
+/// protocols the target cannot run (when requested) and drop provider-owned
+/// custom configs when the subscription is not allowed to keep them.
+pub fn apply_profile_safety_filters(
+    profiles: &mut Vec<Profile>,
+    unavailable_protocols: &[crate::profile::Protocol],
+    withhold_unavailable: bool,
+    allow_provider_configs: bool,
+) {
+    if withhold_unavailable && !unavailable_protocols.is_empty() {
+        profiles.retain(|p| !unavailable_protocols.contains(&p.protocol()));
+    }
+    if !allow_provider_configs {
+        profiles.retain(|p| !provider_config_profile(p));
+    }
 }
 
 /// Whether `p` is a provider's whole Xray config — the kind `sub_id` may only keep
@@ -787,7 +846,8 @@ mod tests {
         chained.meta_mut().via = Some("sub-hop".into());
 
         let mut profiles = vec![manual_hop, sub_hop, chained];
-        let (kept, replaced) = deduplicate_profiles_scoped_with_map(&profiles, None, Some("g1"));
+        let (kept, replaced) =
+            deduplicate_profiles_scoped_with_map(&profiles, None, DedupScope::Group("g1"));
         // The copies are equal to dedup, so the map is the only link between them.
         assert_eq!(
             replaced.get("sub-hop").map(String::as_str),
@@ -835,14 +895,17 @@ mod tests {
         c.meta_mut().group_id = "g2".into();
 
         // Scope g1: b dropped, c (other group) kept even though it's a dup endpoint.
-        let (kept, removed) =
-            deduplicate_profiles_scoped(&[a.clone(), b.clone(), c.clone()], None, Some("g1"));
+        let (kept, removed) = deduplicate_profiles_scoped(
+            &[a.clone(), b.clone(), c.clone()],
+            None,
+            DedupScope::Group("g1"),
+        );
         let ids: Vec<String> = kept.iter().map(|x| x.meta().id.clone()).collect();
         assert_eq!(ids, vec!["a".to_string(), "c".to_string()]);
         assert_eq!(removed, HashSet::from(["b".to_string()]));
 
         // No scope → dedup across everything (only first endpoint survives).
-        let (kept_all, _) = deduplicate_profiles_scoped(&[a, b, c], None, None);
+        let (kept_all, _) = deduplicate_profiles_scoped(&[a, b, c], None, DedupScope::All);
         assert_eq!(kept_all.len(), 1);
     }
 
@@ -1622,5 +1685,72 @@ mod tests {
         normalize_routes(&mut state);
         assert_eq!(state.routes[0].profiles, vec![mapped[1].meta().id.clone()]);
         assert_eq!(state.routes[1].profiles, vec![mapped[0].meta().id.clone()]);
+    }
+
+    #[test]
+    fn compile_subscription_filter_rejects_invalid_non_empty() {
+        assert!(compile_subscription_filter("").is_ok());
+        assert!(compile_subscription_filter("   ").is_ok());
+        assert!(compile_subscription_filter("(?i)de|nl").is_ok());
+        let err = compile_subscription_filter("[broken").unwrap_err();
+        assert_eq!(err, "invalid profile filter");
+    }
+
+    #[test]
+    fn map_subscription_profiles_rejects_invalid_filter() {
+        let mut sub = sub("s1", Some("g-main"));
+        sub.filter = "[broken".into();
+        let fresh = vec![p("vless://u@ex.com:443?type=tcp#Node")];
+        let err = map_subscription_profiles(&sub, &fresh).unwrap_err();
+        assert_eq!(err, "invalid profile filter");
+    }
+
+    #[test]
+    fn map_subscription_profiles_maps_when_filter_valid() {
+        let mut sub = sub("s1", Some("g-main"));
+        sub.filter = "(?i)keep".into();
+        let fresh = vec![
+            p("vless://u@ex.com:443?type=tcp#Keep"),
+            p("vless://u@ex.com:443?type=tcp#Drop"),
+        ];
+        let mapped = map_subscription_profiles(&sub, &fresh).unwrap();
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].meta().remarks, "Keep");
+        assert_eq!(mapped[0].meta().sub_id.as_deref(), Some("s1"));
+        assert_eq!(mapped[0].meta().group_id, "g-main");
+    }
+
+    #[test]
+    fn safety_filters_withhold_unavailable_and_provider_configs() {
+        let mut naive = p("naive+https://user:pass@n.example:443#Naive");
+        naive.meta_mut().sub_id = Some("s1".into());
+        let mut ok = p("vless://u@ex.com:443?type=tcp#OK");
+        ok.meta_mut().sub_id = Some("s1".into());
+        let provider = Profile::Custom(crate::profile::Custom {
+            meta: {
+                let mut m = ok.meta().clone();
+                m.id = "provider".into();
+                m.remarks = "Provider".into();
+                m
+            },
+            origin: crate::profile::CustomOrigin::Provider,
+            raw: r#"{"outbounds":[{"protocol":"vless","tag":"proxy"}]}"#.into(),
+        });
+
+        let mut mapped = vec![naive.clone(), ok.clone(), provider.clone()];
+        apply_profile_safety_filters(&mut mapped, &[crate::profile::Protocol::Naive], true, false);
+        let remarks: Vec<&str> = mapped.iter().map(|p| p.meta().remarks.as_str()).collect();
+        assert_eq!(remarks, vec!["OK"]);
+
+        // No withholding when not requested; provider configs kept when allowed.
+        let mut mapped2 = vec![naive, ok, provider];
+        apply_profile_safety_filters(
+            &mut mapped2,
+            &[crate::profile::Protocol::Naive],
+            false,
+            true,
+        );
+        let remarks2: Vec<&str> = mapped2.iter().map(|p| p.meta().remarks.as_str()).collect();
+        assert_eq!(remarks2, vec!["Naive", "OK", "Provider"]);
     }
 }

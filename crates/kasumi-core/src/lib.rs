@@ -57,6 +57,7 @@ pub mod singbox_config;
 pub mod singbox_import;
 pub mod state;
 pub mod sub_apply;
+pub mod sub_apply_pipeline;
 pub mod sub_changes;
 pub mod sub_ingest;
 pub mod sub_meta_types;
