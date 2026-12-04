@@ -198,6 +198,9 @@ pub async fn tick(
                             "asset-update {}: definition changed while downloading, discarding",
                             asset.remarks
                         );
+                        // The edited definition must not inherit the old URL's backoff, or
+                        // its first fetch would be delayed by up to RETRY_MS.
+                        last_attempt.remove(&asset.id);
                         (Ok(None), recovery.recovered.then_some(prev), false)
                     } else {
                         match apply_asset(platform, &asset.remarks, &body).await {
@@ -215,8 +218,8 @@ pub async fn tick(
         };
         if let Some(state) = recovered {
             lifecycle.note_state_saved(&state).await;
-        } else if blind_recovery && core_running(platform).await {
-            lifecycle.note_assets_changed().await;
+        } else if blind_recovery {
+            lifecycle.reconcile_saved_state().await;
         }
         match install_result {
             Ok(Some(changed)) => {
@@ -312,8 +315,8 @@ pub(crate) async fn mark_updated(
     };
     if let Some(state) = recovered {
         lifecycle.note_state_saved(&state).await;
-    } else if blind_recovery && core_running(platform).await {
-        lifecycle.note_assets_changed().await;
+    } else if blind_recovery {
+        lifecycle.reconcile_saved_state().await;
     }
 }
 
@@ -380,6 +383,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("state-saved:{:?}", state.active_id));
+        }
+        async fn reconcile_saved_state(&self) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push("reconcile-saved-state".into());
         }
     }
 
@@ -485,7 +494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blind_recovery_without_a_running_core_does_not_mark_assets_stale() {
+    async fn blind_recovery_without_a_running_core_reconciles_without_marking_assets_stale() {
         let (platform, _d) = TestPlatform::new();
         let first = sample_vless();
         let mut second = sample_vless();
@@ -500,8 +509,8 @@ mod tests {
         switched.active_id = Some("p2".into());
         crate::state::stage(&platform, &switched).await.unwrap();
         // Recovery finishes the staged commit, but the post-recovery read of the
-        // live profile list fails: nothing can prove what was installed, and no
-        // core is running to be conservatively marked.
+        // live profile list fails: reconcile the saved state, and never mark assets
+        // stale on a read failure.
         platform.fail_state_file_read_after("profiles.json", 1);
         platform.set_service_engine(None);
 
@@ -509,10 +518,11 @@ mod tests {
         let lc = RecordingLifecycle::new();
         mark_updated(&platform, &lc, &lock, "core", 1).await;
         assert!(
-            lc.calls().is_empty(),
+            !lc.calls().iter().any(|c| c == "assets-changed"),
             "no running core must not be marked stale: {:?}",
             lc.calls()
         );
+        assert_eq!(lc.calls(), vec!["reconcile-saved-state".to_string()]);
     }
 
     #[tokio::test]
@@ -808,7 +818,11 @@ mod tests {
         );
         assert!(lc.calls().is_empty(), "{:?}", lc.calls());
         assert!(seen.lock().unwrap().is_empty());
-        assert!(last.contains_key("geoip"));
+        // The edited definition must not inherit the old URL's backoff.
+        assert!(
+            !last.contains_key("geoip"),
+            "definition mismatch should clear the attempt: {last:?}"
+        );
     }
 
     #[tokio::test]
@@ -865,5 +879,208 @@ mod tests {
                 panic!("timed out waiting for the stale download request");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_definition_changed_during_download_does_not_delay_the_new_url() {
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        // Server A holds the response until the state has been edited to point at B.
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let url_a = format!("http://127.0.0.1:{port_a}/a.dat");
+        let request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let request_seen2 = request_seen.clone();
+        let release2 = release.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_a.accept().await {
+                let mut scratch = [0u8; 1024];
+                let _ = sock.read(&mut scratch).await;
+                request_seen2.notify_one();
+                release2.notified().await;
+                let body = b"old-bytes";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let server_b = Server::start(b"new-bytes").await;
+        let mut state = default_app_state();
+        let mut a = asset("geoip", &url_a, None);
+        a.remarks = "geoip.dat".into();
+        state.asset_files = vec![a];
+        state.settings.asset_auto_update = true;
+        state.settings.asset_update_interval = MIN_ASSET_UPDATE_INTERVAL;
+        write_app_state(&*p, &state).await.unwrap();
+
+        let lc = std::sync::Arc::new(RecordingLifecycle::new());
+        let mut last = HashMap::new();
+        let tick_task = tokio::spawn({
+            let p = p.clone();
+            let lc = lc.clone();
+            async move {
+                tick(
+                    &*p,
+                    &*lc,
+                    &Mutex::new(()),
+                    &Mutex::new(()),
+                    &mut last,
+                    &|_| {},
+                )
+                .await;
+                last
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), request_seen.notified())
+            .await
+            .expect("tick should fetch the old url");
+
+        // Edit the asset while A's response is in flight: same id, different URL.
+        let mut edited = read_app_state(&*p).await.unwrap();
+        edited.asset_files[0].url = server_b.url.clone();
+        write_app_state(&*p, &edited).await.unwrap();
+        release.notify_one();
+
+        let last = tokio::time::timeout(std::time::Duration::from_secs(10), tick_task)
+            .await
+            .expect("tick should finish")
+            .unwrap();
+
+        // A's stale bytes must be discarded, not installed or stamped.
+        let after = read_app_state(&*p).await.unwrap();
+        assert!(after.asset_files[0].last_updated.is_none());
+        assert!(
+            !p.paths().dat_dir.join("geoip.dat").exists(),
+            "stale bytes must not be installed"
+        );
+        // The old URL's attempt must not delay the edited URL's first fetch.
+        assert!(
+            !last.contains_key("geoip"),
+            "definition mismatch should clear the attempt: {last:?}"
+        );
+
+        // The edited URL is due immediately on the next tick.
+        let lc2 = std::sync::Arc::new(RecordingLifecycle::new());
+        let mut last2 = last;
+        tick(
+            &*p,
+            &*lc2,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last2,
+            &|_| {},
+        )
+        .await;
+        assert_eq!(server_b.hits(), 1, "edited url should be fetched");
+        let after = read_app_state(&*p).await.unwrap();
+        assert!(after.asset_files[0].last_updated.is_some());
+    }
+
+    async fn run_tick_with_blind_recovery(
+        p: &std::sync::Arc<TestPlatform>,
+        running: bool,
+    ) -> Vec<String> {
+        if !running {
+            p.set_service_engine(None);
+        }
+        // Hold the HTTP response so the staged commit and read failure are in place
+        // after tick's initial read_app_state but before its locked recovery read.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/geoip.dat");
+        let request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let request_seen2 = request_seen.clone();
+        let release2 = release.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut scratch = [0u8; 1024];
+                let _ = sock.read(&mut scratch).await;
+                request_seen2.notify_one();
+                release2.notified().await;
+                let body = b"new-bytes";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _active = state_with(p.as_ref(), &url).await;
+
+        let lc = std::sync::Arc::new(RecordingLifecycle::new());
+        let mut last = HashMap::new();
+        let tick_task = tokio::spawn({
+            let p = p.clone();
+            let lc = lc.clone();
+            async move {
+                tick(
+                    &*p,
+                    &*lc,
+                    &Mutex::new(()),
+                    &Mutex::new(()),
+                    &mut last,
+                    &|_| {},
+                )
+                .await;
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), request_seen.notified())
+            .await
+            .expect("tick should fetch the asset");
+        // A staged commit recovered under the lock, but the strict read after it fails.
+        let mut staged = read_app_state(p.as_ref()).await.unwrap();
+        staged.settings.local_socks_port = Some(10999);
+        crate::state::stage(p.as_ref(), &staged).await.unwrap();
+        p.fail_state_file_read_after("profiles.json", 1);
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), tick_task)
+            .await
+            .expect("tick should finish")
+            .unwrap();
+        lc.calls()
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_recovery_state_read_reconciles_instead_of_marking_assets_stale() {
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let calls = run_tick_with_blind_recovery(&p, true).await;
+        assert!(
+            !calls.iter().any(|c| c == "assets-changed"),
+            "a failed post-recovery read must not mark assets stale: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "reconcile-saved-state"),
+            "a failed post-recovery read must reconcile: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_recovery_state_read_reconciles_even_when_stopped() {
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let calls = run_tick_with_blind_recovery(&p, false).await;
+        assert!(
+            !calls.iter().any(|c| c == "assets-changed"),
+            "a failed post-recovery read must not mark assets stale: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "reconcile-saved-state"),
+            "a failed post-recovery read must reconcile when stopped: {calls:?}"
+        );
     }
 }

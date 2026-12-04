@@ -647,6 +647,12 @@ pub struct StateFileStamp {
     pub change_ns: Option<i128>,
 }
 
+fn sync_parent_path(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// The one durable-write implementation: a synced temporary sibling renamed into
 /// place, with the directory flushed. A failure at any step — including the rename,
 /// which is where a full payload could otherwise be left beside the real file —
@@ -691,13 +697,7 @@ async fn write_file_durably(
             return Err(e);
         }
         let _ = tokio::fs::remove_file(&tmp).await;
-        return platform
-            .sync_dir(
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )
-            .await;
+        return platform.sync_dir(sync_parent_path(path)).await;
     }
     if let Err(e) = tokio::fs::rename(&tmp, path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -705,13 +705,7 @@ async fn write_file_durably(
     }
     // The rename happened, so the new content is live; only its directory entry may
     // still be missing. Nothing to clean up, and the caller is told.
-    platform
-        .sync_dir(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )
-        .await
+    platform.sync_dir(sync_parent_path(path)).await
 }
 
 #[cfg(test)]
@@ -855,21 +849,12 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
-    #[tokio::test]
-    async fn write_file_syncs_current_dir_for_a_bare_filename() {
-        static CWD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _g = CWD.lock().await;
-        let (p, dir) = crate::testutil::TestPlatform::new();
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-        let result = p
-            .write_file(Path::new("bare.json"), b"ok", WriteMode::Replace)
-            .await;
-        std::env::set_current_dir(prev).unwrap();
-        result.unwrap();
+    #[test]
+    fn sync_parent_path_uses_current_dir_for_bare_filenames() {
+        assert_eq!(sync_parent_path(Path::new("bare.json")), Path::new("."));
         assert_eq!(
-            tokio::fs::read(dir.path().join("bare.json")).await.unwrap(),
-            b"ok"
+            sync_parent_path(Path::new("data/bare.json")),
+            Path::new("data")
         );
     }
 

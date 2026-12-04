@@ -1032,8 +1032,17 @@ pub(crate) async fn run_mutation(
     intent: &MutationIntent,
     request_id: &str,
 ) -> Result<AppState, CommandError> {
-    let intent_bytes = serde_json::to_vec(intent).map_err(|e| err(e.to_string()))?;
-    let commit = crate::state::CommitIntent::new(crate::state::sha256(&intent_bytes), request_id);
+    let digest = match intent {
+        // The frontend may fill omitted assetFiles/routes/ruleBlocks from live state
+        // on every submission; the receipt must identify the original backup and mode,
+        // not those live defaults, or a retry after a live-default change is applied
+        // as a new edit. The request id already names that stable identity.
+        MutationIntent::ImportBackup { mode, .. } => {
+            crate::state::sha256(format!("import-backup\0{mode:?}\0{request_id}").as_bytes())
+        }
+        _ => crate::state::sha256(&serde_json::to_vec(intent).map_err(|e| err(e.to_string()))?),
+    };
+    let commit = crate::state::CommitIntent::new(digest, request_id);
     let recovery = crate::state::finish_interrupted_commit(platform).await;
     let recorded = match crate::state::matches_commit_receipt(platform, &commit).await {
         crate::state::ReceiptMatch::Applied => true,
@@ -1092,15 +1101,14 @@ pub(crate) async fn run_backup_import(
     if matches!(mode, ImportMode::Merge) {
         return run_mutation(platform, &intent, request_id).await;
     }
-    // The frontend may fill live defaults (e.g. assetFiles) into the restore before
-    // sending it; the receipt must identify the backup contents and mode, not those
-    // live defaults, or a retry after a live-default change is applied as a new edit.
-    let mut digest_intent = intent.clone();
-    if let MutationIntent::ImportBackup { incoming, .. } = &mut digest_intent {
-        incoming.asset_files.clear();
-    }
-    let bytes = serde_json::to_vec(&digest_intent).map_err(|e| err(e.to_string()))?;
-    let commit = crate::state::CommitIntent::new(crate::state::sha256(&bytes), request_id);
+    // The frontend may fill omitted assetFiles/routes/ruleBlocks from live state
+    // on every submission; the receipt must identify the original backup and mode,
+    // not those live defaults, or a retry after a live-default change is applied as
+    // a new edit. The request id already names that stable identity.
+    let commit = crate::state::CommitIntent::new(
+        crate::state::sha256(format!("import-backup\0{mode:?}\0{request_id}").as_bytes()),
+        request_id,
+    );
     // A restore that already landed leaves its record behind when its last flush failed.
     // Checking it first is what keeps a retry from restoring the backup over whatever
     // the user changed in between: the saved state is the answer, not a second import.
@@ -1219,12 +1227,27 @@ pub(crate) async fn run_backup_import(
             crate::state_mw::default_chain().run(&prev, &mut next);
             // The recovery path records its own request too, or a restore interrupted
             // there would be applied again by its retry.
-            crate::state::preserve_corrupt_and_write_app_state(platform, &next, Some(&commit))
-                .await
-                .map_err(|e| match e {
+            if let Err(e) =
+                crate::state::preserve_corrupt_and_write_app_state(platform, &next, Some(&commit))
+                    .await
+            {
+                return Err(match e {
                     crate::state::CorruptRecoveryError::Unreadable => err(read_err),
-                    crate::state::CorruptRecoveryError::Write(io) => err(io.to_string()),
-                })?;
+                    crate::state::CorruptRecoveryError::Write(io) => {
+                        // The replacement may have landed before the final flush failed:
+                        // apply the saved log level only when a strict read confirms it.
+                        if let Ok(Some(bytes)) =
+                            platform.read_file(&platform.paths().app_state).await
+                            && let Ok(saved) =
+                                serde_json::from_slice::<kasumi_core::state::AppState>(&bytes)
+                            && saved.settings.log_level == next.settings.log_level
+                        {
+                            crate::state::apply_app_log_level(platform).await;
+                        }
+                        err(io.to_string())
+                    }
+                });
+            }
             finish_persisted_state(platform, &prev, &next).await;
             crate::jobs::sweep_orphan_test_logs(platform, &next).await;
             Ok(next)
@@ -4863,6 +4886,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_restore_retry_ignores_live_defaults_changed_after_commit() {
+        let (p, _d) = TestPlatform::new();
+        mutate(
+            &p,
+            &MutationIntent::AddGroup {
+                id: "g-a".into(),
+                name: "A".into(),
+                sub_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut incoming = default_app_state();
+        incoming.settings.local_socks_port = Some(10918);
+        let restored =
+            run_backup_import(&p, Box::new(incoming.clone()), ImportMode::Merge, "r-merge")
+                .await
+                .unwrap();
+        assert_eq!(restored.settings.local_socks_port, Some(10918));
+
+        // User edits after the reply was lost: port and an asset change.
+        let mut settings = crate::state::read_app_state(&p).await.unwrap().settings;
+        settings.local_socks_port = Some(10920);
+        mutate(
+            &p,
+            &MutationIntent::SetSettings {
+                settings: Box::new(settings),
+            },
+        )
+        .await
+        .unwrap();
+        mutate(
+            &p,
+            &MutationIntent::UpsertAssetFile {
+                asset: Box::new(kasumi_core::state::AssetFile {
+                    id: "asset-edited".into(),
+                    remarks: "edited".into(),
+                    url: "https://example.test/edited.dat".into(),
+                    last_updated: None,
+                    locked: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        // The frontend retries with the same request id but fills omitted fields from
+        // live state on every submission, so the filled asset list now differs.
+        let mut retry_incoming = incoming.clone();
+        retry_incoming.asset_files = crate::state::read_app_state(&p).await.unwrap().asset_files;
+        let retried = run_backup_import(&p, Box::new(retry_incoming), ImportMode::Merge, "r-merge")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            retried.settings.local_socks_port,
+            Some(10920),
+            "a retry must not re-apply the backup over later edits"
+        );
+        assert!(
+            retried.asset_files.iter().any(|a| a.id == "asset-edited"),
+            "a retry must not overwrite live assetFiles with frontend-filled defaults"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_restore_retry_ignores_live_routes_changed_after_commit() {
+        let (p, _d) = TestPlatform::new();
+        mutate(
+            &p,
+            &MutationIntent::AddGroup {
+                id: "g-a".into(),
+                name: "A".into(),
+                sub_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut incoming = default_app_state();
+        incoming.settings.local_socks_port = Some(10918);
+        incoming.routes = Vec::new();
+        incoming.rule_blocks = Vec::new();
+        let restored = run_backup_import(
+            &p,
+            Box::new(incoming.clone()),
+            ImportMode::Replace,
+            "r-routes",
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.settings.local_socks_port, Some(10918));
+
+        // User edits routes after the reply was lost.
+        let mut edited = crate::state::read_app_state(&p).await.unwrap();
+        edited.settings.local_socks_port = Some(10920);
+        let mut extra_route = kasumi_core::route::default_route();
+        extra_route.id = "r-extra".into();
+        extra_route.name = "extra".into();
+        edited.routes.push(extra_route);
+        crate::state::write_app_state(&p, &edited).await.unwrap();
+
+        // The frontend retries with the same request id but fills omitted routes/ruleBlocks
+        // from live state on every submission.
+        let mut retry_incoming = incoming.clone();
+        let live = crate::state::read_app_state(&p).await.unwrap();
+        retry_incoming.routes = live.routes.clone();
+        retry_incoming.rule_blocks = live.rule_blocks.clone();
+        retry_incoming.asset_files = live.asset_files.clone();
+        let retried = run_backup_import(
+            &p,
+            Box::new(retry_incoming),
+            ImportMode::Replace,
+            "r-routes",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            retried.settings.local_socks_port,
+            Some(10920),
+            "a retry must not re-apply the backup over later edits"
+        );
+        assert_eq!(retried.routes.len(), live.routes.len());
+    }
+
+    #[tokio::test]
     async fn a_mutation_reports_a_malformed_receipt_as_receipt_specific() {
         let (p, _d) = TestPlatform::new();
         mutate(
@@ -4938,6 +5089,53 @@ mod tests {
         assert_eq!(
             saved.settings.log_level,
             Some(kasumi_core::state::LogLevel::Debug)
+        );
+        assert!(!err.0.is_empty(), "the write error must still be returned");
+        kasumi_log::reset_level();
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_restore_write_error_still_applies_committed_log_level_when_landed() {
+        let (p, _d) = TestPlatform::new();
+        kasumi_log::init(&kasumi_log::LogConfig::default());
+        mutate(
+            &p,
+            &MutationIntent::SetSettings {
+                settings: Box::new(AdvancedSettings {
+                    log_level: Some(kasumi_core::state::LogLevel::Error),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        kasumi_log::set_level(log::LevelFilter::Error);
+
+        // Corrupt the pair so the replace takes the corrupt-recovery path.
+        tokio::fs::write(&p.paths().app_state, b"{ corrupt")
+            .await
+            .unwrap();
+
+        let mut incoming = default_app_state();
+        incoming.settings.log_level = Some(kasumi_core::state::LogLevel::Debug);
+        // 3 corrupt snapshots (app, profiles, receipt) + 3 stage syncs + 2 rename syncs +
+        // 1 receipt write + 1 final drop_marker sync = 10; fail the last one.
+        p.fail_next_sync_dir(9);
+        let err = run_backup_import(&p, Box::new(incoming), ImportMode::Replace, "r-log")
+            .await
+            .unwrap_err();
+
+        let saved = crate::state::try_read_app_state(&p)
+            .await
+            .expect("state should be readable")
+            .expect("state should exist");
+        assert_eq!(
+            saved.settings.log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+        assert!(
+            log::log_enabled!(target: "kasumi::lifecycle", log::Level::Debug),
+            "the committed log level must reach the running logger"
         );
         assert!(!err.0.is_empty(), "the write error must still be returned");
         kasumi_log::reset_level();
@@ -5035,12 +5233,10 @@ mod tests {
         // A previous attempt staged this restore and its marker is the only trace of it.
         let mut incoming = default_app_state();
         incoming.settings.local_socks_port = Some(10918);
-        let bytes = serde_json::to_vec(&MutationIntent::ImportBackup {
-            incoming: Box::new(incoming.clone()),
-            mode: ImportMode::Replace,
-        })
-        .unwrap();
-        let commit = crate::state::CommitIntent::new(crate::state::sha256(&bytes), "r1");
+        let commit = crate::state::CommitIntent::new(
+            crate::state::sha256(b"import-backup\0Replace\0r1"),
+            "r1",
+        );
         crate::state::stage_with_intent(&p, &stored, Some(&commit), false)
             .await
             .unwrap();
@@ -5131,12 +5327,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        let intent = MutationIntent::ImportBackup {
-            incoming: Box::new(incoming.clone()),
-            mode: ImportMode::Replace,
-        };
-        let bytes = serde_json::to_vec(&intent).unwrap();
-        let commit = crate::state::CommitIntent::new(crate::state::sha256(&bytes), "r-c");
+        let commit = crate::state::CommitIntent::new(
+            crate::state::sha256(b"import-backup\0Replace\0r-c"),
+            "r-c",
+        );
         assert!(
             matches!(
                 crate::state::matches_commit_receipt(&p, &commit).await,
@@ -5185,8 +5379,10 @@ mod tests {
             incoming: incoming.clone(),
             mode: ImportMode::Replace,
         };
-        let bytes = serde_json::to_vec(&intent).unwrap();
-        let commit = crate::state::CommitIntent::new(crate::state::sha256(&bytes), "req-restore");
+        let commit = crate::state::CommitIntent::new(
+            crate::state::sha256(b"import-backup\0Replace\0req-restore"),
+            "req-restore",
+        );
         let prev = crate::state::try_read_app_state(&p).await.unwrap().unwrap();
         let mut next = prepare_mutation(&p, &prev, &intent).unwrap();
         crate::state_mw::default_chain().run(&prev, &mut next);
@@ -5219,7 +5415,12 @@ mod tests {
         intent: &MutationIntent,
         request: &str,
     ) -> bool {
-        let sha = crate::state::sha256(&serde_json::to_vec(intent).unwrap());
+        let sha = match intent {
+            MutationIntent::ImportBackup { mode, .. } => {
+                crate::state::sha256(format!("import-backup\0{mode:?}\0{request}").as_bytes())
+            }
+            _ => crate::state::sha256(&serde_json::to_vec(intent).unwrap()),
+        };
         matches!(
             crate::state::matches_commit_receipt(p, &crate::state::CommitIntent::new(sha, request))
                 .await,

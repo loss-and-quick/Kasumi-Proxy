@@ -3493,11 +3493,8 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_previous_pair_stops_the_commit_before_touching_live_files() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (p, _d) = TestPlatform::new();
         let stored = seeded(&p, None).await;
 
@@ -3519,7 +3516,7 @@ mod tests {
         // replay the edit that produced it.
         let app_state_path = p.paths().app_state.clone();
         let before = tokio::fs::read(&app_state_path).await.unwrap();
-        std::fs::set_permissions(&app_state_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        p.fail_state_file_read("app-state.json");
 
         let mut second = first.clone();
         second.profiles.first_mut().unwrap().meta_mut().remarks = "changed".into();
@@ -3530,8 +3527,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-
-        std::fs::set_permissions(&app_state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(
             read_error_is_retryable(&err.to_string()),

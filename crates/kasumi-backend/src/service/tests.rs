@@ -8,7 +8,7 @@ use kasumi_core::enums::CoreEngine;
 use kasumi_core::state::{ProxyMode, default_app_state};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -59,6 +59,8 @@ struct RecordingPlatform {
     started_configs: StdMutex<Vec<String>>,
     /// How many injected `sync_dir` failures actually fired.
     sync_failures: AtomicUsize,
+    unavailable: StdMutex<&'static [kasumi_core::profile::Protocol]>,
+    stamp_version: AtomicU64,
 }
 
 impl RecordingPlatform {
@@ -101,6 +103,8 @@ impl RecordingPlatform {
                 shell_reads: AtomicUsize::new(0),
                 started_configs: StdMutex::new(vec![]),
                 sync_failures: AtomicUsize::new(0),
+                unavailable: StdMutex::new(&[]),
+                stamp_version: AtomicU64::new(0),
             }),
             dir,
         )
@@ -129,6 +133,10 @@ impl RecordingPlatform {
     fn shell_reads(&self) -> usize {
         self.shell_reads.load(Ordering::SeqCst)
     }
+
+    fn set_unavailable(&self, protocols: &'static [kasumi_core::profile::Protocol]) {
+        *self.unavailable.lock().unwrap() = protocols;
+    }
     /// The core config each start was handed, in call order.
     fn started_configs(&self) -> Vec<String> {
         self.started_configs.lock().unwrap().clone()
@@ -148,6 +156,9 @@ impl Platform for RecordingPlatform {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
         }
+    }
+    fn unavailable_protocols(&self) -> &'static [kasumi_core::profile::Protocol] {
+        *self.unavailable.lock().unwrap()
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {
         self.log(&format!("os_proxy:{mode:?}"));
@@ -281,7 +292,23 @@ impl Platform for RecordingPlatform {
             }
             *guard = Some(remaining - 1);
         }
+        drop(guard);
+        self.stamp_version.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn state_file_stamp(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::platform::StateFileStamp> {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        Some(crate::platform::StateFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            mode: None,
+            identity: None,
+            change_ns: Some(self.stamp_version.load(Ordering::SeqCst) as i128),
+        })
     }
 }
 
@@ -3250,38 +3277,141 @@ async fn a_restart_keeps_a_core_running_when_it_has_to_finish_a_commit_first() {
 }
 
 #[tokio::test]
-async fn an_asset_stamp_waits_for_the_mutation_write_lock() {
-    // A1: `mark_updated` finishes an interrupted commit, which is only safe while no
-    // mutation is staging a payload; it takes the same lock the mutation path holds.
+async fn a_recovered_commit_that_makes_the_running_profile_unbuildable_marks_pending() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(platform.running.load(Ordering::SeqCst));
 
-    // Stand in for a mutation inside its commit: the lock is held and a save is staged.
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    let mut saved = crate::state::try_read_app_state(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let prof = saved
+        .profiles
+        .iter_mut()
+        .find(|p| p.meta().id == running.profile_id)
+        .unwrap();
+    let naive = kasumi_core::profile::switch_protocol(prof, kasumi_core::profile::Protocol::Naive);
+    *prof = naive;
+    // The saved profile is the same id but now unbuildable on this platform.
+    platform.set_unavailable(&[kasumi_core::profile::Protocol::Naive]);
+    crate::state::stage(&*platform, &saved).await.unwrap();
+
+    let err = svc
+        .dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(
+        !err.0.is_empty(),
+        "the original config-preparation error must be returned"
+    );
+    assert!(
+        platform.running.load(Ordering::SeqCst),
+        "the old core must keep running"
+    );
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.active_id.as_deref(),
+        Some(running.profile_id.as_str())
+    );
+    assert!(
+        status.pending_restart,
+        "a running config that no longer matches the saved profile must be pending"
+    );
+}
+
+#[tokio::test]
+async fn an_asset_stamp_waits_for_the_mutation_write_lock() {
+    // The production updater finishes an interrupted commit under the mutation
+    // state-write lock: a tick must not start its recovery read while that lock is held.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/geo.dat", listener.local_addr().unwrap());
+    let request_seen = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let request_seen2 = Arc::clone(&request_seen);
+    let release2 = Arc::clone(&release);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            request_seen2.notify_one();
+            release2.notified().await;
+            let body = b"geo-bytes";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let prof = sample_vless();
+    let mut state = default_app_state();
+    state.active_id = Some(prof.meta().id.clone());
+    state.profiles = vec![prof];
+    state.asset_files = vec![kasumi_core::state::AssetFile {
+        id: "core".into(),
+        remarks: "geoip.dat".into(),
+        url,
+        last_updated: None,
+        locked: false,
+    }];
+    state.settings.asset_auto_update = true;
+    state.settings.asset_update_interval = kasumi_core::state::MIN_ASSET_UPDATE_INTERVAL;
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(&platform.paths.dat_dir)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let mut tick = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        let platform = Arc::clone(&platform);
+        async move {
+            let mut last = std::collections::HashMap::new();
+            asset_update::tick(
+                &*platform,
+                &*svc,
+                &svc.serialize,
+                &svc.state_write,
+                &mut last,
+                &|_| {},
+            )
+            .await;
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), request_seen.notified())
+        .await
+        .expect("tick should fetch the asset");
+
+    // A mutation is inside its commit: the lock is held and a save is staged.
     let guard = svc.state_write.lock().await;
-    let mut next = default_app_state();
-    next.active_id = Some("next".into());
+    let mut next = state.clone();
+    next.settings.local_socks_port = Some(10999);
     crate::state::stage(&*platform, &next).await.unwrap();
     let staged = platform.paths.profiles.with_extension("staged");
     let staged_before = tokio::fs::read(&staged).await.unwrap();
 
-    let mut stamp = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        let platform = Arc::clone(&platform);
-        async move {
-            asset_update::mark_updated(&*platform, &*svc, &svc.state_write, "core", 1).await;
-        }
-    });
-
-    // While the lock is held the stamp cannot consume the staged payload. The turns
-    // are what a stamp that took no lock would need to finish the commit; a held lock
-    // never re-polls it, so the wait is deterministic either way.
+    release.notify_one();
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
     assert!(
-        !stamp.is_finished(),
-        "the stamp has to wait for the mutation write lock"
+        !tick.is_finished(),
+        "the updater has to wait for the mutation write lock"
     );
     assert_eq!(
         tokio::fs::read(&staged).await.unwrap(),
@@ -3290,9 +3420,14 @@ async fn an_asset_stamp_waits_for_the_mutation_write_lock() {
     );
 
     drop(guard);
-    join_bounded(&mut stamp, "the asset stamp").await;
-    // Released, the stamp finishes the commit as the write path would.
+    join_bounded(&mut tick, "the asset updater").await;
+    // Released, the tick finishes the commit and the update completes.
     assert!(!platform.paths.app_state.with_extension("commit").exists());
+    let after = crate::state::read_app_state(&*platform).await.unwrap();
+    assert!(
+        after.asset_files[0].last_updated.is_some(),
+        "the update should complete after the lock is released"
+    );
 }
 
 #[tokio::test]

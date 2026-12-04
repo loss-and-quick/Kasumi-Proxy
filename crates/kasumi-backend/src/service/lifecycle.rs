@@ -283,25 +283,19 @@ impl Service {
         let Some(running) = self.running_config.lock().unwrap().clone() else {
             return;
         };
-        let running_missing = !state
-            .profiles
-            .iter()
-            .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return;
         };
-        // A state that can't build (e.g. the active profile was just removed or
-        // switched to an unbuildable fallback) still leaves the running core stale
-        // when the running profile is gone or no longer active.
+        // A state that can't build still leaves the running core stale: the saved
+        // profile may have changed into a form this platform refuses, so the running
+        // config can no longer be proven to match it.
         let Ok(next_cfg) =
             commands::build_profile_config_from_state(&*self.platform, state, active_id)
         else {
-            if (running_missing || active_id != running.profile_id)
-                && self.set_pending_restart(true)
-            {
+            if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return;
