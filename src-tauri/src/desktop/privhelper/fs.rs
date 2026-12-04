@@ -333,9 +333,10 @@ mod imp {
     }
     pub fn open_log_nofollow(path: &Path, truncate: bool) -> io::Result<std::fs::File> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).append(true);
         if truncate {
-            opts.truncate(true);
+            opts.write(true).create(true).truncate(true);
+        } else {
+            opts.write(true).create(true).append(true);
         }
         opts.open(path)
     }

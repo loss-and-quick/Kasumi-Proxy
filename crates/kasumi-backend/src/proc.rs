@@ -329,12 +329,35 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
         && !path.is_absolute()
         && let Some(paths) = std::env::var_os("PATH")
     {
+        #[cfg(windows)]
+        let pathext: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(path);
             if let Ok(c) = candidate.canonicalize()
                 && c.is_file()
             {
                 return Ok(c);
+            }
+            #[cfg(windows)]
+            {
+                let has_ext = path.extension().is_some_and(|e| !e.is_empty());
+                if !has_ext {
+                    for ext in &pathext {
+                        let mut name = path.as_os_str().to_os_string();
+                        name.push(ext);
+                        let cand = dir.join(std::path::PathBuf::from(name));
+                        if let Ok(c) = cand.canonicalize()
+                            && c.is_file()
+                        {
+                            return Ok(c);
+                        }
+                    }
+                }
             }
         }
     }
@@ -535,10 +558,14 @@ fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::f
                 ));
             }
         }
+        // Windows std rejects append+truncate together; split the modes. The
+        // handle is only passed to the child as stdout/stderr, so append on
+        // the non-truncate path is the right default.
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).append(true);
         if truncate {
-            opts.truncate(true);
+            opts.write(true).create(true).truncate(true);
+        } else {
+            opts.write(true).create(true).append(true);
         }
         let f = opts.open(path)?;
         let md = f.metadata()?;
@@ -553,9 +580,10 @@ fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::f
     #[cfg(not(any(unix, target_os = "windows")))]
     {
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).append(true);
         if truncate {
-            opts.truncate(true);
+            opts.write(true).create(true).truncate(true);
+        } else {
+            opts.write(true).create(true).append(true);
         }
         opts.open(path)
     }
