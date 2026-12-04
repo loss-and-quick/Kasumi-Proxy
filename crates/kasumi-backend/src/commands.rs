@@ -5102,7 +5102,9 @@ mod tests {
         // same-process test can race the live-filter observation. Run this test in
         // its own process to keep the global logger state isolated.
         if std::env::var_os("KASUMI_LOG_LEVEL_TEST_CHILD").is_none() {
-            run_log_level_test_in_child("a_failed_final_sync_still_applies_the_committed_log_level");
+            run_log_level_test_in_child(
+                "a_failed_final_sync_still_applies_the_committed_log_level",
+            );
             return;
         }
         let (p, _d) = TestPlatform::new();
