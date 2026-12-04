@@ -112,10 +112,34 @@ mod tests {
         assert!(out.starts_with("HTTP/1.0 200 OK"));
         assert!(out.contains("PROXY 127.0.0.1:10809; SOCKS5 127.0.0.1:10808; DIRECT"));
 
-        // Stopped, then started again: the server comes back and serves the new ports.
+        // Stop drops the listener; connecting to the port the server actually held must
+        // now fail, which is the direct proof that stop() freed it.
         stop().await;
-        let url = start(0, 1081, 1080).await.expect("restart after stop");
-        let out = fetch_pac(pac_port(&url)).await;
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect_err("stop() must free the port the server held");
+
+        // Re-bind the same port: this is the restart-after-stop guarantee from #467. The
+        // port was proven free above; a bind failure here can only mean another process
+        // grabbed it in the window between the probe and the bind, not that stop() leaked
+        // the listener. A few short retries separate that external capture from a real
+        // leak.
+        let mut restarted = None;
+        for _ in 0..20 {
+            restarted = start(port, 1081, 1080).await;
+            if restarted.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let again = restarted.unwrap_or_else(|| {
+            panic!(
+                "port {port} was free after stop() but was captured by another process \
+                 before the re-bind; stop() freed it, the test cannot prove the re-bind"
+            )
+        });
+        assert_eq!(again, format!("http://127.0.0.1:{port}/proxy.pac"));
+        let out = fetch_pac(port).await;
         assert!(out.starts_with("HTTP/1.0 200 OK"));
         assert!(out.contains("PROXY 127.0.0.1:1081; SOCKS5 127.0.0.1:1080; DIRECT"));
         stop().await;
