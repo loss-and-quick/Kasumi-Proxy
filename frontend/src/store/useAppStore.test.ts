@@ -2942,6 +2942,59 @@ describe("useAppStore", () => {
       });
     });
 
+    it("keeps v1 when v2 migration write fails and retries on next hydrate", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const measuredAt = 1_700_000_000_000;
+      const v1Key = "kasumi-proxy.test-results.v1";
+      const v1Payload = JSON.stringify({
+        v: 1,
+        results: {
+          p1: { ping: 123, speed: 4567, measuredAt },
+        },
+      });
+      localStorage.setItem(v1Key, v1Payload);
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+
+      const originalSetItem = localStorage.setItem;
+      localStorage.setItem = (key: string, value: string) => {
+        if (key === STORAGE_KEY) throw new Error("quota exceeded");
+        return originalSetItem.call(localStorage, key, value);
+      };
+
+      try {
+        await useAppStore.getState().hydrate();
+
+        expect(useAppStore.getState().testResults.p1).toEqual({
+          ping: 123,
+          speed: 4567,
+          pingMeasuredAt: measuredAt,
+          speedMeasuredAt: measuredAt,
+          pingRestored: true,
+          speedRestored: true,
+        });
+        expect(localStorage.getItem(v1Key)).toBe(v1Payload);
+        expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+      } finally {
+        localStorage.setItem = originalSetItem;
+      }
+
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      await useAppStore.getState().hydrate();
+
+      expect(localStorage.getItem(v1Key)).toBeNull();
+      const migrated = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as {
+        v: number;
+        results: Record<string, unknown>;
+      } | null;
+      expect(migrated?.v).toBe(2);
+      expect(migrated?.results.p1).toEqual({
+        ping: 123,
+        speed: 4567,
+        pingMeasuredAt: measuredAt,
+        speedMeasuredAt: measuredAt,
+      });
+    });
+
     it("null tcp ping does not corrupt persisted results for other profiles on reload", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       const p2 = makeVless({ meta: { id: "p2" } });

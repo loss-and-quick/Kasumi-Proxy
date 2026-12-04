@@ -233,11 +233,13 @@ export function readStoredTestResults(): Record<string, ProfileTest> {
       return {};
     }
     const migrated = migrateStoredTestResultsV1(parsedV1);
-    persistTestResults(migrated);
-    try {
-      storage.removeItem(TEST_RESULTS_STORAGE_KEY_V1);
-    } catch {
-      // Best-effort cleanup; v2 is already persisted.
+    const persisted = persistTestResults(migrated);
+    if (persisted) {
+      try {
+        storage.removeItem(TEST_RESULTS_STORAGE_KEY_V1);
+      } catch {
+        // Best-effort cleanup; v2 is already persisted.
+      }
     }
     return migrated;
   } catch (e: unknown) {
@@ -246,9 +248,9 @@ export function readStoredTestResults(): Record<string, ProfileTest> {
   }
 }
 
-export function persistTestResults(results: Record<string, ProfileTest>): void {
+export function persistTestResults(results: Record<string, ProfileTest>): boolean {
   const storage = availableLocalStorage();
-  if (!storage) return;
+  if (!storage) return false;
   try {
     const entries = Object.entries(results).filter(([, v]) => hasAnyMeasurement(v));
     entries.sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]));
@@ -264,8 +266,10 @@ export function persistTestResults(results: Record<string, ProfileTest>): void {
     }
     const payload: StoredTestResults = { v: TEST_RESULTS_STORAGE_VERSION, results: out };
     storage.setItem(TEST_RESULTS_STORAGE_KEY, JSON.stringify(payload));
+    return true;
   } catch (e: unknown) {
     logWarn("failed to persist test results", {}, errorStack(e));
+    return false;
   }
 }
 
