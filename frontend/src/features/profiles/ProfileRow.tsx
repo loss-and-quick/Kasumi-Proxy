@@ -9,6 +9,7 @@ import {
   profileNetwork,
   profileSecurity,
 } from "../../lib/profile-utils";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useAppStore } from "../../store/useAppStore";
 
 export function ProfileRow({
@@ -51,10 +52,11 @@ export function ProfileRow({
   const t = useT();
   const conflict = useAppStore((s) => s.coreResolutions[profile.meta.id]?.conflict);
   const conflictText = conflict ? coreConflictText(t, conflict) : "";
+  const now = useMinuteNow();
   const restoredAge =
-    test?.restored && test.measuredAt != null
+    test?.pingRestored && test.pingMeasuredAt != null
       ? (() => {
-          const sec = Math.floor((Date.now() - test.measuredAt) / 1000);
+          const sec = Math.floor((now - test.pingMeasuredAt) / 1000);
           if (sec < 60) return t("time.now");
           const min = Math.floor(sec / 60);
           if (min < 60) return t("time.ago", { n: min, unit: t("time.unit.m") });

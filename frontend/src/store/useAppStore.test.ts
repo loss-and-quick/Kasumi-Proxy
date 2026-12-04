@@ -993,7 +993,16 @@ describe("useAppStore", () => {
       subscriptions: [],
       settings: DEFAULT_SETTINGS,
       activeId: null,
-      testResults: { p1: { ping: 123, speed: 9_000, measuredAt: 1, restored: false } },
+      testResults: {
+        p1: {
+          ping: 123,
+          speed: 9_000,
+          pingMeasuredAt: 1,
+          speedMeasuredAt: 1,
+          pingRestored: false,
+          speedRestored: false,
+        },
+      },
     });
 
     await useAppStore.getState().cloneProfile("p1");
@@ -1316,8 +1325,22 @@ describe("useAppStore", () => {
       await useAppStore.getState().hydrate();
       useAppStore.setState({
         testResults: {
-          p1: { ping: 10, speed: null, measuredAt: 1, restored: false },
-          p2: { ping: 200, speed: null, measuredAt: 1, restored: false },
+          p1: {
+            ping: 10,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
+          p2: {
+            ping: 200,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
         },
       });
 
@@ -1369,7 +1392,16 @@ describe("useAppStore", () => {
       bridge.readState.mockResolvedValue(makeState({ profiles: [dead, alive] }));
       await useAppStore.getState().hydrate();
       useAppStore.setState({
-        testResults: { p1: { ping: -1, speed: null, measuredAt: 1, restored: false } },
+        testResults: {
+          p1: {
+            ping: -1,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
+        },
       });
 
       await useAppStore.getState().removeUnreachable();
@@ -1387,8 +1419,22 @@ describe("useAppStore", () => {
       await useAppStore.getState().hydrate();
       useAppStore.setState({
         testResults: {
-          p1: { ping: -1, speed: null, measuredAt: 1, restored: false },
-          p2: { ping: 20, speed: null, measuredAt: 1, restored: false },
+          p1: {
+            ping: -1,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
+          p2: {
+            ping: 20,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
         },
       });
       // The unreachable set is resolved from testResults (the backend never sees it),
@@ -2664,7 +2710,7 @@ describe("useAppStore", () => {
   });
 
   describe("persisted test results", () => {
-    const STORAGE_KEY = "kasumi-proxy.test-results.v1";
+    const STORAGE_KEY = "kasumi-proxy.test-results.v2";
     const originalLocalStorage = globalThis.localStorage;
 
     beforeEach(() => {
@@ -2706,9 +2752,14 @@ describe("useAppStore", () => {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          v: 1,
+          v: 2,
           results: {
-            p1: { ping: 123, speed: 4567, measuredAt: 1_700_000_000_000 },
+            p1: {
+              ping: 123,
+              speed: 4567,
+              pingMeasuredAt: 1_700_000_000_000,
+              speedMeasuredAt: 1_700_000_000_000,
+            },
           },
         }),
       );
@@ -2719,8 +2770,10 @@ describe("useAppStore", () => {
       expect(useAppStore.getState().testResults.p1).toEqual({
         ping: 123,
         speed: 4567,
-        measuredAt: 1_700_000_000_000,
-        restored: true,
+        pingMeasuredAt: 1_700_000_000_000,
+        speedMeasuredAt: 1_700_000_000_000,
+        pingRestored: true,
+        speedRestored: true,
       });
     });
 
@@ -2729,10 +2782,20 @@ describe("useAppStore", () => {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          v: 1,
+          v: 2,
           results: {
-            p1: { ping: 123, speed: null, measuredAt: 1_700_000_000_000 },
-            gone: { ping: 42, speed: null, measuredAt: 1_700_000_000_001 },
+            p1: {
+              ping: 123,
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_000,
+              speedMeasuredAt: null,
+            },
+            gone: {
+              ping: 42,
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_001,
+              speedMeasuredAt: null,
+            },
           },
         }),
       );
@@ -2741,7 +2804,7 @@ describe("useAppStore", () => {
       await useAppStore.getState().hydrate();
 
       expect(useAppStore.getState().testResults.gone).toBeUndefined();
-      expect(useAppStore.getState().testResults.p1?.restored).toBe(true);
+      expect(useAppStore.getState().testResults.p1?.pingRestored).toBe(true);
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
       expect(stored.results?.gone).toBeUndefined();
       expect(stored.results?.p1).toBeDefined();
@@ -2762,10 +2825,20 @@ describe("useAppStore", () => {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          v: 1,
+          v: 2,
           results: {
-            p1: { ping: 123, speed: null, measuredAt: 1_700_000_000_000 },
-            broken: { ping: "nope", speed: null, measuredAt: 1_700_000_000_001 },
+            p1: {
+              ping: 123,
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_000,
+              speedMeasuredAt: null,
+            },
+            broken: {
+              ping: "nope",
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_001,
+              speedMeasuredAt: null,
+            },
           },
         }),
       );
@@ -2790,10 +2863,45 @@ describe("useAppStore", () => {
         await useAppStore.getState().testProfile("p1", "tcpPing");
 
         expect(useAppStore.getState().testResults.p1?.ping).toBe(77);
-        expect(useAppStore.getState().testResults.p1?.restored).toBe(false);
+        expect(useAppStore.getState().testResults.p1?.pingRestored).toBe(false);
       } finally {
         localStorage.setItem = originalSetItem;
       }
+    });
+
+    it("speed-only test keeps restored ping freshness and reload keeps ping timestamp", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const pingMeasuredAt = 1_700_000_000_000;
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: { ping: 123, speed: null, pingMeasuredAt, speedMeasuredAt: null },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      await useAppStore.getState().hydrate();
+
+      bridge.speedTest.mockResolvedValueOnce(5_000_000);
+      await useAppStore.getState().testProfile("p1", "speed");
+
+      const afterSpeed = useAppStore.getState().testResults.p1;
+      expect(afterSpeed?.speed).toBe(5_000_000);
+      expect(afterSpeed?.ping).toBe(123);
+      expect(afterSpeed?.pingMeasuredAt).toBe(pingMeasuredAt);
+      expect(afterSpeed?.pingRestored).toBe(true);
+      expect(afterSpeed?.speedRestored).toBe(false);
+      expect(afterSpeed?.speedMeasuredAt).toEqual(expect.any(Number));
+
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      await useAppStore.getState().hydrate();
+      const reloaded = useAppStore.getState().testResults.p1;
+      expect(reloaded?.pingMeasuredAt).toBe(pingMeasuredAt);
+      expect(reloaded?.ping).toBe(123);
+      expect(reloaded?.pingRestored).toBe(true);
+      expect(reloaded?.speedMeasuredAt).toEqual(afterSpeed?.speedMeasuredAt);
     });
   });
 });

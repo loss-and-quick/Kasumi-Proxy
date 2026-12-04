@@ -45,25 +45,28 @@ export interface ToastItem {
   msg: string;
 }
 
-/** A profile's last test result. Keyed by profile id. Fresh measurements live only
- *  for this session in the UI sense (no age shown); measurements are also persisted
- *  in browser storage so they survive a WebUI reload and are rehydrated as restored
- *  results with a visible age. */
+/** A profile's last test result. Keyed by profile id. Fresh measurements are
+ *  marked non-restored for that metric; persisted measurements are rehydrated as
+ *  restored with a visible age. Freshness is tracked per metric so a speed test
+ *  does not overwrite an old ping's age. */
 export interface ProfileTest {
   ping: number | null; // ms; -1 unreachable, -2 probe failed, null no result
   speed: number | null; // bytes/sec; -2 probe failed, null no result
-  measuredAt: number | null; // epoch ms when the measurement was taken
-  restored: boolean; // true when loaded from a previous session
+  pingMeasuredAt: number | null; // epoch ms when ping was measured
+  speedMeasuredAt: number | null; // epoch ms when speed was measured
+  pingRestored: boolean; // true when ping loaded from a previous session
+  speedRestored: boolean; // true when speed loaded from a previous session
 }
 
-const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v1";
-const TEST_RESULTS_STORAGE_VERSION = 1;
+const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
+const TEST_RESULTS_STORAGE_VERSION = 2;
 const MAX_PERSISTED_TEST_RESULTS = 500;
 
 interface StoredProfileTest {
   ping: number | null;
   speed: number | null;
-  measuredAt: number;
+  pingMeasuredAt: number | null;
+  speedMeasuredAt: number | null;
 }
 
 interface StoredTestResults {
@@ -75,12 +78,22 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isMeasuredAt(value: unknown): value is number | null {
+  return value === null || (isFiniteNumber(value) && value > 0);
+}
+
 function isStoredProfileTest(value: unknown): value is StoredProfileTest {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   const pingOk = r.ping === null || isFiniteNumber(r.ping);
   const speedOk = r.speed === null || isFiniteNumber(r.speed);
-  return pingOk && speedOk && isFiniteNumber(r.measuredAt) && r.measuredAt > 0;
+  const pingMeasuredAtOk = isMeasuredAt(r.pingMeasuredAt);
+  const speedMeasuredAtOk = isMeasuredAt(r.speedMeasuredAt);
+  if (!pingOk || !speedOk || !pingMeasuredAtOk || !speedMeasuredAtOk) return false;
+  // A value and its timestamp must agree: measured value => timestamp, no value => no timestamp.
+  if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
+  if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
+  return true;
 }
 
 function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> | null {
@@ -100,7 +113,12 @@ function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> 
   const out: Record<string, StoredProfileTest> = {};
   for (const [id, value] of Object.entries(results)) {
     if (!isStoredProfileTest(value)) return null;
-    out[id] = { ping: value.ping, speed: value.speed, measuredAt: value.measuredAt };
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.pingMeasuredAt,
+      speedMeasuredAt: value.speedMeasuredAt,
+    };
   }
   return out;
 }
@@ -111,6 +129,14 @@ function availableLocalStorage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+function hasAnyMeasurement(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeasuredAt">) {
+  return value.pingMeasuredAt !== null || value.speedMeasuredAt !== null;
+}
+
+function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeasuredAt">) {
+  return Math.max(value.pingMeasuredAt ?? 0, value.speedMeasuredAt ?? 0);
 }
 
 export function readStoredTestResults(): Record<string, ProfileTest> {
@@ -129,8 +155,10 @@ export function readStoredTestResults(): Record<string, ProfileTest> {
       out[id] = {
         ping: value.ping,
         speed: value.speed,
-        measuredAt: value.measuredAt,
-        restored: true,
+        pingMeasuredAt: value.pingMeasuredAt,
+        speedMeasuredAt: value.speedMeasuredAt,
+        pingRestored: value.pingMeasuredAt !== null,
+        speedRestored: value.speedMeasuredAt !== null,
       };
     }
     return out;
@@ -144,14 +172,17 @@ export function persistTestResults(results: Record<string, ProfileTest>): void {
   const storage = availableLocalStorage();
   if (!storage) return;
   try {
-    const entries = Object.entries(results).filter(
-      ([, v]) => v.measuredAt !== null && (v.ping !== null || v.speed !== null),
-    );
-    entries.sort((a, b) => (b[1].measuredAt ?? 0) - (a[1].measuredAt ?? 0));
+    const entries = Object.entries(results).filter(([, v]) => hasAnyMeasurement(v));
+    entries.sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]));
     const capped = entries.slice(0, MAX_PERSISTED_TEST_RESULTS);
     const out: Record<string, StoredProfileTest> = {};
     for (const [id, v] of capped) {
-      out[id] = { ping: v.ping, speed: v.speed, measuredAt: v.measuredAt as number };
+      out[id] = {
+        ping: v.ping,
+        speed: v.speed,
+        pingMeasuredAt: v.pingMeasuredAt,
+        speedMeasuredAt: v.speedMeasuredAt,
+      };
     }
     const payload: StoredTestResults = { v: TEST_RESULTS_STORAGE_VERSION, results: out };
     storage.setItem(TEST_RESULTS_STORAGE_KEY, JSON.stringify(payload));
@@ -315,22 +346,32 @@ export const useAppStore = create<Store>((set, get) => {
     set({ recentActivity: activity.add(icon, text, color) });
   };
   // Merge one profile's test result into the map, defaulting the untouched metric.
-  // Fresh measurements are stamped with the current time and marked non-restored;
-  // they are persisted so a WebUI reload can show them again with an age.
+  // Freshness is tracked per metric so a speed test does not overwrite an old
+  // ping's age (and vice versa).
   const withTest = (
     s: Pick<Store, "testResults">,
     id: string,
-    patch: Partial<ProfileTest>,
+    patch: Partial<Pick<ProfileTest, "ping" | "speed">>,
   ): Record<string, ProfileTest> => {
-    const next: Record<string, ProfileTest> = {
-      ...s.testResults,
-      [id]: {
-        ...(s.testResults[id] ?? { ping: null, speed: null, measuredAt: null, restored: false }),
-        ...patch,
-        measuredAt: Date.now(),
-        restored: false,
-      },
+    const prev = s.testResults[id] ?? {
+      ping: null,
+      speed: null,
+      pingMeasuredAt: null,
+      speedMeasuredAt: null,
+      pingRestored: false,
+      speedRestored: false,
     };
+    const now = Date.now();
+    const nextEntry: ProfileTest = { ...prev, ...patch };
+    if ("ping" in patch) {
+      nextEntry.pingMeasuredAt = now;
+      nextEntry.pingRestored = false;
+    }
+    if ("speed" in patch) {
+      nextEntry.speedMeasuredAt = now;
+      nextEntry.speedRestored = false;
+    }
+    const next = { ...s.testResults, [id]: nextEntry };
     persistTestResults(next);
     return next;
   };
@@ -724,7 +765,7 @@ export const useAppStore = create<Store>((set, get) => {
       let restoredEntries = Object.entries(storedTestResults).filter(([id]) => profileIds.has(id));
       if (restoredEntries.length > MAX_PERSISTED_TEST_RESULTS) {
         restoredEntries = restoredEntries
-          .sort((a, b) => (b[1].measuredAt ?? 0) - (a[1].measuredAt ?? 0))
+          .sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]))
           .slice(0, MAX_PERSISTED_TEST_RESULTS);
       }
       const restoredTestResults = Object.fromEntries(restoredEntries);
