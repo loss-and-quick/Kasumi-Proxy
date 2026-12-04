@@ -1334,7 +1334,7 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("migrateState"),
 	assetFiles: z.array(AssetFileSchema),
-	settings: AdvancedSettings_SerializeSchema,
+	routingMode: RoutingMode_SerializeSchema,
 	version: z.string(),
 }), z.object({
 	kind: z.literal("moveProfiles"),
@@ -1662,7 +1662,7 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("migrateState"),
 	assetFiles: z.array(AssetFileSchema),
-	settings: AdvancedSettings_DeserializeSchema,
+	routingMode: RoutingMode_DeserializeSchema,
 	version: z.string(),
 }), z.object({
 	kind: z.literal("moveProfiles"),

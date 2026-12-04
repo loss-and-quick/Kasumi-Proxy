@@ -424,7 +424,7 @@ describe("useAppStore", () => {
     expect(bridge.mutate).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "migrateState",
-        settings: expect.objectContaining({ routingMode: "global" }),
+        routingMode: "global",
         version: expect.any(String),
       }),
       expect.any(String),
@@ -471,9 +471,12 @@ describe("useAppStore", () => {
     expect(migration).toMatchObject({
       kind: "migrateState",
       assetFiles: expect.any(Array),
-      settings: expect.any(Object),
+      routingMode: expect.any(String),
       version: expect.any(String),
     });
+    // Only the fields the migration re-shapes travel with it: a whole settings
+    // payload would replay values a concurrent save changed.
+    expect(migration).not.toHaveProperty("settings");
     // A whole-state replacement would overwrite concurrent writes (e.g. a rename).
     expect(migration).not.toHaveProperty("state");
     expect(migration).not.toHaveProperty("profiles");

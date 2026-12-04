@@ -1776,7 +1776,10 @@ export const useAppStore = create<Store>((set, get) => {
           {
             kind: "migrateState",
             assetFiles,
-            settings,
+            // Only the setting the migration actually re-shapes travels with it: a
+            // whole settings payload would replay values a concurrent save changed
+            // after this snapshot was read.
+            routingMode: settings.routingMode,
             version: __MODULE_VERSION__,
           },
           { requestId: uid() },
