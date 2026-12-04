@@ -722,6 +722,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 core: String::new(),
                 pending_restart: false,
                 latency_ms: None,
+                latency_checked_at_ms: None,
             })))
         }
 

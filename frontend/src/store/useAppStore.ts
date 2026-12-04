@@ -45,12 +45,232 @@ export interface ToastItem {
   msg: string;
 }
 
-/** A profile's last test result. Ephemeral, session-only frontend state keyed by
- *  profile id — never persisted (a ping/speed is a point-in-time measurement that
- *  goes stale the moment it lands), so it lives here, outside the canonical state. */
+/** A profile's last test result. Keyed by profile id. Fresh measurements are
+ *  marked non-restored for that metric; persisted measurements are rehydrated as
+ *  restored with a visible age. Freshness is tracked per metric so a speed test
+ *  does not overwrite an old ping's age. */
 export interface ProfileTest {
   ping: number | null; // ms; -1 unreachable, -2 probe failed, null no result
   speed: number | null; // bytes/sec; -2 probe failed, null no result
+  pingMeasuredAt: number | null; // epoch ms when ping was measured
+  speedMeasuredAt: number | null; // epoch ms when speed was measured
+  pingRestored: boolean; // true when ping loaded from a previous session
+  speedRestored: boolean; // true when speed loaded from a previous session
+}
+
+const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
+const TEST_RESULTS_STORAGE_VERSION = 2;
+const TEST_RESULTS_STORAGE_KEY_V1 = "kasumi-proxy.test-results.v1";
+const TEST_RESULTS_STORAGE_VERSION_V1 = 1;
+const MAX_PERSISTED_TEST_RESULTS = 500;
+
+interface StoredProfileTest {
+  ping: number | null;
+  speed: number | null;
+  pingMeasuredAt: number | null;
+  speedMeasuredAt: number | null;
+}
+
+interface StoredTestResults {
+  v: number;
+  results: Record<string, StoredProfileTest>;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isMeasuredAt(value: unknown): value is number | null {
+  return value === null || (isFiniteNumber(value) && value > 0);
+}
+
+function isStoredProfileTest(value: unknown): value is StoredProfileTest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  const pingOk = r.ping === null || isFiniteNumber(r.ping);
+  const speedOk = r.speed === null || isFiniteNumber(r.speed);
+  const pingMeasuredAtOk = isMeasuredAt(r.pingMeasuredAt);
+  const speedMeasuredAtOk = isMeasuredAt(r.speedMeasuredAt);
+  if (!pingOk || !speedOk || !pingMeasuredAtOk || !speedMeasuredAtOk) return false;
+  // A value and its timestamp must agree: measured value => timestamp, no value => no timestamp.
+  if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
+  if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
+  return true;
+}
+
+interface StoredProfileTestV1 {
+  ping: number | null;
+  speed: number | null;
+  measuredAt: number;
+}
+
+function isStoredProfileTestV1(value: unknown): value is StoredProfileTestV1 {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  const pingOk = r.ping === null || isFiniteNumber(r.ping);
+  const speedOk = r.speed === null || isFiniteNumber(r.speed);
+  return pingOk && speedOk && isFiniteNumber(r.measuredAt) && r.measuredAt > 0;
+}
+
+function parseStoredTestResultsV1(raw: string): Record<string, StoredProfileTestV1> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.v !== TEST_RESULTS_STORAGE_VERSION_V1) return null;
+  if (typeof obj.results !== "object" || obj.results === null || Array.isArray(obj.results)) {
+    return null;
+  }
+  const results = obj.results as Record<string, unknown>;
+  const out: Record<string, StoredProfileTestV1> = {};
+  for (const [id, value] of Object.entries(results)) {
+    if (!isStoredProfileTestV1(value)) return null;
+    out[id] = { ping: value.ping, speed: value.speed, measuredAt: value.measuredAt };
+  }
+  return out;
+}
+
+function migrateStoredTestResultsV1(
+  v1: Record<string, StoredProfileTestV1>,
+): Record<string, ProfileTest> {
+  const out: Record<string, ProfileTest> = {};
+  for (const [id, value] of Object.entries(v1)) {
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.ping !== null ? value.measuredAt : null,
+      speedMeasuredAt: value.speed !== null ? value.measuredAt : null,
+      pingRestored: value.ping !== null,
+      speedRestored: value.speed !== null,
+    };
+  }
+  return out;
+}
+
+function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.v !== TEST_RESULTS_STORAGE_VERSION) return null;
+  if (typeof obj.results !== "object" || obj.results === null || Array.isArray(obj.results)) {
+    return null;
+  }
+  const results = obj.results as Record<string, unknown>;
+  const out: Record<string, StoredProfileTest> = {};
+  for (const [id, value] of Object.entries(results)) {
+    if (!isStoredProfileTest(value)) return null;
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.pingMeasuredAt,
+      speedMeasuredAt: value.speedMeasuredAt,
+    };
+  }
+  return out;
+}
+
+function availableLocalStorage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasAnyMeasurement(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeasuredAt">) {
+  return value.pingMeasuredAt !== null || value.speedMeasuredAt !== null;
+}
+
+function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeasuredAt">) {
+  return Math.max(value.pingMeasuredAt ?? 0, value.speedMeasuredAt ?? 0);
+}
+
+function storedToProfileTests(
+  parsed: Record<string, StoredProfileTest>,
+): Record<string, ProfileTest> {
+  const out: Record<string, ProfileTest> = {};
+  for (const [id, value] of Object.entries(parsed)) {
+    out[id] = {
+      ping: value.ping,
+      speed: value.speed,
+      pingMeasuredAt: value.pingMeasuredAt,
+      speedMeasuredAt: value.speedMeasuredAt,
+      pingRestored: value.pingMeasuredAt !== null,
+      speedRestored: value.speedMeasuredAt !== null,
+    };
+  }
+  return out;
+}
+
+export function readStoredTestResults(): Record<string, ProfileTest> {
+  const storage = availableLocalStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(TEST_RESULTS_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = parseStoredTestResults(raw);
+      if (parsed === null) {
+        logWarn("test results in storage are corrupt or unreadable, ignoring", {});
+        return {};
+      }
+      return storedToProfileTests(parsed);
+    }
+
+    const rawV1 = storage.getItem(TEST_RESULTS_STORAGE_KEY_V1);
+    if (rawV1 === null) return {};
+    const parsedV1 = parseStoredTestResultsV1(rawV1);
+    if (parsedV1 === null) {
+      logWarn("test results in storage are corrupt or unreadable, ignoring", {});
+      return {};
+    }
+    const migrated = migrateStoredTestResultsV1(parsedV1);
+    const persisted = persistTestResults(migrated);
+    if (persisted) {
+      try {
+        storage.removeItem(TEST_RESULTS_STORAGE_KEY_V1);
+      } catch {
+        // Best-effort cleanup; v2 is already persisted.
+      }
+    }
+    return migrated;
+  } catch (e: unknown) {
+    logWarn("test results in storage are unreadable, ignoring", {}, errorStack(e));
+    return {};
+  }
+}
+
+export function persistTestResults(results: Record<string, ProfileTest>): boolean {
+  const storage = availableLocalStorage();
+  if (!storage) return false;
+  try {
+    const entries = Object.entries(results).filter(([, v]) => hasAnyMeasurement(v));
+    entries.sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]));
+    const capped = entries.slice(0, MAX_PERSISTED_TEST_RESULTS);
+    const out: Record<string, StoredProfileTest> = {};
+    for (const [id, v] of capped) {
+      out[id] = {
+        ping: v.ping,
+        speed: v.speed,
+        pingMeasuredAt: v.pingMeasuredAt,
+        speedMeasuredAt: v.speedMeasuredAt,
+      };
+    }
+    const payload: StoredTestResults = { v: TEST_RESULTS_STORAGE_VERSION, results: out };
+    storage.setItem(TEST_RESULTS_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch (e: unknown) {
+    logWarn("failed to persist test results", {}, errorStack(e));
+    return false;
+  }
 }
 
 // Most toasts the stack shows at once; older ones drop off as new ones arrive.
@@ -67,7 +287,7 @@ interface Store extends AppState {
   pinging: Set<string>; // profile ids currently being pinged
   updatingSubs: Set<string>; // subscription ids being fetched
   speedTesting: Set<string>; // profile ids currently being speed-tested
-  testResults: Record<string, ProfileTest>; // last ping/speed per profile id (ephemeral)
+  testResults: Record<string, ProfileTest>; // last ping/speed per profile id
   // Which core each profile runs on, resolved by the backend (`resolveCores`) and
   // keyed by profile id. Refreshed whenever profiles/settings change; the UI reads
   // it instead of re-implementing the resolution matrix.
@@ -208,14 +428,35 @@ export const useAppStore = create<Store>((set, get) => {
     set({ recentActivity: activity.add(icon, text, color) });
   };
   // Merge one profile's test result into the map, defaulting the untouched metric.
+  // Freshness is tracked per metric so a speed test does not overwrite an old
+  // ping's age (and vice versa).
   const withTest = (
     s: Pick<Store, "testResults">,
     id: string,
-    patch: Partial<ProfileTest>,
-  ): Record<string, ProfileTest> => ({
-    ...s.testResults,
-    [id]: { ...(s.testResults[id] ?? { ping: null, speed: null }), ...patch },
-  });
+    patch: Partial<Pick<ProfileTest, "ping" | "speed">>,
+  ): Record<string, ProfileTest> => {
+    const prev = s.testResults[id] ?? {
+      ping: null,
+      speed: null,
+      pingMeasuredAt: null,
+      speedMeasuredAt: null,
+      pingRestored: false,
+      speedRestored: false,
+    };
+    const now = Date.now();
+    const nextEntry: ProfileTest = { ...prev, ...patch };
+    if ("ping" in patch) {
+      nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
+      nextEntry.pingRestored = false;
+    }
+    if ("speed" in patch) {
+      nextEntry.speedMeasuredAt = patch.speed === null ? null : now;
+      nextEntry.speedRestored = false;
+    }
+    const next = { ...s.testResults, [id]: nextEntry };
+    persistTestResults(next);
+    return next;
+  };
   // Re-resolve every profile's core through the backend and adopt the answer.
   // Fire-and-forget: the engine tags render/refresh once the reply lands.
   const refreshCoreResolutions = (profiles: Profile[]) => {
@@ -233,14 +474,14 @@ export const useAppStore = create<Store>((set, get) => {
   const applyState = (next: AppState) => {
     refreshCoreResolutions(next.profiles);
     set((s) => {
-      // testResults is keyed by id and lives only here; drop entries for profiles
-      // that no longer exist so the map can't grow without bound (cheap no-op when
-      // nothing went stale, to avoid re-rendering subscribers on every mutation).
+      // Drop test results for profiles that no longer exist so memory and storage
+      // can't grow without bound (cheap no-op when nothing went stale).
       const ids = new Set(next.profiles.map((p) => p.meta.id));
       const stale = Object.keys(s.testResults).some((id) => !ids.has(id));
       const testResults = stale
         ? Object.fromEntries(Object.entries(s.testResults).filter(([id]) => ids.has(id)))
         : s.testResults;
+      if (stale) persistTestResults(testResults);
       return {
         profiles: next.profiles,
         groups: next.groups,
@@ -459,11 +700,27 @@ export const useAppStore = create<Store>((set, get) => {
     // the settled flag.
     const pendingRestart = service.pendingRestart && !get().busy;
     // The backend's connectivity check measures the live path of the active
-    // profile, so its round trip is that profile's current ping.
-    const { activeId, latencyMs } = service;
+    // profile, so its round trip is that profile's current ping. A restored
+    // value is promoted only when the frame carries a verdict timestamp newer
+    // than the stored measurement; a cached verdict keeps the original age.
+    const { activeId, latencyMs, latencyCheckedAtMs } = service;
+    const activeTest = activeId ? get().testResults[activeId] : undefined;
     const freshPing =
-      activeId && latencyMs != null && get().testResults[activeId]?.ping !== latencyMs
-        ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+      activeId && latencyMs != null
+        ? (() => {
+            if (!activeTest) {
+              return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
+            }
+            if (activeTest.pingRestored) {
+              const measuredAt = activeTest.pingMeasuredAt ?? 0;
+              return latencyCheckedAtMs != null && latencyCheckedAtMs > measuredAt
+                ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+                : {};
+            }
+            return activeTest.ping !== latencyMs
+              ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+              : {};
+          })()
         : {};
     const wasPending = get().service.pendingRestart;
     set({ service: { ...service, pendingRestart }, uploadRate, downloadRate, ...freshPing });
@@ -478,18 +735,7 @@ export const useAppStore = create<Store>((set, get) => {
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
     try {
       const state = await bridge.readState();
-      set({
-        profiles: state.profiles,
-        groups: state.groups,
-        subscriptions: state.subscriptions,
-        ruleBlocks: state.ruleBlocks,
-        routes: state.routes,
-        assetFiles: state.assetFiles,
-        settings: mergeSettings(state.settings),
-        activeId: state.activeId,
-      });
-      refreshCoreResolutions(state.profiles);
-      get().refreshReadiness();
+      applyState(state);
     } catch {
       return;
     }
@@ -601,6 +847,18 @@ export const useAppStore = create<Store>((set, get) => {
       // what it returns.
       const assetFiles0 = state.assetFiles;
       const settings = mergeSettings(state.settings);
+      const profileIds = new Set(state.profiles.map((p) => p.meta.id));
+      const storedTestResults = readStoredTestResults();
+      let restoredEntries = Object.entries(storedTestResults).filter(([id]) => profileIds.has(id));
+      if (restoredEntries.length > MAX_PERSISTED_TEST_RESULTS) {
+        restoredEntries = restoredEntries
+          .sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]))
+          .slice(0, MAX_PERSISTED_TEST_RESULTS);
+      }
+      const restoredTestResults = Object.fromEntries(restoredEntries);
+      if (restoredEntries.length !== Object.keys(storedTestResults).length) {
+        persistTestResults(restoredTestResults);
+      }
       set({
         ...state,
         assetFiles: assetFiles0,
@@ -608,6 +866,7 @@ export const useAppStore = create<Store>((set, get) => {
         version: __MODULE_VERSION__,
         hydrated: true,
         recentProfileIds: state.activeId ? [state.activeId] : [],
+        testResults: restoredTestResults,
       });
       refreshCoreResolutions(state.profiles);
       get().refreshReadiness();

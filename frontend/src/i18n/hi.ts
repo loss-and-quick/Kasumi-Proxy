@@ -112,6 +112,7 @@ const hi = {
   "profiles.pingSheet.deleteUnreachableSub": "ping विफल प्रोफाइल हटाएँ",
   "profiles.pingSheet.selectBest": "सर्वश्रेष्ठ सक्रिय करें",
   "profiles.pingSheet.selectBestSub": "न्यूनतम विलंब वाले प्रोफाइल पर जाएं",
+  "profiles.ping.storedResult": "सहेजा गया परिणाम",
   "profiles.bulk": "बल्क",
   "profiles.closeBulk": "बल्क मोड बंद करें",
   "profiles.newProfile": "नई",

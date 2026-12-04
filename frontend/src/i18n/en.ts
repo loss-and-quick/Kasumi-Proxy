@@ -117,6 +117,7 @@ const en = {
   "profiles.pingSheet.deleteUnreachableSub": "Remove profiles with failed ping",
   "profiles.pingSheet.selectBest": "Activate best",
   "profiles.pingSheet.selectBestSub": "Switch to lowest-latency profile",
+  "profiles.ping.storedResult": "Stored result",
   "profiles.bulk": "Bulk",
   "profiles.closeBulk": "Close bulk",
   "profiles.newProfile": "New",

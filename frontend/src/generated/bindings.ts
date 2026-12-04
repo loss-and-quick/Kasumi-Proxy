@@ -1980,6 +1980,11 @@ export type ServiceStatus_Deserialize = {
 	 *  or while a saved switch to `active_id` is not running yet.
 	 */
 	latencyMs?: number | null,
+	/**
+	 *  When the stored verdict was measured, as epoch ms; absent while there is no
+	 *  verdict or for an older daemon.
+	 */
+	latencyCheckedAtMs?: number | null,
 } & ServiceState_Deserialize;
 
 /**  Full status frame pushed to clients: runtime facts + active profile + core label. */
@@ -2013,6 +2018,11 @@ export type ServiceStatus_Serialize = {
 	 *  or while a saved switch to `active_id` is not running yet.
 	 */
 	latencyMs: number | null,
+	/**
+	 *  When the stored verdict was measured, as epoch ms; absent while there is no
+	 *  verdict or for an older daemon.
+	 */
+	latencyCheckedAtMs: number | null,
 } & ServiceState_Serialize;
 
 export type Shadowsocks = {

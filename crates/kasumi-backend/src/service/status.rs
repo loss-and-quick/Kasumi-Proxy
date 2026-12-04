@@ -23,6 +23,7 @@ pub(super) enum Connectivity {
     /// Reached the test URL; the fetch's round trip in ms.
     Reachable {
         latency_ms: u64,
+        checked_at_ms: u64,
     },
     Unreachable(String),
 }
@@ -41,7 +42,7 @@ impl From<ProbeVerdict> for ConnectionProbe {
         Self {
             profile_id: v.profile_id,
             latency_ms: match v.connectivity {
-                Connectivity::Reachable { latency_ms } => Some(latency_ms),
+                Connectivity::Reachable { latency_ms, .. } => Some(latency_ms),
                 _ => None,
             },
         }
@@ -84,6 +85,7 @@ impl Service {
             }
         };
         let mut latency_ms = None;
+        let mut latency_checked_at_ms = None;
         // The platform reports process-truth (Connecting once the core is up). Refine
         // it with the latest connectivity probe of the active profile: a running core
         // that actually reaches the internet is Connected; one that can't is
@@ -98,9 +100,13 @@ impl Service {
                 // A verdict on another profile's core says nothing about this one.
                 if verdict.profile_id == active_id {
                     match verdict.connectivity {
-                        Connectivity::Reachable { latency_ms: ms } => {
+                        Connectivity::Reachable {
+                            latency_ms: ms,
+                            checked_at_ms,
+                        } => {
                             service.state = RunState::Connected;
                             latency_ms = Some(ms);
+                            latency_checked_at_ms = Some(checked_at_ms);
                         }
                         Connectivity::Unreachable(reason) => {
                             service.state = RunState::NoInternet;
@@ -125,6 +131,7 @@ impl Service {
             pending_restart: self.pending_restart.load(Ordering::SeqCst)
                 || self.assets_stale.load(Ordering::SeqCst),
             latency_ms,
+            latency_checked_at_ms,
         })
     }
 
@@ -171,6 +178,7 @@ impl Service {
         {
             Ok(_) => Connectivity::Reachable {
                 latency_ms: t0.elapsed().as_millis() as u64,
+                checked_at_ms: crate::updater::now_ms() as u64,
             },
             Err(e) => {
                 // The UI shows only the capped reason; the chain says why the probe

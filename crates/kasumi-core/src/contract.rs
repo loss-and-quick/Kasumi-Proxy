@@ -256,6 +256,10 @@ pub struct ServiceStatus {
     /// or while a saved switch to `active_id` is not running yet.
     #[serde(default)]
     pub latency_ms: Option<u64>,
+    /// When the stored verdict was measured, as epoch ms; absent while there is no
+    /// verdict or for an older daemon.
+    #[serde(default)]
+    pub latency_checked_at_ms: Option<u64>,
 }
 
 /// Reply to the on-demand connectivity probe. It names the profile whose core
@@ -418,12 +422,15 @@ mod tests {
             core: "Xray 25.5.16".into(),
             pending_restart: true,
             latency_ms: Some(42),
+            latency_checked_at_ms: Some(1_700_000_000_000),
         };
         let v: serde_json::Value = serde_json::to_value(&status).unwrap();
         // Flattened ServiceState fields + camelCase keys, error omitted when None.
         assert_eq!(v["state"], "connected");
         assert_eq!(v["uploadBytes"], 10);
         assert_eq!(v["downloadBytes"], 20);
+        assert_eq!(v["latencyMs"], 42);
+        assert_eq!(v["latencyCheckedAtMs"], 1_700_000_000_000_u64);
         assert_eq!(v["uptimeSec"], 5);
         assert_eq!(v["engine"], "xray");
         assert_eq!(v["activeId"], "p1");
