@@ -701,14 +701,26 @@ export const useAppStore = create<Store>((set, get) => {
     const pendingRestart = service.pendingRestart && !get().busy;
     // The backend's connectivity check measures the live path of the active
     // profile, so its round trip is that profile's current ping. A restored
-    // value with the same number is still refreshed so it becomes a live result.
-    const { activeId, latencyMs } = service;
+    // value is promoted only when the frame carries a verdict timestamp newer
+    // than the stored measurement; a cached verdict keeps the original age.
+    const { activeId, latencyMs, latencyCheckedAtMs } = service;
     const activeTest = activeId ? get().testResults[activeId] : undefined;
     const freshPing =
-      activeId &&
-      latencyMs != null &&
-      (!activeTest || activeTest.ping !== latencyMs || activeTest.pingRestored)
-        ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+      activeId && latencyMs != null
+        ? (() => {
+            if (!activeTest) {
+              return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
+            }
+            if (activeTest.pingRestored) {
+              const measuredAt = activeTest.pingMeasuredAt ?? 0;
+              return latencyCheckedAtMs != null && latencyCheckedAtMs > measuredAt
+                ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+                : {};
+            }
+            return activeTest.ping !== latencyMs
+              ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+              : {};
+          })()
         : {};
     const wasPending = get().service.pendingRestart;
     set({ service: { ...service, pendingRestart }, uploadRate, downloadRate, ...freshPing });

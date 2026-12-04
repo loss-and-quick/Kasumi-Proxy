@@ -2278,6 +2278,7 @@ export const ServiceStatus_SerializeSchema = z.object({
 	core: z.string(),
 	pendingRestart: z.boolean(),
 	latencyMs: z.number().nullable(),
+	latencyCheckedAtMs: z.number().nullable(),
 }).and(ServiceState_SerializeSchema);
 export type ServiceStatus_Serialize = z.infer<typeof ServiceStatus_SerializeSchema>;
 
@@ -2431,6 +2432,7 @@ export const ServiceStatus_DeserializeSchema = z.object({
 	core: z.string(),
 	pendingRestart: z.boolean().optional(),
 	latencyMs: z.number().nullable().optional(),
+	latencyCheckedAtMs: z.number().nullable().optional(),
 }).and(ServiceState_DeserializeSchema);
 export type ServiceStatus_Deserialize = z.infer<typeof ServiceStatus_DeserializeSchema>;
 

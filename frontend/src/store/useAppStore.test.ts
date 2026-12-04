@@ -1062,7 +1062,7 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().testResults.p1.ping).toBe(73);
   });
 
-  it("adopts a live latency over a restored ping even when the value is unchanged", async () => {
+  it("keeps a restored ping when the status frame repeats a cached verdict", async () => {
     vi.useFakeTimers();
     try {
       const base = 1_700_000_100_000;
@@ -1090,14 +1090,54 @@ describe("useAppStore", () => {
         },
       });
 
+      // Cached verdict: no check time (older daemon) or same/older check time.
       statusListener?.({ ...running, latencyMs: 120 });
+      statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 60_000 });
+      const restored = useAppStore.getState().testResults.p1;
+      expect(restored?.ping).toBe(120);
+      expect(restored?.pingRestored).toBe(true);
+      expect(restored?.pingMeasuredAt).toBe(base - 60_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("promotes a restored ping when the status frame carries a newer probe verdict", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = 1_700_000_100_000;
+      vi.setSystemTime(base);
+      let statusListener: ((status: ServiceStatus) => void) | undefined;
+      bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+        statusListener = cb;
+        return () => {};
+      });
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1], activeId: "p1" }));
+      bridge.status.mockResolvedValue(running);
+      await useAppStore.getState().hydrate();
+      useAppStore.setState({
+        testResults: {
+          p1: {
+            ping: 120,
+            speed: null,
+            pingMeasuredAt: base - 60_000,
+            speedMeasuredAt: null,
+            pingRestored: true,
+            speedRestored: false,
+          },
+        },
+      });
+
+      statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 1_000 });
       const firstLive = useAppStore.getState().testResults.p1;
       expect(firstLive?.ping).toBe(120);
       expect(firstLive?.pingRestored).toBe(false);
       expect(firstLive?.pingMeasuredAt).toBe(base);
 
       vi.setSystemTime(base + 5_000);
-      statusListener?.({ ...running, latencyMs: 120 });
+      statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 1_000 });
       const secondTick = useAppStore.getState().testResults.p1;
       expect(secondTick?.pingRestored).toBe(false);
       expect(secondTick?.pingMeasuredAt).toBe(base);

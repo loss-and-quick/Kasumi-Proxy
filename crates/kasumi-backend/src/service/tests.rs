@@ -1022,6 +1022,27 @@ async fn reachable_verdict_carries_latency_until_restart() {
     assert_eq!(status.latency_ms, None);
 }
 
+#[tokio::test]
+async fn reachable_verdict_carries_check_time_until_restart() {
+    let (_d, svc, _core) = running_first_of_two().await;
+
+    let before = crate::updater::now_ms() as u64;
+    svc.dispatch(Command::ProbeConnection).await.unwrap();
+    let after = crate::updater::now_ms() as u64;
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.service.state, RunState::Connected);
+    assert!(status.latency_ms.is_some());
+    let checked_at = status.latency_checked_at_ms.unwrap();
+    assert!(checked_at >= before && checked_at <= after + 1000);
+
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.latency_ms, None);
+    assert_eq!(status.latency_checked_at_ms, None);
+}
+
 /// Stands in for the running core's SOCKS5 inbound: every CONNECT succeeds and
 /// the tunnelled HTTP request gets a 204. With `hold` set, the reply waits for
 /// `release` so a test can act while a probe is in flight.
