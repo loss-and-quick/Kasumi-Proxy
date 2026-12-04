@@ -967,22 +967,19 @@ mod tests {
 
     #[test]
     fn plain_gui_platform_does_not_use_privileged_exec_trust() {
-        // On Linux this follows the in-process capability check; normal tests run
-        // unprivileged. On non-Linux the GUI platform is never the privileged owner.
-        if !cfg!(target_os = "linux") {
-            assert_eq!(
-                exec_trust_for(false),
-                kasumi_backend::proc::ExecTrust::UserOwned
-            );
-        } else {
-            // Unprivileged test process: must not be treated as the privileged helper.
-            if !crate::desktop::capabilities::is_privileged_data_path() {
-                assert_eq!(
-                    exec_trust_for(false),
-                    kasumi_backend::proc::ExecTrust::UserOwned
-                );
-            }
-        }
+        // The privileged-service flag is what grants Privileged trust. A plain GUI
+        // platform on Windows is never the privileged owner; on Linux it follows the
+        // in-process capability check, and the test binary runs unprivileged.
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            exec_trust_for(false),
+            kasumi_backend::proc::ExecTrust::UserOwned
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            exec_trust_for(false) == kasumi_backend::proc::ExecTrust::Privileged,
+            crate::desktop::capabilities::is_privileged_data_path()
+        );
     }
 
     /// A start must not go on with a core it could not mark (it would loop).
