@@ -5,26 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use kasumi_core::asset::{AssetDraftInput, validate_asset_draft};
 use kasumi_core::chain::chain_candidates;
-use kasumi_core::contract::{
-    BackupRestored, HopConflict, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
-};
-use kasumi_core::core::{chain_conflicts, resolve_core};
+use kasumi_core::contract::{BackupRestored, HopConflict};
+use kasumi_core::core::chain_conflicts;
 use kasumi_core::core_config::{build_core_config, resolve_core_resolutions};
 use kasumi_core::data_path_plan::{AppRouting, HostTraits};
-use kasumi_core::import_input::{
-    is_encrypted_url, resolve_import_text, subscription_fetch_url, withhold_unavailable,
-};
-use kasumi_core::mutate::{
-    Backup, ImportMode, MutationIntent, apply_mutation, owned_group_left_empty,
-    provider_configs_count, validate_mutation,
-};
+use kasumi_core::import_input::{resolve_import_text, withhold_unavailable};
+use kasumi_core::mutate::{Backup, ImportMode, MutationIntent};
 use kasumi_core::profile::{Profile, Protocol, switch_protocol, validate_profile};
 use kasumi_core::request_identity::{AutoHwid, DeviceFacts, HwidSource, IdentityInput};
 use kasumi_core::route::{
     Route, RuleBlock, analyze_rule_block, build_route_share, normalize_routes, parse_route_package,
     parse_routing_rules_json, repoint_profile_ids, resolve_route, resolve_route_assignments,
 };
-use kasumi_core::share::{export_share_link, extract_uris, parse_share_links};
+use kasumi_core::share::{export_share_link, extract_uris};
 use kasumi_core::singbox_config::matches_every_connection;
 use kasumi_core::state::{
     AdvancedSettings, AppState, Group, RoutingRule, Subscription, apply_write_fixups,
@@ -35,7 +28,7 @@ use kasumi_core::sub_apply::{
     map_fetched_subscription_profiles, profile_filter_regex, provider_config_profile,
     refreshed_ids, repoint_dropped_via,
 };
-use kasumi_core::sub_changes::{consented_keys, routing_package};
+use kasumi_core::sub_changes::routing_package;
 use kasumi_core::sub_meta_types::RoutingImport;
 use kasumi_core::sub_policy::check_subscription_url_security;
 
@@ -247,15 +240,7 @@ fn run_mutation_in_memory(
     intent: &MutationIntent,
     supports_proxy_modes: Option<bool>,
 ) -> Result<AppState, String> {
-    validate_mutation(prev, intent)?;
-    let mut next = prev.clone();
-    apply_mutation(&mut next, intent);
-    let pac = supports_proxy_modes.unwrap_or(false);
-    if let Some(clash) = next.settings.new_port_collision(&prev.settings, pac) {
-        return Err(clash.to_string());
-    }
-    apply_write_fixups(&mut next);
-    Ok(next)
+    kasumi_core::mutate::run_mutation_in_memory(prev, intent, supports_proxy_modes.unwrap_or(false))
 }
 
 pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
@@ -279,8 +264,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 incoming: Box::new(read.state),
                 mode,
             };
-            let mut next = run_mutation_in_memory(&state, &intent, supports_proxy_modes)?;
-            next.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
+            let next = run_mutation_in_memory(&state, &intent, supports_proxy_modes)?;
             serde_json::to_value(BackupRestored {
                 state: next,
                 skipped_profiles: read.skipped_profiles,
@@ -315,11 +299,8 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 subscriptions,
                 ..default_app_state()
             };
-            serde_json::to_value(SubOwnershipInfo {
-                empty_owned_group: owned_group_left_empty(&state, &sub_id),
-                provider_config_count: provider_configs_count(&state, &sub_id),
-            })
-            .map_err(|e| e.to_string())
+            serde_json::to_value(kasumi_core::mutate::sub_ownership_info(&state, &sub_id))
+                .map_err(|e| e.to_string())
         }
         WasmRequest::ValidateProfile { profile } => {
             serde_json::to_value(validate_profile(&profile)).map_err(|e| e.to_string())
@@ -364,10 +345,10 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
         WasmRequest::ExtractShareUris { text } => {
             serde_json::to_value(extract_uris(&text)).map_err(|e| e.to_string())
         }
-        WasmRequest::ParseShareLinks { text, group_id } => {
-            serde_json::to_value(parse_share_links(&text, group_id.as_deref()))
-                .map_err(|e| e.to_string())
-        }
+        WasmRequest::ParseShareLinks { text, group_id } => serde_json::to_value(
+            kasumi_core::share::parse_share_links_available(&text, group_id.as_deref(), &[]),
+        )
+        .map_err(|e| e.to_string()),
         WasmRequest::BuildShareLink { profile } => {
             let link = export_share_link(&profile).map_err(|e| e.to_string())?;
             serde_json::to_value(link).map_err(|e| e.to_string())
@@ -378,11 +359,8 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             serde_json::to_value(resolved).map_err(|e| e.to_string())
         }
         WasmRequest::RevealSubscriptionUrl { url } => {
-            if !is_encrypted_url(&url) {
-                return Err("not an encrypted link".into());
-            }
-            let plain = subscription_fetch_url(&url).map_err(|e| e.to_string())?;
-            serde_json::to_value(plain.into_owned()).map_err(|e| e.to_string())
+            let plain = kasumi_core::import_input::reveal_subscription_url(&url)?;
+            serde_json::to_value(plain).map_err(|e| e.to_string())
         }
         WasmRequest::ResolveCores {
             profiles,
@@ -421,32 +399,41 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             meta_entries,
             unix_secs,
         } => {
-            let sub = sub_id
-                .as_deref()
-                .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
-            let input = input
-                .map(|i| *i)
-                .unwrap_or_else(|| IdentityInput::stored(&state.settings.request_identity, sub));
-            let meta = if meta_entries.is_empty() {
+            let stored = if meta_entries.is_empty() {
                 None
             } else {
-                let mut m = happ_sub::MetaMap::new();
-                for (k, v) in meta_entries {
-                    m.insert(&k, &v);
-                }
-                Some(m)
+                let sub = sub_id
+                    .as_deref()
+                    .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
+                sub.map(|s| {
+                    let mut meta = happ_sub::MetaMap::new();
+                    for (k, v) in meta_entries {
+                        meta.insert(&k, &v);
+                    }
+                    kasumi_core::sub_ingest::StoredSubMeta {
+                        source_url: s.url.clone(),
+                        encrypted: false,
+                        meta,
+                        content_disposition: None,
+                    }
+                })
             };
-            let consented = sub.map_or_else(Vec::new, |s| consented_keys(s, meta.as_ref()));
+            let plan = kasumi_core::request_identity::plan_request_identity(
+                &state,
+                sub_id.as_deref(),
+                input.map(|i| *i),
+                stored.as_ref(),
+            );
             let auto = AutoHwid {
                 value: auto_hwid,
                 source: auto_hwid_source,
             };
             let resolved = kasumi_core::request_identity::resolve(
-                &input,
+                &plan.input,
                 &facts,
                 &auto,
-                meta.as_ref(),
-                &consented,
+                plan.meta,
+                &plan.consented,
                 unix_secs,
             );
             serde_json::to_value(resolved.view).map_err(|e| e.to_string())
@@ -532,59 +519,35 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             profile_id,
             supports_proxy_modes,
         } => {
-            let id = profile_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(state.active_id.as_deref());
-            let Some(id) = id else {
-                return serde_json::to_value(ReadinessReport {
-                    profile_id: None,
-                    engine: None,
-                    ok: false,
-                    issues: vec![ReadinessIssue::NoActiveProfile],
-                })
-                .map_err(|e| e.to_string());
-            };
-            let Some(profile) = state.profiles.iter().find(|p| p.meta().id == id) else {
-                return serde_json::to_value(ReadinessReport {
-                    profile_id: Some(id.to_string()),
-                    engine: None,
-                    ok: false,
-                    issues: vec![ReadinessIssue::NoActiveProfile],
-                })
-                .map_err(|e| e.to_string());
-            };
-            let mut issues = Vec::new();
-            if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
-                issues.push(ReadinessIssue::PortCollision(c));
-            }
-            let engine = match resolve_core(profile, &state.settings, &state.profiles) {
-                Ok(engine) => Some(engine),
-                Err(conflict) => {
-                    issues.push(ReadinessIssue::CoreConflict { conflict });
-                    None
-                }
-            };
-            if engine.is_some() {
+            let (profile, mut check) = kasumi_core::readiness::begin_readiness(
+                &state,
+                profile_id.as_deref(),
+                supports_proxy_modes,
+            );
+            if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
                 let rules = resolve_route(&state, profile);
                 let host = HostTraits {
                     proxy_modes: supports_proxy_modes,
                     app_routing: AppRouting::PerProcess,
                 };
-                if let Err(message) =
-                    build_core_config(profile, &state.settings, &rules, &state.profiles, "", host)
+                match build_core_config(profile, &state.settings, &rules, &state.profiles, "", host)
                 {
-                    issues.push(ReadinessIssue::ConfigError { message });
+                    Ok(built) => {
+                        let cfg_text =
+                            serde_json::to_string_pretty(&built.config).unwrap_or_default();
+                        let required: Vec<String> =
+                            kasumi_core::readiness::required_geo_assets(engine, &cfg_text)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect();
+                        // WebUI cannot verify local geo assets, so required ones are
+                        // reported as missing (safe default, same as a missing file).
+                        check.set_missing_geo_assets(required);
+                    }
+                    Err(message) => check.set_config_error(message),
                 }
             }
-            let ok = issues.is_empty();
-            serde_json::to_value(ReadinessReport {
-                profile_id: Some(id.to_string()),
-                engine,
-                ok,
-                issues,
-            })
-            .map_err(|e| e.to_string())
+            serde_json::to_value(check.finish()).map_err(|e| e.to_string())
         }
     }
 }
