@@ -794,7 +794,8 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 &state,
                 sub_id.as_deref(),
                 input.map(|i| *i),
-                stored.as_ref(),
+                stored.as_ref().map(|s| &s.meta),
+                stored.as_ref().map(|s| s.source_url.as_str()),
             );
             let resolved =
                 crate::identity::resolve_request(platform, &plan.input, plan.meta, &plan.consented)
@@ -2831,5 +2832,135 @@ mod tests {
                 .as_deref(),
             Some("g-prov")
         );
+    }
+
+    #[tokio::test]
+    async fn mutation_parity_corpus_runs_through_backend() {
+        use kasumi_core::mutate::MutationIntent;
+        use kasumi_core::route::{RouteAssignment, resolve_route_assignments};
+        use kasumi_core::state::Group;
+        use serde::Deserialize;
+        use std::collections::HashMap;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExpectedSubOwnership {
+            empty_owned_group: Option<Group>,
+            provider_config_count: u32,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SubOwnershipCheck {
+            sub_id: String,
+            expected: ExpectedSubOwnership,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ParityCase {
+            name: String,
+            state: serde_json::Value,
+            intent: MutationIntent,
+            #[serde(default)]
+            supports_proxy_modes: bool,
+            #[serde(default)]
+            expected: Option<serde_json::Value>,
+            #[serde(default)]
+            expected_error: Option<String>,
+            #[serde(default)]
+            expected_sub_ownership: Option<SubOwnershipCheck>,
+            #[serde(default)]
+            expected_route_assignments: Option<HashMap<String, RouteAssignment>>,
+        }
+        #[derive(Deserialize)]
+        struct ParityCorpus {
+            cases: Vec<ParityCase>,
+        }
+
+        fn build_state(patch: &serde_json::Value) -> AppState {
+            let mut base =
+                serde_json::to_value(default_app_state()).expect("default state serializes");
+            if let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) {
+                for (k, v) in patch_obj {
+                    if k == "settings" {
+                        if let (Some(s_base), Some(s_patch)) = (
+                            base_obj.get_mut("settings").and_then(|x| x.as_object_mut()),
+                            v.as_object(),
+                        ) {
+                            for (sk, sv) in s_patch {
+                                s_base.insert(sk.clone(), sv.clone());
+                            }
+                        }
+                    } else {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            serde_json::from_value(base).expect("valid AppState fixture")
+        }
+
+        let corpus_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../kasumi-core/tests/fixtures/mutation_parity.json");
+        let corpus: ParityCorpus =
+            serde_json::from_str(&std::fs::read_to_string(&corpus_path).expect("read corpus"))
+                .expect("valid parity corpus JSON");
+
+        for case in corpus.cases {
+            if case.supports_proxy_modes {
+                // TestPlatform has supports_proxy_modes=false; cases requiring true
+                // are not representable without a configurable platform.
+                continue;
+            }
+            let initial = build_state(&case.state);
+            let (p, _d) = TestPlatform::new();
+            crate::state::write_app_state(&p, &initial).await.unwrap();
+
+            if let Some(check) = &case.expected_sub_ownership {
+                let actual = crate::state::read_app_state(&p).await.unwrap();
+                assert_eq!(
+                    kasumi_core::mutate::owned_group_left_empty(&actual, &check.sub_id),
+                    check.expected.empty_owned_group,
+                    "pre-mutation emptyOwnedGroup mismatch in case: {}",
+                    case.name
+                );
+                assert_eq!(
+                    kasumi_core::mutate::provider_configs_count(&actual, &check.sub_id),
+                    check.expected.provider_config_count,
+                    "pre-mutation providerConfigCount mismatch in case: {}",
+                    case.name
+                );
+            }
+
+            let result = run_mutation(&p, &case.intent).await;
+            if let Some(expected_err) = &case.expected_error {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("expected error in case: {}", case.name));
+                assert!(
+                    err.0.contains(expected_err),
+                    "error mismatch in case {}: got {:?}, expected substring {:?}",
+                    case.name,
+                    err.0,
+                    expected_err
+                );
+                continue;
+            }
+            let actual = result
+                .unwrap_or_else(|e| panic!("unexpected error in case {}: {}", case.name, e.0));
+            let expected = build_state(
+                case.expected
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("missing expected state in case: {}", case.name)),
+            );
+            assert_eq!(actual, expected, "state mismatch in case: {}", case.name);
+
+            if let Some(expected_routes) = &case.expected_route_assignments {
+                assert_eq!(
+                    &resolve_route_assignments(&actual),
+                    expected_routes,
+                    "routeAssignments mismatch in case: {}",
+                    case.name
+                );
+            }
+        }
     }
 }

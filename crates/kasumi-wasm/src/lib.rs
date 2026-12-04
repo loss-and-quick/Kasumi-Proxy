@@ -399,30 +399,21 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             meta_entries,
             unix_secs,
         } => {
-            let stored = if meta_entries.is_empty() {
+            let meta = if meta_entries.is_empty() {
                 None
             } else {
-                let sub = sub_id
-                    .as_deref()
-                    .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
-                sub.map(|s| {
-                    let mut meta = happ_sub::MetaMap::new();
-                    for (k, v) in meta_entries {
-                        meta.insert(&k, &v);
-                    }
-                    kasumi_core::sub_ingest::StoredSubMeta {
-                        source_url: s.url.clone(),
-                        encrypted: false,
-                        meta,
-                        content_disposition: None,
-                    }
-                })
+                let mut m = happ_sub::MetaMap::new();
+                for (k, v) in meta_entries {
+                    m.insert(&k, &v);
+                }
+                Some(m)
             };
             let plan = kasumi_core::request_identity::plan_request_identity(
                 &state,
                 sub_id.as_deref(),
                 input.map(|i| *i),
-                stored.as_ref(),
+                meta.as_ref(),
+                None, // source URL unknown: the WebUI bridge does not carry it
             );
             let auto = AutoHwid {
                 value: auto_hwid,
@@ -524,7 +515,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 profile_id.as_deref(),
                 supports_proxy_modes,
             );
-            if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
+            if let (Some(profile), Some(_engine)) = (profile.as_ref(), check.engine()) {
                 let rules = resolve_route(&state, profile);
                 let host = HostTraits {
                     proxy_modes: supports_proxy_modes,
@@ -532,17 +523,10 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 };
                 match build_core_config(profile, &state.settings, &rules, &state.profiles, "", host)
                 {
-                    Ok(built) => {
-                        let cfg_text =
-                            serde_json::to_string_pretty(&built.config).unwrap_or_default();
-                        let required: Vec<String> =
-                            kasumi_core::readiness::required_geo_assets(engine, &cfg_text)
-                                .into_iter()
-                                .map(str::to_owned)
-                                .collect();
-                        // WebUI cannot verify local geo assets, so required ones are
-                        // reported as missing (safe default, same as a missing file).
-                        check.set_missing_geo_assets(required);
+                    Ok(_built) => {
+                        // Asset presence cannot be verified here: the WebUI has no asset
+                        // inventory in the bridge. A follow-up should add that inventory
+                        // and report MissingGeoAssets like the backend does.
                     }
                     Err(message) => check.set_config_error(message),
                 }

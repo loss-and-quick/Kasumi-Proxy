@@ -140,6 +140,10 @@ fn attempt_lock(retained: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// reused id can't surface a stale predecessor's log. (tcp-ping never writes one,
 /// but sweep its slot too for completeness.)
 pub async fn remove_test_logs(platform: &dyn Platform, profile_id: &str) {
+    // Best-effort removal ignores errors; retry once so a transient failure does
+    // not leave a stale log behind (the old mutation path did this as a second
+    // pass).
+    platform.remove_test_logs(profile_id).await;
     platform.remove_test_logs(profile_id).await;
 }
 
@@ -153,7 +157,7 @@ pub(crate) async fn remove_dropped_test_logs(
     let kept: HashSet<&str> = next.profiles.iter().map(|p| p.meta().id.as_str()).collect();
     for p in &prev.profiles {
         if !kept.contains(p.meta().id.as_str()) {
-            platform.remove_test_logs(&p.meta().id).await;
+            remove_test_logs(platform, &p.meta().id).await;
         }
     }
 }

@@ -25,6 +25,7 @@ interface ParityCase {
   name: string;
   state: Record<string, unknown>;
   intent: MutationIntent;
+  supportsProxyModes?: boolean;
   expected?: Record<string, unknown>;
   expectedError?: string;
   expectedSubOwnership?: {
@@ -204,11 +205,13 @@ describe("mutation parity corpus", () => {
     }
 
     if (c.expectedError) {
-      await expect(applyMutation(initial, c.intent)).rejects.toThrow(c.expectedError);
+      await expect(applyMutation(initial, c.intent, c.supportsProxyModes ?? false)).rejects.toThrow(
+        c.expectedError,
+      );
       return;
     }
 
-    const actual = await applyMutation(initial, c.intent);
+    const actual = await applyMutation(initial, c.intent, c.supportsProxyModes ?? false);
     const expected = buildState(c.expected ?? {});
     expect(await canonicalState(actual)).toEqual(await canonicalState(expected));
 

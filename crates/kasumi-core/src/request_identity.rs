@@ -246,18 +246,28 @@ pub struct RequestIdentityPlan<'a> {
 /// Build the inputs for a request-identity resolution: the effective identity
 /// input (falling back to stored defaults), the stored provider meta gated to the
 /// subscription's current URL, and the keys the subscription is allowed to send.
+///
+/// `stored_source_url` is the URL the stored meta was fetched for. Pass `Some`
+/// when it is known (the backend reads it from disk) so the meta is used only when
+/// it still belongs to the subscription's current URL; pass `None` when the source
+/// is unknown (the WASM bridge receives meta entries without a source URL) to skip
+/// the URL gate rather than fabricate a match.
 pub fn plan_request_identity<'a>(
     state: &'a crate::state::AppState,
     sub_id: Option<&str>,
     input: Option<IdentityInput>,
-    stored: Option<&'a crate::sub_ingest::StoredSubMeta>,
+    stored_meta: Option<&'a MetaMap>,
+    stored_source_url: Option<&str>,
 ) -> RequestIdentityPlan<'a> {
     let sub = sub_id.and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
     let input =
         input.unwrap_or_else(|| IdentityInput::stored(&state.settings.request_identity, sub));
-    let meta = sub
-        .and_then(|s| crate::sub_ingest::stored_for_url(stored, &s.url))
-        .map(|s| &s.meta);
+    let meta = sub.and_then(|s| match (stored_meta, stored_source_url) {
+        (Some(meta), Some(source_url)) => (source_url == s.url).then_some(meta),
+        // Source URL unknown: cannot prove the meta is stale, so keep it.
+        (Some(meta), None) => Some(meta),
+        (None, _) => None,
+    });
     let consented = sub.map_or_else(Vec::new, |s| crate::sub_changes::consented_keys(s, meta));
     RequestIdentityPlan {
         input,
@@ -1035,7 +1045,13 @@ mod tests {
             content_disposition: None,
         };
 
-        let plan = plan_request_identity(&state, Some("s1"), None, Some(&stored));
+        let plan = plan_request_identity(
+            &state,
+            Some("s1"),
+            None,
+            Some(&stored.meta),
+            Some(stored.source_url.as_str()),
+        );
         assert!(plan.meta.is_none());
         assert!(plan.consented.is_empty());
 
@@ -1047,7 +1063,17 @@ mod tests {
             meta: matching_meta,
             content_disposition: None,
         };
-        let plan = plan_request_identity(&state, Some("s1"), None, Some(&matching));
+        let plan = plan_request_identity(
+            &state,
+            Some("s1"),
+            None,
+            Some(&matching.meta),
+            Some(matching.source_url.as_str()),
+        );
+        assert!(plan.meta.is_some());
+
+        // Source URL unknown: the gate cannot be applied, so keep the meta.
+        let plan = plan_request_identity(&state, Some("s1"), None, Some(&matching.meta), None);
         assert!(plan.meta.is_some());
     }
 }
