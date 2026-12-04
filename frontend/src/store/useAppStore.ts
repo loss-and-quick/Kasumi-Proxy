@@ -735,18 +735,7 @@ export const useAppStore = create<Store>((set, get) => {
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
     try {
       const state = await bridge.readState();
-      set({
-        profiles: state.profiles,
-        groups: state.groups,
-        subscriptions: state.subscriptions,
-        ruleBlocks: state.ruleBlocks,
-        routes: state.routes,
-        assetFiles: state.assetFiles,
-        settings: mergeSettings(state.settings),
-        activeId: state.activeId,
-      });
-      refreshCoreResolutions(state.profiles);
-      get().refreshReadiness();
+      applyState(state);
     } catch {
       return;
     }

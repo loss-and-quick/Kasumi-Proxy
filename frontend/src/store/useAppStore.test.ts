@@ -3114,5 +3114,61 @@ describe("useAppStore", () => {
       expect(p1Result?.ping ?? null).toBeNull();
       expect(p1Result?.pingMeasuredAt ?? null).toBeNull();
     });
+
+    it("prunes removed profiles from persisted results after headless sub apply", async () => {
+      let push: ((info: SubAppliedEvent) => void) | null = null;
+      bridge.onSubApplied.mockImplementation((cb) => {
+        push = cb;
+        return () => {};
+      });
+
+      const q = makeVless({ meta: { id: "q" } });
+      const n = makeVless({ meta: { id: "n" } });
+      const removed = Array.from({ length: 499 }, (_, i) => makeVless({ meta: { id: `r${i}` } }));
+      const allProfiles = [q, ...removed];
+
+      const results: Record<
+        string,
+        { ping: number; speed: null; pingMeasuredAt: number; speedMeasuredAt: null }
+      > = {
+        q: { ping: 10, speed: null, pingMeasuredAt: 1_000, speedMeasuredAt: null },
+      };
+      for (let i = 0; i < removed.length; i++) {
+        results[`r${i}`] = {
+          ping: 20 + i,
+          speed: null,
+          pingMeasuredAt: 2_000 + i,
+          speedMeasuredAt: null,
+        };
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, results }));
+      bridge.readState.mockResolvedValue(makeState({ profiles: allProfiles }));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.q?.ping).toBe(10);
+
+      bridge.readState.mockResolvedValue(makeState({ profiles: [q, n] }));
+      (push as unknown as (info: SubAppliedEvent) => void)({
+        subId: "s1",
+        remarks: "Sub",
+        count: 2,
+      });
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["q", "n"]);
+      });
+
+      const afterApply = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as {
+        results: Record<string, unknown>;
+      } | null;
+      expect(Object.keys(afterApply?.results ?? {}).sort()).toEqual(["q"]);
+
+      bridge.ping.mockResolvedValueOnce(77);
+      await useAppStore.getState().testProfile("n", "tcpPing");
+
+      const afterFresh = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as {
+        results: Record<string, unknown>;
+      } | null;
+      expect(Object.keys(afterFresh?.results ?? {}).sort()).toEqual(["n", "q"]);
+      expect(useAppStore.getState().testResults.q?.ping).toBe(10);
+    });
   });
 });
