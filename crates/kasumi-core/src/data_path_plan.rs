@@ -127,6 +127,11 @@ pub struct DataPathPlan {
     /// process can tell what the core dials. `None` in a plan built without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// The user's TUN-exclude CIDRs (e.g. docker bridge networks) from the settings this
+    /// plan was resolved from, so a start escapes them without reading the state again
+    /// after the old core has been torn down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_cidrs: Vec<String>,
 }
 
 impl DataPathPlan {
@@ -159,6 +164,7 @@ impl DataPathPlan {
             tun,
             ports: LocalPorts::from_settings(s),
             profile_id: None,
+            exclude_cidrs: s.tun_exclude_cidrs(),
         }
     }
 
@@ -245,6 +251,65 @@ mod tests {
         s.tun_by_core.insert(CoreEngine::Xray, tun);
         s.tun_by_core.insert(CoreEngine::SingBox, tun);
         s
+    }
+
+    #[test]
+    fn a_change_of_tun_exclusions_needs_a_restart_behind_an_external_tun() {
+        use crate::core_config::CoreConfig;
+
+        let s = settings(TunEngine::Hev, ProxyMode::Tun);
+        let plan = DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP);
+        assert!(plan.external().is_some(), "hev runs as an external helper");
+
+        // The exclusions never reach the core config: only the plan knows them, so only the
+        // plan can say the running session's bypass routes are stale.
+        let config = CoreConfig {
+            plan: plan.clone(),
+            tun: TunEngine::Hev,
+            config: serde_json::json!({ "same": true }),
+        };
+        let mut changed = s.clone();
+        changed.tun_exclude_addresses = Some("10.0.0.0/8".into());
+        let next = CoreConfig {
+            plan: DataPathPlan::resolve(CoreEngine::Xray, &changed, DESKTOP),
+            ..config.clone()
+        };
+        assert!(crate::core_config::active_config_changed(&config, &next));
+
+        // Without an external helper nothing is built from them, so nothing is stale.
+        let mut none = settings(TunEngine::Hev, ProxyMode::ProxyOnly);
+        let plain = CoreConfig {
+            plan: DataPathPlan::resolve(CoreEngine::Xray, &none, DESKTOP),
+            ..config.clone()
+        };
+        none.tun_exclude_addresses = Some("10.0.0.0/8".into());
+        let plain_next = CoreConfig {
+            plan: DataPathPlan::resolve(CoreEngine::Xray, &none, DESKTOP),
+            ..plain.clone()
+        };
+        assert!(plain.plan.external().is_none());
+        assert!(!crate::core_config::active_config_changed(
+            &plain,
+            &plain_next
+        ));
+    }
+
+    #[test]
+    fn the_plan_carries_the_tun_exclusions_of_the_settings_it_resolved() {
+        let mut s = AdvancedSettings::default();
+        assert!(
+            DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP)
+                .exclude_cidrs
+                .is_empty()
+        );
+
+        // Resolved from the settings the start was allowed on, so the executor escapes
+        // these without reading the state again after the old core is gone.
+        s.tun_exclude_addresses = Some("10.0.0.0/8\n192.168.0.0/16".into());
+        assert_eq!(
+            DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP).exclude_cidrs,
+            vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
+        );
     }
 
     #[test]

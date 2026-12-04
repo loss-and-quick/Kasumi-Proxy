@@ -1494,6 +1494,7 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("importBackup"),
 	backup: AppState_SerializeSchema,
 	mode: ImportModeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("listApps"),
 }), z.object({
@@ -1505,6 +1506,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("mutate"),
 	intent: MutationIntent_SerializeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("openUrl"),
 	url: z.string(),
@@ -1811,6 +1813,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 	cmd: z.literal("importBackup"),
 	backup: AppState_DeserializeSchema,
 	mode: ImportModeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("listApps"),
 }), z.object({
@@ -1822,6 +1825,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("mutate"),
 	intent: MutationIntent_DeserializeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("openUrl"),
 	url: z.string(),

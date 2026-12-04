@@ -103,8 +103,8 @@ export const bridge: Bridge = {
   async readState() {
     return (await loadBridge()).readState();
   },
-  async mutate(intent) {
-    return (await loadBridge()).mutate(intent);
+  async mutate(intent, requestId) {
+    return (await loadBridge()).mutate(intent, requestId);
   },
   async fetchSubscription(url, opts) {
     return (await loadBridge()).fetchSubscription(url, opts);
@@ -227,7 +227,7 @@ export const bridge: Bridge = {
   async exportBackup() {
     return (await loadBridge()).exportBackup();
   },
-  async importBackup(backup, mode) {
-    return (await loadBridge()).importBackup(backup, mode);
+  async importBackup(backup, mode, requestId) {
+    return (await loadBridge()).importBackup(backup, mode, requestId);
   },
 };

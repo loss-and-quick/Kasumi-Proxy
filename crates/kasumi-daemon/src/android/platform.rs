@@ -2,7 +2,6 @@
 //! owning only the OS-specific parts — routing, sysctl locks, `/dev/net/tun`, and
 //! the per-uid app filter.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -170,10 +169,6 @@ async fn getprop(name: &str) -> String {
     run_out(&["getprop", name]).await.1.trim().to_owned()
 }
 
-fn app_state_path() -> String {
-    format!("{DATADIR}/app-state.json")
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -200,24 +195,56 @@ async fn set_failed(reason: &str) {
 }
 
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
-    kasumi_backend::state::read_state_shell(Path::new(&app_state_path()))
+    // The platform owns the file primitives, and the daemon's is trivial to build; a
+    // caller with no instance (the tethering watcher) goes through it all the same.
+    kasumi_backend::state::read_state_shell(&AndroidPlatform::new(), &backend_paths())
         .await
         .map(|s| s.settings)
 }
 
-async fn read_app_filter() -> AppFilter {
-    match read_settings().await {
-        Some(s) => AppFilter {
-            capture_mode: s.app_capture_mode,
-            entries: s.app_filter,
-            strict: s.strict_route,
-        },
-        None => AppFilter {
-            capture_mode: Default::default(),
-            entries: BTreeMap::new(),
-            strict: false,
-        },
-    }
+/// The saved per-app capture settings, or `None` when the state they live in cannot be
+/// read — which the callers must tell apart from "the user captured no app in
+/// particular": substituting an empty filter drops every bypass app's local guards.
+async fn read_app_filter() -> Option<AppFilter> {
+    read_settings().await.map(|s| AppFilter {
+        capture_mode: s.app_capture_mode,
+        entries: s.app_filter,
+        strict: s.strict_route,
+    })
+}
+
+/// The filter the routing rules were last installed with: a refresh that cannot read
+/// the settings keeps the installed policy instead of replacing it with nothing.
+static INSTALLED_FILTER: std::sync::Mutex<Option<AppFilter>> = std::sync::Mutex::new(None);
+
+fn installed_filter() -> AppFilter {
+    INSTALLED_FILTER
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .unwrap_or_default()
+}
+
+/// The filter the plan itself routes with, when it carries one: it was resolved from
+/// the same saved state as the config, so the guards cannot disagree with the routing.
+fn plan_filter(plan: &DataPathPlan) -> Option<AppFilter> {
+    let TunPlan::External(ext) = &plan.tun else {
+        return None;
+    };
+    ext.uid_filter.as_ref().map(|f| AppFilter {
+        capture_mode: f.capture_mode,
+        entries: f.entries.clone(),
+        strict: f.strict,
+    })
+}
+
+/// The filter the guards are installed from: the plan's own when it carries one, else
+/// the settings as they were read before the start (`None` = they could not be read),
+/// else whatever is installed — never an empty map standing in for a failed read.
+fn guard_filter(plan: &DataPathPlan, from_settings: Option<AppFilter>) -> AppFilter {
+    plan_filter(plan)
+        .or(from_settings)
+        .unwrap_or_else(installed_filter)
 }
 
 async fn http_port() -> u16 {
@@ -235,8 +262,11 @@ pub(super) async fn read_iface(file: &str) -> Option<String> {
 }
 
 /// (Re)install the per-app guards for the running data path: its local proxy
-/// ports and the tun devices it brought up (see `routing::guard_rules`).
-async fn refresh_guards(ports: &LocalPorts) {
+/// ports and the tun devices it brought up (see `routing::guard_rules`), for the apps
+/// `filter` keeps outside the proxy. Nothing is read here: the start resolved the
+/// filter before the core came up, so a read that fails now cannot wipe the guards of
+/// every bypass app while the core keeps running.
+async fn refresh_guards(ports: &LocalPorts, filter: &AppFilter) {
     let ports = [ports.socks, ports.http, ports.force];
     let tun = read_iface(TUN_IFACE_FILE).await;
     let tun2 = read_iface(TUN2_IFACE_FILE).await;
@@ -244,7 +274,10 @@ async fn refresh_guards(ports: &LocalPorts) {
         .into_iter()
         .flatten()
         .collect();
-    apply_guards(&read_app_filter().await, &ports, &tuns).await;
+    apply_guards(filter, &ports, &tuns).await;
+    if let Ok(mut installed) = INSTALLED_FILTER.lock() {
+        *installed = Some(filter.clone());
+    }
 }
 
 async fn ensure_tun_node() {
@@ -378,15 +411,10 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
     if let Some(tun) = &tun_iface {
         lock_tun_iface(tun).await;
     }
-    // Route exactly the filter the plan was resolved with.
-    let filter = match &ext.uid_filter {
-        Some(f) => AppFilter {
-            capture_mode: f.capture_mode,
-            entries: f.entries.clone(),
-            strict: f.strict,
-        },
-        None => read_app_filter().await,
-    };
+    // Route exactly the filter the plan was resolved with; without one, the settings
+    // are the only source, and a read that fails keeps what is installed rather than
+    // routing every bypass app through the proxy.
+    let filter = guard_filter(plan, read_app_filter().await);
     let rs = RoutingState {
         tun_iface,
         tun2_iface: iface_of(TunSlot::Force),
@@ -428,6 +456,7 @@ async fn fail(reason: &str) -> anyhow::Result<()> {
 async fn start_inner(
     platform: &AndroidPlatform,
     plan: &DataPathPlan,
+    guards: &AppFilter,
     bin: &str,
     cfg: &str,
     log: &str,
@@ -522,7 +551,7 @@ async fn start_inner(
     // own iptables during startup and shells `iptables` without `-w`. Another holder
     // of the global xtables.lock (netd) can still fail that start; the loop above
     // retries it.
-    refresh_guards(&plan.ports).await;
+    refresh_guards(&plan.ports, guards).await;
     // Hotspot / tethering clients, if the user asked for them (watches the setting
     // and the tethering interfaces for as long as the data path runs).
     start_tether_watcher(if native {
@@ -590,6 +619,10 @@ impl Platform for AndroidPlatform {
         HOST
     }
 
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        tokio::fs::File::open(dir).await?.sync_all().await
+    }
+
     async fn boot_init(&self) -> anyhow::Result<()> {
         silent(&["mkdir", "-p", RUN_DIR]).await;
         // The route tables netd manages must exist before we touch ip rules/sysctl.
@@ -636,11 +669,17 @@ impl Platform for AndroidPlatform {
             plan.mode,
             plan.tun
         );
+        // The filter the guards will be installed from, read once here — before the core
+        // is up. A refresh after the start must not re-read the state: if that read
+        // fails, every bypass app would lose its local guards while the core keeps
+        // running (see `refresh_guards`). Without a plan filter the settings are the
+        // source; a failed read keeps whatever is installed.
+        let guards = guard_filter(plan, read_app_filter().await);
         write_state(&plan.state(RunState::Connecting)).await;
         ensure_tun_node().await;
 
         let (bin, cfg, log) = core_files(plan.engine);
-        if let Err(e) = start_inner(self, plan, bin, &cfg, &log).await {
+        if let Err(e) = start_inner(self, plan, &guards, bin, &cfg, &log).await {
             ks_error!(Area::Platform, "data-path start failed: {e}");
             // Roll back the half-built data-path so a failed start leaves no orphans.
             let already_failed = read_state()
@@ -678,7 +717,7 @@ impl Platform for AndroidPlatform {
         let rs = RoutingState {
             tun_iface: read_iface(TUN_IFACE_FILE).await,
             tun2_iface: read_iface(TUN2_IFACE_FILE).await,
-            filter: read_app_filter().await,
+            filter: read_app_filter().await.unwrap_or_else(installed_filter),
             socks_port: read_state()
                 .await
                 .map(|d| d.socks_port)
@@ -969,6 +1008,7 @@ mod tests {
     use super::*;
     use kasumi_core::core::owns_native_tun;
     use kasumi_core::state::AppFilterMode;
+    use std::collections::BTreeMap;
 
     // The FATAL line sing-box logged when netd held the lock (#189).
     const ANDROID_LOCK_LOG: &str = "FATAL[0000] start service: start inbound/tun[tun-in]: \
@@ -999,6 +1039,45 @@ mod tests {
                 .insert("org.game:10200".into(), AppFilterMode::ForceProxy);
         }
         DataPathPlan::resolve(engine, &s, HOST)
+    }
+
+    #[test]
+    fn guards_keep_the_installed_filter_when_the_settings_cannot_be_read() {
+        // The plan carries the filter it routed with, so the guards come from the same
+        // snapshot as the config — nothing is read once the core is up.
+        let p = plan(CoreEngine::Xray, TunEngine::Hev, true, 0);
+        let guards = guard_filter(&p, None);
+        assert_eq!(
+            guards.entries.get("org.game:10200"),
+            Some(&AppFilterMode::ForceProxy)
+        );
+
+        // A plan without a filter of its own (a native tun) and an unreadable pair: the
+        // installed policy stays, instead of an empty map dropping every bypass app's
+        // local guards.
+        let installed = AppFilter {
+            entries: BTreeMap::from([("org.bank:10123".into(), AppFilterMode::Bypass)]),
+            ..Default::default()
+        };
+        *INSTALLED_FILTER.lock().unwrap() = Some(installed);
+        let native = plan(CoreEngine::SingBox, TunEngine::SingboxTun, false, 0);
+        assert!(plan_filter(&native).is_none());
+        assert_eq!(
+            guard_filter(&native, None).entries.get("org.bank:10123"),
+            Some(&AppFilterMode::Bypass)
+        );
+        // Settings that could be read still win over the installed policy.
+        let fresh = AppFilter {
+            entries: BTreeMap::from([("org.other:10100".into(), AppFilterMode::Bypass)]),
+            ..Default::default()
+        };
+        assert_eq!(
+            guard_filter(&native, Some(fresh))
+                .entries
+                .get("org.other:10100"),
+            Some(&AppFilterMode::Bypass)
+        );
+        *INSTALLED_FILTER.lock().unwrap() = None;
     }
 
     #[test]

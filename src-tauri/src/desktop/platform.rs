@@ -71,6 +71,9 @@ pub(crate) trait DesktopOs: Send + Sync {
 
     /// OS name and release, a generic model and the UI locale.
     async fn device_facts(&self) -> DeviceFacts;
+
+    /// Flush a directory entry so renames into or out of it survive a power loss.
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
 }
 
 pub struct DesktopPlatform {
@@ -147,20 +150,10 @@ impl DesktopPlatform {
     }
 
     async fn http_port(&self) -> u16 {
-        kasumi_backend::state::read_state_shell(&self.p.backend.app_state)
+        kasumi_backend::state::read_state_shell(self, &self.p.backend)
             .await
             .and_then(|s| s.settings.local_http_port)
             .unwrap_or(DEFAULT_LOCAL_HTTP_PORT)
-    }
-
-    /// The user's TUN-exclude CIDRs (e.g. docker bridge networks) from the saved
-    /// settings, parsed into a list. Empty when unset — the proxy-server bypass
-    /// still applies on its own.
-    async fn tun_exclude_cidrs(&self) -> Vec<String> {
-        kasumi_backend::state::read_state_shell(&self.p.backend.app_state)
-            .await
-            .map(|s| s.settings.tun_exclude_cidrs())
-            .unwrap_or_default()
     }
 
     async fn core_version(&self, engine: CoreEngine) -> Option<String> {
@@ -321,8 +314,11 @@ impl DesktopPlatform {
         // resolvers stay off the tun.
         let escapes = can_escape_tun();
         let capture_dns = escapes && engine == CoreEngine::Xray;
-        let bypass =
-            routing::bypass_cidrs(&servers, &self.tun_exclude_cidrs().await, !capture_dns).await;
+        // From the plan, which was resolved from the same saved state as the config:
+        // re-reading it here would run after the old core was torn down, where a
+        // concurrent save can leave a marker the strict read refuses.
+        let exclude_cidrs = plan.exclude_cidrs.clone();
+        let bypass = routing::bypass_cidrs(&servers, &exclude_cidrs, !capture_dns).await;
 
         // Every outbound the core dials the network with (servers + direct) must
         // escape the tun instead of looping back through the external tun helper.
@@ -453,6 +449,10 @@ impl Platform for DesktopPlatform {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
         }
+    }
+
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.os.sync_dir(dir).await
     }
 
     async fn set_os_proxy(&self, mode: ProxyMode, plan: &DataPathPlan) {

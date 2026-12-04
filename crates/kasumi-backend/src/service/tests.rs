@@ -8,9 +8,12 @@ use kasumi_core::enums::CoreEngine;
 use kasumi_core::state::{ProxyMode, default_app_state};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
+
+/// The request id these tests' client sends. A retry of the same edit repeats it.
+const REQ: &str = "req-1";
 
 /// Records lifecycle calls and reports a running state on demand.
 struct RecordingPlatform {
@@ -42,6 +45,20 @@ struct RecordingPlatform {
     core_dead: AtomicBool,
     /// The profile the recorded data path names, as a fresh process would read it.
     recorded_profile: StdMutex<Option<String>>,
+    /// A countdown of `sync_dir` calls before one fails (0 = fail the next call).
+    fail_sync_after: StdMutex<Option<usize>>,
+    /// When set, the next durable write fails at its flush.
+    fail_flush: AtomicBool,
+    /// State files whose next read fails, by file name.
+    fail_reads: StdMutex<Vec<String>>,
+    /// Reads of `app-state.json` through the platform: the shell a status frame reads,
+    /// which a cached frame must not repeat.
+    shell_reads: AtomicUsize,
+    /// The core config each `start_data_path` found on disk, in call order: what the
+    /// restarted core was actually given.
+    started_configs: StdMutex<Vec<String>>,
+    /// How many injected `sync_dir` failures actually fired.
+    sync_failures: AtomicUsize,
 }
 
 impl RecordingPlatform {
@@ -78,9 +95,43 @@ impl RecordingPlatform {
                 fail_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
+                fail_sync_after: StdMutex::new(None),
+                fail_flush: AtomicBool::new(false),
+                fail_reads: StdMutex::new(vec![]),
+                shell_reads: AtomicUsize::new(0),
+                started_configs: StdMutex::new(vec![]),
+                sync_failures: AtomicUsize::new(0),
             }),
             dir,
         )
+    }
+    /// Fail one `sync_dir` call after `skip` successful ones.
+    fn fail_next_sync_dir(&self, skip: usize) {
+        *self.fail_sync_after.lock().unwrap() = Some(skip);
+    }
+
+    /// Make the next durable write fail at its flush, before the rename publishes it.
+    fn fail_file_flush(&self) {
+        self.fail_flush.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse the next read of the state file with this file name.
+    fn fail_state_file_read(&self, name: &str) {
+        self.fail_reads.lock().unwrap().push(name.to_owned());
+    }
+
+    /// How many injected `sync_dir` failures fired so far.
+    fn sync_failures(&self) -> usize {
+        self.sync_failures.load(Ordering::SeqCst)
+    }
+
+    /// Reads of the app-state shell performed through the platform so far.
+    fn shell_reads(&self) -> usize {
+        self.shell_reads.load(Ordering::SeqCst)
+    }
+    /// The core config each start was handed, in call order.
+    fn started_configs(&self) -> Vec<String> {
+        self.started_configs.lock().unwrap().clone()
     }
     fn log(&self, s: &str) {
         self.calls.lock().unwrap().push(s.into());
@@ -106,6 +157,12 @@ impl Platform for RecordingPlatform {
     }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
+        let cfg = match plan.engine {
+            kasumi_core::enums::CoreEngine::SingBox => &self.paths.singbox_config,
+            kasumi_core::enums::CoreEngine::Xray => &self.paths.xray_config,
+        };
+        let text = tokio::fs::read_to_string(cfg).await.unwrap_or_default();
+        self.started_configs.lock().unwrap().push(text);
         *self.started.lock().unwrap() = Some(plan.clone());
         if self.hold_start.load(Ordering::SeqCst) {
             self.entered.notify_one();
@@ -182,6 +239,49 @@ impl Platform for RecordingPlatform {
             http_port: 0,
             force_port: port,
         })
+    }
+    fn fail_file_flush(&self) -> bool {
+        self.fail_flush.swap(false, Ordering::SeqCst)
+    }
+
+    fn fail_state_file_read(&self, path: &std::path::Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut armed = self.fail_reads.lock().unwrap();
+        match armed.iter().position(|n| *n == name) {
+            Some(i) => {
+                armed.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+    async fn read_file(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+        if Platform::fail_state_file_read(self, path) {
+            return Err(std::io::Error::other("injected read failure"));
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == "app-state.json")
+        {
+            self.shell_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+        let mut guard = self.fail_sync_after.lock().unwrap();
+        if let Some(remaining) = *guard {
+            if remaining == 0 {
+                *guard = None;
+                self.sync_failures.fetch_add(1, Ordering::SeqCst);
+                return Err(std::io::Error::other("injected sync_dir failure"));
+            }
+            *guard = Some(remaining - 1);
+        }
+        Ok(())
     }
 }
 
@@ -348,9 +448,11 @@ async fn concurrent_mutations_serialize_without_lost_update() {
     // one overwrites the other. The lock must settle them to both profiles.
     let (r1, r2) = tokio::join!(
         svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
             intent: Box::new(MutationIntent::AddProfiles { profiles: vec![a] }),
         }),
         svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
             intent: Box::new(MutationIntent::AddProfiles { profiles: vec![b] }),
         }),
     );
@@ -382,7 +484,7 @@ async fn importing_a_backup_reports_the_profiles_left_out() {
         { "protocol": "vless", "meta": { "id": "broken" } },
     ]);
     let cmd: Command = serde_json::from_value(serde_json::json!({
-        "cmd": "importBackup", "backup": backup, "mode": "merge"
+        "cmd": "importBackup", "backup": backup, "mode": "merge", "requestId": "req-1"
     }))
     .unwrap();
     let Response::BackupRestored(restored) = svc.dispatch(cmd).await.unwrap() else {
@@ -398,12 +500,18 @@ async fn importing_a_backup_reports_the_profiles_left_out() {
 
 /// Mutate the persisted settings through the service (the UI's write path).
 async fn set_settings(svc: &Service, edit: impl FnOnce(&mut kasumi_core::state::AdvancedSettings)) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let request = format!(
+        "settings-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let Response::State(state) = svc.dispatch(Command::ReadState).await.unwrap() else {
         panic!()
     };
     let mut settings = state.settings.clone();
     edit(&mut settings);
     svc.dispatch(Command::Mutate {
+        request_id: request,
         intent: Box::new(kasumi_core::mutate::MutationIntent::SetSettings {
             settings: Box::new(settings),
         }),
@@ -414,6 +522,18 @@ async fn set_settings(svc: &Service, edit: impl FnOnce(&mut kasumi_core::state::
 
 async fn pending_restart(svc: &Service) -> bool {
     svc.current_status().await.unwrap().pending_restart
+}
+
+/// Join a test's background task, failing the test instead of hanging when it never
+/// finishes, and aborting it so the failure is not hidden behind a leaked task.
+async fn join_bounded<T>(handle: &mut tokio::task::JoinHandle<T>, what: &str) -> T {
+    match tokio::time::timeout(Duration::from_secs(10), &mut *handle).await {
+        Ok(joined) => joined.unwrap_or_else(|e| panic!("{what} panicked: {e}")),
+        Err(_) => {
+            handle.abort();
+            panic!("{what} did not finish");
+        }
+    }
 }
 
 #[tokio::test]
@@ -686,6 +806,99 @@ async fn stop_blocks_live_os_proxy_reenable_during_and_after_failed_stop() {
 }
 
 #[tokio::test]
+async fn a_config_that_cannot_be_published_leaves_the_core_running() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    // The launch config is published through the platform, after validation and before
+    // the old core is stopped: a publish that fails must leave the running data path
+    // alone instead of tearing it down for a start that cannot finish.
+    platform.fail_file_flush();
+    let refused = svc
+        .dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.0, "injected write failure",
+        "the publish itself has to be what failed, not a step before it"
+    );
+    let calls = platform.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("stop:")),
+        "the core was stopped before the config was published: {calls:?}"
+    );
+    assert!(platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_failed_stop_reconciles_under_the_state_write_lock() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    platform.hold_stop.store(true, Ordering::SeqCst);
+    let mut restarting = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.dispatch(Command::Restart { profile_id: None }).await }
+    });
+    tokio::select! {
+        () = platform.stop_entered.notified() => {}
+        finished = &mut restarting => {
+            panic!("the restart finished before it reached the stop: {finished:?}");
+        }
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("the restart never reached stop_data_path");
+        }
+    }
+
+    // Reads of the saved state from this point on belong to the reconcile.
+    let reads_before = platform.shell_reads();
+    // Stand in for a mutation in its commit: the reconcile a failing stop runs reads the
+    // saved pair and compares it with the running path, so it must not run beside a save
+    // that sets the flag — that comparison could clear it again.
+    let guard = match tokio::time::timeout(Duration::from_secs(10), svc.state_write.lock()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            // A restart that keeps the lock while it waits in `stop_data_path` would hold
+            // this acquisition forever, so the task is aborted rather than waited on.
+            restarting.abort();
+            panic!("the restart kept the state-write lock while the stop was paused");
+        }
+    };
+    platform.stop_release.notify_one();
+    for _ in 0..256 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !restarting.is_finished(),
+        "the reconcile ran without the state-write lock"
+    );
+    // The task being unfinished is not proof on its own — a read that already started and
+    // is merely waiting on I/O would look the same. The reconcile must not have started a
+    // read of the saved state while the lock is held.
+    assert_eq!(
+        platform.shell_reads(),
+        reads_before,
+        "the reconcile read the saved state without the state-write lock"
+    );
+    drop(guard);
+    assert!(join_bounded(&mut restarting, "restart").await.is_err());
+    assert!(
+        platform.shell_reads() > reads_before,
+        "the reconcile never read the saved state after the lock was released"
+    );
+}
+
+#[tokio::test]
 async fn a_manual_geo_download_flags_pending_restart_only_when_it_changes() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
@@ -827,6 +1040,7 @@ async fn restoring_the_active_profile_after_a_mode_only_change_clears_pending_re
 
     // Dropping the saved selection makes the running core stale.
     svc.dispatch(Command::Mutate {
+        request_id: REQ.into(),
         intent: Box::new(kasumi_core::mutate::MutationIntent::SetActive { id: None }),
     })
     .await
@@ -879,6 +1093,7 @@ async fn seed_two(platform: &RecordingPlatform) {
 /// UI profile switch.
 async fn save_active(svc: &Service, id: &str) {
     svc.dispatch(Command::Mutate {
+        request_id: "req-1".into(),
         intent: Box::new(kasumi_core::mutate::MutationIntent::SetActive {
             id: Some(id.into()),
         }),
@@ -1577,6 +1792,7 @@ async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
         let svc = Arc::clone(&svc);
         async move {
             svc.dispatch(Command::Mutate {
+                request_id: REQ.into(),
                 intent: Box::new(MutationIntent::UpsertSub {
                     subscription: Box::new(revoked),
                     original: Some(Box::new(original)),
@@ -1690,6 +1906,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     edited.allow_provider_configs = false;
     let Response::State(after) = svc
         .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
             intent: Box::new(MutationIntent::UpsertSub {
                 subscription: Box::new(edited.clone()),
                 original: Some(Box::new(make_sub())),
@@ -1736,6 +1953,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
 
     let Response::State(after2) = svc2
         .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
             intent: Box::new(MutationIntent::UpsertSub {
                 subscription: Box::new(edited),
                 original: Some(Box::new(make_sub())),
@@ -1749,4 +1967,1947 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     };
     assert_eq!(after2.active_id.as_deref(), Some("fallback"));
     assert!(pending_restart(&svc2).await);
+}
+
+#[tokio::test]
+async fn service_mutate_and_merge_fail_closed_while_replace_recovers_corrupt_state() {
+    use kasumi_core::mutate::{Backup, ImportMode, MutationIntent};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let valid_profiles = serde_json::to_vec(&vec![sample_vless()]).unwrap();
+    tokio::fs::write(&platform.paths.app_state, b"{ not json")
+        .await
+        .unwrap();
+    tokio::fs::write(&platform.paths.profiles, &valid_profiles)
+        .await
+        .unwrap();
+    let orphan_log = platform
+        .paths
+        .retained_test_log("orphan-id", kasumi_core::contract::TestKind::RealPing);
+    tokio::fs::write(&orphan_log, b"stale log\n").await.unwrap();
+
+    let mut restored_profile = sample_vless();
+    restored_profile.meta_mut().id = "restored-1".into();
+    let mut incoming = default_app_state();
+    incoming.profiles = vec![restored_profile];
+    incoming.active_id = Some("restored-1".into());
+    incoming.settings.local_socks_port = Some(10908);
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(
+        svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(MutationIntent::SetActive { id: None }),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(MutationIntent::ImportBackup {
+                incoming: Box::new(incoming.clone()),
+                mode: ImportMode::Replace,
+            }),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        svc.dispatch(Command::ImportBackup {
+            request_id: REQ.into(),
+            backup: Box::new(Backup {
+                state: incoming.clone(),
+                skipped_profiles: 0,
+            }),
+            mode: ImportMode::Merge,
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        tokio::fs::read(&platform.paths.app_state).await.unwrap(),
+        b"{ not json"
+    );
+    assert_eq!(
+        tokio::fs::read(&platform.paths.profiles).await.unwrap(),
+        valid_profiles
+    );
+    assert!(
+        !platform
+            .paths
+            .data_dir
+            .join("app-state.json.corrupt")
+            .exists()
+    );
+
+    let Response::BackupRestored(restored) = svc
+        .dispatch(Command::ImportBackup {
+            request_id: REQ.into(),
+            backup: Box::new(Backup {
+                state: incoming,
+                skipped_profiles: 2,
+            }),
+            mode: ImportMode::Replace,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected BackupRestored response")
+    };
+    assert_eq!(restored.skipped_profiles, 2);
+    assert_eq!(restored.state.active_id.as_deref(), Some("restored-1"));
+    assert_eq!(restored.state.settings.local_socks_port, Some(10908));
+    assert_eq!(restored.state.profiles.len(), 1);
+    assert_eq!(restored.state.profiles[0].meta().id, "restored-1");
+
+    let Response::State(read_back) = svc.dispatch(Command::ReadState).await.unwrap() else {
+        panic!("expected State response")
+    };
+    assert_eq!(read_back.active_id.as_deref(), Some("restored-1"));
+    assert_eq!(read_back.settings.local_socks_port, Some(10908));
+    assert_eq!(
+        tokio::fs::read(platform.paths.data_dir.join("app-state.json.corrupt"))
+            .await
+            .unwrap(),
+        b"{ not json"
+    );
+    assert_eq!(
+        tokio::fs::read(platform.paths.data_dir.join("profiles.json.corrupt"))
+            .await
+            .unwrap(),
+        valid_profiles
+    );
+    assert!(!orphan_log.exists());
+}
+
+#[tokio::test]
+async fn service_import_backup_replace_stays_fail_closed_when_existing_file_is_unreadable() {
+    use kasumi_core::mutate::{Backup, ImportMode};
+
+    // A directory in place of app-state.json cannot be read to preserve its bytes.
+    let (platform, _d) = RecordingPlatform::new();
+    let valid_profiles = serde_json::to_vec(&vec![sample_vless()]).unwrap();
+    tokio::fs::create_dir_all(&platform.paths.app_state)
+        .await
+        .unwrap();
+    tokio::fs::write(&platform.paths.profiles, &valid_profiles)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let err = svc
+        .dispatch(Command::ImportBackup {
+            request_id: REQ.into(),
+            backup: Box::new(Backup {
+                state: default_app_state(),
+                skipped_profiles: 0,
+            }),
+            mode: ImportMode::Replace,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "app-state.json cannot be read");
+    assert!(platform.paths.app_state.is_dir());
+    assert_eq!(
+        tokio::fs::read(&platform.paths.profiles).await.unwrap(),
+        valid_profiles
+    );
+    assert!(
+        !platform
+            .paths
+            .data_dir
+            .join("profiles.json.corrupt")
+            .exists()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (platform, _d) = RecordingPlatform::new();
+        tokio::fs::write(&platform.paths.app_state, b"{ not json")
+            .await
+            .unwrap();
+        tokio::fs::write(&platform.paths.profiles, &valid_profiles)
+            .await
+            .unwrap();
+        std::fs::set_permissions(
+            &platform.paths.app_state,
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        // Skip the chmod assertion only when running as a privileged user that bypasses 0o000.
+        if tokio::fs::read(&platform.paths.app_state).await.is_err() {
+            let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+            let err = svc
+                .dispatch(Command::ImportBackup {
+                    request_id: REQ.into(),
+                    backup: Box::new(Backup {
+                        state: default_app_state(),
+                        skipped_profiles: 0,
+                    }),
+                    mode: ImportMode::Replace,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, "app-state.json cannot be read");
+            assert!(
+                !platform
+                    .paths
+                    .data_dir
+                    .join("app-state.json.corrupt")
+                    .exists()
+            );
+            assert!(
+                !platform
+                    .paths
+                    .data_dir
+                    .join("profiles.json.corrupt")
+                    .exists()
+            );
+            assert_eq!(
+                tokio::fs::read(&platform.paths.profiles).await.unwrap(),
+                valid_profiles
+            );
+        }
+
+        std::fs::set_permissions(
+            &platform.paths.app_state,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            tokio::fs::read(&platform.paths.app_state).await.unwrap(),
+            b"{ not json"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spawn_background_finishes_interrupted_commit_before_auto_start() {
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let id = prof.meta().id.clone();
+
+    // Initial state has auto_start disabled; an interrupted commit enabled it.
+    let mut initial = default_app_state();
+    initial.profiles = vec![prof.clone()];
+    initial.active_id = Some(id.clone());
+    initial.settings.auto_start = false;
+    crate::state::write_app_state(&*platform, &initial)
+        .await
+        .unwrap();
+
+    let mut staged_state = initial.clone();
+    staged_state.settings.auto_start = true;
+    crate::state::stage(&*platform, &staged_state)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !platform.running.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_background should finish the interrupted commit and auto-start");
+
+    assert!(!platform.paths.app_state.with_extension("commit").exists());
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:"))
+    );
+}
+
+#[tokio::test]
+async fn spawn_background_retries_transient_boot_recovery() {
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let id = prof.meta().id.clone();
+
+    let mut initial = default_app_state();
+    initial.profiles = vec![prof.clone()];
+    initial.active_id = Some(id.clone());
+    initial.settings.auto_start = false;
+    crate::state::write_app_state(&*platform, &initial)
+        .await
+        .unwrap();
+
+    let mut staged_state = initial.clone();
+    staged_state.settings.auto_start = true;
+    crate::state::stage(&*platform, &staged_state)
+        .await
+        .unwrap();
+
+    // The first recovery attempt hits a transient sync_dir failure; the retry must
+    // finish the commit before auto-start reads the pair.
+    platform.fail_next_sync_dir(0);
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !platform.running.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_background should retry transient recovery and auto-start");
+
+    assert!(!platform.paths.app_state.with_extension("commit").exists());
+    assert!(
+        platform.sync_failures() >= 1,
+        "the test must exercise a transient sync_dir failure"
+    );
+}
+
+#[tokio::test]
+async fn spawn_background_gives_up_on_persistent_boot_recovery() {
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let id = prof.meta().id.clone();
+
+    let mut initial = default_app_state();
+    initial.profiles = vec![prof.clone()];
+    initial.active_id = Some(id.clone());
+    initial.settings.auto_start = false;
+    crate::state::write_app_state(&*platform, &initial)
+        .await
+        .unwrap();
+
+    let mut staged_state = initial.clone();
+    staged_state.settings.auto_start = true;
+    crate::state::stage(&*platform, &staged_state)
+        .await
+        .unwrap();
+
+    // Make a staged payload permanently unreadable so every recovery attempt stays
+    // transiently blocked and the marker must remain for an explicit recovery path.
+    let staged_app = platform.paths.app_state.with_extension("staged");
+    tokio::fs::remove_file(&staged_app).await.unwrap();
+    tokio::fs::create_dir_all(&staged_app).await.unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let calls = platform.calls.lock().unwrap().clone();
+            if calls.iter().any(|c| c.starts_with("start:")) {
+                panic!("auto-start must not run while commit recovery is blocked: {calls:?}");
+            }
+            if platform.paths.app_state.with_extension("commit").exists() {
+                // Give the bounded retries time to finish.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("boot recovery should settle");
+
+    assert!(
+        platform.paths.app_state.with_extension("commit").exists(),
+        "a persistently blocked commit must keep its marker"
+    );
+    assert!(
+        !platform.running.load(Ordering::SeqCst),
+        "auto-start must not run while the commit is unfinished"
+    );
+}
+
+#[tokio::test]
+async fn current_status_reports_failed_when_core_running_and_state_unreadable() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Missing state still behaves as before (Connecting when check is on).
+    tokio::fs::remove_file(&platform.paths.app_state)
+        .await
+        .unwrap();
+    tokio::fs::remove_file(&platform.paths.profiles)
+        .await
+        .unwrap();
+    let missing_status = svc.current_status().await.unwrap();
+    assert_eq!(missing_status.service.state, RunState::Connecting);
+    assert_eq!(missing_status.service.error, None);
+
+    // Corrupt app-state.json while core is running reports Failed with the read error.
+    tokio::fs::write(&platform.paths.app_state, b"{ not json")
+        .await
+        .unwrap();
+    let corrupt_status = svc.current_status().await.unwrap();
+    assert_eq!(corrupt_status.service.state, RunState::Failed);
+    assert_eq!(
+        corrupt_status.service.error.as_deref(),
+        Some("app-state.json is not valid JSON")
+    );
+    assert!(corrupt_status.active_id.is_some());
+    // The engine is still there, which is what lets the UI offer Stop while the run
+    // state fails closed on the unreadable pair.
+    assert!(
+        corrupt_status.service.engine.is_some(),
+        "a failed-closed status has to keep naming the running engine"
+    );
+    platform.core_socks.store(10808, Ordering::SeqCst);
+    assert_eq!(
+        svc.probe_connectivity().await,
+        status::Connectivity::Unknown
+    );
+
+    // Interrupted commit marker while core is running also reports Failed.
+    seed_active(&platform).await;
+    let mut next = default_app_state();
+    next.active_id = Some("next".into());
+    crate::state::stage(&*platform, &next).await.unwrap();
+    let interrupted_status = svc.current_status().await.unwrap();
+    assert_eq!(interrupted_status.service.state, RunState::Failed);
+    assert_eq!(
+        interrupted_status.service.error.as_deref(),
+        Some("app-state.json write was interrupted; retry a state-changing operation")
+    );
+}
+
+#[tokio::test]
+async fn should_probe_connectivity_handles_missing_configured_and_unreadable_state() {
+    let (platform, _d) = RecordingPlatform::new();
+
+    // Ok(None) -> true
+    assert!(watchers::should_probe_connectivity(&*platform).await);
+
+    // Ok(Some(false)) -> false
+    let mut state = default_app_state();
+    state.settings.connectivity_check = false;
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    assert!(!watchers::should_probe_connectivity(&*platform).await);
+
+    // Ok(Some(true)) -> true
+    state.settings.connectivity_check = true;
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    assert!(watchers::should_probe_connectivity(&*platform).await);
+
+    // Err(_) -> false
+    tokio::fs::write(&platform.paths.app_state, b"{ not json")
+        .await
+        .unwrap();
+    assert!(!watchers::should_probe_connectivity(&*platform).await);
+}
+
+async fn stage_interrupted_reorder(
+    platform: &RecordingPlatform,
+) -> kasumi_core::mutate::MutationIntent {
+    use kasumi_core::mutate::{MutationIntent, apply_mutation};
+
+    commands::run_mutation(
+        platform,
+        &MutationIntent::AddGroup {
+            id: "g-a".into(),
+            name: "A".into(),
+            sub_id: None,
+        },
+        REQ,
+    )
+    .await
+    .unwrap();
+    let initial = commands::run_mutation(
+        platform,
+        &MutationIntent::AddGroup {
+            id: "g-b".into(),
+            name: "B".into(),
+            sub_id: None,
+        },
+        REQ,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        initial
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-a", "g-b"]
+    );
+
+    let reorder = MutationIntent::ReorderGroups { from: 1, to: 2 };
+    let reorder_sha = crate::state::sha256(&serde_json::to_vec(&reorder).unwrap());
+    let mut reordered = initial.clone();
+    apply_mutation(&mut reordered, &reorder);
+    crate::state_mw::default_chain().run(&initial, &mut reordered);
+    crate::state::stage_with_intent(
+        platform,
+        &reordered,
+        Some(&crate::state::CommitIntent::new(reorder_sha.clone(), REQ)),
+        false,
+    )
+    .await
+    .unwrap();
+    tokio::fs::rename(
+        platform.paths.profiles.with_extension("staged"),
+        &platform.paths.profiles,
+    )
+    .await
+    .unwrap();
+    reorder
+}
+
+#[tokio::test]
+async fn spawn_background_preserves_recovered_intent_until_retried_mutation() {
+    use kasumi_core::mutate::MutationIntent;
+
+    let (platform, _d) = RecordingPlatform::new();
+    let reorder = stage_interrupted_reorder(&platform).await;
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while platform.paths.app_state.with_extension("commit").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_background should finish the interrupted commit");
+
+    // A failing unrelated mutation must not drop the remembered recovered intent.
+    let dup = sample_vless();
+    assert!(
+        svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(MutationIntent::AddProfiles {
+                profiles: vec![dup.clone(), dup],
+            }),
+        })
+        .await
+        .is_err()
+    );
+
+    // Retrying the interrupted ReorderGroups without calling ReadState first returns
+    // the recovered [g-main, B, A] order without replaying the swap.
+    let Response::State(retried) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(reorder.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        retried
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-b", "g-a"]
+    );
+
+    // A second ReorderGroups under a new request id is a genuinely new edit and swaps
+    // back to [g-main, A, B].
+    let Response::State(second) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-2".into(),
+            intent: Box::new(reorder),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        second
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-a", "g-b"]
+    );
+}
+
+#[tokio::test]
+async fn a_read_leaves_the_recovered_intent_receipt_for_the_retrying_client() {
+    let (platform, _d) = RecordingPlatform::new();
+    let reorder = stage_interrupted_reorder(&platform).await;
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while platform.paths.app_state.with_extension("commit").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_background should finish the interrupted commit");
+    let receipt = platform.paths.app_state.with_extension("receipt");
+    assert!(receipt.exists());
+
+    // Loading state shows the recovered [g-main, B, A] order and leaves the receipt
+    // alone: it belongs to the client that made the mutation, and a read by anyone
+    // else must not destroy the only record that would stop a double apply.
+    let Response::State(loaded) = svc.dispatch(Command::ReadState).await.unwrap() else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        loaded
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-b", "g-a"]
+    );
+    assert!(receipt.exists());
+
+    // The matching retry still returns the recovered order without replaying; the
+    // record stays, because its answer could be lost on the way back too.
+    let Response::State(retried) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(reorder.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        retried
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-b", "g-a"]
+    );
+    assert!(receipt.exists());
+
+    // Another request id is a deliberate edit and applies.
+    let Response::State(next) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-2".into(),
+            intent: Box::new(reorder),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        next.groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-a", "g-b"]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_reports_the_switch_it_recovered_before_failing_to_read_it() {
+    let (platform, _d) = RecordingPlatform::new();
+    let first = sample_vless();
+    let mut second = kasumi_core::share::parse_share_link(
+        "vless://22222222-2222-2222-2222-222222222222@e2.example:8443?type=tcp&security=tls&sni=s#Other",
+        None,
+    )
+    .unwrap();
+    second.meta_mut().id = "p2".into();
+    let mut seeded = default_app_state();
+    seeded.profiles = vec![first.clone(), second];
+    seeded.active_id = Some(first.meta().id.clone());
+    crate::state::write_app_state(&*platform, &seeded)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A crash left a switch to the other profile staged, and the read that follows the
+    // recovery fails: the core keeps running the old profile, so the switch has to be
+    // reported even though the command cannot go on.
+    let mut switched = seeded.clone();
+    switched.active_id = Some("p2".into());
+    crate::state::stage(&*platform, &switched).await.unwrap();
+    platform.fail_state_file_read("profiles.json");
+    platform.fail_state_file_read("profiles.json");
+    let refused = svc
+        .dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(refused.0.contains("profiles.json"), "{refused:?}");
+    assert!(pending_restart(&svc).await);
+    assert!(platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_refused_restart_reports_the_switch_it_recovered() {
+    let (platform, _d) = RecordingPlatform::new();
+    let first = sample_vless();
+    // A different endpoint, so switching to it is a restart, not a live re-point.
+    let mut second = kasumi_core::share::parse_share_link(
+        "vless://22222222-2222-2222-2222-222222222222@e2.example:8443?type=tcp&security=tls&sni=s#Other",
+        None,
+    )
+    .unwrap();
+    second.meta_mut().id = "p2".into();
+    let mut seeded = default_app_state();
+    seeded.profiles = vec![first.clone(), second];
+    seeded.active_id = Some(first.meta().id.clone());
+    crate::state::write_app_state(&*platform, &seeded)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A crash left a switch to the other profile staged. The restart's read finishes it
+    // and then rejects the profile it was asked for: the core keeps running the old
+    // profile, so what is saved must show up as a restart away rather than as the
+    // running state.
+    let mut switched = seeded.clone();
+    switched.active_id = Some("p2".into());
+    crate::state::stage(&*platform, &switched).await.unwrap();
+
+    let refused = svc
+        .dispatch(Command::Restart {
+            profile_id: Some("missing".into()),
+        })
+        .await;
+    let refused = refused.unwrap_err();
+    // The reason has to be the profile that was asked for: an error from the commit
+    // marker would mean the recovery never happened, and the flag below would then be
+    // set by the unreadable-state fallback instead.
+    assert!(
+        refused.0.contains("missing"),
+        "the restart has to fail on the requested profile: {refused:?}"
+    );
+    // The commit was finished: its marker is gone and the pair it installed is what a
+    // strict read returns.
+    assert!(!platform.paths().app_state.with_extension("commit").exists());
+    let saved = crate::state::try_read_app_state(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.active_id.as_deref(), Some("p2"));
+    assert!(pending_restart(&svc).await);
+    assert!(platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_pair_it_checked_when_a_save_lands_during_its_stop() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A setting the restart must carry into the launch config it prepares. It is saved
+    // before the stop, so it belongs to the snapshot the restart checks.
+    set_settings(&svc, |s| s.local_socks_port = Some(23456)).await;
+
+    platform.hold_stop.store(true, Ordering::SeqCst);
+    let mut restarting = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.dispatch(Command::Restart { profile_id: None }).await }
+    });
+    // The rendezvous is the point of the test, so both sides are bounded: a restart that
+    // never reaches the stop fails here, and one that never finishes fails below.
+    tokio::select! {
+        () = platform.stop_entered.notified() => {}
+        finished = &mut restarting => {
+            panic!("the restart finished before it reached the stop: {finished:?}");
+        }
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("the restart never reached stop_data_path");
+        }
+    }
+
+    // The old core is being torn down when a save lands whose final flush fails: the
+    // commit marker it leaves is refused by any read made after the stop, so a restart
+    // that read the pair at that point would fail with nothing running.
+    let mut edited = crate::state::try_read_app_state(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    edited.settings.fragment = true;
+    crate::state::stage_with_intent(
+        &*platform,
+        &edited,
+        Some(&crate::state::CommitIntent::new("intent-edit", "req-4")),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(platform.paths().app_state.with_extension("commit").exists());
+
+    platform.hold_stop.store(false, Ordering::SeqCst);
+    platform.stop_release.notify_one();
+    join_bounded(&mut restarting, "restart").await.unwrap();
+
+    // The config came from the pair checked before the stop, so the restart lands a
+    // core instead of dying on the marker — and the edit saved after that snapshot is
+    // still reported as a restart away.
+    assert!(platform.running.load(Ordering::SeqCst));
+    // Which config the restarted core was given: the pre-stop change is in it, and the
+    // edit staged during the stop is not — a core handed a config from either wrong
+    // snapshot would show up here, whatever the process state says.
+    let configs = platform.started_configs();
+    assert_eq!(
+        configs.len(),
+        2,
+        "the restart has to be its own start: {configs:?}"
+    );
+    let launched = &configs[1];
+    assert!(
+        launched.contains("23456"),
+        "the pre-stop change is missing: {launched}"
+    );
+    assert!(
+        !launched.contains("fragment"),
+        "the restart picked up the edit staged during the stop: {launched}"
+    );
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn a_transient_status_read_failure_does_not_stick_under_an_unchanged_stamp() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let healthy = svc.current_status().await.unwrap();
+    assert_ne!(healthy.service.state, RunState::Failed);
+    assert!(healthy.service.error.is_none());
+
+    // A save changes the stamp, so the next frame decodes the pair again — and one of
+    // those reads fails. Nothing touches the files afterwards, which is exactly why the
+    // failure must not be what every later frame reports until the metadata moves.
+    let mut saved = crate::state::try_read_app_state(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    saved.settings.fragment = true;
+    crate::state::write_app_state(&*platform, &saved)
+        .await
+        .unwrap();
+    platform.fail_state_file_read("profiles.json");
+    let failed = svc.current_status().await.unwrap();
+    assert_eq!(failed.service.state, RunState::Failed);
+    assert!(failed.service.error.is_some());
+
+    // Readable again without a metadata change: the very next frame recovers.
+    let back = svc.current_status().await.unwrap();
+    assert_ne!(back.service.state, RunState::Failed);
+    assert!(back.service.error.is_none());
+    assert_eq!(back.active_id, healthy.active_id);
+}
+
+#[tokio::test]
+async fn an_unreadable_pair_still_settles_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // The status frame reports the stored flag, so a read that keeps failing must not
+    // leave it false: a running core nobody can prove matches needs a restart.
+    tokio::fs::write(&platform.paths.app_state, b"{ not json")
+        .await
+        .unwrap();
+    svc.note_state_saved(&default_app_state()).await;
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn apply_subscription_and_tick_for_removed_sub_preserve_commit_receipt_for_retry() {
+    let (platform, _d) = RecordingPlatform::new();
+    let reorder = stage_interrupted_reorder(&platform).await;
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.spawn_background();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while platform.paths.app_state.with_extension("commit").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_background should finish the interrupted commit");
+
+    // Background sub_update tick and ApplySubscription for a removed subscription
+    // must not clear the commit receipt.
+    let mut last = HashMap::new();
+    sub_update::tick(
+        &*platform,
+        &*svc,
+        &svc.serialize,
+        &svc.state_write,
+        &svc.sub_cookies,
+        &mut last,
+        &|_| {},
+    )
+    .await;
+    let err = svc
+        .dispatch(Command::ApplySubscription {
+            sub_id: "removed-sub".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "subscription not found: removed-sub");
+
+    // Retrying the interrupted ReorderGroups still returns [g-main, B, A] without replaying.
+    let Response::State(retried) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(reorder.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        retried
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-b", "g-a"]
+    );
+
+    // A deliberate ReorderGroups under a new request id applies and swaps back.
+    let Response::State(second) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-2".into(),
+            intent: Box::new(reorder),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        second
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-a", "g-b"]
+    );
+}
+
+#[tokio::test]
+async fn status_and_watchdog_accept_canonical_split_profiles_and_reject_corrupt_profiles() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A real listener that stays bound for the whole test: the port cannot be taken
+    // by another test, and the probe's connection is accepted and dropped without a
+    // SOCKS handshake, so the probe fails as unreachable rather than as refused.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a probe port");
+    let probe_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    platform.core_socks.store(probe_port, Ordering::SeqCst);
+    let served = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            // Closing without a handshake is enough: the probe only has to fail.
+            drop(sock);
+        }
+    });
+
+    // Non-array inline profiles in app-state.json are overridden by valid profiles.json.
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&tokio::fs::read(&platform.paths.app_state).await.unwrap()).unwrap();
+    doc.as_object_mut().unwrap().insert(
+        "profiles".into(),
+        serde_json::Value::String("malformed-inline".into()),
+    );
+    tokio::fs::write(&platform.paths.app_state, serde_json::to_vec(&doc).unwrap())
+        .await
+        .unwrap();
+
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.service.state, RunState::Connecting);
+    assert!(status.active_id.is_some());
+    assert!(watchers::should_probe_connectivity(&*platform).await);
+    assert!(matches!(
+        svc.probe_connectivity().await,
+        status::Connectivity::Unreachable(_)
+    ));
+
+    // Corrupt profiles.json fails closed across current_status, watchdog, and probe.
+    tokio::fs::write(&platform.paths.profiles, b"{ not json")
+        .await
+        .unwrap();
+    let corrupt_status = svc.current_status().await.unwrap();
+    assert_eq!(corrupt_status.service.state, RunState::Failed);
+    assert_eq!(
+        corrupt_status.service.error.as_deref(),
+        Some("profiles.json is not valid JSON")
+    );
+    assert!(!watchers::should_probe_connectivity(&*platform).await);
+    // The state is read before any connection, so a corrupt pair answers without one.
+    assert_eq!(
+        svc.probe_connectivity().await,
+        status::Connectivity::Unknown
+    );
+    served.abort();
+}
+
+#[tokio::test]
+async fn apply_subscription_mid_fetch_does_not_clear_concurrent_pending_restart() {
+    // One deadline over the whole body: a server that never answers, or a mutation
+    // that blocks, fails the test instead of hanging it.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        apply_mid_fetch_over_concurrent_mutation().await;
+    })
+    .await
+    .expect("the mid-fetch apply test has to finish");
+}
+
+async fn apply_mid_fetch_over_concurrent_mutation() {
+    use kasumi_core::state::Subscription;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for status_ok in [true, false] {
+        let (platform, _d) = RecordingPlatform::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/s", listener.local_addr().unwrap());
+
+        let prof = sample_vless();
+        let mut initial = default_app_state();
+        initial.profiles = vec![prof.clone()];
+        initial.active_id = Some(prof.meta().id.clone());
+        initial.settings.local_socks_port = Some(10808);
+        initial.subscriptions = vec![Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: url.clone(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            auto_update: true,
+            interval: 60,
+            ..Default::default()
+        }];
+        crate::state::write_app_state(&*platform, &initial)
+            .await
+            .unwrap();
+
+        let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+        svc.dispatch(Command::Start { profile_id: None })
+            .await
+            .unwrap();
+        assert!(!svc.current_status().await.unwrap().pending_restart);
+
+        // Stage an interrupted commit that keeps s1 and the running port so
+        // update_subscription recovers it before pausing mid-fetch.
+        let mut staged = initial.clone();
+        staged.subscriptions[0].remarks = "Sub-recovered".into();
+        crate::state::stage(&*platform, &staged).await.unwrap();
+
+        let fetch_entered = Arc::new(tokio::sync::Notify::new());
+        let release_fetch = Arc::new(tokio::sync::Notify::new());
+        let server = tokio::spawn({
+            let fetch_entered = Arc::clone(&fetch_entered);
+            let release_fetch = Arc::clone(&release_fetch);
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                fetch_entered.notify_one();
+                release_fetch.notified().await;
+                if status_ok {
+                    let body = b"vless://22222222-2222-2222-2222-222222222222@e.example:443?type=tcp&security=tls&sni=s#New";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let apply_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                svc.dispatch(Command::ApplySubscription {
+                    sub_id: "s1".into(),
+                })
+                .await
+            }
+        });
+        let mut apply_task = apply_task;
+        let mut server = server;
+
+        // Wait for the fetch, but never past the apply finishing: an apply that
+        // returned early (no connection made) would otherwise hang the test here.
+        tokio::select! {
+            _ = fetch_entered.notified() => {}
+            joined = &mut apply_task => {
+                panic!("ApplySubscription finished before the fetch started: {joined:?}")
+            }
+        }
+
+        // A concurrent mutation changes the active config, so a pending restart is set
+        // while the fetch is in flight. The subscription itself stays, so the two branches
+        // are told apart below by what each of them did with the result.
+        let mut next_settings = staged.settings.clone();
+        next_settings.local_socks_port = Some(10999);
+        svc.dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(kasumi_core::mutate::MutationIntent::SetSettings {
+                settings: Box::new(next_settings),
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(svc.current_status().await.unwrap().pending_restart);
+
+        release_fetch.notify_one();
+        join_bounded(&mut apply_task, "ApplySubscription")
+            .await
+            .unwrap();
+        join_bounded(&mut server, "the subscription server").await;
+
+        // Which branch the client took, before anything else is asserted: a body that
+        // arrived is applied, a 503 is recorded on the subscription. Without this the 503
+        // case would pass through the same tail as a truncated 200 and prove nothing.
+        let saved = crate::state::try_read_app_state(&*platform)
+            .await
+            .unwrap()
+            .unwrap();
+        let applied = saved
+            .profiles
+            .iter()
+            .any(|p| p.meta().sub_id.as_deref() == Some("s1") && p.meta().id != prof.meta().id);
+        let sub = saved.subscriptions.iter().find(|s| s.id == "s1").unwrap();
+        if status_ok {
+            assert!(applied, "a 200 with a body has to reach the apply branch");
+            assert!(
+                sub.last_error.is_none(),
+                "a fetched body must not be recorded as a fetch error: {:?}",
+                sub.last_error
+            );
+        } else {
+            assert!(!applied, "a 503 must not apply anything");
+            let last_error = sub.last_error.as_deref().unwrap_or("");
+            assert!(
+                last_error.contains("503"),
+                "a 503 has to reach the error-recording branch: {last_error}"
+            );
+        }
+        assert!(
+            svc.current_status().await.unwrap().pending_restart,
+            "early exit after concurrent mutation must not clear pending_restart (status_ok={status_ok})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_subscription_direct_recovery_for_removed_sub_preserves_commit_receipt_for_retry() {
+    let (platform, _d) = RecordingPlatform::new();
+    let reorder = stage_interrupted_reorder(&platform).await;
+
+    // Do not call spawn_background(): ApplySubscription itself recovers the interrupted commit.
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let err = svc
+        .dispatch(Command::ApplySubscription {
+            sub_id: "removed-sub".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "subscription not found: removed-sub");
+    assert!(!platform.paths.app_state.with_extension("commit").exists());
+    assert!(platform.paths.app_state.with_extension("receipt").exists());
+
+    let Response::State(retried) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-1".into(),
+            intent: Box::new(reorder.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        retried
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-b", "g-a"]
+    );
+
+    // A new request id is a deliberate edit: it applies and swaps back.
+    let Response::State(second) = svc
+        .dispatch(Command::Mutate {
+            request_id: "req-2".into(),
+            intent: Box::new(reorder),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(
+        second
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g-main", "g-a", "g-b"]
+    );
+}
+
+#[tokio::test]
+async fn a_mutation_without_a_request_id_is_refused() {
+    let (platform, _d) = RecordingPlatform::new();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let err = svc
+        .dispatch(Command::Mutate {
+            intent: Box::new(kasumi_core::mutate::MutationIntent::SetActive { id: None }),
+            request_id: "  ".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "mutation request id is required");
+    assert!(
+        !platform.paths.app_state.exists(),
+        "a refused request writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_core_running_when_it_has_to_finish_a_commit_first() {
+    // A3: a save crashed between its payloads. The restart has to finish it before it
+    // touches the running core, or it stops a healthy one and then fails to read.
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    let mut next = crate::state::try_read_app_state(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    next.settings.local_socks_port = Some(10999);
+    crate::state::stage(&*platform, &next).await.unwrap();
+
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .expect("a restart has to finish the save and start again");
+
+    // The commit was finished, the core is up again, and the marker is gone.
+    assert!(
+        platform.running.load(Ordering::SeqCst),
+        "a restart must not leave the device without a core"
+    );
+    assert!(!platform.paths.app_state.with_extension("commit").exists());
+}
+
+#[tokio::test]
+async fn an_asset_stamp_waits_for_the_mutation_write_lock() {
+    // A1: `mark_updated` finishes an interrupted commit, which is only safe while no
+    // mutation is staging a payload; it takes the same lock the mutation path holds.
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    // Stand in for a mutation inside its commit: the lock is held and a save is staged.
+    let guard = svc.state_write.lock().await;
+    let mut next = default_app_state();
+    next.active_id = Some("next".into());
+    crate::state::stage(&*platform, &next).await.unwrap();
+    let staged = platform.paths.profiles.with_extension("staged");
+    let staged_before = tokio::fs::read(&staged).await.unwrap();
+
+    let mut stamp = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        let platform = Arc::clone(&platform);
+        async move {
+            asset_update::mark_updated(&*platform, &*svc, &svc.state_write, "core", 1).await;
+        }
+    });
+
+    // While the lock is held the stamp cannot consume the staged payload. The turns
+    // are what a stamp that took no lock would need to finish the commit; a held lock
+    // never re-polls it, so the wait is deterministic either way.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !stamp.is_finished(),
+        "the stamp has to wait for the mutation write lock"
+    );
+    assert_eq!(
+        tokio::fs::read(&staged).await.unwrap(),
+        staged_before,
+        "the staged payload must still be there"
+    );
+
+    drop(guard);
+    join_bounded(&mut stamp, "the asset stamp").await;
+    // Released, the stamp finishes the commit as the write path would.
+    assert!(!platform.paths.app_state.with_extension("commit").exists());
+}
+
+#[tokio::test]
+async fn a_subscription_apply_waits_for_the_state_write_lock_before_its_recovery_read() {
+    // The fetch-decision read finishes an interrupted commit, which is only safe while
+    // nobody stages a payload: it takes the mutation path's state-write lock first, so
+    // the fetch cannot even start while a mutation holds it.
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/s", listener.local_addr().unwrap());
+    let mut state = default_app_state();
+    state.subscriptions = vec![kasumi_core::state::Subscription {
+        id: "s1".into(),
+        remarks: "Sub".into(),
+        url,
+        enabled: true,
+        group_id: Some("g-main".into()),
+        ..Default::default()
+    }];
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let reached_fetch = Arc::new(AtomicBool::new(false));
+    let mut server = tokio::spawn({
+        let reached_fetch = Arc::clone(&reached_fetch);
+        async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            reached_fetch.store(true, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await;
+        }
+    });
+
+    // A mutation in flight holds the lock.
+    let guard = svc.state_write.lock().await;
+    let mut apply = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.dispatch(Command::ApplySubscription {
+                sub_id: "s1".into(),
+            })
+            .await
+        }
+    });
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !reached_fetch.load(Ordering::SeqCst),
+        "the fetch must not start while a mutation holds the state-write lock"
+    );
+
+    drop(guard);
+    join_bounded(&mut apply, "the subscription apply")
+        .await
+        .unwrap();
+    join_bounded(&mut server, "the subscription server").await;
+    assert!(
+        reached_fetch.load(Ordering::SeqCst),
+        "the fetch runs once free"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_stop_still_reports_the_commit_the_restart_recovered() {
+    // A restart reads (and finishes) the saved pair before it stops the core. When the
+    // stop fails, the recovered profile switch must still be reported as pending.
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A crash left a save that switches to another server between its payloads.
+    let mut other = crate::testutil::vless_at(8443);
+    other.meta_mut().id = "other".into();
+    let mut switched = default_app_state();
+    let prof = sample_vless();
+    switched.profiles = vec![prof, other];
+    switched.active_id = Some("other".into());
+    crate::state::stage(&*platform, &switched).await.unwrap();
+
+    // The stop fails, so the old core keeps running.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(
+        svc.dispatch(Command::Restart { profile_id: None })
+            .await
+            .is_err()
+    );
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("other"));
+    assert!(
+        status.pending_restart,
+        "the recovered switch has to be reported while the old core runs"
+    );
+}
+
+#[tokio::test]
+async fn the_status_frame_reuses_its_state_read_until_a_save_changes_it() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // A running core, so a corrupt pair shows up as a failed frame rather than as a
+    // stopped service that never reads the pair at all.
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // First frame reads the pair; a second frame with the files untouched reuses it,
+    // which is what a large profile list would otherwise be decoded for every second.
+    assert!(svc.current_status().await.unwrap().active_id.is_some());
+    let reads = platform.shell_reads();
+    assert!(svc.current_status().await.unwrap().active_id.is_some());
+    assert_eq!(
+        platform.shell_reads(),
+        reads,
+        "an unchanged pair must not be decoded again for the next frame"
+    );
+
+    // A save that changes the pair invalidates the projection.
+    let mut next = default_app_state();
+    let mut prof = sample_vless();
+    prof.meta_mut().id = "switched".into();
+    next.profiles = vec![prof];
+    next.active_id = Some("switched".into());
+    crate::state::write_app_state(&*platform, &next)
+        .await
+        .unwrap();
+    let reads = platform.shell_reads();
+    assert_eq!(
+        svc.current_status().await.unwrap().active_id.as_deref(),
+        Some("switched")
+    );
+    assert!(
+        platform.shell_reads() > reads,
+        "a save has to invalidate the projection"
+    );
+
+    // A corrupt pair is still reported, not served from the projection.
+    tokio::fs::write(&platform.paths.profiles, b"{ not json")
+        .await
+        .unwrap();
+    let failed = svc.current_status().await.unwrap();
+    assert_eq!(failed.service.state, RunState::Failed);
+    assert_eq!(
+        failed.service.error.as_deref(),
+        Some("profiles.json is not valid JSON")
+    );
+}
+
+#[tokio::test]
+async fn auto_start_gets_its_chance_after_a_transient_state_read_error() {
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let mut state = default_app_state();
+    state.profiles = vec![prof.clone()];
+    state.active_id = Some(prof.meta().id.clone());
+    state.settings.auto_start = true;
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+
+    // Boot reads a pair that cannot be read right now: the attempt stays available.
+    let saved = tokio::fs::read(&platform.paths.profiles).await.unwrap();
+    tokio::fs::write(&platform.paths.profiles, b"{ not json")
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(!platform.running.load(Ordering::SeqCst));
+
+    // Once it reads, the saved preference takes effect on the next attempt.
+    tokio::fs::write(&platform.paths.profiles, &saved)
+        .await
+        .unwrap();
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(
+        platform.running.load(Ordering::SeqCst),
+        "auto-start has to happen once the state reads"
+    );
+
+    // And it stays a one-shot: nothing starts a second core.
+    platform.running.store(false, Ordering::SeqCst);
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(!platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_rejected_mutation_still_reports_the_commit_it_recovered() {
+    use kasumi_core::state::AdvancedSettings;
+
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let mut running = default_app_state();
+    running.profiles = vec![prof.clone()];
+    running.active_id = Some(prof.meta().id.clone());
+    running.settings.local_socks_port = Some(10808);
+    crate::state::write_app_state(&*platform, &running)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A crash left a save that switches to another server between its payloads.
+    let mut other = crate::testutil::vless_at(8443);
+    other.meta_mut().id = "other".into();
+    let mut switched = running.clone();
+    switched.profiles = vec![prof, other];
+    switched.active_id = Some("other".into());
+    crate::state::stage(&*platform, &switched).await.unwrap();
+
+    // The edit itself is refused (the SOCKS and HTTP ports would clash), but the
+    // commit it finished on the way is on disk and the running core no longer matches
+    // it.
+    let err = svc
+        .dispatch(Command::Mutate {
+            request_id: REQ.into(),
+            intent: Box::new(kasumi_core::mutate::MutationIntent::SetSettings {
+                settings: Box::new(AdvancedSettings {
+                    local_http_port: Some(10808),
+                    ..Default::default()
+                }),
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "the SOCKS and HTTP ports are both 10808");
+
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("other"));
+    assert!(status.pending_restart);
+}
+
+#[tokio::test]
+async fn a_reference_to_an_unreadable_pair_still_flags_the_running_core() {
+    // B2: the refusal cannot read the saved pair to diff against, so the fallback has to
+    // assume the running core may not match it.
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // The pair turns unreadable, then a mutation is refused.
+    tokio::fs::write(&platform.paths.app_state, b"{ not json")
+        .await
+        .unwrap();
+    let err = svc
+        .dispatch(Command::Mutate {
+            request_id: REQ.into(),
+            intent: Box::new(kasumi_core::mutate::MutationIntent::SetActive { id: None }),
+        })
+        .await
+        .unwrap_err();
+    assert!(!err.0.is_empty());
+    assert!(
+        pending_restart(&svc).await,
+        "an unreadable saved pair must leave the running core marked stale"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_merge_import_still_reports_the_commit_it_recovered() {
+    use kasumi_core::mutate::ImportMode;
+
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let mut running = default_app_state();
+    running.profiles = vec![prof.clone()];
+    running.active_id = Some(prof.meta().id.clone());
+    running.settings.local_socks_port = Some(10808);
+    crate::state::write_app_state(&*platform, &running)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A crash left a save that switches to another server between its payloads.
+    let mut other = crate::testutil::vless_at(8443);
+    other.meta_mut().id = "other".into();
+    let mut switched = running.clone();
+    switched.profiles = vec![prof, other];
+    switched.active_id = Some("other".into());
+    crate::state::stage(&*platform, &switched).await.unwrap();
+
+    // The merge is refused for the port clash its settings would introduce, but it
+    // finished that commit on the way.
+    let mut clashing = default_app_state().settings;
+    clashing.local_http_port = Some(10808);
+    let err = svc
+        .dispatch(Command::ImportBackup {
+            backup: Box::new(Backup {
+                state: kasumi_core::state::AppState {
+                    settings: clashing,
+                    ..default_app_state()
+                },
+                skipped_profiles: 0,
+            }),
+            mode: ImportMode::Merge,
+            request_id: REQ.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.0.contains("SOCKS and HTTP ports"),
+        "the import has to be refused: {:?}",
+        err
+    );
+
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("other"));
+    assert!(status.pending_restart);
+}
+
+#[tokio::test]
+async fn a_refused_subscription_apply_still_reports_the_recovered_state() {
+    use kasumi_core::state::Subscription;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let prof = sample_vless();
+    let mut running = default_app_state();
+    running.profiles = vec![prof.clone()];
+    running.active_id = Some(prof.meta().id.clone());
+    running.settings.local_socks_port = Some(10808);
+    crate::state::write_app_state(&*platform, &running)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A second profile the interrupted commit switches to, so the running core no
+    // longer matches what is saved.
+    let mut other = crate::testutil::vless_at(8443);
+    other.meta_mut().id = "other".into();
+    other.meta_mut().remarks = "Other".into();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/s", listener.local_addr().unwrap());
+    let mut with_sub = running.clone();
+    with_sub.profiles = vec![prof, other.clone()];
+    with_sub.subscriptions = vec![Subscription {
+        id: "s1".into(),
+        remarks: "Sub".into(),
+        url: url.clone(),
+        enabled: true,
+        group_id: Some("g-main".into()),
+        ..Default::default()
+    }];
+    crate::state::write_app_state(&*platform, &with_sub)
+        .await
+        .unwrap();
+    let mut switched = with_sub.clone();
+    switched.active_id = Some("other".into());
+
+    let mut server = tokio::spawn({
+        let platform = Arc::clone(&platform);
+        async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // A crash left this save between its payloads, and the apply that follows
+            // cannot write: the write's own staging is what fails.
+            crate::state::stage(&*platform, &switched).await.unwrap();
+            // The recovery the apply's read finishes syncs the marker first, so the
+            // apply's own staging is the 5th sync_dir call.
+            platform.fail_next_sync_dir(4);
+            let body = b"vless://22222222-2222-2222-2222-222222222222@e.example:443?type=tcp&security=tls&sni=s#New";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
+
+    let err = svc
+        .dispatch(Command::ApplySubscription {
+            sub_id: "s1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        platform.sync_failures(),
+        1,
+        "the injected sync_dir failure has to be what the apply hit, not an earlier read"
+    );
+    assert!(
+        err.0.contains("injected sync_dir failure"),
+        "the apply failed on the injected write error: {err:?}"
+    );
+    join_bounded(&mut server, "the subscription server").await;
+
+    // The refused write still leaves the recovered state on disk, and the service
+    // reconciles with it instead of keeping the config it started with.
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("other"));
+    assert!(status.pending_restart);
+}
+
+#[tokio::test]
+async fn sub_update_tick_direct_recovery_preserves_commit_receipt_for_retry() {
+    use kasumi_core::mutate::{MutationIntent, apply_mutation};
+    use kasumi_core::state::Subscription;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for status_ok in [true, false] {
+        let (platform, _d) = RecordingPlatform::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/s", listener.local_addr().unwrap());
+
+        commands::run_mutation(
+            &*platform,
+            &MutationIntent::AddGroup {
+                id: "g-a".into(),
+                name: "A".into(),
+                sub_id: None,
+            },
+            REQ,
+        )
+        .await
+        .unwrap();
+        commands::run_mutation(
+            &*platform,
+            &MutationIntent::AddGroup {
+                id: "g-b".into(),
+                name: "B".into(),
+                sub_id: None,
+            },
+            REQ,
+        )
+        .await
+        .unwrap();
+        let initial = commands::run_mutation(
+            &*platform,
+            &MutationIntent::UpsertSub {
+                subscription: Box::new(Subscription {
+                    id: "s1".into(),
+                    remarks: "Sub".into(),
+                    url,
+                    enabled: true,
+                    group_id: Some("g-main".into()),
+                    auto_update: true,
+                    interval: 60,
+                    ..Default::default()
+                }),
+                original: None,
+                create_group: None,
+            },
+            REQ,
+        )
+        .await
+        .unwrap();
+
+        // Stage an interrupted ReorderGroups commit mid-fetch, so sub_update::tick's
+        // apply / record_error recovers it directly without spawn_background(). The
+        // subscription stays, so the two branches stay distinguishable: `apply` goes on
+        // to import the fetched profile, `record_error` only records the failure.
+        let reorder = MutationIntent::ReorderGroups { from: 1, to: 2 };
+        let reorder_sha = crate::state::sha256(&serde_json::to_vec(&reorder).unwrap());
+        let mut reordered = initial.clone();
+        apply_mutation(&mut reordered, &reorder);
+        crate::state_mw::default_chain().run(&initial, &mut reordered);
+
+        let server = tokio::spawn({
+            let platform = Arc::clone(&platform);
+            let reorder_sha = reorder_sha.clone();
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                crate::state::stage_with_intent(
+                    &*platform,
+                    &reordered,
+                    Some(&crate::state::CommitIntent::new(reorder_sha.clone(), REQ)),
+                    false,
+                )
+                .await
+                .unwrap();
+                tokio::fs::rename(
+                    platform.paths.profiles.with_extension("staged"),
+                    &platform.paths.profiles,
+                )
+                .await
+                .unwrap();
+                if status_ok {
+                    let body = b"vless://22222222-2222-2222-2222-222222222222@e.example:443?type=tcp&security=tls&sni=s#New";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+        let mut last = HashMap::new();
+        let mut server = server;
+        sub_update::tick(
+            &*platform,
+            &*svc,
+            &svc.serialize,
+            &svc.state_write,
+            &svc.sub_cookies,
+            &mut last,
+            &|_| {},
+        )
+        .await;
+        join_bounded(&mut server, "the subscription server").await;
+
+        assert!(!platform.paths.app_state.with_extension("commit").exists());
+        assert!(platform.paths.app_state.with_extension("receipt").exists());
+
+        // The branch the tick took is visible in the saved state: only `apply` imports
+        // the fetched profile, while `record_error` records the 503 on the subscription.
+        let stored = crate::state::read_app_state(&*platform).await.unwrap();
+        let imported = stored
+            .profiles
+            .iter()
+            .any(|p| p.meta().sub_id.as_deref() == Some("s1"));
+        if status_ok {
+            assert!(
+                imported,
+                "the fetched body has to reach apply, not the error branch"
+            );
+            assert_eq!(stored.subscriptions[0].last_error, None);
+            assert_eq!(stored.subscriptions[0].count, 1);
+        } else {
+            assert!(!imported, "a failed fetch must not import anything");
+            let last_error = stored.subscriptions[0].last_error.as_deref().unwrap_or("");
+            assert!(
+                last_error.contains("503"),
+                "a failed fetch must record the HTTP 503: {last_error}"
+            );
+        }
+
+        let Response::State(retried) = svc
+            .dispatch(Command::Mutate {
+                request_id: "req-1".into(),
+                intent: Box::new(reorder.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected State response");
+        };
+        assert_eq!(
+            retried
+                .groups
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["g-main", "g-b", "g-a"]
+        );
+
+        // A new request id is a deliberate edit: it applies and swaps back.
+        let Response::State(second) = svc
+            .dispatch(Command::Mutate {
+                request_id: "req-2".into(),
+                intent: Box::new(reorder),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected State response");
+        };
+        assert_eq!(
+            second
+                .groups
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["g-main", "g-a", "g-b"]
+        );
+    }
 }

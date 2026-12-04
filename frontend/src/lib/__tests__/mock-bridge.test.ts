@@ -27,13 +27,13 @@ describe("mockBridge", () => {
     const parsed = AppStateSchema.safeParse(JSON.parse(text));
     expect(parsed.success).toBe(true);
     const backup = await backupWith((await mockBridge.readState()).profiles);
-    const restored = await mockBridge.importBackup(backup, "merge");
+    const restored = await mockBridge.importBackup(backup, "merge", "req-1");
     expect(restored.skippedProfiles).toBe(0);
   });
 
   it("leaves out and counts a profile it would have to migrate", async () => {
     const before = await mockBridge.readState();
-    const restored = await mockBridge.importBackup(await backupWith([flat]), "merge");
+    const restored = await mockBridge.importBackup(await backupWith([flat]), "merge", "req-1");
     expect(restored.skippedProfiles).toBe(1);
     expect(restored.state.profiles).toEqual(before.profiles);
   });
@@ -65,7 +65,7 @@ describe("mockBridge", () => {
     const before = await mockBridge.readState();
     const incoming = { ...(await backupWith([])), schemaVersion: SCHEMA_VERSION + 1 };
     await expect(
-      mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" }),
+      mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" }, "req-1"),
     ).rejects.toThrow("newer app version");
     expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
   });
@@ -186,20 +186,26 @@ describe("mockBridge", () => {
   it("resolves route assignments and subscription ownership from mock state", async () => {
     const before = await mockBridge.readState();
     try {
-      const next = await mockBridge.mutate({
-        kind: "ensureGroup",
-        id: "g-prov",
-        name: "  Provider  ",
-        subId: "s-test",
-      });
+      const next = await mockBridge.mutate(
+        {
+          kind: "ensureGroup",
+          id: "g-prov",
+          name: "  Provider  ",
+          subId: "s-test",
+        },
+        "req-1",
+      );
       expect(next.groups.some((g) => g.id === "g-prov" && g.name === "Provider")).toBe(true);
 
-      const reused = await mockBridge.mutate({
-        kind: "ensureGroup",
-        id: "g-dup",
-        name: "provider",
-        subId: "s-other",
-      });
+      const reused = await mockBridge.mutate(
+        {
+          kind: "ensureGroup",
+          id: "g-dup",
+          name: "provider",
+          subId: "s-other",
+        },
+        "req-1",
+      );
       expect(reused.groups.some((g) => g.id === "g-dup")).toBe(false);
 
       const assignments = await mockBridge.resolveRoutes();
@@ -210,10 +216,13 @@ describe("mockBridge", () => {
       const ownership = await mockBridge.subOwnership("missing-sub");
       expect(ownership).toEqual({ emptyOwnedGroup: null, providerConfigCount: 0 });
     } finally {
-      await mockBridge.mutate({
-        kind: "replaceState",
-        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
-      });
+      await mockBridge.mutate(
+        {
+          kind: "replaceState",
+          state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+        },
+        "req-1",
+      );
     }
   });
 
@@ -343,12 +352,15 @@ describe("mockBridge", () => {
         }),
       ).rejects.toThrow("duplicate profile id: dup-1");
       await expect(
-        mockBridge.mutate({
-          kind: "cloneProfile",
-          id: before.profiles[0].meta.id,
-          newId: before.profiles[0].meta.id,
-          remarks: "Copy",
-        }),
+        mockBridge.mutate(
+          {
+            kind: "cloneProfile",
+            id: before.profiles[0].meta.id,
+            newId: before.profiles[0].meta.id,
+            remarks: "Copy",
+          },
+          "req-1",
+        ),
       ).rejects.toThrow(`duplicate profile id: ${before.profiles[0].meta.id}`);
 
       // Duplicate profile IDs keep the first route assignment (matching Rust route_for).
@@ -1080,10 +1092,13 @@ describe("mockBridge", () => {
       });
     } finally {
       await mockBridge.stop();
-      await mockBridge.mutate({
-        kind: "replaceState",
-        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
-      });
+      await mockBridge.mutate(
+        {
+          kind: "replaceState",
+          state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+        },
+        "req-1",
+      );
     }
   });
 });

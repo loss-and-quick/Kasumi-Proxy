@@ -19,9 +19,8 @@ use kasumi_core::singbox_config::build_singbox_bridge_config;
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config};
+use crate::commands::{CommandError, build_profile_config_from_state};
 use crate::fs::{exists, read_text, remove_file, write_text};
-use crate::fsjson::write_text_atomic;
 use crate::platform::Platform;
 use crate::proc::{RunOpts, pid_matches_bin, run, spawn_logged};
 
@@ -106,14 +105,28 @@ pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
 ) -> Result<(CoreConfig, String), CommandError> {
+    let state = crate::state::try_read_app_state(platform)
+        .await
+        .map_err(CommandError)?
+        .ok_or_else(|| CommandError("app-state not found".into()))?;
+    resolve_and_write_config_from_state(platform, &state, profile_id).await
+}
+
+/// [`resolve_and_write_config`] from a snapshot the caller already checked: the config
+/// a start runs with is built from the same pair the start was allowed on, so a save
+/// that lands in between cannot make the two disagree.
+pub async fn resolve_and_write_config_from_state(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    profile_id: Option<&str>,
+) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::read_state_shell(&paths.app_state).await;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| state.as_ref().and_then(|s| s.active_id.clone()))
+        .or_else(|| state.active_id.clone())
         .unwrap_or_default();
-    let built = build_profile_config(platform, &id).await?;
+    let built = build_profile_config_from_state(platform, state, &id)?;
     // The plan names the profile it runs, so the shell records it with the data path
     // and a later process can tell what the core dials.
     let built = CoreConfig {
@@ -128,7 +141,14 @@ pub async fn resolve_and_write_config(
     let cfg_text =
         serde_json::to_string_pretty(&built.config).map_err(|e| CommandError(e.to_string()))?;
     validate_geo_assets(platform, engine, &cfg_text)?;
-    write_text_atomic(cfg_path, &cfg_text)
+    // Published through the platform, after the config was validated and before the
+    // caller may stop the old core: a failed publish leaves the running data path alone.
+    platform
+        .write_file(
+            cfg_path,
+            cfg_text.as_bytes(),
+            crate::platform::WriteMode::Replace,
+        )
         .await
         .map_err(|e| CommandError(e.to_string()))?;
     Ok((built, id))
@@ -863,5 +883,141 @@ mod tests {
             .await
             .unwrap();
         assert!(resolve_and_write_config(&p, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_write_config_propagates_state_read_errors() {
+        enum Shell {
+            Corrupt,
+            Directory,
+            Valid,
+            Absent,
+        }
+        enum Profiles {
+            Corrupt,
+            NonArray,
+            Directory,
+            Valid,
+            /// No profiles.json at all.
+            Absent,
+        }
+        /// Which file the failure has to name.
+        enum Owed {
+            AppState,
+            Profiles,
+        }
+
+        // Every fixture names the error its broken file owes: asserting only "some
+        // error" would also pass if a broken profile list were quietly read as empty
+        // and the profile id were then simply not found.
+        let cases = [
+            (
+                "a corrupt app-state",
+                Shell::Corrupt,
+                Profiles::Absent,
+                Owed::AppState,
+            ),
+            (
+                "an unreadable app-state",
+                Shell::Directory,
+                Profiles::Absent,
+                Owed::AppState,
+            ),
+            (
+                "a corrupt profiles list",
+                Shell::Valid,
+                Profiles::Corrupt,
+                Owed::Profiles,
+            ),
+            (
+                "a non-array profiles list",
+                Shell::Valid,
+                Profiles::NonArray,
+                Owed::Profiles,
+            ),
+            (
+                "an unreadable profiles list",
+                Shell::Valid,
+                Profiles::Directory,
+                Owed::Profiles,
+            ),
+            (
+                "profiles without an app-state",
+                Shell::Absent,
+                Profiles::Valid,
+                Owed::AppState,
+            ),
+        ];
+        let valid_state = serde_json::to_vec(&default_app_state()).unwrap();
+        let valid_profiles = serde_json::to_vec(&vec![sample_vless()]).unwrap();
+        for (what, shell, profiles, owed) in cases {
+            let (p, _d) = TestPlatform::new();
+            match shell {
+                Shell::Corrupt => tokio::fs::write(&p.paths().app_state, b"{ not json")
+                    .await
+                    .unwrap(),
+                Shell::Directory => tokio::fs::create_dir_all(&p.paths().app_state)
+                    .await
+                    .unwrap(),
+                Shell::Valid => tokio::fs::write(&p.paths().app_state, &valid_state)
+                    .await
+                    .unwrap(),
+                Shell::Absent => {}
+            }
+            match profiles {
+                Profiles::Corrupt => tokio::fs::write(&p.paths().profiles, b"{ not json")
+                    .await
+                    .unwrap(),
+                Profiles::NonArray => tokio::fs::write(&p.paths().profiles, b"{}").await.unwrap(),
+                Profiles::Directory => tokio::fs::create_dir_all(&p.paths().profiles)
+                    .await
+                    .unwrap(),
+                Profiles::Valid => tokio::fs::write(&p.paths().profiles, &valid_profiles)
+                    .await
+                    .unwrap(),
+                Profiles::Absent => {}
+            }
+
+            let err = resolve_and_write_config(&p, None).await.unwrap_err().0;
+            let named = match owed {
+                Owed::AppState => "app-state.json",
+                Owed::Profiles => "profiles.json",
+            };
+            assert!(
+                err.contains(named),
+                "{what}: the failure has to name {named}, got {err:?}"
+            );
+            assert!(
+                !err.contains("profile not found"),
+                "{what}: the read has to fail before any profile is looked up, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_and_write_config_uses_canonical_split_profiles_over_malformed_inline_profiles()
+    {
+        let (p, _d) = TestPlatform::new();
+        let mut prof = sample_vless();
+        prof.meta_mut().id = "p1".into();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc.as_object_mut()
+            .unwrap()
+            .insert("profiles".into(), serde_json::json!("malformed-inline"));
+        write_json_atomic(&p.paths().app_state, &doc).await.unwrap();
+        write_json_atomic(&p.paths().profiles, &vec![prof])
+            .await
+            .unwrap();
+
+        let (built, built_id) = resolve_and_write_config(&p, Some("p1")).await.unwrap();
+        assert_eq!(built_id, "p1");
+        assert_eq!(built.engine(), CoreEngine::Xray);
+
+        // Corruption in the effective state (profiles.json) is still rejected.
+        tokio::fs::write(&p.paths().profiles, b"{ not json")
+            .await
+            .unwrap();
+        let err = resolve_and_write_config(&p, Some("p1")).await.unwrap_err();
+        assert_eq!(err.0, "profiles.json is not valid JSON");
     }
 }

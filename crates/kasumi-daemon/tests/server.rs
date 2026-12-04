@@ -91,6 +91,9 @@ impl Platform for StubPlatform {
             force_port: 0,
         })
     }
+    async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Start the server in the background and return its bound `{port, token}`.

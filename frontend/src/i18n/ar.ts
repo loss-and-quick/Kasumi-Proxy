@@ -1430,6 +1430,7 @@ const ar = {
   "store.service.selectActiveFirst": "اختر ملفًا تعريفيًا نشطًا أولًا",
   "store.service.error": "خطأ في الخدمة: {error}",
   "store.write.failed": "تعذّر الحفظ: {error}",
+  "store.write.pendingWritesUnreadable": "تعذّر قراءة التغييرات المحفوظة. جرّب مسح بيانات التطبيق.",
   "store.routingEditNoRestart": "مسار الملف النشط لم يتأثر — لا حاجة إلى إعادة التشغيل",
   "store.service.restarted": "تمت إعادة التشغيل",
   "store.service.stoppedProfileRemoved": "تم إيقاف الخدمة لأن الملف التعريفي النشط تمت إزالته",

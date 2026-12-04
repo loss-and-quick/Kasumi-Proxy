@@ -452,7 +452,7 @@ describe("dispatch-bridge backup restore", () => {
     });
     const bridge = createBridge(dispatch, noPush);
     const backup = { profiles: [] } as unknown as Parameters<typeof bridge.importBackup>[0];
-    await expect(bridge.importBackup(backup, "merge")).resolves.toEqual(restored);
+    await expect(bridge.importBackup(backup, "merge", "req-1")).resolves.toEqual(restored);
   });
 });
 

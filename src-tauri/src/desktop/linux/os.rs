@@ -1,6 +1,7 @@
 //! The Linux [`DesktopOs`] seam: the parts of the desktop data-path that differ from
 //! Windows — a native tun reachable via `ip` and `/proc/net/dev` byte counters.
 
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -89,7 +90,7 @@ impl DesktopOs for LinuxOs {
         None
     }
 
-    // The raw values; happ-sub formats them as each client does.
+    /// OS name and release, a generic model and the UI locale.
     async fn device_facts(&self) -> DeviceFacts {
         let os_release = match read_text("/etc/os-release").await {
             Some(text) => text,
@@ -114,6 +115,10 @@ impl DesktopOs for LinuxOs {
                 posix_locale: posix_locale([env("LC_ALL"), env("LC_MESSAGES"), env("LANG")]),
             },
         )
+    }
+
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        tokio::fs::File::open(dir).await?.sync_all().await
     }
 }
 

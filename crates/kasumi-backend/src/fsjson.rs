@@ -9,6 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::fs;
 
+use crate::platform::Platform;
+
 /// Read the persisted [`DataPathState`], or `None` when it is missing, corrupt or of
 /// another version — all of which mean "no data-path known". A file that exists and
 /// is none of those is recorded: "no data path known" is what makes the service
@@ -46,39 +48,73 @@ pub async fn write_data_path_state(
     write_text_atomic(path, &state.to_json()).await
 }
 
-/// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from an I/O
-/// or JSON parse failure (`Err`).
+/// Why a stored document could not be read as `T`. Deliberately carries no text:
+/// every serde message quotes the offending input, and a stored field is a
+/// subscription URL or a profile password, so the caller decides what may be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonReadError {
+    /// The file exists but could not be read (permissions, a directory, I/O).
+    Unreadable,
+    /// The bytes are not JSON.
+    NotJson,
+    /// Valid JSON, but not the shape `T` needs.
+    WrongShape,
+}
+
+/// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from a file
+/// that cannot be read, is not JSON, or does not hold a `T`. The bytes are read
+/// directly: use [`try_read_json_with`] for anything the state layer owns, so that
+/// read goes through [`Platform`].
 pub async fn try_read_json<T: DeserializeOwned>(
     path: impl AsRef<Path>,
-) -> Result<Option<T>, String> {
-    let path = path.as_ref();
-    let bytes = match fs::read(path).await {
+) -> Result<Option<T>, JsonReadError> {
+    let bytes = match fs::read(path.as_ref()).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Err(_) => return Err(JsonReadError::Unreadable),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
+    decode(&bytes)
+}
+
+/// [`try_read_json`] over [`Platform::read_file`]: the same answers, with the read
+/// itself owned by the platform (`Ok(None)` = absent, `Err` = unreadable).
+pub async fn try_read_json_with<T: DeserializeOwned>(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+) -> Result<Option<T>, JsonReadError> {
+    let bytes = match platform.read_file(path.as_ref()).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(JsonReadError::Unreadable),
+    };
+    decode(&bytes)
+}
+
+/// Classify a document without ever letting the decoder's own text escape.
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<Option<T>, JsonReadError> {
+    match serde_json::from_slice::<T>(bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(_) => Err(JsonReadError::WrongShape),
+            Err(_) => Err(JsonReadError::NotJson),
+        },
+    }
 }
 
 /// Parse `path` into `T`, or `None` if it's missing or not valid JSON for `T`. A
-/// corrupt document is reported: every caller reads `None` as "nothing stored yet",
-/// which for app-state means the app behaves like a fresh install.
+/// corrupt document is reported by file name and category: every caller reads
+/// `None` as "nothing stored yet", which for app-state means the app behaves like a
+/// fresh install, and the decoder's own text quotes the stored value.
 pub async fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
     let path = path.as_ref();
-    let bytes = match fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            ks_debug!(Area::State, "cannot read {}: {e}", path.display());
-            return None;
+    match try_read_json(path).await {
+        Ok(value) => value,
+        Err(JsonReadError::Unreadable) => {
+            ks_debug!(Area::State, "{}: cannot be read", path.display());
+            None
         }
-    };
-    match serde_json::from_slice(&bytes) {
-        Ok(value) => Some(value),
-        Err(e) => {
-            ks_warn!(Area::State, "{} is not valid JSON: {e}", path.display());
+        Err(kind) => {
+            ks_warn!(Area::State, "{}: {kind:?}", path.display());
             None
         }
     }
@@ -140,5 +176,32 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_read_json_rejects_duplicate_fields_as_wrong_shape() {
+        use kasumi_core::contract::WsInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dup = dir.path().join("dup.json");
+        write_text_atomic(&dup, r#"{"port": 1, "port": 2, "token": "t"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            try_read_json::<WsInfo>(&dup).await.unwrap_err(),
+            JsonReadError::WrongShape
+        );
+
+        let valid = dir.path().join("valid.json");
+        write_text_atomic(&valid, r#"{"port": 1, "token": "t"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            try_read_json::<WsInfo>(&valid).await.unwrap(),
+            Some(WsInfo {
+                port: 1,
+                token: "t".into(),
+            })
+        );
     }
 }

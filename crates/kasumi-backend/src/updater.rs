@@ -45,6 +45,10 @@ pub trait LifecycleControl: Send + Sync {
     /// A refresh saved `state` and left the running core alone. The core may now
     /// stand for a re-created active profile, or need a restart to match.
     async fn note_state_saved(&self, _state: &kasumi_core::state::AppState) {}
+    /// Reconcile the running data path with the saved state after a recovery whose
+    /// follow-up read failed. A running config may be stale; assets must not be marked
+    /// changed without an actual asset diff.
+    async fn reconcile_saved_state(&self) {}
 }
 
 #[cfg(test)]

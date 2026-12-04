@@ -128,6 +128,7 @@ pub async fn tick(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
+    state_write: &Mutex<()>,
     last_attempt: &mut HashMap<String, i64>,
     on_updated: &(dyn Fn(AssetsUpdatedEvent) + Send + Sync),
 ) {
@@ -175,12 +176,51 @@ pub async fn tick(
             }
         };
         // The write and the pending decision share the lifecycle lock, so a start
-        // can't come between them and leave the flag wrong either way.
+        // can't come between them and leave the flag wrong either way. The state
+        // lock is held through install and stamp: a concurrent edit that changes
+        // this asset's definition must not let us stamp bytes fetched for the old
+        // one, or the new definition would be skipped for a whole interval.
         let _g = serialize.lock().await;
-        match apply_asset(platform, &asset.remarks, &body).await {
-            Ok(changed) => {
+        let (install_result, recovered, blind_recovery) = {
+            let _state = state_write.lock().await;
+            let (read, recovery) =
+                crate::state::try_read_app_state_for_write_recovering(platform).await;
+            match read {
+                Ok(Some(prev)) => {
+                    let current = prev
+                        .asset_files
+                        .iter()
+                        .find(|a| a.id == asset.id)
+                        .filter(|a| a.url == asset.url && a.remarks == asset.remarks);
+                    if current.is_none() {
+                        ks_info!(
+                            Area::Asset,
+                            "asset-update {}: definition changed while downloading, discarding",
+                            asset.remarks
+                        );
+                        (Ok(None), recovery.recovered.then_some(prev), false)
+                    } else {
+                        match apply_asset(platform, &asset.remarks, &body).await {
+                            Ok(changed) => {
+                                stamp_asset_updated(platform, &prev, &asset.id, now).await;
+                                (Ok(Some(changed)), recovery.recovered.then_some(prev), false)
+                            }
+                            Err(e) => (Err(e), recovery.recovered.then_some(prev), false),
+                        }
+                    }
+                }
+                Err(_) => (Ok(None), None, recovery.recovered),
+                Ok(None) => (Ok(None), None, false),
+            }
+        };
+        if let Some(state) = recovered {
+            lifecycle.note_state_saved(&state).await;
+        } else if blind_recovery && core_running(platform).await {
+            lifecycle.note_assets_changed().await;
+        }
+        match install_result {
+            Ok(Some(changed)) => {
                 refreshed.push(asset.remarks.clone());
-                mark_updated(platform, &asset.id, now).await;
                 if changed && core_running(platform).await {
                     ks_info!(
                         Area::Asset,
@@ -191,6 +231,7 @@ pub async fn tick(
                     restart_pending = true;
                 }
             }
+            Ok(None) => {}
             Err(message) => ks_warn!(
                 Area::Asset,
                 "asset-update {}: failed: {message}",
@@ -215,29 +256,64 @@ pub async fn core_running(platform: &dyn Platform) -> bool {
         .is_ok_and(|s| s.engine.is_some())
 }
 
-/// Stamp the asset's `last_updated` (epoch-ms) in the persisted state.
-async fn mark_updated(platform: &dyn Platform, asset_id: &str, now: i64) {
-    let Some(prev) = read_app_state(platform).await else {
-        return;
-    };
-    if !prev.asset_files.iter().any(|a| a.id == asset_id) {
-        return;
-    }
+/// Stamp an asset's `last_updated` in the already-locked state and persist it.
+///
+/// The caller holds `state_write`: this does the write-side chain + persist only, so it
+/// can run under a lock that also covers the install decision. Notifications are the
+/// caller's responsibility after the lock is released.
+async fn stamp_asset_updated(
+    platform: &dyn Platform,
+    prev: &kasumi_core::state::AppState,
+    asset_id: &str,
+    now: i64,
+) {
     let mut next = prev.clone();
     for a in next.asset_files.iter_mut() {
         if a.id == asset_id {
             a.last_updated = Some(now);
         }
     }
-    // Same write tail as the intent path: run the write-side chain (invariants)
-    // then persist, so the chain stays the one enforcement point across every write.
-    if let Err(e) = crate::commands::persist_with_chain(platform, &prev, &mut next).await {
-        // Without the stamp the asset is fetched again next tick; nothing else says
-        // why the conversion is being redone.
+    if let Err(e) = crate::commands::persist_with_chain(platform, prev, &mut next).await {
         ks_warn!(
             Area::Asset,
             "could not record the update of {asset_id}: {e}"
         );
+    }
+}
+
+/// Test-only lock-taking wrapper: finishes an interrupted commit under `state_write`,
+/// stamps the asset, and emits the same recovery notifications as a real update.
+#[cfg(test)]
+pub(crate) async fn mark_updated(
+    platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
+    state_write: &Mutex<()>,
+    asset_id: &str,
+    now: i64,
+) {
+    let mut blind_recovery = false;
+    let recovered = {
+        let _state = state_write.lock().await;
+        let (read, recovery) =
+            crate::state::try_read_app_state_for_write_recovering(platform).await;
+        match read {
+            Ok(Some(prev)) => {
+                if prev.asset_files.iter().any(|a| a.id == asset_id) {
+                    stamp_asset_updated(platform, &prev, asset_id, now).await;
+                }
+                recovery.recovered.then_some(prev)
+            }
+            Err(_) => {
+                blind_recovery = recovery.recovered;
+                None
+            }
+            Ok(None) => None,
+        }
+    };
+    if let Some(state) = recovered {
+        lifecycle.note_state_saved(&state).await;
+    } else if blind_recovery && core_running(platform).await {
+        lifecycle.note_assets_changed().await;
     }
 }
 
@@ -298,6 +374,12 @@ mod tests {
         }
         async fn note_assets_changed(&self) {
             self.calls.lock().unwrap().push("assets-changed".into());
+        }
+        async fn note_state_saved(&self, state: &kasumi_core::state::AppState) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("state-saved:{:?}", state.active_id));
         }
     }
 
@@ -373,6 +455,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stamp_that_finishes_a_commit_tells_the_lifecycle() {
+        let (platform, _d) = TestPlatform::new();
+        let first = sample_vless();
+        let mut second = sample_vless();
+        second.meta_mut().id = "p2".into();
+        let mut state = default_app_state();
+        state.profiles = vec![first.clone(), second];
+        state.active_id = Some(first.meta().id.clone());
+        state.asset_files = vec![asset("core", "http://example.org/core.dat", None)];
+        write_app_state(&platform, &state).await.unwrap();
+
+        // A crash left a switch to the other profile staged: the stamp's read finishes
+        // it, so the running core no longer matches the saved state even though the
+        // asset bytes themselves are unchanged.
+        let mut switched = state.clone();
+        switched.active_id = Some("p2".into());
+        crate::state::stage(&platform, &switched).await.unwrap();
+
+        let lock = tokio::sync::Mutex::new(());
+        let lc = RecordingLifecycle::new();
+        mark_updated(&platform, &lc, &lock, "core", 1).await;
+        assert_eq!(lc.calls(), vec!["state-saved:Some(\"p2\")".to_string()]);
+
+        // A stamp that recovers nothing says nothing: the same download is not a change.
+        let lc = RecordingLifecycle::new();
+        mark_updated(&platform, &lc, &lock, "core", 2).await;
+        assert!(lc.calls().is_empty(), "{:?}", lc.calls());
+    }
+
+    #[tokio::test]
+    async fn blind_recovery_without_a_running_core_does_not_mark_assets_stale() {
+        let (platform, _d) = TestPlatform::new();
+        let first = sample_vless();
+        let mut second = sample_vless();
+        second.meta_mut().id = "p2".into();
+        let mut state = default_app_state();
+        state.profiles = vec![first.clone(), second];
+        state.active_id = Some(first.meta().id.clone());
+        state.asset_files = vec![asset("core", "http://example.org/core.dat", None)];
+        write_app_state(&platform, &state).await.unwrap();
+
+        let mut switched = state.clone();
+        switched.active_id = Some("p2".into());
+        crate::state::stage(&platform, &switched).await.unwrap();
+        // Recovery finishes the staged commit, but the post-recovery read of the
+        // live profile list fails: nothing can prove what was installed, and no
+        // core is running to be conservatively marked.
+        platform.fail_state_file_read_after("profiles.json", 1);
+        platform.set_service_engine(None);
+
+        let lock = tokio::sync::Mutex::new(());
+        let lc = RecordingLifecycle::new();
+        mark_updated(&platform, &lc, &lock, "core", 1).await;
+        assert!(
+            lc.calls().is_empty(),
+            "no running core must not be marked stale: {:?}",
+            lc.calls()
+        );
+    }
+
+    #[tokio::test]
     async fn disabled_setting_is_a_noop() {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
@@ -382,7 +525,15 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last,
+            &|_| {},
+        )
+        .await;
         assert!(lc.calls().is_empty());
         assert!(last.is_empty());
     }
@@ -395,7 +546,15 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         let after = read_app_state(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_none());
@@ -413,7 +572,7 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
         let seen = StdMutex::new(Vec::new());
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|e| {
+        tick(&p, &lc, &Mutex::new(()), &Mutex::new(()), &mut last, &|e| {
             seen.lock().unwrap().push(e)
         })
         .await;
@@ -448,7 +607,7 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
         let seen = StdMutex::new(Vec::new());
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|e| {
+        tick(&p, &lc, &Mutex::new(()), &Mutex::new(()), &mut last, &|e| {
             seen.lock().unwrap().push(e)
         })
         .await;
@@ -475,7 +634,15 @@ mod tests {
         p.fail_conversions(true);
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         assert_eq!(server.hits(), 1);
         // Nothing was applied: the dat is back to the old bytes, no stamp, nothing pending.
@@ -497,7 +664,15 @@ mod tests {
         // restart is marked rather than the core left on the stale rule-sets for good.
         p.fail_conversions(false);
         last.clear();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         let on_disk = tokio::fs::read(p.paths().dat_dir.join("geoip.dat"))
             .await
@@ -524,10 +699,171 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &Mutex::new(()),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         // The floor keeps a freshly-stamped asset out of this pass entirely.
         assert_eq!(server.hits(), 0);
         assert!(last.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_download_is_discarded_when_definition_changes() {
+        let (p, _d) = TestPlatform::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/geoip.dat");
+        let request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let request_seen2 = request_seen.clone();
+        let release2 = release.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut scratch = [0u8; 1024];
+                let _ = sock.read(&mut scratch).await;
+                request_seen2.notify_one();
+                release2.notified().await;
+                let body = b"old-bytes";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let mut state = default_app_state();
+        state.asset_files = vec![asset("geoip", &url, None)];
+        state.settings.asset_auto_update = true;
+        write_app_state(&p, &state).await.unwrap();
+
+        let p = std::sync::Arc::new(p);
+        let lc = std::sync::Arc::new(RecordingLifecycle::new());
+        let mut last = HashMap::new();
+        let seen = std::sync::Arc::new(StdMutex::new(Vec::<AssetsUpdatedEvent>::new()));
+        let mut tick_task = tokio::spawn({
+            let p = p.clone();
+            let lc = lc.clone();
+            let seen = seen.clone();
+            async move {
+                tick(
+                    &*p,
+                    &*lc,
+                    &Mutex::new(()),
+                    &Mutex::new(()),
+                    &mut last,
+                    &|e| {
+                        seen.lock().unwrap().push(e);
+                    },
+                )
+                .await;
+                last
+            }
+        });
+
+        tokio::select! {
+            _ = request_seen.notified() => {}
+            res = &mut tick_task => {
+                server_task.abort();
+                panic!("tick returned before the stale download request was observed: {res:?}");
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                tick_task.abort();
+                server_task.abort();
+                panic!("timed out waiting for the stale download request");
+            }
+        }
+
+        // The definition changes while the old-URL download is in flight.
+        let mut changed = read_app_state(&*p).await.unwrap();
+        changed.asset_files[0].url = format!("http://127.0.0.1:{port}/other.dat");
+        write_app_state(&*p, &changed).await.unwrap();
+
+        release.notify_one();
+        let last = tokio::time::timeout(std::time::Duration::from_secs(10), tick_task)
+            .await
+            .expect("tick did not finish after the stale download was released")
+            .unwrap();
+
+        let after = read_app_state(&*p).await.unwrap();
+        assert_eq!(
+            after.asset_files[0].url,
+            format!("http://127.0.0.1:{port}/other.dat")
+        );
+        assert!(
+            after.asset_files[0].last_updated.is_none(),
+            "stale bytes must not stamp the edited definition"
+        );
+        assert!(
+            !p.paths().dat_dir.join("geoip.dat").exists(),
+            "stale bytes must not be installed"
+        );
+        assert!(lc.calls().is_empty(), "{:?}", lc.calls());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(last.contains_key("geoip"));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "tick returned before the stale download request was observed")]
+    async fn stale_download_rendezvous_fails_fast_when_tick_exits_early() {
+        let (p, _d) = TestPlatform::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/geoip.dat");
+        let request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let request_seen2 = request_seen.clone();
+        let _server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut scratch = [0u8; 1024];
+                let _ = sock.read(&mut scratch).await;
+                request_seen2.notify_one();
+            }
+        });
+
+        let mut state = default_app_state();
+        state.asset_files = vec![asset("geoip", &url, None)];
+        // A regression that makes tick return before fetching must fail the
+        // rendezvous fast instead of hanging the test forever.
+        state.settings.asset_auto_update = false;
+        write_app_state(&p, &state).await.unwrap();
+
+        let p = std::sync::Arc::new(p);
+        let lc = std::sync::Arc::new(RecordingLifecycle::new());
+        let mut last = HashMap::new();
+        let mut tick_task = tokio::spawn({
+            let p = p.clone();
+            let lc = lc.clone();
+            async move {
+                tick(
+                    &*p,
+                    &*lc,
+                    &Mutex::new(()),
+                    &Mutex::new(()),
+                    &mut last,
+                    &|_| {},
+                )
+                .await;
+                last
+            }
+        });
+
+        tokio::select! {
+            _ = request_seen.notified() => {}
+            res = &mut tick_task => {
+                panic!("tick returned before the stale download request was observed: {res:?}");
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                tick_task.abort();
+                panic!("timed out waiting for the stale download request");
+            }
+        }
     }
 }

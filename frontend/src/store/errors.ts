@@ -12,3 +12,12 @@ export class ReportedError extends Error {
 }
 
 export const wasReported = (error: unknown): boolean => error instanceof ReportedError;
+
+/** Pending-write storage could not be read in time; dispatching under a fresh
+ *  request id would risk double-applying a committed-but-unacknowledged edit. */
+export class PendingWritesUnreadableError extends Error {
+  constructor() {
+    super("Cannot safely allocate a request id while pending writes are unreadable");
+    this.name = "PendingWritesUnreadableError";
+  }
+}

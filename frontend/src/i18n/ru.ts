@@ -1359,6 +1359,8 @@ const ru = {
   "store.service.selectActiveFirst": "Сначала выберите активный профиль",
   "store.service.error": "Ошибка сервиса: {error}",
   "store.write.failed": "Не удалось сохранить: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Не удалось прочитать сохранённые запросы. Попробуйте очистить данные приложения.",
   "store.routingEditNoRestart": "Маршрут запущенного профиля не затронут — перезапуск не нужен",
   "store.service.restarted": "Перезапущено",
   "store.service.stoppedProfileRemoved":

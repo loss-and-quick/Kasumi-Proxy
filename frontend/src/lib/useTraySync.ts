@@ -12,7 +12,7 @@ import { profileRefText, useProfileLabels } from "../features/profiles/labels";
 import { commands, events } from "../generated/bindings";
 import { ROUTING_MODE_OPTS } from "../generated/defaults";
 import { useT } from "../i18n";
-import { isServiceUp } from "../lib/bridge";
+import { isCoreRunning, isServiceUp } from "../lib/bridge";
 import { formatRate } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
 
@@ -52,7 +52,7 @@ export function useTraySync(): void {
   const toggleService = useAppStore((s) => s.toggleService);
   const restart = useAppStore((s) => s.restart);
 
-  const running = isServiceUp(service.state);
+  const running = isServiceUp(service.state) || isCoreRunning(service);
   const connected = service.state === "connected";
 
   // Rebuild the menu whenever the quick-switch list, active profile, per-profile

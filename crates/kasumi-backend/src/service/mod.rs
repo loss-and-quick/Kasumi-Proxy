@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, broadcast};
 
 use kasumi_core::contract::PushFrame;
-use kasumi_core::mutate::{Backup, MutationIntent};
+use kasumi_core::mutate::Backup;
 
 use crate::commands::{self, BackupRestored, Command, CommandError, Response};
 use crate::platform::Platform;
@@ -83,6 +83,10 @@ pub struct Service {
     os_proxy_blocked: Mutex<bool>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
+    /// The status frame's last read of the saved pair, with the stamp it was read at:
+    /// the frame is built every second, and the pair is only decoded when a save
+    /// changed it.
+    status_projection: StdMutex<Option<crate::state::StatusProjection>>,
 }
 
 impl Service {
@@ -113,6 +117,7 @@ impl Service {
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),
             sub_cookies: Arc::default(),
+            status_projection: StdMutex::new(None),
         })
     }
 
@@ -120,8 +125,12 @@ impl Service {
         &*self.platform
     }
 
-    /// Run one command. Lifecycle commands go through the serialized chain; every
-    /// other command is the stateless dispatch.
+    /// Run one command. Lifecycle commands go through the serialized chain; `Mutate`
+    /// and `ImportBackup` hold `state_write` across the read-modify-write (`Mutate`
+    /// and `ImportMode::Merge` fail closed on unreadable state, while
+    /// `ImportMode::Replace` recovers by preserving readable state/commit/staged
+    /// files as `.corrupt` siblings before writing the replacement); every other
+    /// command is the stateless dispatch.
     pub async fn dispatch(&self, cmd: Command) -> Result<Response, CommandError> {
         match cmd {
             Command::Start { profile_id } => self.serialized(LifecycleCmd::Start(profile_id)).await,
@@ -130,28 +139,64 @@ impl Service {
                 self.serialized(LifecycleCmd::Restart(profile_id)).await
             }
             Command::ReloadAppFilter => self.serialized(LifecycleCmd::ReloadAppFilter).await,
-            Command::Mutate { intent } => {
+            Command::Mutate { intent, request_id } => {
+                // A mutation records which request made it, so its retry is not applied
+                // twice; a request that carries no id could have its record claimed by
+                // any caller with the same intent.
+                if request_id.trim().is_empty() {
+                    return Err(CommandError("mutation request id is required".into()));
+                }
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
                 let _g = self.state_write.lock().await;
-                let state = commands::run_mutation(&*self.platform, &intent).await?;
+                let state =
+                    match commands::run_mutation(&*self.platform, &intent, &request_id).await {
+                        Ok(state) => state,
+                        Err(e) => {
+                            // A refused edit may still have finished an interrupted commit,
+                            // so the running data path is reconciled with what is saved
+                            // before the error goes out.
+                            self.refresh_from_saved_state().await;
+                            return Err(e);
+                        }
+                    };
                 // A mutation never restarts the data path; instead compare what
                 // runs against what the new state would start (still under the
                 // lock so a concurrent edit can't interleave its own recompute).
                 self.refresh_pending_restart(&state).await;
                 Ok(Response::State(Box::new(state)))
             }
-            Command::ImportBackup { backup, mode } => {
+            Command::ImportBackup {
+                backup,
+                mode,
+                request_id,
+            } => {
+                if request_id.trim().is_empty() {
+                    return Err(CommandError("mutation request id is required".into()));
+                }
                 let _g = self.state_write.lock().await;
                 let Backup {
                     state: incoming,
                     skipped_profiles,
                 } = *backup;
-                let intent = MutationIntent::ImportBackup {
-                    incoming: Box::new(incoming),
+                let state = match commands::run_backup_import(
+                    &*self.platform,
+                    Box::new(incoming),
                     mode,
+                    &request_id,
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(e) => {
+                        // A refused import may still have finished an interrupted commit
+                        // (a queued profile switch, say), so the saved pair is read back
+                        // under this lock and the data path reconciled with it before the
+                        // original error goes out.
+                        self.refresh_from_saved_state().await;
+                        return Err(e);
+                    }
                 };
-                let state = commands::run_mutation(&*self.platform, &intent).await?;
                 self.refresh_pending_restart(&state).await;
                 Ok(Response::BackupRestored(Box::new(BackupRestored {
                     state,
@@ -209,7 +254,13 @@ impl Service {
                 let _g = self.state_write.lock().await;
                 commands::dispatch(&*self.platform, cmd).await
             }
-            other => commands::dispatch(&*self.platform, other).await,
+            other => {
+                let result = commands::dispatch(&*self.platform, other).await;
+                if result.is_ok() {
+                    *self.status_projection.lock().unwrap() = None;
+                }
+                result
+            }
         }
     }
 
@@ -218,13 +269,29 @@ impl Service {
     pub fn spawn_background(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            {
+                // A save a crash left half-written is finished here, on the write path
+                // and under its lock, before the boot auto-start reads the pair. Transient
+                // I/O failures are retried with backoff; an invalid commit that needs user
+                // action is left for an explicit recovery path.
+                let mut delay = std::time::Duration::from_millis(10);
+                for attempt in 0..5 {
+                    let recovery = {
+                        let _g = this.state_write.lock().await;
+                        crate::state::finish_interrupted_commit(&*this.platform).await
+                    };
+                    if recovery.recovered || !recovery.retryable {
+                        break;
+                    }
+                    if attempt < 4 {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_millis(80));
+                    }
+                }
+            }
             if let Some(state) = crate::state::read_app_state(&*this.platform).await {
                 crate::jobs::sweep_orphan_test_logs(&*this.platform, &state).await;
             }
-        });
-
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
             {
                 let _g = this.serialize.lock().await;
                 this.maybe_auto_start().await;

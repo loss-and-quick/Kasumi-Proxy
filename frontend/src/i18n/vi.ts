@@ -1191,6 +1191,8 @@ const vi = {
   "store.service.selectActiveFirst": "Hãy chọn một hồ sơ đang hoạt động trước",
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Không đọc được các thay đổi đã lưu. Hãy thử xóa dữ liệu ứng dụng.",
   "store.routingEditNoRestart":
     "Tuyến của hồ sơ đang chạy không bị ảnh hưởng — không cần khởi động lại",
   "store.service.restarted": "Đã khởi động lại",

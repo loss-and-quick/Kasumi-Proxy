@@ -80,6 +80,10 @@ pub fn active_config_changed(prev: &CoreConfig, next: &CoreConfig) -> bool {
         || prev.tun != next.tun
         || prev.config != next.config
         || prev.plan.restart_key() != next.plan.restart_key()
+        // An external tun's bypass routes are built from the plan's exclusions and never
+        // reach the core config, so a change of `tun_exclude_addresses` is invisible above:
+        // the running session would keep the old routes with nothing marked pending.
+        || (prev.plan.external().is_some() && prev.plan.exclude_cidrs != next.plan.exclude_cidrs)
 }
 
 /// What a settings mutation means for a running data path, decided against the

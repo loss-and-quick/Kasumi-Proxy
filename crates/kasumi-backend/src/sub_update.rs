@@ -44,7 +44,10 @@ use crate::net::{
     out_of_time,
 };
 use crate::platform::Platform;
-use crate::state::read_app_state;
+use crate::state::{
+    read_app_state, try_read_app_state, try_read_app_state_for_write_recovering,
+    try_read_app_state_for_write_with_recovery,
+};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::updater::{self, LifecycleControl, now_ms};
@@ -130,7 +133,7 @@ pub async fn tick(
                 let _g = serialize.lock().await;
                 // Headless: a user toggling the subscription off mid-fetch must
                 // abort the apply, so re-check `enabled` against the live state.
-                if let Some(next) = apply(
+                match apply(
                     platform,
                     lifecycle,
                     state_write,
@@ -141,22 +144,33 @@ pub async fn tick(
                 )
                 .await
                 {
-                    ks_info!(
+                    // The fetch succeeded but nothing was written — the saved pair could
+                    // not be read. The subscription keeps whatever it had, and the caller
+                    // is not told of an apply that did not happen.
+                    Err(e) => ks_warn!(
                         Area::Sub,
-                        "sub-update {}: applied {count} profiles",
+                        "sub-update {}: fetch succeeded, apply refused: {e}",
                         sub.remarks
-                    );
-                    // The provider may have renamed it.
-                    let remarks = next
-                        .subscriptions
-                        .iter()
-                        .find(|x| x.id == sub.id)
-                        .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
-                    on_applied(SubAppliedEvent {
-                        sub_id: sub.id.clone(),
-                        remarks,
-                        count,
-                    });
+                    ),
+                    Ok(None) => {}
+                    Ok(Some(next)) => {
+                        ks_info!(
+                            Area::Sub,
+                            "sub-update {}: applied {count} profiles",
+                            sub.remarks
+                        );
+                        // The provider may have renamed it.
+                        let remarks = next
+                            .subscriptions
+                            .iter()
+                            .find(|x| x.id == sub.id)
+                            .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
+                        on_applied(SubAppliedEvent {
+                            sub_id: sub.id.clone(),
+                            remarks,
+                            count,
+                        });
+                    }
                 }
             }
             Err(e) => {
@@ -167,7 +181,11 @@ pub async fn tick(
                     e.message
                 );
                 let _g = serialize.lock().await;
-                record_error(platform, state_write, &sub.id, &e).await;
+                if let Err(err) =
+                    record_error(platform, lifecycle, state_write, &sub.id, &sub.url, &e).await
+                {
+                    ks_warn!(Area::Sub, "sub-update {}: failed: {err}", sub.remarks);
+                }
             }
         }
     }
@@ -188,8 +206,31 @@ pub async fn update_subscription(
     cookies: &Arc<SubCookies>,
     sub_id: &str,
 ) -> Result<AppState, String> {
-    let Some(state) = read_app_state(platform).await else {
-        return Err("no app state".into());
+    // The fetch takes seconds, so the read that decides what to fetch is the write
+    // path's own: a save a crash left unfinished is finished here, and its recovery is
+    // reported to the service before this request can fail or return.
+    let (state, recovered) = {
+        let _g = serialize.lock().await;
+        // The recovery below finishes an interrupted commit, which may only run while
+        // nobody is staging a payload — the same lock `Mutate` holds for its commit.
+        let (state, recovery) = {
+            let _write = state_write.lock().await;
+            try_read_app_state_for_write_with_recovery(platform).await?
+        };
+        let recovered = if recovery.recovered {
+            state.clone()
+        } else {
+            None
+        };
+        (state, recovered)
+    };
+    // Outside both locks: the notification reads the saved pair and diffs it against
+    // the running data path, which takes the state-write lock again.
+    if let Some(recovered) = &recovered {
+        lifecycle.note_state_saved(recovered).await;
+    }
+    let Some(state) = state else {
+        return Err("no app state".to_string());
     };
     let Some(sub) = state.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
         return Err(format!("subscription not found: {sub_id}"));
@@ -197,12 +238,30 @@ pub async fn update_subscription(
 
     if sub.url.trim().is_empty() {
         let e = SubFetchError::plain("subscription URL is required");
-        return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+        return record_and_reload(
+            platform,
+            lifecycle,
+            serialize,
+            state_write,
+            sub_id,
+            &sub.url,
+            e,
+        )
+        .await;
     }
     let filter = profile_filter_regex(&sub.filter);
     if !sub.filter.trim().is_empty() && filter.is_unfiltered() {
         let e = SubFetchError::plain("invalid profile filter");
-        return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+        return record_and_reload(
+            platform,
+            lifecycle,
+            serialize,
+            state_write,
+            sub_id,
+            &sub.url,
+            e,
+        )
+        .await;
     }
 
     let identity = &state.settings.request_identity;
@@ -221,30 +280,47 @@ pub async fn update_subscription(
             )
             .await;
             drop(_g);
-            match applied {
+            match applied? {
                 Some(next) => Ok(next),
-                None => read_app_state(platform)
-                    .await
+                None => try_read_app_state(platform)
+                    .await?
                     .ok_or_else(|| "state unavailable after apply".into()),
             }
         }
-        Err(e) => record_and_reload(platform, serialize, state_write, sub_id, e).await,
+        Err(e) => {
+            record_and_reload(
+                platform,
+                lifecycle,
+                serialize,
+                state_write,
+                sub_id,
+                &sub.url,
+                e,
+            )
+            .await
+        }
     }
 }
 
 /// Record a soft failure on the subscription and return the reloaded state.
 async fn record_and_reload(
     platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
     state_write: &Mutex<()>,
     sub_id: &str,
+    fetched_url: &str,
     e: SubFetchError,
 ) -> Result<AppState, String> {
     {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &e).await;
+        record_error(platform, lifecycle, state_write, sub_id, fetched_url, &e).await?;
     }
-    read_app_state(platform).await.ok_or(e.message)
+    match try_read_app_state(platform).await {
+        Ok(Some(state)) => Ok(state),
+        Ok(None) => Err(e.message),
+        Err(read_err) => Err(format!("{}; {read_err}", e.message)),
+    }
 }
 
 /// A failed update: the message for the log, the kind for the UI to translate.
@@ -563,22 +639,69 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Option<AppState> {
+) -> Result<Option<AppState>, String> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
-    // lifecycle-first order `run_lifecycle` takes them in.
+    // lifecycle-first order `run_lifecycle` takes them in. The read is the write path's
+    // own, so a save a crash left unfinished is finished here — and an unreadable pair
+    // fails closed instead of applying against defaults.
     let write = state_write.lock().await;
-    let current = read_app_state(platform).await?;
+    // The recovery is kept even when the read that follows it fails: the commit it
+    // finished is on disk either way, so the running data path has to be reconciled
+    // before the failure goes back to the caller.
+    let (read, recovery) = try_read_app_state_for_write_recovering(platform).await;
+    let current = match read {
+        Ok(current) => current,
+        Err(e) => {
+            drop(write);
+            if recovery.recovered {
+                // The commit landed but the follow-up read failed: reconcile against saved
+                // state instead of marking assets stale for a change that touched none.
+                lifecycle.reconcile_saved_state().await;
+                ks_warn!(
+                    Area::Sub,
+                    "subscription {}: recovered a commit but could not read it: {e}",
+                    sub.remarks
+                );
+            }
+            return Err(e);
+        }
+    };
+    let Some(current) = current else {
+        drop(write);
+        return Ok(None);
+    };
     #[cfg(test)]
     pause_after_state_read(&sub.id).await;
-    let cur_sub = current
+    let Some(cur_sub) = current
         .subscriptions
         .iter()
         .find(|x| x.id == sub.id)
-        .cloned()?;
+        .cloned()
+    else {
+        drop(write);
+        if recovery.recovered {
+            lifecycle.note_state_saved(&current).await;
+        }
+        return Ok(None);
+    };
     if require_enabled && !cur_sub.enabled {
-        return None;
+        drop(write);
+        if recovery.recovered {
+            lifecycle.note_state_saved(&current).await;
+        }
+        return Ok(None);
+    }
+    // A fetch started for URL A must not be applied to a subscription that was
+    // rewritten to URL B while the request was in flight. Group-only edits keep the
+    // same URL, so restamping still works.
+    if cur_sub.url.trim() != sub.url.trim() {
+        drop(write);
+        if recovery.recovered {
+            lifecycle.note_state_saved(&current).await;
+        }
+        return Ok(None);
     }
     // The fetch took seconds: the user may have withdrawn the permission to import
     // this subscription's provider configs while it was in flight. Those rows are
@@ -669,20 +792,17 @@ async fn apply(
     }
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
-    let _ = crate::commands::persist_with_chain(platform, &current, &mut next).await;
-    if let Some(Outcome { record, .. }) = outcome {
-        let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
-        if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
-            ks_warn!(
-                Area::Sub,
-                "subscription {}: writing sub-meta failed: {e}",
-                sub.remarks
-            );
-        }
-    }
-    // The state is written: the lifecycle tail takes its own locks and must not be
-    // entered holding this one.
+    let persisted = crate::commands::persist_with_chain(platform, &current, &mut next).await;
+    // The metadata and the lifecycle tail take their own locks: neither may run while
+    // this one is held, and neither is reached when the write was refused.
     drop(write);
+    if let Err(e) = persisted {
+        // A refused write still leaves the data path reading the state that is on disk
+        // — a recovered commit, a setting that moved — so the service has to reconcile
+        // with it instead of keeping whatever it started with.
+        lifecycle.note_state_saved(&current).await;
+        return Err(e.to_string());
+    }
 
     // The restart is about the core, not about the selection: a switch the user saved
     // but has not started stays theirs, and a refresh that leaves the running profile
@@ -722,7 +842,19 @@ async fn apply(
     if !restarted {
         lifecycle.note_state_saved(&next).await;
     }
-    Some(next)
+    // Only once the state it belongs to is on disk: metadata from a response whose
+    // profiles and subscription changes were not saved would steer the next fetch.
+    if let Some(Outcome { record, .. }) = outcome {
+        let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
+        if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
+            ks_warn!(
+                Area::Sub,
+                "subscription {}: writing sub-meta failed: {e}",
+                sub.remarks
+            );
+        }
+    }
+    Ok(Some(next))
 }
 
 /// Rebuild the active profile's config before/after the update and report whether
@@ -751,21 +883,42 @@ fn config_changed(
 
 async fn record_error(
     platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
     state_write: &Mutex<()>,
     sub_id: &str,
+    fetched_url: &str,
     e: &SubFetchError,
-) {
+) -> Result<(), String> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
-    let _write = state_write.lock().await;
-    let Some(prev) = read_app_state(platform).await else {
-        return;
+    let write = state_write.lock().await;
+    let (prev, recovery) = match try_read_app_state_for_write_with_recovery(platform).await {
+        Ok((Some(prev), recovery)) => (prev, recovery),
+        // A state nobody can read is reported as such, so the caller does not take the
+        // unchanged pair for a successful record.
+        _ => {
+            drop(write);
+            return Err(format!("{}; the state could not be read", e.message));
+        }
     };
-    if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return;
+    let Some(cur_sub) = prev.subscriptions.iter().find(|x| x.id == sub_id) else {
+        drop(write);
+        if recovery.recovered {
+            lifecycle.note_state_saved(&prev).await;
+        }
+        return Ok(());
+    };
+    if cur_sub.url.trim() != fetched_url.trim() {
+        drop(write);
+        if recovery.recovered {
+            lifecycle.note_state_saved(&prev).await;
+        }
+        return Ok(());
     }
     let mut next = prev.clone();
+    let mut remarks = None;
     for x in next.subscriptions.iter_mut() {
         if x.id == sub_id {
+            remarks = Some(x.remarks.clone());
             x.last_error = Some(e.message.clone());
             x.last_error_kind.clone_from(&e.kind);
             if e.needs_consent && offer_provider_configs(x, &now_iso()) {
@@ -777,7 +930,29 @@ async fn record_error(
             }
         }
     }
-    let _ = crate::commands::persist_with_chain(platform, &prev, &mut next).await;
+    let persisted = crate::commands::persist_with_chain(platform, &prev, &mut next).await;
+    drop(write);
+    match persisted {
+        Ok(()) => {
+            if recovery.recovered {
+                lifecycle.note_state_saved(&next).await;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            ks_warn!(
+                Area::Sub,
+                "subscription {}: persisting fetch error failed: {err}",
+                remarks.as_deref().unwrap_or(sub_id)
+            );
+            // The write was refused, not the state reverted: reconcile the data path
+            // with what is saved, recovered commit included.
+            lifecycle.note_state_saved(&prev).await;
+            // The record did not stick; reporting success would show the user a
+            // subscription whose error is nowhere on disk.
+            Err(format!("{}; recording it failed: {err}", e.message))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -854,10 +1029,164 @@ mod tests {
         async fn running_profile_id(&self) -> Option<String> {
             self.running.clone()
         }
+        async fn note_assets_changed(&self) {
+            self.calls.lock().unwrap().push("assets-changed".into());
+        }
         async fn note_state_saved(&self, state: &AppState) {
             let active = state.active_id.as_deref().unwrap_or("-");
             self.calls.lock().unwrap().push(format!("saved:{active}"));
         }
+        async fn reconcile_saved_state(&self) {
+            self.calls.lock().unwrap().push("reconcile".into());
+        }
+    }
+
+    /// A subscription whose fetch succeeds while the saved pair becomes unreadable in
+    /// between: the apply that follows re-reads the state, so it fails — and a failure is
+    /// not an apply. Without this the branch that keeps the event back is untested, and a
+    /// test whose fixture is corrupt from the start never reaches the fetch at all.
+    #[tokio::test]
+    async fn a_read_failure_after_the_fetch_applies_nothing() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (platform, _d) = TestPlatform::new();
+        let platform = Arc::new(platform);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/s", listener.local_addr().unwrap());
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &url)];
+        write_app_state(&*platform, &state).await.unwrap();
+        let before = (
+            tokio::fs::read(&platform.paths().app_state).await.unwrap(),
+            tokio::fs::read(&platform.paths().profiles).await.unwrap(),
+        );
+
+        let server = tokio::spawn({
+            let platform = Arc::clone(&platform);
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // The fetch succeeded; the state is made unreadable for the read the apply
+                // is about to make.
+                platform.fail_state_file_read("profiles.json");
+                let body =
+                    b"vless://22222222-2222-2222-2222-222222222222@e.example:443?type=tcp&security=tls&sni=s#New";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+        });
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+            running: None,
+        };
+        let applied = StdMutex::new(Vec::new());
+        let serialize = Mutex::new(());
+        let mut last = HashMap::new();
+        tick(
+            &*platform,
+            &lc,
+            &serialize,
+            &Mutex::new(()),
+            &jar(),
+            &mut last,
+            &|e| applied.lock().unwrap().push(e.sub_id.clone()),
+        )
+        .await;
+        server.await.unwrap();
+
+        assert!(
+            applied.lock().unwrap().is_empty(),
+            "an apply that could not read the state must not be reported as applied"
+        );
+        assert_eq!(
+            (
+                tokio::fs::read(&platform.paths().app_state).await.unwrap(),
+                tokio::fs::read(&platform.paths().profiles).await.unwrap(),
+            ),
+            before,
+            "a refused apply leaves the saved pair exactly as it was"
+        );
+        let state_after = crate::state::read_app_state(&*platform).await.unwrap();
+        assert_eq!(
+            state_after.subscriptions[0].last_error, None,
+            "an apply refusal must not be recorded as a fetch error"
+        );
+    }
+
+    /// The same failure after the apply's read finished a commit a crash left unfinished:
+    /// the commit is on disk, so the running data path has to be told rather than left
+    /// believing it still matches what is saved.
+    #[tokio::test]
+    async fn a_read_failure_after_a_recovery_reports_the_restart() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (platform, _d) = TestPlatform::new();
+        let platform = Arc::new(platform);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/s", listener.local_addr().unwrap());
+
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &url)];
+        write_app_state(&*platform, &state).await.unwrap();
+
+        let server = tokio::spawn({
+            let platform = Arc::clone(&platform);
+            async move {
+                let mut sock = listener.accept().await.unwrap().0;
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // A crash left a save between its payloads while the fetch was in flight:
+                // the apply's read installs it, and the strict read that follows fails. The
+                // recovery itself reads only the staged payloads, so this fault lands there.
+                crate::state::stage(&*platform, &state).await.unwrap();
+                platform.fail_state_file_read("profiles.json");
+                platform.fail_state_file_read("profiles.json");
+                let body =
+                    b"vless://22222222-2222-2222-2222-222222222222@e.example:443?type=tcp&security=tls&sni=s#New";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let lc = RecordingLifecycle {
+            calls: StdMutex::new(vec![]),
+            running: None,
+        };
+        let applied = StdMutex::new(Vec::new());
+        let serialize = Mutex::new(());
+        let mut last = HashMap::new();
+        tick(
+            &*platform,
+            &lc,
+            &serialize,
+            &Mutex::new(()),
+            &jar(),
+            &mut last,
+            &|e| applied.lock().unwrap().push(e.sub_id.clone()),
+        )
+        .await;
+        server.await.unwrap();
+
+        assert!(applied.lock().unwrap().is_empty());
+        assert!(
+            lc.calls.lock().unwrap().iter().any(|c| c == "reconcile"),
+            "the recovered commit has to be reconciled, not marked as an asset change: {:?}",
+            lc.calls.lock().unwrap()
+        );
+        assert!(!platform.paths().app_state.with_extension("commit").exists());
     }
 
     #[test]
@@ -949,7 +1278,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
 
         // The core keeps dialing `running`: the saved switch stays the user's.
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:manual"]);
@@ -1004,7 +1334,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
 
         // The restart names the profile the core dials, not the saved one.
         assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"exit-a\")"]);
@@ -1043,7 +1374,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
 
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:hop-next"]);
     }
@@ -1074,7 +1406,8 @@ mod tests {
         let lc = RecordingLifecycle::running("old");
         let next = apply(&p, &lc, &Mutex::new(()), &stored, vec![fresh], None, false)
             .await
-            .expect("apply succeeds");
+            .expect("apply succeeds")
+            .expect("applied");
 
         // The running profile's replacement is started, not stopped.
         assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"fresh\")"]);
@@ -1114,6 +1447,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("apply returns the new state");
         assert_eq!(next.subscriptions[0].count, 1);
 
@@ -2239,6 +2573,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_apply_does_not_publish_the_response_metadata() {
+        let (p, _d) = TestPlatform::new();
+        with_old_profile(&p, "u").await;
+        let stored = read_app_state(&p).await.unwrap();
+        let stored_sub = stored.subscriptions[0].clone();
+
+        let mut fresh = sample_vless();
+        fresh.meta_mut().id = "fresh".into();
+        fresh.meta_mut().remarks = "Fresh".into();
+        let mapped =
+            map_fetched_subscription_profiles(&[fresh], &stored_sub, &profile_filter_regex(""));
+
+        // The write fails at its own staging.
+        tokio::fs::create_dir_all(p.paths().profiles.with_extension("staged"))
+            .await
+            .unwrap();
+
+        let lc = lifecycle();
+        let err = apply(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &stored_sub,
+            mapped,
+            Some(Outcome {
+                record: StoredSubMeta {
+                    source_url: "u".into(),
+                    encrypted: false,
+                    meta: MetaMap::default(),
+                    content_disposition: None,
+                },
+                previous: None,
+                routing: vec![],
+                warnings: vec![],
+                imported: false,
+            }),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(!err.is_empty(), "a staging failure must be reported: {err}");
+        assert!(sub_meta::read_all(&p).await.is_empty());
+        let stored = read_app_state(&p).await.unwrap();
+        assert_eq!(stored.subscriptions[0].last_error, None);
+        assert_eq!(stored.profiles.len(), 1, "the old profile is untouched");
+        assert_eq!(stored.profiles[0].meta().id, "old");
+    }
+
+    #[tokio::test]
     async fn incompatible_provider_config_retains_previous_profiles_and_metadata_atomically() {
         let (p, _d) = TestPlatform::new();
         // A batch with one valid config and one requiring unsupported semantics (certificateFile).
@@ -2382,6 +2766,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("first apply succeeds");
         assert_eq!(after_first.profiles.len(), 1);
         assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
@@ -2402,10 +2787,106 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("second apply succeeds");
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
         assert_eq!(after_second.profiles[0].meta().group_id, "g-new");
+    }
+
+    #[tokio::test]
+    async fn apply_rejects_a_result_fetched_for_a_superseded_url() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let mut live = sub("s1", "https://b.example/sub");
+        live.last_updated = "old".into();
+        state.subscriptions = vec![live.clone()];
+        write_app_state(&p, &state).await.unwrap();
+
+        let fetched_sub = sub("s1", "https://a.example/sub");
+        let mut node = sample_vless();
+        node.meta_mut().id = "n1".into();
+        let mapped =
+            map_fetched_subscription_profiles(&[node], &fetched_sub, &profile_filter_regex(""));
+
+        let lc = RecordingLifecycle::new();
+        let result = apply(&p, &lc, &Mutex::new(()), &fetched_sub, mapped, None, false)
+            .await
+            .unwrap();
+        assert!(result.is_none(), "stale URL result must not be applied");
+
+        let saved = crate::state::read_app_state(&p).await.unwrap();
+        assert!(saved.profiles.is_empty());
+        assert_eq!(saved.subscriptions[0].url, "https://b.example/sub");
+        assert_eq!(saved.subscriptions[0].last_updated, "old");
+        assert!(saved.subscriptions[0].last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_error_rejects_a_failure_fetched_for_a_superseded_url() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let mut live = sub("s1", "https://b.example/sub");
+        live.last_error = Some("old".into());
+        state.subscriptions = vec![live];
+        write_app_state(&p, &state).await.unwrap();
+
+        let lc = RecordingLifecycle::new();
+        record_error(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            "s1",
+            "https://a.example/sub",
+            &SubFetchError::plain("fetch failed"),
+        )
+        .await
+        .unwrap();
+
+        let saved = crate::state::read_app_state(&p).await.unwrap();
+        assert_eq!(saved.subscriptions[0].url, "https://b.example/sub");
+        assert_eq!(saved.subscriptions[0].last_error.as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn a_recovered_read_failure_reconciles_without_marking_assets_stale() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        write_app_state(&p, &state).await.unwrap();
+
+        let staged_app = p.paths().app_state.with_extension("staged");
+        let staged_profiles = p.paths().profiles.with_extension("staged");
+        tokio::fs::write(&staged_app, b"not json").await.unwrap();
+        tokio::fs::write(&staged_profiles, b"[]").await.unwrap();
+        let marker = serde_json::json!({
+            "version": 1,
+            "appState": crate::state::sha256(b"not json"),
+            "profiles": crate::state::sha256(b"[]"),
+        });
+        tokio::fs::write(
+            p.paths().app_state.with_extension("commit"),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let lc = RecordingLifecycle::new();
+        let err = apply(&p, &lc, &Mutex::new(()), &stored, vec![], None, false)
+            .await
+            .unwrap_err();
+
+        assert!(!err.is_empty(), "the read failure must be reported");
+        let calls = lc.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "reconcile"),
+            "recovered read failure should reconcile saved state: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c == "assets-changed"),
+            "a non-asset change must not mark assets stale: {calls:?}"
+        );
     }
 
     #[tokio::test]
@@ -2437,6 +2918,7 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let after = apply(&p, &lc, &Mutex::new(()), &stored_sub, mapped, None, false)
             .await
+            .unwrap()
             .expect("apply succeeds");
         assert_eq!(
             after
@@ -2477,6 +2959,7 @@ mod tests {
         assert!(
             apply(&p, &lc(), &Mutex::new(()), &other, mapped, None, false)
                 .await
+                .unwrap()
                 .is_some()
         );
         assert!(
@@ -2502,7 +2985,7 @@ mod tests {
             drop(release);
         };
         let (applied, ()) = tokio::join!(applying, releasing);
-        assert!(applied.is_some());
+        assert!(applied.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2545,6 +3028,7 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let after = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
             .await
+            .unwrap()
             .expect("apply succeeds");
         let chained = after
             .profiles
@@ -2585,7 +3069,8 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let after = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
             .await
-            .expect("apply succeeds");
+            .expect("apply succeeds")
+            .expect("applied");
         let ids: Vec<&str> = after
             .profiles
             .iter()
@@ -2628,7 +3113,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
         let manual0 = next0
             .profiles
             .iter()
@@ -2651,7 +3137,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
         let manual1 = next1
             .profiles
             .iter()
@@ -2675,7 +3162,8 @@ mod tests {
             false,
         )
         .await
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .expect("applied");
         let manual2 = next2
             .profiles
             .iter()
@@ -2691,7 +3179,8 @@ mod tests {
         let lc3 = RecordingLifecycle::running("manual");
         let next3 = apply(&p, &lc3, &Mutex::new(()), &stored, vec![other], None, false)
             .await
-            .expect("apply succeeds");
+            .expect("apply succeeds")
+            .expect("applied");
         let manual3 = next3
             .profiles
             .iter()

@@ -68,9 +68,18 @@ impl Service {
                 return None;
             }
         };
-        let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
-        let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
-        let active_id = state.and_then(|s| s.active_id);
+        // The frame is built every second: the saved pair is decoded only when a save
+        // changed it since the last frame (see [`crate::state::status_view`]).
+        let projection = {
+            let cached = self.status_projection.lock().unwrap().clone();
+            let projection = crate::state::status_view(&*self.platform, cached.as_ref()).await;
+            // Only a successful read is worth keeping: a cached failure would stick
+            // until the files' metadata changed, so a transiently unreadable pair would
+            // keep a running core reported as failed. A failure is retried next tick.
+            *self.status_projection.lock().unwrap() =
+                projection.view.is_ok().then(|| projection.clone());
+            projection
+        };
         // A core that outlived the process which started it leaves no in-memory
         // baseline here: what it dials is then whatever the data-path record says it
         // was started with. Nothing running means no profile to name, whatever a
@@ -84,6 +93,10 @@ impl Service {
                 None => self.platform.running_profile_id().await,
             }
         };
+        let (check, active_id, state_err) = match projection.view {
+            Ok(view) => (view.connectivity_check, view.active_id, None),
+            Err(read_err) => (true, running_id.clone(), Some(read_err)),
+        };
         let mut latency_ms = None;
         let mut latency_checked_at_ms = None;
         // The platform reports process-truth (Connecting once the core is up). Refine
@@ -91,9 +104,13 @@ impl Service {
         // that actually reaches the internet is Connected; one that can't is
         // NoInternet; before the first probe lands it stays Connecting. With the
         // check off there is no probe to wait for, so a running core counts as
-        // Connected.
+        // Connected. If the state itself cannot be read, fail closed instead of
+        // leaving a running core stuck in Connecting.
         if service.state == RunState::Connecting && service.engine.is_some() {
-            if !check {
+            if let Some(read_err) = state_err {
+                service.state = RunState::Failed;
+                service.error = Some(read_err);
+            } else if !check {
                 service.state = RunState::Connected;
             } else {
                 let verdict = self.connectivity.lock().unwrap().clone();
@@ -149,7 +166,12 @@ impl Service {
             Ok(p) if p.running => p,
             _ => return Connectivity::Unknown,
         };
-        let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
+        let state = match crate::state::try_read_state_shell(&*self.platform, self.platform.paths())
+            .await
+        {
+            Ok(state) => state,
+            Err(_) => return Connectivity::Unknown,
+        };
         let url = state
             .as_ref()
             .and_then(|s| s.settings.delay_test_url.clone())
@@ -226,7 +248,7 @@ impl Service {
     async fn probed_profile(&self) -> Option<String> {
         match self.running_profile_id() {
             Some(id) => Some(id),
-            None => crate::state::read_state_shell(&self.platform.paths().app_state)
+            None => crate::state::read_state_shell(&*self.platform, self.platform.paths())
                 .await
                 .and_then(|s| s.active_id),
         }

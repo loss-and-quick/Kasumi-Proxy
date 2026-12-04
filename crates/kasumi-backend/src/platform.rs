@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -503,6 +504,214 @@ pub trait Platform: Send + Sync {
             }
         }
     }
+
+    /// Flush a directory entry so renames into or out of it survive a power loss.
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+
+    /// Replace `path` with `bytes` durably: write a synced temporary sibling, rename it
+    /// into place and flush the directory, so a crash leaves the old content or the new
+    /// one and never a torn file. The temporary file is removed on any failure.
+    ///
+    /// This and [`Platform::rename_file`] / [`Platform::remove_file`] are the file
+    /// primitives of a state commit: which file is written and in what order is the
+    /// backend's policy, the operations themselves are the platform's.
+    async fn write_file(&self, path: &Path, bytes: &[u8], mode: WriteMode) -> std::io::Result<()> {
+        write_file_durably(self, path, bytes, mode).await
+    }
+
+    /// Rename one file over another.
+    async fn rename_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(from, to).await
+    }
+
+    /// Remove a file. A caller that needs a missing file to be nothing to do handles
+    /// `NotFound` itself, as the commit path does.
+    async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        if self.fail_state_file_removal(path) {
+            return Err(std::io::Error::other("injected file removal failure"));
+        }
+        tokio::fs::remove_file(path).await
+    }
+
+    /// Read a file whole. `Ok(None)` is a file that is not there; any other failure is
+    /// an error, because a state file that exists and cannot be read is not the empty
+    /// case. Test platforms override [`Platform::fail_state_file_read`] to drive it.
+    async fn read_file(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        if self.fail_state_file_read(path) {
+            return Err(std::io::Error::other("injected file read failure"));
+        }
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink reads as NotFound through the link but the
+                // directory entry exists: treating it as absent lets a later save
+                // replace the link, which is not the verified-absence #463 needs.
+                match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => Err(std::io::Error::other(format!(
+                        "state file entry exists but cannot be read: {e}"
+                    ))),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(meta_err) => Err(meta_err),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`StateFileStamp`] for a state file: the fingerprint the status cache keys on. A
+    /// platform whose filesystem is not this process's (a privileged helper's, a device
+    /// over a socket) overrides it so the cache sees the same files the reader reads.
+    /// `None` when the file is absent or cannot be stat'ed.
+    async fn state_file_stamp(&self, path: &Path) -> Option<StateFileStamp> {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        #[cfg(unix)]
+        let (mode, identity, change_ns) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = Some(meta.permissions().mode());
+            let identity = Some(meta.ino());
+            let change_ns = meta
+                .ctime()
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(meta.ctime_nsec()))
+                .map(i128::from);
+            (mode, identity, change_ns)
+        };
+        #[cfg(not(unix))]
+        let (mode, identity, change_ns) = (None, None, None);
+        Some(StateFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            mode,
+            identity,
+            change_ns,
+        })
+    }
+
+    /// Test hook: whether reading this state file should fail as unreadable (as a
+    /// directory in its place would). Always `false` on a real platform.
+    fn fail_state_file_read(&self, _path: &Path) -> bool {
+        false
+    }
+
+    /// Test hook: whether the write queue should report a failure at the flush, as a
+    /// `write_all` that only queued its last write does. Always `false` on a real
+    /// platform.
+    fn fail_file_flush(&self) -> bool {
+        false
+    }
+
+    /// Test hook: whether removing this state file should fail. Always `false` on a
+    /// real platform; a test platform overrides it to drive the "the marker could not
+    /// be removed" branch, which no filesystem permission can express portably.
+    fn fail_state_file_removal(&self, _path: &Path) -> bool {
+        false
+    }
+}
+
+/// Whether a durable write may replace an existing file or must fail if one is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    Replace,
+    CreateNew,
+}
+
+/// Flush the queued write so its failure reaches the caller before the rename.
+/// `write_all` may return with the last write still queued — its error then surfaces at
+/// the next flush or write, and `sync_all` performs one, so a sync could report success
+/// while the bytes it was given never reached the file. Test platforms override
+/// [`Platform::fail_file_flush`] to stand in for a queued write failing here.
+async fn flush_queued(
+    platform: &(impl Platform + ?Sized),
+    file: &mut tokio::fs::File,
+) -> std::io::Result<()> {
+    if platform.fail_file_flush() {
+        return Err(std::io::Error::other("injected write failure"));
+    }
+    file.flush().await
+}
+
+/// What a state file looks like to the status cache: its size, its modification time,
+/// its permission bits and, where the platform provides them, its identity and metadata
+/// change time. Size, mtime and mode are not enough on their own: a file can be replaced
+/// with content of the same length at the same mtime and mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateFileStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    /// The permission bits where the platform has them.
+    pub mode: Option<u32>,
+    /// Filesystem identity where the platform provides it (inode on Unix, file index on
+    /// Windows).
+    pub identity: Option<u64>,
+    /// Metadata change time in nanoseconds since the Unix epoch, where available.
+    pub change_ns: Option<i128>,
+}
+
+/// The one durable-write implementation: a synced temporary sibling renamed into
+/// place, with the directory flushed. A failure at any step — including the rename,
+/// which is where a full payload could otherwise be left beside the real file —
+/// removes the temporary before the error goes out, but only after this write
+/// created it.
+async fn write_file_durably(
+    platform: &(impl Platform + ?Sized),
+    path: &Path,
+    bytes: &[u8],
+    mode: WriteMode,
+) -> std::io::Result<()> {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = loop {
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match options.open(&candidate).await {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let (tmp, mut file) = tmp;
+    let written = async {
+        file.write_all(bytes).await?;
+        flush_queued(platform, &mut file).await?;
+        file.sync_all().await
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    // A create must not replace whatever holds the name — a `metadata` check followed by
+    // a rename can be beaten by another writer, and follows symlinks, so a dangling one
+    // would be overwritten. A hard link publishes the synced bytes without replacing: it
+    // fails with `AlreadyExists` when the name is taken, however that happened.
+    if matches!(mode, WriteMode::CreateNew) {
+        if let Err(e) = tokio::fs::hard_link(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return platform
+            .sync_dir(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )
+            .await;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    // The rename happened, so the new content is live; only its directory entry may
+    // still be missing. Nothing to clean up, and the caller is told.
+    platform
+        .sync_dir(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -524,6 +733,144 @@ mod tests {
             ws_info: d.join("ws.json"),
             webroot: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_create_never_replaces_what_holds_the_name() {
+        let (p, _d) = crate::testutil::TestPlatform::new();
+        let path = p.paths().app_state.with_extension("snapshot");
+        p.write_file(&path, b"first", WriteMode::CreateNew)
+            .await
+            .unwrap();
+
+        // The name is taken — by a file, or by a dangling link whose target does not
+        // exist. Both make `CreateNew` fail: publishing must not replace either.
+        let err = p
+            .write_file(&path, b"second", WriteMode::CreateNew)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"first");
+
+        #[cfg(unix)]
+        {
+            let dangling = p.paths().app_state.with_extension("dangling");
+            std::os::unix::fs::symlink(p.paths().app_state.with_extension("gone"), &dangling)
+                .unwrap();
+            let err = p
+                .write_file(&dangling, b"content", WriteMode::CreateNew)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(
+                tokio::fs::symlink_metadata(&dangling)
+                    .await
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link itself must survive"
+            );
+        }
+
+        // Replacement is a different promise and still replaces.
+        p.write_file(&path, b"third", WriteMode::Replace)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"third");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_reads_as_an_error_not_absence() {
+        let (p, _d) = crate::testutil::TestPlatform::new();
+        let dangling = p.paths().app_state.with_extension("dangling-read");
+        std::os::unix::fs::symlink(p.paths().app_state.with_extension("gone"), &dangling).unwrap();
+
+        let err = p.read_file(&dangling).await.unwrap_err();
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "a dangling symlink exists on disk; it must not read as absent"
+        );
+        assert!(
+            tokio::fs::symlink_metadata(&dangling)
+                .await
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must survive the read"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_new_write_does_not_remove_a_preexisting_temp_name() {
+        let (p, _d) = crate::testutil::TestPlatform::new();
+        let path = p.paths().app_state.with_extension("snapshot-clean");
+        let stale_tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        tokio::fs::write(&stale_tmp, b"stale").await.unwrap();
+
+        p.write_file(&path, b"fresh", WriteMode::CreateNew)
+            .await
+            .unwrap();
+
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"fresh");
+        assert_eq!(
+            tokio::fs::read(&stale_tmp).await.unwrap(),
+            b"stale",
+            "a temp name this write never created must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_at_the_flush_never_reaches_the_rename() {
+        let (p, _d) = crate::testutil::TestPlatform::new();
+        let path = p.paths().app_state.clone();
+        p.write_file(&path, b"old", WriteMode::Replace)
+            .await
+            .unwrap();
+
+        // `write_all` can return with the last write still queued, and its failure then
+        // surfaces at the flush. The flush has to happen before the rename, or the sync
+        // reports success and incomplete bytes become the file.
+        p.fail_file_flush();
+        let err = p
+            .write_file(&path, b"new", WriteMode::Replace)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "injected write failure");
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"old");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn write_file_syncs_current_dir_for_a_bare_filename() {
+        static CWD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _g = CWD.lock().await;
+        let (p, dir) = crate::testutil::TestPlatform::new();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = p
+            .write_file(Path::new("bare.json"), b"ok", WriteMode::Replace)
+            .await;
+        std::env::set_current_dir(prev).unwrap();
+        result.unwrap();
+        assert_eq!(
+            tokio::fs::read(dir.path().join("bare.json")).await.unwrap(),
+            b"ok"
+        );
     }
 
     #[test]
@@ -604,6 +951,9 @@ mod tests {
                 http_port: 0,
                 force_port: 0,
             })
+        }
+        async fn sync_dir(&self, _dir: &Path) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
