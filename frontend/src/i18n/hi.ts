@@ -1237,6 +1237,8 @@ const hi = {
   "store.backup.newerVersion": "यह बैकअप ऐप के नए संस्करण का है। इसे बहाल करने के लिए ऐप अपडेट करें",
   "store.backup.replaceOutcomeUnverifiable":
     "पिछला रीस्टोर शायद पहले ही लागू हो चुका है, लेकिन उसका परिणाम अब सत्यापित नहीं किया जा सकता। नया रीस्टोर शुरू करने के लिए फिर से Replace की पुष्टि करें।",
+  "store.backup.mergeOutcomeUnverifiable":
+    "पिछला मर्ज शायद पहले ही लागू हो चुका है, लेकिन उसका परिणाम अब सत्यापित नहीं किया जा सकता। नया मर्ज शुरू करने के लिए फिर से Merge की पुष्टि करें।",
   "store.backup.restored": "बैकअप पुनर्स्थापित किया गया",
   "store.backup.merged": "बैकअप मर्ज किया गया",
   "store.backup.profilesSkipped": plural("count", {

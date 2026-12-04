@@ -561,9 +561,43 @@ pub trait Platform: Send + Sync {
     /// [`StateFileStamp`] for a state file: the fingerprint the status cache keys on. A
     /// platform whose filesystem is not this process's (a privileged helper's, a device
     /// over a socket) overrides it so the cache sees the same files the reader reads.
-    /// `None` when the file is absent or cannot be stat'ed.
+    /// `None` means the file is verified absent. An existing but unreadable entry (for
+    /// example a dangling symlink) returns a stamp with no identity/change, so callers
+    /// can treat it as inconclusive rather than as absence.
     async fn state_file_stamp(&self, path: &Path) -> Option<StateFileStamp> {
-        let meta = tokio::fs::metadata(path).await.ok()?;
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match tokio::fs::symlink_metadata(path).await {
+                    // The name exists but cannot be stat'ed through the link (a dangling
+                    // symlink): inconclusive, not verified absence.
+                    Ok(_) => Some(StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                };
+            }
+            Err(_) => {
+                return Some(StateFileStamp {
+                    len: 0,
+                    modified: None,
+                    mode: None,
+                    identity: None,
+                    change_ns: None,
+                });
+            }
+        };
         #[cfg(unix)]
         let (mode, identity, change_ns) = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};

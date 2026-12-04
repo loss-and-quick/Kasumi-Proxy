@@ -306,7 +306,7 @@ impl Service {
                 let probe = Arc::clone(&this);
                 tokio::spawn(async move {
                     let _slot = slot;
-                    if probe.probe_and_store().await.1 {
+                    if let Ok((_, true)) = probe.probe_and_store(false).await {
                         probe.emit_status().await;
                     }
                 });

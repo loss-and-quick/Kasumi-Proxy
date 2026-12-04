@@ -1201,6 +1201,8 @@ const zh = {
   "store.backup.newerVersion": "此备份来自更新版本的应用。请先更新应用再恢复",
   "store.backup.replaceOutcomeUnverifiable":
     "之前的恢复可能已经应用，但其结果已无法确认。请再次确认替换以开始新的恢复。",
+  "store.backup.mergeOutcomeUnverifiable":
+    "之前的合并可能已经应用，但其结果已无法确认。请再次确认合并以开始新的合并。",
   "store.backup.restored": "备份已恢复",
   "store.backup.merged": "备份已合并",
   "store.backup.profilesSkipped": plural("count", {

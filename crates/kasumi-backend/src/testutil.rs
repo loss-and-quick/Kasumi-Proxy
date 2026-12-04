@@ -281,7 +281,37 @@ impl Platform for TestPlatform {
         if let Some(stamp) = *self.stamp_override.lock().unwrap() {
             return Some(stamp);
         }
-        let meta = tokio::fs::metadata(path).await.ok()?;
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                };
+            }
+            Err(_) => {
+                return Some(crate::platform::StateFileStamp {
+                    len: 0,
+                    modified: None,
+                    mode: None,
+                    identity: None,
+                    change_ns: None,
+                });
+            }
+        };
         #[cfg(unix)]
         let (mode, identity, change_ns) = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};

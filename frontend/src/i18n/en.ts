@@ -1295,6 +1295,8 @@ const en = {
     "This backup is from a newer app version. Update the app to restore it",
   "store.backup.replaceOutcomeUnverifiable":
     "The previous restore may already have been applied, but its result can no longer be verified. Confirm Replace again to start a new restore.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "The previous merge may already have been applied, but its result can no longer be verified. Confirm Merge again to start a new merge.",
   "store.backup.restored": "Backup restored",
   "store.backup.merged": "Backup merged",
   "store.backup.profilesSkipped": plural("count", {

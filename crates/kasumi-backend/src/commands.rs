@@ -1047,6 +1047,14 @@ pub(crate) async fn run_mutation(
     let recorded = match crate::state::matches_commit_receipt(platform, &commit).await {
         crate::state::ReceiptMatch::Applied => true,
         crate::state::ReceiptMatch::NotApplied => false,
+        // The retry window closed: the record no longer proves the outcome, so replaying
+        // the write could overwrite newer state. A fresh, explicit action gets a new id.
+        crate::state::ReceiptMatch::Expired => {
+            return Err(err(
+                "the previous attempt's outcome can no longer be verified; confirm the action again and retry"
+                    .to_string(),
+            ));
+        }
         // A record nobody can read must not be guessed at, and a retry that cannot read
         // it must not run the edit again either.
         crate::state::ReceiptMatch::Malformed => {
@@ -1167,6 +1175,11 @@ pub(crate) async fn run_backup_import(
         crate::jobs::sweep_orphan_test_logs(platform, &restored).await;
         return Ok(restored);
     }
+    if matches!(recorded_restore, crate::state::ReceiptMatch::Expired) {
+        return Err(err(
+            "the previous backup import's outcome can no longer be verified; confirm the import again",
+        ));
+    }
     match read {
         Ok(prev) => {
             // A recovery inside the read loop may have finished this restore and written
@@ -1182,6 +1195,11 @@ pub(crate) async fn run_backup_import(
                 crate::state::apply_app_log_level(platform).await;
                 crate::jobs::sweep_orphan_test_logs(platform, &restored).await;
                 return Ok(restored);
+            }
+            if matches!(recorded_restore, crate::state::ReceiptMatch::Expired) {
+                return Err(err(
+                    "the previous backup import's outcome can no longer be verified; confirm the import again",
+                ));
             }
             // The pair is readable, so the record is all that stands in the way:
             // - a readable record this build cannot interpret is what an explicit
@@ -1221,6 +1239,11 @@ pub(crate) async fn run_backup_import(
             // this very restore. Retry instead; an explicit repair needs both answers.
             if let crate::state::ReceiptMatch::Unreadable(message) = recorded_restore {
                 return Err(err(message));
+            }
+            if matches!(recorded_restore, crate::state::ReceiptMatch::Expired) {
+                return Err(err(
+                    "the previous backup import's outcome can no longer be verified; confirm the import again",
+                ));
             }
             let prev = default_app_state();
             let mut next = prepare_mutation(platform, &prev, &intent)?;
@@ -4565,15 +4588,26 @@ mod tests {
             "a retry must not have written the swap back"
         );
 
-        // Past the window the record no longer stands in for an edit.
+        // Past the window the outcome is unverifiable: replaying would risk overwriting
+        // newer state, so the retry is refused rather than applied as a new edit.
         expire_retry_records(&p).await;
-        let late = mutate_as(&p, &reorder, "client-1").await.unwrap();
+        let late = mutate_as(&p, &reorder, "client-1").await.unwrap_err();
+        assert!(
+            late.0.contains("outcome can no longer be verified"),
+            "{}",
+            late.0
+        );
         assert_eq!(
-            late.groups
+            crate::state::try_read_app_state(&p)
+                .await
+                .unwrap()
+                .unwrap()
+                .groups
                 .iter()
                 .map(|g| g.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["g-main", "g-a", "g-b"]
+            vec!["g-main", "g-b", "g-a"],
+            "an expired retry must not replay the mutation"
         );
     }
 
@@ -4634,17 +4668,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["g-main", "g-a", "g-b"]
         );
-        // Past the retry window the same request id stops standing in for an edit.
+        // Past the retry window the outcome is unverifiable, so the same request id must
+        // not replay the edit.
         expire_retry_records(&p).await;
         assert!(!matches_commit_receipt_of(&p, &reorder, "client-a").await);
-        let third = mutate_as(&p, &reorder, "client-a").await.unwrap();
+        let third = mutate_as(&p, &reorder, "client-a").await.unwrap_err();
+        assert!(
+            third.0.contains("outcome can no longer be verified"),
+            "{}",
+            third.0
+        );
         assert_eq!(
-            third
+            crate::state::try_read_app_state(&p)
+                .await
+                .unwrap()
+                .unwrap()
                 .groups
                 .iter()
                 .map(|g| g.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["g-main", "g-b", "g-a"]
+            vec!["g-main", "g-a", "g-b"],
+            "an expired retry must not replay the mutation"
         );
     }
 
@@ -4819,6 +4863,134 @@ mod tests {
             .unwrap();
         assert_eq!(again.settings.local_socks_port, Some(10918));
         assert_eq!(again.active_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_replace_is_not_blocked_by_stale_receipts_that_only_match_the_new_pair() {
+        let (p, _d) = TestPlatform::new();
+        // Q: the pair this restore will write again.
+        let mut q = default_app_state();
+        q.settings.local_socks_port = Some(10918);
+        crate::state::write_app_state(&p, &q).await.unwrap();
+        let q_app = tokio::fs::read(&p.paths().app_state).await.unwrap();
+        let q_profiles = tokio::fs::read(&p.paths().profiles).await.unwrap();
+        let q_app_hash = crate::state::sha256(&q_app);
+        let q_profiles_hash = crate::state::sha256(&q_profiles);
+
+        // P: a different pair restored to disk without updating the receipt.
+        let mut p_state = default_app_state();
+        p_state.settings.local_socks_port = Some(10920);
+        crate::state::write_app_state(&p, &p_state).await.unwrap();
+        // Overwrite the receipt with 16 live entries that all name Q, not P.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let entries: Vec<serde_json::Value> = (0..16)
+            .map(|i| {
+                serde_json::json!({
+                    "intent": format!("intent-{i}"),
+                    "at": now,
+                    "requests": [format!("req-{i}")],
+                    "appState": q_app_hash,
+                    "profiles": q_profiles_hash,
+                })
+            })
+            .collect();
+        let receipt = serde_json::json!({ "version": 1, "entries": entries });
+        tokio::fs::write(
+            p.paths().app_state.with_extension("receipt"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Writing Q again must not be blocked by stale receipts that only match the new
+        // pair: they belong to a different history and must not occupy room or survive.
+        let restored = run_backup_import(&p, Box::new(q.clone()), ImportMode::Replace, "fresh-q")
+            .await
+            .unwrap();
+        assert_eq!(restored.settings.local_socks_port, Some(10918));
+    }
+
+    #[tokio::test]
+    async fn an_expired_replace_retry_does_not_overwrite_newer_settings() {
+        let (p, _d) = TestPlatform::new();
+        let mut stored = default_app_state();
+        stored.settings.local_socks_port = Some(10808);
+        crate::state::write_app_state(&p, &stored).await.unwrap();
+
+        let mut incoming = default_app_state();
+        incoming.settings.local_socks_port = Some(10918);
+        let restored =
+            run_backup_import(&p, Box::new(incoming.clone()), ImportMode::Replace, "r-exp")
+                .await
+                .unwrap();
+        assert_eq!(restored.settings.local_socks_port, Some(10918));
+
+        let mut newer = crate::state::read_app_state(&p).await.unwrap();
+        newer.settings.local_socks_port = Some(10920);
+        crate::state::write_app_state(&p, &newer).await.unwrap();
+
+        let receipt_path = p.paths().app_state.with_extension("receipt");
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&receipt_path).await.unwrap()).unwrap();
+        for entry in receipt["entries"].as_array_mut().unwrap() {
+            entry["at"] = serde_json::json!(1u64);
+        }
+        tokio::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap())
+            .await
+            .unwrap();
+
+        let err = run_backup_import(&p, Box::new(incoming), ImportMode::Replace, "r-exp")
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("outcome can no longer be verified"),
+            "unexpected error: {}",
+            err.0
+        );
+        let after = crate::state::read_app_state(&p).await.unwrap();
+        assert_eq!(after.settings.local_socks_port, Some(10920));
+    }
+
+    #[tokio::test]
+    async fn an_expired_merge_retry_does_not_replay_the_merge() {
+        let (p, _d) = TestPlatform::new();
+        let mut base = default_app_state();
+        base.settings.local_socks_port = Some(10808);
+        crate::state::write_app_state(&p, &base).await.unwrap();
+
+        let mut incoming = default_app_state();
+        incoming.settings.local_socks_port = Some(10918);
+        run_backup_import(&p, Box::new(incoming.clone()), ImportMode::Merge, "m-exp")
+            .await
+            .unwrap();
+
+        let mut newer = crate::state::read_app_state(&p).await.unwrap();
+        newer.settings.local_socks_port = Some(10920);
+        crate::state::write_app_state(&p, &newer).await.unwrap();
+
+        let receipt_path = p.paths().app_state.with_extension("receipt");
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&receipt_path).await.unwrap()).unwrap();
+        for entry in receipt["entries"].as_array_mut().unwrap() {
+            entry["at"] = serde_json::json!(1u64);
+        }
+        tokio::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap())
+            .await
+            .unwrap();
+
+        let err = run_backup_import(&p, Box::new(incoming), ImportMode::Merge, "m-exp")
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("outcome can no longer be verified"),
+            "unexpected error: {}",
+            err.0
+        );
+        let after = crate::state::read_app_state(&p).await.unwrap();
+        assert_eq!(after.settings.local_socks_port, Some(10920));
     }
 
     #[tokio::test]
@@ -5066,6 +5238,10 @@ mod tests {
         let output = std::process::Command::new(exe)
             .env("KASUMI_LOG_LEVEL_TEST_CHILD", "1")
             .env("KASUMI_LOG_LEVEL_TEST_MARKER", &marker)
+            // Make the default filter explicit so the test fails unless the backend
+            // applies the saved app log level, not because the environment default
+            // happened to allow it.
+            .env("RUST_LOG", "error")
             .args([
                 "--exact",
                 &format!("commands::tests::{test_name}"),
@@ -5113,7 +5289,7 @@ mod tests {
             &p,
             &MutationIntent::SetSettings {
                 settings: Box::new(AdvancedSettings {
-                    log_level: Some(kasumi_core::state::LogLevel::Error),
+                    app_log_level: Some(kasumi_core::state::LogLevel::Error),
                     ..Default::default()
                 }),
             },
@@ -5127,7 +5303,7 @@ mod tests {
             &p,
             &MutationIntent::SetSettings {
                 settings: Box::new(AdvancedSettings {
-                    log_level: Some(kasumi_core::state::LogLevel::Debug),
+                    app_log_level: Some(kasumi_core::state::LogLevel::Debug),
                     ..Default::default()
                 }),
             },
@@ -5137,7 +5313,7 @@ mod tests {
 
         let saved = crate::state::read_app_state(&p).await.unwrap();
         assert_eq!(
-            saved.settings.log_level,
+            saved.settings.app_log_level,
             Some(kasumi_core::state::LogLevel::Debug)
         );
         assert!(
@@ -5167,7 +5343,7 @@ mod tests {
             &p,
             &MutationIntent::SetSettings {
                 settings: Box::new(AdvancedSettings {
-                    log_level: Some(kasumi_core::state::LogLevel::Error),
+                    app_log_level: Some(kasumi_core::state::LogLevel::Error),
                     ..Default::default()
                 }),
             },
@@ -5182,7 +5358,7 @@ mod tests {
             .unwrap();
 
         let mut incoming = default_app_state();
-        incoming.settings.log_level = Some(kasumi_core::state::LogLevel::Debug);
+        incoming.settings.app_log_level = Some(kasumi_core::state::LogLevel::Debug);
         // 3 corrupt snapshots (app, profiles, receipt) + 3 stage syncs + 2 rename syncs +
         // 1 receipt write + 1 final drop_marker sync = 10; fail the last one.
         p.fail_next_sync_dir(9);
@@ -5195,7 +5371,7 @@ mod tests {
             .expect("state should be readable")
             .expect("state should exist");
         assert_eq!(
-            saved.settings.log_level,
+            saved.settings.app_log_level,
             Some(kasumi_core::state::LogLevel::Debug)
         );
         assert!(

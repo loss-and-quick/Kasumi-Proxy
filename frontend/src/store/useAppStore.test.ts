@@ -3468,8 +3468,10 @@ describe("pending write ids across a reload", () => {
     const failed = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1];
 
     // A reload: new module instance, same storage — the retry is the same edit.
+    const callsBefore = bridge.mutate.mock.calls.length;
     const reloaded = await reload();
     await reloaded.getState().setActive("p1");
+    expect(bridge.mutate.mock.calls.length).toBe(callsBefore + 1);
     expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(failed);
   });
 
@@ -3770,9 +3772,11 @@ describe("pending write ids across a reload", () => {
       route: { name: "__proto__" },
     });
 
+    const callsBefore = bridge.mutate.mock.calls.length;
     const reloaded = await reload();
     bridge.mutate.mockResolvedValue(makeState());
     await reloaded.getState().addRoute("__proto__");
+    expect(bridge.mutate.mock.calls.length).toBe(callsBefore + 1);
     const retried = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1];
     expect(retried?.[0]).toEqual(failedIntent);
     expect(retried?.[1]).toBe(failedId);
@@ -3912,7 +3916,9 @@ describe("pending write ids across a reload", () => {
 
     // The sheet stays open after an error, so saving again is the same creation: a fresh
     // route id with a fresh request id would ask for a second route with those settings.
+    const callsBefore = bridge.mutate.mock.calls.length;
     await useAppStore.getState().addRoute("Work");
+    expect(bridge.mutate.mock.calls.length).toBe(callsBefore + 1);
     const retried = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1];
     expect((retried?.[0] as { route?: { id?: string } } | undefined)?.route?.id).toBe(failedId);
     expect(retried?.[1]).toBe(failed?.[1]);
@@ -3972,21 +3978,28 @@ describe("pending write ids across a reload", () => {
     // settled: the id has to be on file already, or the retry would invent a new one
     // and apply the edit a second time.
     let finish!: (state: AppState) => void;
-    bridge.mutate.mockImplementationOnce(
-      () => new Promise<AppState>((resolve) => (finish = resolve)),
-    );
+    let storedAtCall: string | null = null;
+    let requestIdAtCall: string | undefined;
+    bridge.mutate.mockImplementationOnce((_intent: unknown, requestId?: string) => {
+      storedAtCall = store.getItem(STORAGE_KEY);
+      requestIdAtCall = requestId;
+      return new Promise<AppState>((resolve) => (finish = resolve));
+    });
     const pending = useAppStore.getState().setActive("p1");
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    const inFlight = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1];
-    expect(inFlight).toBeTruthy();
-    const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
+    expect(requestIdAtCall).toBeTruthy();
+    const stored = JSON.parse(storedAtCall ?? "{}");
     expect(Object.values(stored.edits ?? {})).toEqual([
-      { requestId: inFlight, at: expect.any(Number) },
+      { requestId: requestIdAtCall, at: expect.any(Number) },
     ]);
 
+    const callsBefore = bridge.mutate.mock.calls.length;
     const reloaded = await reload();
     await reloaded.getState().setActive("p1");
-    expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(inFlight);
+    expect(bridge.mutate.mock.calls.length).toBe(callsBefore + 1);
+    expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(
+      requestIdAtCall,
+    );
 
     finish(makeState());
     await pending;
@@ -4069,11 +4082,15 @@ describe("pending write ids across a reload", () => {
     ]);
 
     // p1's retry succeeds: only p1's record goes, p2's ids survive for its own retry.
+    const callsBeforeFirstRetry = bridge.mutate.mock.calls.length;
     await useAppStore.getState().cloneProfile("p1");
+    expect(bridge.mutate.mock.calls.length).toBe(callsBeforeFirstRetry + 1);
     expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(first);
     expect(Object.keys(JSON.parse(store.getItem(STORAGE_KEY) ?? "{}").clones)).toEqual(["p2"]);
 
+    const callsBeforeSecondRetry = bridge.mutate.mock.calls.length;
     await useAppStore.getState().cloneProfile("p2");
+    expect(bridge.mutate.mock.calls.length).toBe(callsBeforeSecondRetry + 1);
     expect(bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[1]).toBe(second);
     expect(store.getItem(STORAGE_KEY)).toBeNull();
   });
@@ -4506,6 +4523,41 @@ describe("pending write ids across a reload", () => {
       await useAppStore.getState().importBackup(json, "replace");
 
       expect(bridge.stop).not.toHaveBeenCalled();
+      expect(bridge.importBackup).not.toHaveBeenCalled();
+      const toasts = useAppStore.getState().toasts;
+      expect(JSON.stringify(toasts[toasts.length - 1])).toContain("no longer be verified");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("does not silently replay a Merge after its receipt window expires", async () => {
+    const now = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const json = JSON.stringify({
+        schemaVersion: SCHEMA_VERSION,
+        profiles: [],
+        groups: makeState().groups,
+        subscriptions: [],
+        ruleBlocks: [],
+        routes: makeState().routes,
+        settings: DEFAULT_SETTINGS,
+      });
+
+      bridge.importBackup.mockRejectedValueOnce(new Error("disk full"));
+      await expect(useAppStore.getState().importBackup(json, "merge")).rejects.toThrow();
+      const requestId =
+        bridge.importBackup.mock.calls[bridge.importBackup.mock.calls.length - 1]?.[2];
+      expect(requestId).toBeTruthy();
+
+      // The backend keeps Merge receipts for 120 s too; after that the outcome is
+      // unverifiable and the same id must not be replayed silently.
+      nowSpy.mockReturnValue(now + 121_000);
+      bridge.importBackup.mockClear();
+
+      await useAppStore.getState().importBackup(json, "merge");
+
       expect(bridge.importBackup).not.toHaveBeenCalled();
       const toasts = useAppStore.getState().toasts;
       expect(JSON.stringify(toasts[toasts.length - 1])).toContain("no longer be verified");

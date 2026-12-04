@@ -244,7 +244,7 @@ impl Service {
             Command::ProbeConnection => {
                 // An explicit check through the running core — also when the
                 // background check is off.
-                let (verdict, changed) = self.probe_and_store().await;
+                let (verdict, changed) = self.probe_and_store(true).await.map_err(CommandError)?;
                 if changed {
                     self.emit_status().await;
                 }

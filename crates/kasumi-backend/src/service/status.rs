@@ -161,16 +161,16 @@ impl Service {
     /// One end-to-end connectivity probe through the active core's SOCKS — the same
     /// fetch a real client would do, so it tells whether the proxy actually reaches
     /// the internet (Connected) or only looks up (NoInternet). Engine-agnostic.
-    pub(super) async fn probe_connectivity(&self) -> Connectivity {
+    pub(super) async fn probe_connectivity(&self) -> Result<Connectivity, String> {
         let proxy = match self.platform.proxy_status().await {
             Ok(p) if p.running => p,
-            _ => return Connectivity::Unknown,
+            _ => return Ok(Connectivity::Unknown),
         };
         let state = match crate::state::try_read_state_shell(&*self.platform, self.platform.paths())
             .await
         {
             Ok(state) => state,
-            Err(_) => return Connectivity::Unknown,
+            Err(e) => return Err(e),
         };
         let url = state
             .as_ref()
@@ -184,47 +184,58 @@ impl Service {
             .map(|s| s.settings.connectivity_check_timeout())
             .unwrap_or_else(|| Duration::from_millis(DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS as u64));
         let t0 = Instant::now();
-        match fetch_url(
-            &url,
-            FetchUrlOptions {
-                mode: FetchMode::Proxy,
-                proxy: Some(proxy),
-                // The probe uses only that the request came back, never the body.
-                max_body_bytes: Some(PROBE_BODY_CAP),
-                body_mode: BodyMode::Count,
-                ..Default::default()
-            }
-            .with_timeout_budget(timeout),
-        )
-        .await
-        {
-            Ok(_) => Connectivity::Reachable {
-                latency_ms: t0.elapsed().as_millis() as u64,
-                checked_at_ms: crate::updater::now_ms() as u64,
+        Ok(
+            match fetch_url(
+                &url,
+                FetchUrlOptions {
+                    mode: FetchMode::Proxy,
+                    proxy: Some(proxy),
+                    // The probe uses only that the request came back, never the body.
+                    max_body_bytes: Some(PROBE_BODY_CAP),
+                    body_mode: BodyMode::Count,
+                    ..Default::default()
+                }
+                .with_timeout_budget(timeout),
+            )
+            .await
+            {
+                Ok(_) => Connectivity::Reachable {
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    checked_at_ms: crate::updater::now_ms() as u64,
+                },
+                Err(e) => {
+                    // The UI shows only the capped reason; the chain says why the probe
+                    // itself could not run, which is the part that needs the log.
+                    ks_debug!(Area::Net, "connectivity probe failed: {e:#}");
+                    // Root cause, capped — e.g. "connection timed out", "connection refused".
+                    let reason = e.to_string();
+                    let reason = reason.chars().take(120).collect::<String>();
+                    Connectivity::Unreachable(reason)
+                }
             },
-            Err(e) => {
-                // The UI shows only the capped reason; the chain says why the probe
-                // itself could not run, which is the part that needs the log.
-                ks_debug!(Area::Net, "connectivity probe failed: {e:#}");
-                // Root cause, capped — e.g. "connection timed out", "connection refused".
-                let reason = e.to_string();
-                let reason = reason.chars().take(120).collect::<String>();
-                Connectivity::Unreachable(reason)
-            }
-        }
+        )
     }
 
     /// Probe now and store the verdict, unless the data path was stopped or
     /// restarted while the probe ran (its answer would describe the old core), or a
     /// probe that started later already stored its answer (this one is older news).
     /// Returns the verdict and whether the stored one changed, so a caller only
-    /// re-emits status when there's something new.
-    pub(super) async fn probe_and_store(&self) -> (ProbeVerdict, bool) {
+    /// re-emits status when there's something new. `strict` is for an explicit probe:
+    /// a state-read error is reported instead of being recorded as "unknown".
+    pub(super) async fn probe_and_store(
+        &self,
+        strict: bool,
+    ) -> Result<(ProbeVerdict, bool), String> {
         let generation = self.data_path_generation.load(Ordering::SeqCst);
         let seq = self.probe_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let connectivity = match self.probe_connectivity().await {
+            Ok(c) => c,
+            Err(e) if strict => return Err(e),
+            Err(_) => Connectivity::Unknown,
+        };
         let verdict = ProbeVerdict {
             profile_id: self.probed_profile().await,
-            connectivity: self.probe_connectivity().await,
+            connectivity,
         };
         // Both checks and the store happen under the verdict lock, so two probes
         // finishing together can't interleave between the check and the write.
@@ -232,14 +243,14 @@ impl Service {
         if self.data_path_generation.load(Ordering::SeqCst) != generation
             || seq < self.stored_probe_seq.load(Ordering::SeqCst)
         {
-            return (verdict, false);
+            return Ok((verdict, false));
         }
         self.stored_probe_seq.store(seq, Ordering::SeqCst);
         if *guard == verdict {
-            return (verdict, false);
+            return Ok((verdict, false));
         }
         *guard = verdict.clone();
-        (verdict, true)
+        Ok((verdict, true))
     }
 
     /// The profile a probe started now measures: the one this process started the

@@ -494,6 +494,8 @@ function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}
 // memory: another webview on the same device writes the same key, and a cached copy
 // would both miss its records and overwrite them on the next write.
 
+type ResolvedRequestId = { edit: PendingEdit; isRetry: boolean };
+
 /// The request id for an edit: the one already recorded for it, or a new one that is
 /// recorded **before** it is sent. A reload between the backend committing the write
 /// and the promise settling must still retry under the same id, or the retry would
@@ -502,51 +504,62 @@ function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}
 /// the original record may still be in unreadable storage can double-apply a
 /// non-idempotent edit. The normal readable path stays synchronous so mutate
 /// dispatch timing is unchanged. A new id is dispatched only after storage accepts it;
-/// a durable retry keeps its recorded id.
-function requestIdFor(key: string): string | Promise<string> {
+/// a durable retry keeps its recorded id. The resolved record and its retry status come
+/// from the same read, so a transient storage failure cannot make an existing retry look
+/// like a fresh write.
+function requestIdFor(key: string): ResolvedRequestId | Promise<ResolvedRequestId> {
   const writes = readPendingWrites();
   const recorded = writes.edits[key];
   if (recorded) {
     const stored = readStoredWrites();
     const durable = stored?.edits[key];
-    if (durable?.requestId === recorded.requestId) return recorded.requestId;
-    if (pendingStorage() === undefined) return recorded.requestId;
+    if (durable?.requestId === recorded.requestId) return { edit: recorded, isRetry: true };
+    if (pendingStorage() === undefined) return { edit: recorded, isRetry: true };
     if (durable) {
       const tombstones = overlay.deletedEdits.get(key) ?? [];
       if (!tombstones.some((t) => t.requestId === durable.requestId)) {
         // Another webview persisted a different unresolved id for this key. Keep it so
         // this unsent in-memory id cannot overwrite a durable retry record.
         overlay.edits.delete(key);
-        return durable.requestId;
+        return { edit: durable, isRetry: true };
       }
     }
     const next = readPendingWrites();
     next.edits[key] = recorded;
-    if (writePendingWrites(next, { written: { edits: [key] } })) return recorded.requestId;
+    if (writePendingWrites(next, { written: { edits: [key] } }))
+      return { edit: recorded, isRetry: true };
     throw new PendingWritesUnreadableError();
   }
   if (!overlay.readFailed) {
     const entry = { requestId: uid(), at: Date.now() };
     writes.edits[key] = entry;
-    if (writePendingWrites(writes, { written: { edits: [key] } })) return entry.requestId;
+    if (writePendingWrites(writes, { written: { edits: [key] } }))
+      return { edit: entry, isRetry: false };
     throw new PendingWritesUnreadableError();
   }
   // overlay.readFailed is sticky across a successful read; re-check so a
   // recovered storage can reveal the original id or confirm there is none.
-  if (readStoredWrites() !== null) {
+  const recovered = readStoredWrites();
+  if (recovered !== null) {
+    const durable = recovered.edits[key];
+    if (durable) {
+      overlay.edits.set(key, durable);
+      return { edit: durable, isRetry: true };
+    }
     const entry = { requestId: uid(), at: Date.now() };
     writes.edits[key] = entry;
-    if (writePendingWrites(writes, { written: { edits: [key] } })) return entry.requestId;
+    if (writePendingWrites(writes, { written: { edits: [key] } }))
+      return { edit: entry, isRetry: false };
     throw new PendingWritesUnreadableError();
   }
   return waitForReadableRequestId(key);
 }
 
-async function waitForReadableRequestId(key: string): Promise<string> {
+async function waitForReadableRequestId(key: string): Promise<ResolvedRequestId> {
   let deadline: number | null = null;
   for (;;) {
-    deadline ??= Date.now() + 2_000;
-    if (Date.now() >= deadline) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
       throw new PendingWritesUnreadableError();
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
@@ -555,26 +568,34 @@ async function waitForReadableRequestId(key: string): Promise<string> {
     if (recorded) {
       const stored = readStoredWrites();
       const durable = stored?.edits[key];
-      if (durable?.requestId === recorded.requestId) return recorded.requestId;
-      if (pendingStorage() === undefined) return recorded.requestId;
+      if (durable?.requestId === recorded.requestId) return { edit: recorded, isRetry: true };
+      if (pendingStorage() === undefined) return { edit: recorded, isRetry: true };
       if (durable) {
         const tombstones = overlay.deletedEdits.get(key) ?? [];
         if (!tombstones.some((t) => t.requestId === durable.requestId)) {
           // Another webview persisted a different unresolved id for this key. Keep it so
           // this unsent in-memory id cannot overwrite a durable retry record.
           overlay.edits.delete(key);
-          return durable.requestId;
+          return { edit: durable, isRetry: true };
         }
       }
       const next = readPendingWrites();
       next.edits[key] = recorded;
-      if (writePendingWrites(next, { written: { edits: [key] } })) return recorded.requestId;
+      if (writePendingWrites(next, { written: { edits: [key] } }))
+        return { edit: recorded, isRetry: true };
       throw new PendingWritesUnreadableError();
     }
-    if (readStoredWrites() !== null) {
+    const recovered = readStoredWrites();
+    if (recovered !== null) {
+      const durable = recovered.edits[key];
+      if (durable) {
+        overlay.edits.set(key, durable);
+        return { edit: durable, isRetry: true };
+      }
       const entry = { requestId: uid(), at: Date.now() };
       writes.edits[key] = entry;
-      if (writePendingWrites(writes, { written: { edits: [key] } })) return entry.requestId;
+      if (writePendingWrites(writes, { written: { edits: [key] } }))
+        return { edit: entry, isRetry: false };
       throw new PendingWritesUnreadableError();
     }
   }
@@ -657,8 +678,8 @@ async function waitForReadablePendingClone(
 ): Promise<PendingClone> {
   let deadline: number | null = null;
   for (;;) {
-    deadline ??= Date.now() + 2_000;
-    if (Date.now() >= deadline) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
       throw new PendingWritesUnreadableError();
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
@@ -782,8 +803,8 @@ async function waitForReadablePendingRoute(
 ): Promise<PendingRoute> {
   let deadline: number | null = null;
   for (;;) {
-    deadline ??= Date.now() + 2_000;
-    if (Date.now() >= deadline) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
       throw new PendingWritesUnreadableError();
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
@@ -1430,7 +1451,8 @@ export const useAppStore = create<Store>((set, get) => {
       let requestId = opts.requestId;
       if (!requestId) {
         const r = requestIdFor(key);
-        requestId = typeof r === "string" ? r : await r;
+        const resolved = r instanceof Promise ? await r : r;
+        requestId = resolved.edit.requestId;
       }
       const next = await bridge.mutate(intent, requestId);
       forgetFailedWrite(key, requestId);
@@ -2523,38 +2545,34 @@ export const useAppStore = create<Store>((set, get) => {
         b.toString(16).padStart(2, "0"),
       ).join("");
       const key = `restore:${hashHex}`;
-      const REPLACE_RECEIPT_WINDOW_MS = 120_000;
+      const IMPORT_RECEIPT_WINDOW_MS = 120_000;
       let restored: BackupRestored;
       try {
-        // Resolve the durable retry record before any service side effect. If storage is
-        // unreadable we must not stop the core: the lookup may resolve to an existing
-        // receipt (stop would leave the service down) or may never resolve to a dispatch.
-        let stored = readStoredWrites();
-        if (stored === null) {
-          const deadline = Date.now() + 2_000;
-          while (stored === null && Date.now() < deadline) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 200));
-            stored = readStoredWrites();
-          }
-        }
-        if (stored === null) throw new PendingWritesUnreadableError();
-        const recordedEdit = readPendingWrites().edits[key];
-        const isRetry = recordedEdit !== undefined;
+        // Resolve the durable retry record and its request id together before any
+        // service side effect. A failed storage read must not make an existing retry
+        // look like a fresh import: that would stop the core and, after the receipt
+        // window, could replay the import over newer settings.
+        const r = requestIdFor(key);
+        const { edit: recordedEdit, isRetry } = r instanceof Promise ? await r : r;
         if (
-          mode === "replace" &&
-          recordedEdit &&
-          (recordedEdit.at <= 0 || Date.now() - recordedEdit.at >= REPLACE_RECEIPT_WINDOW_MS)
+          isRetry &&
+          (recordedEdit.at <= 0 || Date.now() - recordedEdit.at >= IMPORT_RECEIPT_WINDOW_MS)
         ) {
-          // The backend keeps Replace receipts for 120 s. After that window the
+          // The backend keeps import receipts for 120 s. After that window the
           // outcome is unverifiable: reusing the id could take the write path and
           // overwrite newer settings. Drop the stale record and require a fresh,
-          // explicitly confirmed Replace.
+          // explicitly confirmed import.
           forgetFailedWrite(key, recordedEdit.requestId);
-          get().notify(translateCurrent("store.backup.replaceOutcomeUnverifiable"));
+          get().notify(
+            translateCurrent(
+              mode === "replace"
+                ? "store.backup.replaceOutcomeUnverifiable"
+                : "store.backup.mergeOutcomeUnverifiable",
+            ),
+          );
           return;
         }
-        const r = requestIdFor(key);
-        const requestId = typeof r === "string" ? r : await r;
+        const requestId = recordedEdit.requestId;
         const service = get().service;
         if (
           mode === "replace" &&

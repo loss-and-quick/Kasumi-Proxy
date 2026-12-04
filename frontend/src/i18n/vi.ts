@@ -1247,6 +1247,8 @@ const vi = {
     "Bản sao lưu này từ phiên bản ứng dụng mới hơn. Hãy cập nhật ứng dụng để khôi phục",
   "store.backup.replaceOutcomeUnverifiable":
     "Lần khôi phục trước có thể đã được áp dụng, nhưng không thể xác minh kết quả nữa. Hãy xác nhận Thay thế lại để bắt đầu khôi phục mới.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "Lần gộp trước có thể đã được áp dụng, nhưng không thể xác minh kết quả nữa. Hãy xác nhận Gộp lại để bắt đầu lần gộp mới.",
   "store.backup.restored": "Đã khôi phục bản sao lưu",
   "store.backup.merged": "Đã gộp bản sao lưu",
   "store.backup.profilesSkipped": plural("count", {

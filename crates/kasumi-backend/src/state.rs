@@ -1155,10 +1155,10 @@ async fn write_commit_receipt(
     };
     // A record past the retry window stops standing for its request. The rest are
     // rebound to the pair this commit installs only when they matched the pair being
-    // replaced (or already name the pair being installed): a record that never named
-    // that pair must not be made to name the new one, or a later retry would report
-    // Applied for an edit the restored history never contained. The current intent's
-    // entry is this commit's own record.
+    // replaced: a record that never named that pair must not be made to name the new
+    // one, or a later retry would report Applied for an edit the restored history never
+    // contained. Matching the output hashes alone is not enough — a stale history can
+    // name the same bytes — so only the current intent's own record is kept by identity.
     entries.retain(record_is_live);
     let current_intent = recorded.intent.as_deref();
     let replaced = ReplacedPair::from_hashes(
@@ -1169,10 +1169,7 @@ async fn write_commit_receipt(
         if Some(entry.intent.as_str()) == current_intent {
             return true;
         }
-        let matches_replaced = entry_matches_pair(entry, &replaced);
-        let matches_new =
-            entry.app_state == recorded.app_state && entry.profiles == recorded.profiles;
-        matches_replaced || matches_new
+        entry_matches_pair(entry, &replaced)
     });
     if let Some(sha) = &recorded.intent {
         let mut recorded_here = false;
@@ -1230,6 +1227,10 @@ pub(crate) enum ReceiptMatch {
     /// The record verifiably does not name this request, or describes a pair that is
     /// not the one on disk.
     NotApplied,
+    /// A readable record named this request, but its retry window closed: the outcome
+    /// is no longer verifiable, so replaying the write would risk overwriting newer
+    /// state.
+    Expired,
     /// A readable record this build cannot interpret (corrupt, or a later shape).
     Malformed,
     /// The record or a hash could not be read: the question was not answered.
@@ -1258,12 +1259,23 @@ pub(crate) async fn matches_commit_receipt(
     if intent.request.is_empty() {
         return ReceiptMatch::NotApplied;
     }
-    let Some(entry) = receipt.entries().into_iter().find(|entry| {
-        entry.intent == intent.sha
-            && entry.requests.contains(&intent.request)
-            && record_is_live(entry)
-    }) else {
-        return ReceiptMatch::NotApplied;
+    let mut expired_match = false;
+    let mut matched = None;
+    for entry in receipt.entries() {
+        if entry.intent == intent.sha && entry.requests.contains(&intent.request) {
+            if record_is_live(&entry) {
+                matched = Some(entry);
+                break;
+            }
+            expired_match = true;
+        }
+    }
+    let Some(entry) = matched else {
+        return if expired_match {
+            ReceiptMatch::Expired
+        } else {
+            ReceiptMatch::NotApplied
+        };
     };
     match (
         file_hash_state(platform, &paths.app_state, &entry.app_state)
@@ -3696,5 +3708,30 @@ mod tests {
             matches_commit_receipt(&p, &CommitIntent::new("intent-recovered", "req")).await,
             ReceiptMatch::Applied
         ));
+    }
+
+    #[tokio::test]
+    async fn status_view_does_not_cache_a_dangling_profiles_symlink_as_absence() {
+        let (p, _d) = TestPlatform::new();
+        let state = default_app_state();
+        tokio::fs::write(&p.paths().app_state, serde_json::to_vec(&state).unwrap())
+            .await
+            .unwrap();
+        // No profiles.json: a valid legacy shell.
+        let first = status_view(&p, None).await;
+        assert!(first.view.is_ok());
+
+        // Replace the verified absence with an unreadable dangling link.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing-target", &p.paths().profiles).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&p.paths().profiles, b"not-a-symlink-test").unwrap();
+
+        let second = status_view(&p, Some(&first)).await;
+        #[cfg(unix)]
+        assert!(
+            second.view.is_err(),
+            "a dangling profiles symlink must not reuse the cached absence"
+        );
     }
 }

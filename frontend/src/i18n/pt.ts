@@ -1289,6 +1289,8 @@ const pt = {
     "Este backup é de uma versão mais recente do app. Atualize o app para restaurá-lo",
   "store.backup.replaceOutcomeUnverifiable":
     "A restauração anterior pode já ter sido aplicada, mas o resultado dela não pode mais ser verificado. Confirme Substituir novamente para iniciar uma nova restauração.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "A mesclagem anterior pode já ter sido aplicada, mas o resultado dela não pode mais ser verificado. Confirme Mesclar novamente para iniciar uma nova mesclagem.",
   "store.backup.restored": "Backup restaurado",
   "store.backup.merged": "Backup mesclado",
   "store.backup.profilesSkipped": plural("count", {

@@ -301,7 +301,37 @@ impl Platform for RecordingPlatform {
         &self,
         path: &std::path::Path,
     ) -> Option<crate::platform::StateFileStamp> {
-        let meta = tokio::fs::metadata(path).await.ok()?;
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                };
+            }
+            Err(_) => {
+                return Some(crate::platform::StateFileStamp {
+                    len: 0,
+                    modified: None,
+                    mode: None,
+                    identity: None,
+                    change_ns: None,
+                });
+            }
+        };
         Some(crate::platform::StateFileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
@@ -1396,6 +1426,33 @@ async fn probe_reply_names_the_running_profile() {
 }
 
 #[tokio::test]
+async fn manual_probe_reports_state_read_error_instead_of_unreachable() {
+    let (platform, _dir) = RecordingPlatform::new();
+    seed_two(&platform).await;
+    let _core = FakeCoreSocks::attach(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    set_settings(&svc, |s| {
+        s.delay_test_url = Some("http://probe.example/generate_204".into())
+    })
+    .await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Corrupt only profiles.json; the running core and the app-state shell remain valid.
+    tokio::fs::write(&platform.paths().profiles, b"{ not json")
+        .await
+        .unwrap();
+
+    let err = svc.dispatch(Command::ProbeConnection).await.unwrap_err();
+    assert!(
+        err.0.contains("profiles.json") || err.0.contains("state"),
+        "a skipped probe must report the read error, got: {}",
+        err.0
+    );
+}
+
+#[tokio::test]
 async fn saved_switch_does_not_inherit_the_running_profiles_ping() {
     let (_d, svc, _core) = running_first_of_two().await;
     let mut rx = svc.subscribe();
@@ -1490,7 +1547,7 @@ async fn a_probe_that_started_first_cannot_overwrite_a_later_verdict() {
     core.hold.store(true, Ordering::SeqCst);
     let older = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { svc.probe_and_store().await }
+        async move { svc.probe_and_store(false).await }
     });
     tokio::time::timeout(Duration::from_secs(5), core.entered.notified())
         .await
@@ -1504,7 +1561,7 @@ async fn a_probe_that_started_first_cannot_overwrite_a_later_verdict() {
     // The first probe now finishes, slower: its older answer is dropped.
     tokio::time::sleep(Duration::from_millis(50)).await;
     core.release.notify_one();
-    let (_, changed) = older.await.unwrap();
+    let (_, changed) = older.await.unwrap().unwrap();
     assert!(!changed, "an older probe must not replace a newer verdict");
     assert_eq!(svc.current_status().await.unwrap().latency_ms, stored);
 }
@@ -2323,21 +2380,22 @@ async fn spawn_background_gives_up_on_persistent_boot_recovery() {
     tokio::fs::remove_file(&staged_app).await.unwrap();
     tokio::fs::create_dir_all(&staged_app).await.unwrap();
 
+    // Prove recovery actually attempted to read the blocked staged payload.
+    platform
+        .fail_reads
+        .lock()
+        .unwrap()
+        .push("app-state.staged".into());
+
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let mut rx = svc.subscribe();
     svc.spawn_background();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let calls = platform.calls.lock().unwrap().clone();
-            if calls.iter().any(|c| c.starts_with("start:")) {
-                panic!("auto-start must not run while commit recovery is blocked: {calls:?}");
-            }
-            if platform.paths.app_state.with_extension("commit").exists() {
-                // Give the bounded retries time to finish.
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            if let PushFrame::Status { .. } = rx.recv().await.unwrap() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -2346,6 +2404,15 @@ async fn spawn_background_gives_up_on_persistent_boot_recovery() {
     assert!(
         platform.paths.app_state.with_extension("commit").exists(),
         "a persistently blocked commit must keep its marker"
+    );
+    assert!(
+        !platform
+            .fail_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "app-state.staged"),
+        "boot recovery must attempt to read the blocked staged payload"
     );
     assert!(
         !platform.running.load(Ordering::SeqCst),
@@ -2391,9 +2458,9 @@ async fn current_status_reports_failed_when_core_running_and_state_unreadable() 
         "a failed-closed status has to keep naming the running engine"
     );
     platform.core_socks.store(10808, Ordering::SeqCst);
-    assert_eq!(
-        svc.probe_connectivity().await,
-        status::Connectivity::Unknown
+    assert!(
+        svc.probe_connectivity().await.is_err(),
+        "a corrupt pair must not be probed"
     );
 
     // Interrupted commit marker while core is running also reports Failed.
@@ -2991,7 +3058,7 @@ async fn status_and_watchdog_accept_canonical_split_profiles_and_reject_corrupt_
     assert!(watchers::should_probe_connectivity(&*platform).await);
     assert!(matches!(
         svc.probe_connectivity().await,
-        status::Connectivity::Unreachable(_)
+        Ok(status::Connectivity::Unreachable(_))
     ));
 
     // Corrupt profiles.json fails closed across current_status, watchdog, and probe.
@@ -3006,9 +3073,9 @@ async fn status_and_watchdog_accept_canonical_split_profiles_and_reject_corrupt_
     );
     assert!(!watchers::should_probe_connectivity(&*platform).await);
     // The state is read before any connection, so a corrupt pair answers without one.
-    assert_eq!(
-        svc.probe_connectivity().await,
-        status::Connectivity::Unknown
+    assert!(
+        svc.probe_connectivity().await.is_err(),
+        "a corrupt pair must not be probed"
     );
     served.abort();
 }
