@@ -700,10 +700,14 @@ export const useAppStore = create<Store>((set, get) => {
     // the settled flag.
     const pendingRestart = service.pendingRestart && !get().busy;
     // The backend's connectivity check measures the live path of the active
-    // profile, so its round trip is that profile's current ping.
+    // profile, so its round trip is that profile's current ping. A restored
+    // value with the same number is still refreshed so it becomes a live result.
     const { activeId, latencyMs } = service;
+    const activeTest = activeId ? get().testResults[activeId] : undefined;
     const freshPing =
-      activeId && latencyMs != null && get().testResults[activeId]?.ping !== latencyMs
+      activeId &&
+      latencyMs != null &&
+      (!activeTest || activeTest.ping !== latencyMs || activeTest.pingRestored)
         ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
         : {};
     const wasPending = get().service.pendingRestart;
