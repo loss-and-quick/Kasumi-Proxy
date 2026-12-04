@@ -5056,9 +5056,57 @@ mod tests {
         );
     }
 
+    fn run_log_level_test_in_child(test_name: &str) {
+        let exe = std::env::current_exe().expect("test executable");
+        let marker = std::env::temp_dir().join(format!(
+            "kasumi-log-level-test-{}-{test_name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let output = std::process::Command::new(exe)
+            .env("KASUMI_LOG_LEVEL_TEST_CHILD", "1")
+            .env("KASUMI_LOG_LEVEL_TEST_MARKER", &marker)
+            .args([
+                "--exact",
+                &format!("commands::tests::{test_name}"),
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child test process failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            marker.exists(),
+            "child test process exited successfully but the test body did not run:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    fn mark_log_level_test_body_ran() {
+        if let Ok(marker) = std::env::var("KASUMI_LOG_LEVEL_TEST_MARKER") {
+            std::fs::write(marker, b"ok").unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_final_sync_still_applies_the_committed_log_level() {
+        // The log level is applied through the process-wide filter, and every
+        // persisted state change can move that filter via apply_app_log_level(), so a
+        // same-process test can race the live-filter observation. Run this test in
+        // its own process to keep the global logger state isolated.
+        if std::env::var_os("KASUMI_LOG_LEVEL_TEST_CHILD").is_none() {
+            run_log_level_test_in_child("a_failed_final_sync_still_applies_the_committed_log_level");
+            return;
+        }
         let (p, _d) = TestPlatform::new();
+        kasumi_log::init(&kasumi_log::LogConfig::default());
         mutate(
             &p,
             &MutationIntent::SetSettings {
@@ -5090,12 +5138,27 @@ mod tests {
             saved.settings.log_level,
             Some(kasumi_core::state::LogLevel::Debug)
         );
+        assert!(
+            log::log_enabled!(target: "kasumi::lifecycle", log::Level::Debug),
+            "the committed log level must reach the running logger"
+        );
         assert!(!err.0.is_empty(), "the write error must still be returned");
         kasumi_log::reset_level();
+        mark_log_level_test_body_ran();
     }
 
     #[tokio::test]
     async fn a_corrupt_restore_write_error_still_applies_committed_log_level_when_landed() {
+        // The log level is applied through the process-wide filter, and every
+        // persisted state change can move that filter via apply_app_log_level(), so a
+        // same-process test can race the live-filter observation. Run this test in
+        // its own process to keep the global logger state isolated.
+        if std::env::var_os("KASUMI_LOG_LEVEL_TEST_CHILD").is_none() {
+            run_log_level_test_in_child(
+                "a_corrupt_restore_write_error_still_applies_committed_log_level_when_landed",
+            );
+            return;
+        }
         let (p, _d) = TestPlatform::new();
         kasumi_log::init(&kasumi_log::LogConfig::default());
         mutate(
@@ -5139,6 +5202,7 @@ mod tests {
         );
         assert!(!err.0.is_empty(), "the write error must still be returned");
         kasumi_log::reset_level();
+        mark_log_level_test_body_ran();
     }
 
     #[tokio::test]
