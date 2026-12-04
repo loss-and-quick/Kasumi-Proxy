@@ -136,11 +136,11 @@ interface Overlay {
    *  them with a partial map until a successful read permits a merge. */
   readFailed: boolean;
   edits: Map<string, string>;
-  deletedEdits: Map<string, DeletedEdit>;
+  deletedEdits: Map<string, DeletedEdit[]>;
   clones: Map<string, PendingClone>;
-  deletedClones: Map<string, DeletedClone>;
+  deletedClones: Map<string, DeletedClone[]>;
   routes: Map<string, PendingRoute>;
-  deletedRoutes: Map<string, DeletedRoute>;
+  deletedRoutes: Map<string, DeletedRoute[]>;
 }
 
 const overlay: Overlay = {
@@ -163,6 +163,55 @@ function clearOverlay() {
   overlay.deletedClones.clear();
   overlay.routes.clear();
   overlay.deletedRoutes.clear();
+}
+
+function addDeletedEdit(key: string, tombstone: DeletedEdit) {
+  const list = overlay.deletedEdits.get(key) ?? [];
+  if (!list.some((t) => t.requestId === tombstone.requestId)) list.push(tombstone);
+  overlay.deletedEdits.set(key, list);
+  overlay.edits.delete(key);
+}
+
+function addDeletedClone(key: string, tombstone: DeletedClone) {
+  const list = overlay.deletedClones.get(key) ?? [];
+  if (!list.some((t) => t.newId === tombstone.newId && t.requestId === tombstone.requestId)) {
+    list.push(tombstone);
+  }
+  overlay.deletedClones.set(key, list);
+  overlay.clones.delete(key);
+}
+
+function addDeletedRoute(key: string, tombstone: DeletedRoute) {
+  const list = overlay.deletedRoutes.get(key) ?? [];
+  if (!list.some((t) => t.id === tombstone.id && t.requestId === tombstone.requestId)) {
+    list.push(tombstone);
+  }
+  overlay.deletedRoutes.set(key, list);
+  overlay.routes.delete(key);
+}
+
+function clearMatchingDeletedEdit(key: string, requestId: string) {
+  const list = overlay.deletedEdits.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.requestId !== requestId);
+  if (next.length === 0) overlay.deletedEdits.delete(key);
+  else overlay.deletedEdits.set(key, next);
+}
+
+function clearMatchingDeletedClone(key: string, clone: PendingClone) {
+  const list = overlay.deletedClones.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.newId !== clone.newId || t.requestId !== clone.requestId);
+  if (next.length === 0) overlay.deletedClones.delete(key);
+  else overlay.deletedClones.set(key, next);
+}
+
+function clearMatchingDeletedRoute(key: string, route: PendingRoute) {
+  const list = overlay.deletedRoutes.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.id !== route.id || t.requestId !== route.requestId);
+  if (next.length === 0) overlay.deletedRoutes.delete(key);
+  else overlay.deletedRoutes.set(key, next);
 }
 
 /** Only the entries storage holds, ignoring the overlay. Returns null when storage
@@ -241,25 +290,7 @@ function readPendingWrites(): PendingWrites {
     overlay.dirty = true;
   }
   if (!overlay.dirty) return pending;
-  for (const [key, tombstone] of overlay.deletedEdits) {
-    if (pending.edits[key] === tombstone.requestId) delete pending.edits[key];
-  }
-  for (const [key, value] of overlay.edits) pending.edits[key] = value;
-  for (const [key, tombstone] of overlay.deletedClones) {
-    const stored = pending.clones[key];
-    if (stored?.newId === tombstone.newId && stored.requestId === tombstone.requestId) {
-      delete pending.clones[key];
-    }
-  }
-  for (const [key, value] of overlay.clones) pending.clones[key] = value;
-  for (const [key, tombstone] of overlay.deletedRoutes) {
-    const stored = pending.routes[key];
-    if (stored?.id === tombstone.id && stored.requestId === tombstone.requestId) {
-      delete pending.routes[key];
-    }
-  }
-  for (const [key, value] of overlay.routes) pending.routes[key] = value;
-  return pending;
+  return applyOverlay(pending);
 }
 
 /** The keys a call really removed, beside the full content it wants stored. A deletion
@@ -292,20 +323,26 @@ function writtenEntries<T>(all: Record<string, T>, keys: string[] | undefined): 
 }
 
 function applyOverlay(base: PendingWrites): PendingWrites {
-  for (const [key, tombstone] of overlay.deletedEdits) {
-    if (base.edits[key] === tombstone.requestId) delete base.edits[key];
+  for (const [key, tombstones] of overlay.deletedEdits) {
+    const stored = base.edits[key];
+    if (stored !== undefined && tombstones.some((t) => t.requestId === stored)) {
+      delete base.edits[key];
+    }
   }
   for (const [key, value] of overlay.edits) base.edits[key] = value;
-  for (const [key, tombstone] of overlay.deletedClones) {
+  for (const [key, tombstones] of overlay.deletedClones) {
     const stored = base.clones[key];
-    if (stored?.newId === tombstone.newId && stored.requestId === tombstone.requestId) {
+    if (
+      stored &&
+      tombstones.some((t) => t.newId === stored.newId && t.requestId === stored.requestId)
+    ) {
       delete base.clones[key];
     }
   }
   for (const [key, value] of overlay.clones) base.clones[key] = value;
-  for (const [key, tombstone] of overlay.deletedRoutes) {
+  for (const [key, tombstones] of overlay.deletedRoutes) {
     const stored = base.routes[key];
-    if (stored?.id === tombstone.id && stored.requestId === tombstone.requestId) {
+    if (stored && tombstones.some((t) => t.id === stored.id && t.requestId === stored.requestId)) {
       delete base.routes[key];
     }
   }
@@ -326,34 +363,25 @@ function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}
         overlay.dirty = true;
         overlay.readFailed = true;
         for (const [key, tombstone] of Object.entries(change.deleted?.edits ?? {})) {
-          overlay.deletedEdits.set(key, tombstone);
-          overlay.edits.delete(key);
+          addDeletedEdit(key, tombstone);
         }
         for (const [key, tombstone] of Object.entries(change.deleted?.clones ?? {})) {
-          overlay.deletedClones.set(key, tombstone);
-          overlay.clones.delete(key);
+          addDeletedClone(key, tombstone);
         }
         for (const [key, tombstone] of Object.entries(change.deleted?.routes ?? {})) {
-          overlay.deletedRoutes.set(key, tombstone);
-          overlay.routes.delete(key);
+          addDeletedRoute(key, tombstone);
         }
         for (const [key, value] of writtenEntries(next.edits, change.written?.edits)) {
           overlay.edits.set(key, value);
-          if (overlay.deletedEdits.get(key)?.requestId === value) overlay.deletedEdits.delete(key);
+          clearMatchingDeletedEdit(key, value);
         }
         for (const [key, value] of writtenEntries(next.clones, change.written?.clones)) {
           overlay.clones.set(key, value);
-          const tombstone = overlay.deletedClones.get(key);
-          if (tombstone?.newId === value.newId && tombstone.requestId === value.requestId) {
-            overlay.deletedClones.delete(key);
-          }
+          clearMatchingDeletedClone(key, value);
         }
         for (const [key, value] of writtenEntries(next.routes, change.written?.routes)) {
           overlay.routes.set(key, value);
-          const tombstone = overlay.deletedRoutes.get(key);
-          if (tombstone?.id === value.id && tombstone.requestId === value.requestId) {
-            overlay.deletedRoutes.delete(key);
-          }
+          clearMatchingDeletedRoute(key, value);
         }
         return false;
       }
@@ -391,8 +419,19 @@ function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}
       Object.keys(toWrite.clones).length === 0 &&
       Object.keys(toWrite.routes).length === 0;
     try {
-      if (emptied) storage.removeItem(PENDING_WRITES_KEY);
-      else storage.setItem(PENDING_WRITES_KEY, JSON.stringify(toWrite));
+      if (emptied) {
+        try {
+          storage.removeItem(PENDING_WRITES_KEY);
+        } catch {
+          // removeItem can throw on some implementations; writing the empty map
+          // still retires the record. If that also fails, storage refuses writes and
+          // the retirement survives only in this session's overlay (a reload can
+          // restore the old record).
+          storage.setItem(PENDING_WRITES_KEY, JSON.stringify(toWrite));
+        }
+      } else {
+        storage.setItem(PENDING_WRITES_KEY, JSON.stringify(toWrite));
+      }
       clearOverlay();
       return true;
     } catch {
@@ -404,34 +443,25 @@ function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}
   }
   overlay.dirty = true;
   for (const [key, tombstone] of Object.entries(change.deleted?.edits ?? {})) {
-    overlay.deletedEdits.set(key, tombstone);
-    overlay.edits.delete(key);
+    addDeletedEdit(key, tombstone);
   }
   for (const [key, tombstone] of Object.entries(change.deleted?.clones ?? {})) {
-    overlay.deletedClones.set(key, tombstone);
-    overlay.clones.delete(key);
+    addDeletedClone(key, tombstone);
   }
   for (const [key, tombstone] of Object.entries(change.deleted?.routes ?? {})) {
-    overlay.deletedRoutes.set(key, tombstone);
-    overlay.routes.delete(key);
+    addDeletedRoute(key, tombstone);
   }
   for (const [key, value] of writtenEntries(next.edits, change.written?.edits)) {
     overlay.edits.set(key, value);
-    if (overlay.deletedEdits.get(key)?.requestId === value) overlay.deletedEdits.delete(key);
+    clearMatchingDeletedEdit(key, value);
   }
   for (const [key, value] of writtenEntries(next.clones, change.written?.clones)) {
     overlay.clones.set(key, value);
-    const tombstone = overlay.deletedClones.get(key);
-    if (tombstone?.newId === value.newId && tombstone.requestId === value.requestId) {
-      overlay.deletedClones.delete(key);
-    }
+    clearMatchingDeletedClone(key, value);
   }
   for (const [key, value] of writtenEntries(next.routes, change.written?.routes)) {
     overlay.routes.set(key, value);
-    const tombstone = overlay.deletedRoutes.get(key);
-    if (tombstone?.id === value.id && tombstone.requestId === value.requestId) {
-      overlay.deletedRoutes.delete(key);
-    }
+    clearMatchingDeletedRoute(key, value);
   }
   // No storage device at all: keep the session overlay and allow dispatch, since there
   // is nowhere to persist a retry id across a reload anyway.
@@ -455,8 +485,19 @@ function requestIdFor(key: string): string | Promise<string> {
   const writes = readPendingWrites();
   const recorded = writes.edits[key];
   if (recorded) {
-    if (readStoredWrites()?.edits[key] === recorded) return recorded;
+    const stored = readStoredWrites();
+    const durable = stored?.edits[key];
+    if (durable === recorded) return recorded;
     if (pendingStorage() === undefined) return recorded;
+    if (durable) {
+      const tombstones = overlay.deletedEdits.get(key) ?? [];
+      if (!tombstones.some((t) => t.requestId === durable)) {
+        // Another webview persisted a different unresolved id for this key. Keep it so
+        // this unsent in-memory id cannot overwrite a durable retry record.
+        overlay.edits.delete(key);
+        return durable;
+      }
+    }
     const next = readPendingWrites();
     next.edits[key] = recorded;
     if (writePendingWrites(next, { written: { edits: [key] } })) return recorded;
@@ -490,8 +531,19 @@ async function waitForReadableRequestId(key: string): Promise<string> {
     const writes = readPendingWrites();
     const recorded = writes.edits[key];
     if (recorded) {
-      if (readStoredWrites()?.edits[key] === recorded) return recorded;
+      const stored = readStoredWrites();
+      const durable = stored?.edits[key];
+      if (durable === recorded) return recorded;
       if (pendingStorage() === undefined) return recorded;
+      if (durable) {
+        const tombstones = overlay.deletedEdits.get(key) ?? [];
+        if (!tombstones.some((t) => t.requestId === durable)) {
+          // Another webview persisted a different unresolved id for this key. Keep it so
+          // this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.edits.delete(key);
+          return durable;
+        }
+      }
       const next = readPendingWrites();
       next.edits[key] = recorded;
       if (writePendingWrites(next, { written: { edits: [key] } })) return recorded;
@@ -542,6 +594,20 @@ function resolvePendingClone(
       return stored.clones[sourceId];
     }
     if (pendingStorage() === undefined) return clone;
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+    if (stored !== null && Object.prototype.hasOwnProperty.call(stored.clones, sourceId)) {
+      const storedClone = stored.clones[sourceId];
+      const tombstones = overlay.deletedClones.get(sourceId) ?? [];
+      const tombstoned = tombstones.some(
+        (t) => t.newId === storedClone.newId && t.requestId === storedClone.requestId,
+      );
+      if (!tombstoned) {
+        // Another webview persisted a different unresolved record for this source.
+        // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+        overlay.clones.delete(sourceId);
+        return storedClone;
+      }
+    }
     const next = readPendingWrites();
     next.clones[sourceId] = clone;
     if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
@@ -589,6 +655,20 @@ async function waitForReadablePendingClone(
         return stored.clones[sourceId];
       }
       if (pendingStorage() === undefined) return clone;
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+      if (stored !== null && Object.prototype.hasOwnProperty.call(stored.clones, sourceId)) {
+        const storedClone = stored.clones[sourceId];
+        const tombstones = overlay.deletedClones.get(sourceId) ?? [];
+        const tombstoned = tombstones.some(
+          (t) => t.newId === storedClone.newId && t.requestId === storedClone.requestId,
+        );
+        if (!tombstoned) {
+          // Another webview persisted a different unresolved record for this source.
+          // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.clones.delete(sourceId);
+          return storedClone;
+        }
+      }
       const next = readPendingWrites();
       next.clones[sourceId] = clone;
       if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
@@ -633,6 +713,24 @@ function resolvePendingRoute(
         return stored.routes[name];
       }
       if (pendingStorage() === undefined) return route;
+      if (
+        stored !== null &&
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+        Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+        routeDraftMatches(stored.routes[name], init)
+      ) {
+        const storedRoute = stored.routes[name];
+        const tombstones = overlay.deletedRoutes.get(name) ?? [];
+        const tombstoned = tombstones.some(
+          (t) => t.id === storedRoute.id && t.requestId === storedRoute.requestId,
+        );
+        if (!tombstoned) {
+          // Another webview persisted a different unresolved record for the same draft.
+          // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.routes.delete(name);
+          return storedRoute;
+        }
+      }
       const next = readPendingWrites();
       next.routes[name] = route;
       if (writePendingWrites(next, { written: { routes: [name] } })) return route;
@@ -684,6 +782,24 @@ async function waitForReadablePendingRoute(
           return stored.routes[name];
         }
         if (pendingStorage() === undefined) return route;
+        if (
+          stored !== null &&
+          // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+          Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+          routeDraftMatches(stored.routes[name], init)
+        ) {
+          const storedRoute = stored.routes[name];
+          const tombstones = overlay.deletedRoutes.get(name) ?? [];
+          const tombstoned = tombstones.some(
+            (t) => t.id === storedRoute.id && t.requestId === storedRoute.requestId,
+          );
+          if (!tombstoned) {
+            // Another webview persisted a different unresolved record for the same draft.
+            // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+            overlay.routes.delete(name);
+            return storedRoute;
+          }
+        }
         const next = readPendingWrites();
         next.routes[name] = route;
         if (writePendingWrites(next, { written: { routes: [name] } })) return route;
@@ -1504,7 +1620,10 @@ export const useAppStore = create<Store>((set, get) => {
   };
 
   const stopServiceIfRunning = async (reason?: string) => {
-    if (!isServiceUp(get().service.state)) return;
+    const service = get().service;
+    // A failed state can still have an attached running core (the state fails closed
+    // when the saved pair cannot be read). Stopping must reach that core too.
+    if (!isServiceUp(service.state) && !isCoreRunning(service)) return;
     set({ busy: true });
     try {
       syncService(await bridge.stop());
@@ -1610,6 +1729,14 @@ export const useAppStore = create<Store>((set, get) => {
       } catch (e: unknown) {
         logWarn("could not list the asset files on disk", {}, errorStack(e));
       }
+      // The daemon fetches subscriptions and geo assets headlessly; reload the
+      // persisted state whenever it pushes about one. Register before the migration
+      // write so a blocked migration does not leave the UI deaf to later pushes.
+      if (!daemonPushWatchStarted) {
+        daemonPushWatchStarted = true;
+        bridge.onSubApplied((info) => void onDaemonSubApplied(info));
+        bridge.onAssetsUpdated((info) => void onDaemonAssetsUpdated(info));
+      }
       if (
         needsMigration ||
         assetFiles.length !== state.assetFiles.length ||
@@ -1630,13 +1757,6 @@ export const useAppStore = create<Store>((set, get) => {
             version: __MODULE_VERSION__,
           } as AppState_Serialize,
         });
-      }
-      // The daemon fetches subscriptions and geo assets headlessly; reload the
-      // persisted state whenever it pushes about one.
-      if (!daemonPushWatchStarted) {
-        daemonPushWatchStarted = true;
-        bridge.onSubApplied((info) => void onDaemonSubApplied(info));
-        bridge.onAssetsUpdated((info) => void onDaemonAssetsUpdated(info));
       }
     },
     refreshReadiness() {
@@ -2393,7 +2513,12 @@ export const useAppStore = create<Store>((set, get) => {
         const isRetry = stored.edits[key] !== undefined;
         const r = requestIdFor(key);
         const requestId = typeof r === "string" ? r : await r;
-        if (mode === "replace" && isServiceUp(get().service.state) && !isRetry) {
+        const service = get().service;
+        if (
+          mode === "replace" &&
+          (isServiceUp(service.state) || isCoreRunning(service)) &&
+          !isRetry
+        ) {
           await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
         }
         // Read the live lists after the last await, so the omitted fields match the store at dispatch.
