@@ -3118,7 +3118,7 @@ mod tests {
             &HashMap::new(),
             &log,
             false,
-            ExecTrust::Privileged,
+            ExecTrust::UserOwned,
         )
         .await
         .unwrap();
@@ -3141,7 +3141,7 @@ mod tests {
             &HashMap::new(),
             &log,
             true,
-            ExecTrust::Privileged,
+            ExecTrust::UserOwned,
         )
         .await
         .unwrap();
@@ -3206,7 +3206,7 @@ mod tests {
                     &env,
                     dir.path().join("c.log"),
                     false,
-                    ExecTrust::Privileged,
+                    ExecTrust::UserOwned,
                 )
                 .await
                 .unwrap();
@@ -3294,7 +3294,7 @@ mod tests {
 
         let argv = vec![test_true_bin()];
         let env = HashMap::new();
-        let result = spawn_logged(&argv, &env, &log_path, false, ExecTrust::Privileged).await;
+        let result = spawn_logged(&argv, &env, &log_path, false, ExecTrust::UserOwned).await;
 
         let victim_after = std::fs::read_to_string(&victim).unwrap();
         assert_eq!(
