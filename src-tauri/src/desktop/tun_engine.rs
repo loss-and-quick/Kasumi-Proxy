@@ -46,6 +46,7 @@ pub async fn spawn(
     socks_port: u16,
     log: &Path,
     opts: &TunOptions,
+    trust: kasumi_backend::proc::ExecTrust,
 ) -> std::io::Result<Child> {
     let bin = helper_bin(tun, p).ok_or_else(|| {
         std::io::Error::new(
@@ -53,9 +54,6 @@ pub async fn spawn(
             "no helper binary for the resolved tun engine",
         )
     })?;
-    // The tun helper is launched by whoever owns the data path: the capability
-    // helper on Linux, the LocalSystem service on Windows (never this process).
-    let trust = crate::desktop::platform::exec_trust();
     let spawn = TunSpawn {
         bin,
         iface,

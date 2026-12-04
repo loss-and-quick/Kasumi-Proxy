@@ -82,31 +82,56 @@ pub struct DesktopPlatform {
     /// [`Platform::start_data_path`]); the helper-backed and skip-elevation instances
     /// leave this `false` and behave exactly as before.
     gated_unprivileged: bool,
+    /// Constructed for the privileged helper/service (Windows LocalSystem service or
+    /// the Linux helper process). This drives executable trust independently of the
+    /// target OS so a service-launched core is still verified as privileged.
+    privileged_service: bool,
 }
 
 impl DesktopPlatform {
     pub fn new() -> anyhow::Result<Self> {
-        Self::build(false)
+        Self::build(false, false)
     }
 
     /// An in-process platform for a session that came up with no privileged helper
     /// (the saved proxy mode needs none). It serves the non-tun modes fully but
     /// refuses a live switch to tun, which the helper-less process can't bring up.
     pub fn new_gated() -> anyhow::Result<Self> {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(gated_unprivileged: bool) -> anyhow::Result<Self> {
-        Self::with_paths(DesktopPaths::resolve()?, gated_unprivileged)
+    /// Platform for the privileged helper/service process (Windows LocalSystem
+    /// service, Linux helper). Executable launches use the Privileged trust policy.
+    pub fn privileged() -> anyhow::Result<Self> {
+        Self::build(false, true)
+    }
+
+    fn build(gated_unprivileged: bool, privileged_service: bool) -> anyhow::Result<Self> {
+        Self::with_paths_mode(
+            DesktopPaths::resolve()?,
+            gated_unprivileged,
+            privileged_service,
+        )
     }
 
     /// Construct over prebuilt paths, bypassing the env/exe reads in
     /// [`DesktopPaths::resolve`] (tests inject a tempdir layout).
+    #[cfg(test)]
     pub(crate) fn with_paths(p: DesktopPaths, gated_unprivileged: bool) -> anyhow::Result<Self> {
+        Self::with_paths_mode(p, gated_unprivileged, false)
+    }
+
+    /// Construct over prebuilt paths with an explicit privileged-service flag.
+    pub(crate) fn with_paths_mode(
+        p: DesktopPaths,
+        gated_unprivileged: bool,
+        privileged_service: bool,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             p,
             os: OsSeam::new()?,
             gated_unprivileged,
+            privileged_service,
         })
     }
 
@@ -362,6 +387,7 @@ impl DesktopPlatform {
             plan.ports.socks,
             &helper_log,
             &ext.opts,
+            self.exec_trust(),
         )
         .await?;
         if let Err(e) =
@@ -406,11 +432,14 @@ impl Default for DesktopPlatform {
 /// the helper is launched as root (pkexec) or as the GUI uid with file caps (NixOS
 /// wrappers). Fails closed on a query error (see
 /// [`capabilities::has_effective_net_raw`]).
-/// Whether this process runs the data path with elevated rights, which decides how
-/// strictly an executable it launches is vetted. On Linux the capability helper owns
-/// the data path; on Windows it runs in the LocalSystem service, so the in-process
-/// desktop is never the privileged owner.
-pub(crate) fn exec_trust() -> kasumi_backend::proc::ExecTrust {
+/// The trust policy for executables this platform launches. A platform
+/// constructed for the privileged service or the Linux capability helper uses
+/// Privileged; a plain in-process GUI platform falls back to the Linux
+/// capability check (for the in-process cap-run case) and is otherwise UserOwned.
+pub(crate) fn exec_trust_for(privileged_service: bool) -> kasumi_backend::proc::ExecTrust {
+    if privileged_service {
+        return kasumi_backend::proc::ExecTrust::Privileged;
+    }
     #[cfg(target_os = "linux")]
     {
         if crate::desktop::capabilities::is_privileged_data_path() {
@@ -468,7 +497,7 @@ impl Platform for DesktopPlatform {
     }
 
     fn exec_trust(&self) -> kasumi_backend::proc::ExecTrust {
-        exec_trust()
+        exec_trust_for(self.privileged_service)
     }
 
     fn host_traits(&self) -> HostTraits {
@@ -741,8 +770,16 @@ impl Platform for DesktopPlatform {
         let cfg_path = self.p.backend.test_config(port);
         let log_path = self.p.backend.test_log(port);
         if let Some(parent) = cfg_path.parent() {
+            // Validate before and after creation: reject_symlink_components
+            // ignores missing components, so a pre-existing symlinked ancestor is
+            // caught before create_dir_all follows it, and the post-check catches
+            // a race where the path became a symlink during creation.
+            kasumi_backend::proc::reject_symlink_components(parent)
+                .map_err(|e| anyhow::anyhow!("refusing unsafe test config dir: {e}"))?;
             std::fs::create_dir_all(parent)
                 .map_err(|e| anyhow::anyhow!("failed to prepare test config dir: {e}"))?;
+            kasumi_backend::proc::reject_symlink_components(parent)
+                .map_err(|e| anyhow::anyhow!("refusing unsafe test config dir: {e}"))?;
         }
         // Running privileged (the helper), bind the test core's outbound to the
         // physical uplink so it escapes an active tun at the socket layer
@@ -920,6 +957,34 @@ mod tests {
         assert!(now_secs() > 0);
     }
 
+    #[test]
+    fn privileged_service_platform_uses_privileged_exec_trust_on_every_target() {
+        assert_eq!(
+            exec_trust_for(true),
+            kasumi_backend::proc::ExecTrust::Privileged
+        );
+    }
+
+    #[test]
+    fn plain_gui_platform_does_not_use_privileged_exec_trust() {
+        // On Linux this follows the in-process capability check; normal tests run
+        // unprivileged. On non-Linux the GUI platform is never the privileged owner.
+        if !cfg!(target_os = "linux") {
+            assert_eq!(
+                exec_trust_for(false),
+                kasumi_backend::proc::ExecTrust::UserOwned
+            );
+        } else {
+            // Unprivileged test process: must not be treated as the privileged helper.
+            if !crate::desktop::capabilities::is_privileged_data_path() {
+                assert_eq!(
+                    exec_trust_for(false),
+                    kasumi_backend::proc::ExecTrust::UserOwned
+                );
+            }
+        }
+    }
+
     /// A start must not go on with a core it could not mark (it would loop).
     #[tokio::test]
     async fn escape_mark_reports_a_config_it_cannot_mark() {
@@ -1035,5 +1100,71 @@ mod tests {
             assert!(cfg["inbounds"][0].get("stack").is_none(), "{stack}");
             assert_eq!(cfg["inbounds"][1]["type"], "mixed");
         }
+    }
+
+    /// A symlinked run_dir must not be followed by the privileged config write;
+    /// a genuinely missing run_dir must still be created.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_test_core_refuses_symlinked_run_dir_and_creates_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // Symlinked run_dir -> refused before any write into the target.
+        let real = dir.path().join("real-run");
+        std::fs::create_dir_all(&real).unwrap();
+        let run = dir.path().join("run-link");
+        std::os::unix::fs::symlink(&real, &run).unwrap();
+        let p = DesktopPaths::from_bases(
+            data.to_string_lossy().into_owned(),
+            run.to_string_lossy().into_owned(),
+            bin.to_string_lossy().as_ref(),
+            false,
+            None,
+        );
+        let platform = DesktopPlatform::with_paths(p, false).unwrap();
+        let err = match platform
+            .spawn_test_core(CoreEngine::Xray, 12345, "{}")
+            .await
+        {
+            Ok(_) => panic!("expected symlinked run_dir to be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unsafe test config dir") || msg.contains("symlink"),
+            "unexpected: {msg}"
+        );
+        assert!(
+            !real.join("test-12345.json").exists(),
+            "config must not be written into symlink target"
+        );
+
+        // Missing run_dir -> created, then fail only on missing binary (not on dir validation).
+        let run2 = dir.path().join("run-missing");
+        let p2 = DesktopPaths::from_bases(
+            data.to_string_lossy().into_owned(),
+            run2.to_string_lossy().into_owned(),
+            bin.to_string_lossy().as_ref(),
+            false,
+            None,
+        );
+        let platform2 = DesktopPlatform::with_paths(p2, false).unwrap();
+        let err2 = match platform2
+            .spawn_test_core(CoreEngine::Xray, 12346, "{}")
+            .await
+        {
+            Ok(_) => panic!("expected missing-dir case to fail only on missing binary"),
+            Err(e) => e,
+        };
+        let msg2 = err2.to_string();
+        assert!(run2.is_dir(), "missing run_dir should have been created");
+        assert!(
+            !msg2.contains("unsafe test config dir"),
+            "missing dir should not be rejected as unsafe: {msg2}"
+        );
     }
 }

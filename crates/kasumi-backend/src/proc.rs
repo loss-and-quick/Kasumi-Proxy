@@ -552,7 +552,10 @@ fn build_logged_command(
 /// missing components are ignored (they will be created). There is a TOCTOU
 /// window between this check and the actual open; the leaf-side no-follow open
 /// is the hard guarantee.
-pub(crate) fn reject_symlink_components(path: &Path) -> std::io::Result<()> {
+/// Rejects if any existing component of `path` is a symlink. Missing
+/// components are ignored (they will be created). Used to keep privileged
+/// runtime-dir writes from following a symlinked ancestor.
+pub fn reject_symlink_components(path: &Path) -> std::io::Result<()> {
     let mut cur = std::path::PathBuf::new();
     for comp in path.components() {
         cur.push(comp);

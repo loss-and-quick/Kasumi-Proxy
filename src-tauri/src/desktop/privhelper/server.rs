@@ -261,7 +261,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     fn open_nofollow_path(c_path: &CString, dir: bool) -> Result<std::fs::File, std::io::Error> {
-        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         if dir {
             flags |= libc::O_DIRECTORY;
         }
@@ -283,7 +283,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
                 "invalid path component",
             ));
         };
-        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         if dir {
             flags |= libc::O_DIRECTORY;
         }
