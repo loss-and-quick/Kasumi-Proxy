@@ -267,11 +267,11 @@ mod imp {
                 .unwrap_or(&final_path)
                 .to_string();
             let final_path = PathBuf::from(final_path);
-            if let Some(parent) = path.parent() {
-                if let Err(e) = ensure_inside(parent, &final_path) {
-                    unsafe { CloseHandle(handle) };
-                    return Err(e);
-                }
+            if let Some(parent) = path.parent()
+                && let Err(e) = ensure_inside(parent, &final_path)
+            {
+                unsafe { CloseHandle(handle) };
+                return Err(e);
             }
             let f = unsafe { std::fs::File::from_raw_handle(handle as _) };
             // Validate handle type/attributes: reject reparse points and non-regular files.
