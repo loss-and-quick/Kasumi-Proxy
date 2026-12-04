@@ -57,8 +57,17 @@ pub async fn spawn_local_test_core(
     cfg_path: &Path,
     log_path: &Path,
     dat_dir: &str,
+    trust: crate::proc::ExecTrust,
 ) -> anyhow::Result<Box<dyn TestCore>> {
-    let child = spawn_core(bin, &cfg_path.to_string_lossy(), log_path, dat_dir, true).await?;
+    let child = spawn_core(
+        bin,
+        &cfg_path.to_string_lossy(),
+        log_path,
+        dat_dir,
+        true,
+        trust,
+    )
+    .await?;
     Ok(Box::new(LocalTestCore { child }))
 }
 
@@ -225,6 +234,13 @@ pub trait AppFilterCapability: Send + Sync {
 /// platform; a host overrides only the ones it supports.
 #[async_trait]
 pub trait Platform: Send + Sync {
+    /// Trust policy for spawned executables. Privileged helper launches keep
+    /// strict ownership/writability checks; unprivileged user launches must
+    /// allow a user-owned core.
+    fn exec_trust(&self) -> crate::proc::ExecTrust {
+        crate::proc::ExecTrust::Privileged
+    }
+
     fn paths(&self) -> &BackendPaths;
 
     /// One-time boot setup before any command is served (sysctl locks, `/dev/net/tun`…).
@@ -388,7 +404,14 @@ pub trait Platform: Send + Sync {
         let dat = self.paths().dat_dir.to_string_lossy().into_owned();
         let cfg_path = self.paths().test_config(port);
         let log_path = self.paths().test_log(port);
-        spawn_local_test_core(&bin.to_string_lossy(), &cfg_path, &log_path, &dat).await
+        spawn_local_test_core(
+            &bin.to_string_lossy(),
+            &cfg_path,
+            &log_path,
+            &dat,
+            self.exec_trust(),
+        )
+        .await
     }
 
     /// TCP-connect latency to `host:port` in ms, `None` when unreachable. The
@@ -446,7 +469,11 @@ pub trait Platform: Send + Sync {
     async fn write_test_config(&self, port: u16, cfg: &str) -> std::io::Result<()> {
         let path = self.paths().test_config(port);
         if let Some(parent) = path.parent() {
+            // Validate existing ancestors before creation; reject_symlink_components
+            // ignores missing components, so we also re-check after creation.
+            crate::proc::reject_symlink_components(parent)?;
             tokio::fs::create_dir_all(parent).await?;
+            crate::proc::reject_symlink_components(parent)?;
         }
         crate::proc::reject_symlink_components(&path)?;
         crate::fsjson::write_text_atomic(&path, cfg).await
@@ -462,14 +489,20 @@ pub trait Platform: Send + Sync {
     }
 
     /// Clean up the temporary config and log files of a test core on `port`.
+    /// Rejects symlinked parent components but removes a symlink leaf by name
+    /// (without following it) so a planted symlink cannot block the next run.
     async fn cleanup_test_core(&self, port: u16) {
         let cfg = self.paths().test_config(port);
         let log = self.paths().test_log(port);
-        if crate::proc::reject_symlink_components(&cfg).is_ok() {
-            crate::fs::remove_file(cfg).await;
-        }
-        if crate::proc::reject_symlink_components(&log).is_ok() {
-            crate::fs::remove_file(log).await;
+        for p in [cfg, log] {
+            if let Some(parent) = p.parent()
+                && crate::proc::reject_symlink_components(parent).is_err()
+            {
+                continue;
+            }
+            // remove_file removes the directory entry itself; a symlink leaf is
+            // unlinked, not followed to its target.
+            crate::fs::remove_file(p).await;
         }
     }
 

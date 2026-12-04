@@ -248,53 +248,134 @@ fn hand_off_target(owner_uid: Option<u32>, euid: u32) -> Option<u32> {
     owner_uid.filter(|&uid| uid != euid)
 }
 
-/// Chown `path` to `uid` without following a trailing symlink. Opens the path
-/// with `O_NOFOLLOW|O_CLOEXEC` so a planted symlink is rejected (ELOOP) rather
-/// than followed, then fchown(2)s the opened fd. Missing files and type/symlink
-/// errors are ignored — the caller treats handoff as best-effort per file.
+/// Chown `path` to `uid` without following any symlink component. When
+/// `trusted_root` is provided and `path` is under it, the path is resolved
+/// descriptor-relative with `openat` + `O_NOFOLLOW` at each component so a
+/// symlinked ancestor (not just a symlinked leaf) cannot redirect the chown
+/// outside the helper-owned runtime directory. Missing files and type/symlink
+/// errors are ignored — handoff is best-effort per file.
 #[cfg(target_os = "linux")]
-fn chown_nofollow(path: &Path, uid: u32) {
+fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
+    fn open_nofollow_path(c_path: &CString, dir: bool) -> Result<std::fs::File, std::io::Error> {
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn openat_nofollow(
+        dirfd: i32,
+        name: &std::ffi::OsStr,
+        dir: bool,
+    ) -> Result<std::fs::File, std::io::Error> {
+        let Ok(c_name) = CString::new(name.as_bytes()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid path component",
+            ));
+        };
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(dirfd, c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    // If we have a trusted root and the path is under it, resolve relative to the
+    // root so no intermediate symlink is followed.
+    if let Some(root) = trusted_root
+        && let Ok(rel) = path.strip_prefix(root)
+    {
+        let Ok(c_root) = CString::new(root.as_os_str().as_bytes()) else {
+            return;
+        };
+        let root_file = match open_nofollow_path(&c_root, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    ks_warn!(
+                        Area::Helper,
+                        "refusing to chown symlinked helper runtime dir"
+                    );
+                }
+                return;
+            }
+        };
+        let components: Vec<_> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if components.is_empty() {
+            let _ = unsafe { libc::fchown(root_file.as_raw_fd(), uid, u32::MAX) };
+            return;
+        }
+        let mut cur = root_file;
+        for (i, comp) in components.iter().enumerate() {
+            let last = i + 1 == components.len();
+            match openat_nofollow(cur.as_raw_fd(), comp, false) {
+                Ok(f) => {
+                    if last {
+                        let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+                        return;
+                    }
+                    cur = f;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                    return;
+                }
+                Err(_) if last => {
+                    // Maybe a directory leaf.
+                    match openat_nofollow(cur.as_raw_fd(), comp, true) {
+                        Ok(f) => {
+                            let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                            ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                        }
+                        Err(_) => {}
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+        return;
+    }
+
+    // Fallback (no trusted root): open by full path with O_NOFOLLOW (leaf only).
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return;
     };
-    // O_NOFOLLOW: fail with ELOOP if the final component is a symlink.
-    // O_CLOEXEC: don't leak into exec'd children.
-    // O_RDONLY/O_PATH: we only need the fd for fchown; O_PATH is the least
-    // privilege but not all kernels allow fchown on O_PATH, so use O_RDONLY and
-    // fall back to O_PATH-less behavior by trying O_RDONLY first.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        // For a directory, some platforms need O_DIRECTORY; retry. If it's a
-        // symlink, ELOOP was correct and we must not follow it.
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
+    match open_nofollow_path(&c_path, false) {
+        Ok(f) => {
+            let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
             ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
-            return;
         }
-        let fd2 = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd2 < 0 {
-            return;
+        Err(_) => {
+            if let Ok(f) = open_nofollow_path(&c_path, true) {
+                let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
+            }
         }
-        let f = unsafe { std::fs::File::from_raw_fd(fd2) };
-        let _ = unsafe { libc::fchown(std::os::unix::io::AsRawFd::as_raw_fd(&f), uid, u32::MAX) };
-        return;
     }
-    let f = unsafe { std::fs::File::from_raw_fd(fd) };
-    let _ = unsafe { libc::fchown(std::os::unix::io::AsRawFd::as_raw_fd(&f), uid, u32::MAX) };
 }
 
 #[cfg(target_os = "linux")]
@@ -310,13 +391,20 @@ impl Server {
         let Some(uid) = hand_off_target(self.owner_uid, unsafe { libc::geteuid() }) else {
             return;
         };
-        let files = match handoff {
+        let (files, run_dir, data_dir) = match handoff {
             Handoff::None => return,
             Handoff::TestFiles(port) => match crate::desktop::paths::DesktopPaths::resolve() {
-                Ok(paths) => vec![
-                    paths.backend.test_config(port),
-                    paths.backend.test_log(port),
-                ],
+                Ok(paths) => {
+                    let run_dir = paths.backend.run_dir.clone();
+                    (
+                        vec![
+                            paths.backend.test_config(port),
+                            paths.backend.test_log(port),
+                        ],
+                        run_dir,
+                        paths.backend.data_dir.clone(),
+                    )
+                }
                 Err(e) => {
                     ks_warn!(
                         Area::Helper,
@@ -327,9 +415,11 @@ impl Server {
             },
             Handoff::RuntimeFiles => match crate::desktop::paths::DesktopPaths::resolve() {
                 Ok(paths) => {
+                    let run_dir = paths.backend.run_dir.clone();
+                    let data_dir = paths.backend.data_dir.clone();
                     let mut all = paths.helper_owned_files();
                     all.extend(paths.helper_owned_dirs());
-                    all
+                    (all, run_dir, data_dir)
                 }
                 Err(e) => {
                     ks_warn!(
@@ -341,7 +431,14 @@ impl Server {
             },
         };
         for path in files {
-            chown_nofollow(&path, uid);
+            let root = if path.starts_with(&run_dir) {
+                Some(run_dir.as_path())
+            } else if path.starts_with(&data_dir) {
+                Some(data_dir.as_path())
+            } else {
+                None
+            };
+            chown_nofollow(&path, root, uid);
         }
     }
 }

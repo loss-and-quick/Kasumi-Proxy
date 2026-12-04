@@ -53,6 +53,11 @@ pub async fn spawn(
             "no helper binary for the resolved tun engine",
         )
     })?;
+    let trust = if crate::desktop::capabilities::is_privileged_data_path() {
+        kasumi_backend::proc::ExecTrust::Privileged
+    } else {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    };
     let spawn = TunSpawn {
         bin,
         iface,
@@ -62,6 +67,7 @@ pub async fn spawn(
         log_path: log,
         cfg_path: Path::new(cfg_path(tun, p)),
         opts,
+        trust,
     };
     spawn_tun_engine(tun, &spawn).await
 }

@@ -45,6 +45,12 @@ pub fn is_inside(dir: &Path, path: &Path) -> bool {
         return false;
     };
     let Ok(path) = path.canonicalize() else {
+        // An entry that exists but does not resolve (for example a dangling
+        // symlink) is not proven inside `dir`; only a missing entry falls back
+        // to checking its parent.
+        if path.symlink_metadata().is_ok() {
+            return false;
+        }
         // If the file doesn't exist yet, check its parent.
         let Some(parent) = path.parent() else {
             return false;
@@ -98,9 +104,16 @@ mod imp {
 
     pub fn write_regular_nofollow(path: &Path, content: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        // Create or truncate, but never follow a trailing symlink.
-        let mut f = open_nofollow(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o600)?;
+        // Create/truncate without following a trailing symlink. Open non-blocking
+        // and truncate only after confirming the fd is a regular file, so a FIFO at
+        // the path cannot stall the helper thread before the type check.
+        let mut f = open_nofollow(
+            path,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
+            0o600,
+        )?;
         ensure_regular(&f)?;
+        f.set_len(0)?;
         f.write_all(content)?;
         f.sync_all()?;
         Ok(())
@@ -109,10 +122,15 @@ mod imp {
     pub fn open_log_nofollow(path: &Path, truncate: bool) -> io::Result<std::fs::File> {
         let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND;
         if truncate {
-            flags |= libc::O_TRUNC;
+            // Do not truncate at open: a FIFO would block, and O_TRUNC would run
+            // before the regular-file check.
+            flags |= libc::O_NONBLOCK;
         }
         let f = open_nofollow(path, flags, 0o600)?;
         ensure_regular(&f)?;
+        if truncate {
+            f.set_len(0)?;
+        }
         Ok(f)
     }
 
@@ -218,65 +236,71 @@ mod imp {
             GetFinalPathNameByHandleW, OPEN_ALWAYS,
         };
 
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // CREATE_ALWAYS (2) truncates; OPEN_ALWAYS (4) opens/creates preserving content.
-        let disposition = if truncate { 2u32 } else { OPEN_ALWAYS };
-        // For a fresh truncation we need write; for append we request append+write.
-        let desired = if truncate {
-            FILE_WRITE_DATA
-        } else {
-            FILE_APPEND_DATA | FILE_WRITE_DATA
-        };
-        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                desired,
-                FILE_SHARE_READ,
-                std::ptr::null(),
-                disposition,
-                flags | FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // Verify the final path is inside the expected parent directory.
-        let mut buf = vec![0u16; 32768];
-        let len =
-            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
-        if len == 0 || len as usize >= buf.len() {
-            unsafe { CloseHandle(handle) };
-            return Err(io::Error::last_os_error());
-        }
-        let final_path = String::from_utf16_lossy(&buf[..len as usize]);
-        let final_path = final_path
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&final_path)
-            .to_string();
-        let final_path = PathBuf::from(final_path);
-        if let Some(parent) = path.parent()
-            && let Err(e) = ensure_inside(parent, &final_path)
-        {
-            unsafe { CloseHandle(handle) };
-            return Err(e);
-        }
-        // Reject reparse points: with FILE_FLAG_OPEN_REPARSE_POINT the handle
-        // refers to the reparse point itself; we must not write through it.
-        let md = std::fs::symlink_metadata(path);
-        if let Ok(md) = md {
+        unsafe fn open_handle(path: &Path, desired: u32) -> io::Result<std::fs::File> {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    desired,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    flags | FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // Validate final path is inside the expected parent directory.
+            let mut buf = vec![0u16; 32768];
+            let len =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if len == 0 || len as usize >= buf.len() {
+                unsafe { CloseHandle(handle) };
+                return Err(io::Error::last_os_error());
+            }
+            let final_path = String::from_utf16_lossy(&buf[..len as usize]);
+            let final_path = final_path
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&final_path)
+                .to_string();
+            let final_path = PathBuf::from(final_path);
+            if let Some(parent) = path.parent() {
+                if let Err(e) = ensure_inside(parent, &final_path) {
+                    unsafe { CloseHandle(handle) };
+                    return Err(e);
+                }
+            }
+            let f = unsafe { std::fs::File::from_raw_handle(handle as _) };
+            // Validate handle type/attributes: reject reparse points and non-regular files.
+            let md = f.metadata()?;
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                unsafe { CloseHandle(handle) };
+            if !md.is_file() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "refusing to operate on a reparse point",
+                    "refusing to operate on a non-regular/reparse file",
                 ));
             }
+            Ok(f)
         }
-        Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+
+        if truncate {
+            // Truncate first, then reopen with append-only access so writes keep
+            // append semantics after in-place trims. Both opens use
+            // FILE_FLAG_OPEN_REPARSE_POINT and validate the handle.
+            let f = unsafe { open_handle(path, FILE_WRITE_DATA) }?;
+            f.set_len(0)?;
+            drop(f);
+            let f = unsafe { open_handle(path, FILE_APPEND_DATA) }?;
+            Ok(f)
+        } else {
+            // Append-only access: no FILE_WRITE_DATA, so callers cannot overwrite.
+            let f = unsafe { open_handle(path, FILE_APPEND_DATA) }?;
+            Ok(f)
+        }
     }
 
     pub fn write_regular_nofollow(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -292,11 +316,10 @@ mod imp {
     }
 
     pub fn verify_trusted_executable(path: &Path) -> io::Result<PathBuf> {
-        // On Windows, verify the binary is inside a directory that is not writable
-        // by non-admin users. A full ACL walk is non-trivial; as a baseline we
-        // canonicalize and reject reparse points, and rely on the install location
-        // being under Program Files / a SYSTEM-owned dir. The caller is expected
-        // to pass a path under a known trusted install dir.
+        // On Windows, verify the binary is inside a protected install root.
+        // A full ACL/DACL walk is not implemented (would require more
+        // windows-sys security APIs and careful ACE evaluation); this is the
+        // narrow sound alternative: reject executables outside trusted roots.
         let canonical = path.canonicalize()?;
         let md = std::fs::symlink_metadata(&canonical)?;
         if md.file_type().is_symlink() {
@@ -311,13 +334,45 @@ mod imp {
                 "not a regular file",
             ));
         }
-        // Reject reparse points on the file itself.
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "executable is a reparse point",
+            ));
+        }
+        let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
+        let mut trusted_roots: Vec<String> = [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "SystemRoot",
+            "WINDIR",
+        ]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.to_ascii_lowercase())
+        .collect();
+        for d in [
+            r"c:\program files".to_string(),
+            r"c:\program files (x86)".to_string(),
+            r"c:\windows".to_string(),
+        ] {
+            if !trusted_roots.iter().any(|r| r == &d) {
+                trusted_roots.push(d);
+            }
+        }
+        let under_trusted_root = trusted_roots.iter().any(|root| {
+            let root = root.trim_end_matches('\\').trim_end_matches('/');
+            canon_lc == root
+                || canon_lc.starts_with(&format!("{root}\\"))
+                || canon_lc.starts_with(&format!("{root}/"))
+        });
+        if !under_trusted_root && !cfg!(debug_assertions) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "executable is outside a trusted Windows install root",
             ));
         }
         Ok(canonical)

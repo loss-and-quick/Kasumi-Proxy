@@ -364,7 +364,7 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
     path.canonicalize()
 }
 
-fn verify_trusted_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
+fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<std::path::PathBuf> {
     let canonical = resolve_executable(path)?;
     let md = std::fs::metadata(&canonical)?;
     if !md.is_file() {
@@ -394,43 +394,49 @@ fn verify_trusted_executable(path: &Path) -> std::io::Result<std::path::PathBuf>
         }
         let uid = md.uid();
         let euid = unsafe { libc::geteuid() };
-        let trusted_uid = uid == 0 || (cfg!(debug_assertions) && uid == euid);
-        if !trusted_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "executable is not owned by a trusted user",
-            ));
-        }
-        for ancestor in canonical.ancestors().skip(1) {
-            let dmd = std::fs::metadata(ancestor)?;
-            if !dmd.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "executable path ancestor is not a directory",
-                ));
+        match trust {
+            ExecTrust::Privileged => {
+                let trusted_uid = uid == 0 || (cfg!(debug_assertions) && uid == euid);
+                if !trusted_uid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "executable is not owned by a trusted user",
+                    ));
+                }
+                for ancestor in canonical.ancestors().skip(1) {
+                    let dmd = std::fs::metadata(ancestor)?;
+                    if !dmd.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "executable path ancestor is not a directory",
+                        ));
+                    }
+                    let duid = dmd.uid();
+                    let dmode = dmd.mode();
+                    let trusted_dir_uid = duid == 0 || (cfg!(debug_assertions) && duid == euid);
+                    if !trusted_dir_uid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "executable path ancestor is not owned by a trusted user",
+                        ));
+                    }
+                    let group_writable = dmode & 0o020 != 0;
+                    let other_writable = dmode & 0o002 != 0;
+                    let sticky = dmode & 0o1000 != 0;
+                    let sticky_ok =
+                        sticky && (duid == 0 || (cfg!(debug_assertions) && duid == euid));
+                    if (group_writable || other_writable) && !sticky_ok {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "executable path ancestor is group/other-writable",
+                        ));
+                    }
+                }
             }
-            let duid = dmd.uid();
-            let dmode = dmd.mode();
-            let trusted_dir_uid = duid == 0 || (cfg!(debug_assertions) && duid == euid);
-            if !trusted_dir_uid {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "executable path ancestor is not owned by a trusted user",
-                ));
-            }
-            // Reject group/other-writable ancestors. Allow root-owned sticky dirs
-            // (e.g. /tmp 1777, NixOS /nix/store 1775) where the sticky bit prevents
-            // replacing other users' files; in debug builds also allow sticky dirs
-            // owned by the euid for tempdir-based test/dev workflows.
-            let group_writable = dmode & 0o020 != 0;
-            let other_writable = dmode & 0o002 != 0;
-            let sticky = dmode & 0o1000 != 0;
-            let sticky_ok = sticky && (duid == 0 || (cfg!(debug_assertions) && duid == euid));
-            if (group_writable || other_writable) && !sticky_ok {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "executable path ancestor is group/other-writable",
-                ));
+            ExecTrust::UserOwned => {
+                // Unprivileged GUI launch: the user owns the core. Do not require
+                // root-owned dirs/files, but keep the basic file sanity checks above.
+                let _ = (uid, euid);
             }
         }
     }
@@ -444,8 +450,60 @@ fn verify_trusted_executable(path: &Path) -> std::io::Result<std::path::PathBuf>
                 "executable is a reparse point",
             ));
         }
+        if matches!(trust, ExecTrust::Privileged) {
+            // A regular-file + no-reparse check is not enough: a user-writable
+            // install dir lets an unprivileged user replace the binary. Require the
+            // executable to resolve under a protected Windows install root.
+            // Full ACL walk is not implemented here (would need more windows-sys
+            // security APIs and careful DACL evaluation); this is the narrow sound
+            // alternative accepted by the review.
+            let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
+            let mut trusted_roots: Vec<String> = [
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramW6432",
+                "SystemRoot",
+                "WINDIR",
+            ]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .map(|v| v.to_ascii_lowercase())
+            .collect();
+            for d in [
+                r"c:\program files".to_string(),
+                r"c:\program files (x86)".to_string(),
+                r"c:\windows".to_string(),
+            ] {
+                if !trusted_roots.iter().any(|r| r == &d) {
+                    trusted_roots.push(d);
+                }
+            }
+            let under_trusted_root = trusted_roots.iter().any(|root| {
+                let root = root.trim_end_matches('\\').trim_end_matches('/');
+                canon_lc == root
+                    || canon_lc.starts_with(&format!("{root}\\"))
+                    || canon_lc.starts_with(&format!("{root}/"))
+            });
+            if !under_trusted_root {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "executable is outside a trusted Windows install root",
+                ));
+            }
+        }
     }
     Ok(canonical)
+}
+
+/// Trust policy for executable resolution/verification. Privileged helper
+/// launches must reject user-replaceable binaries; unprivileged user launches
+/// must still allow a user-owned core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecTrust {
+    /// Enforce trusted ownership and non-writable executable/location.
+    Privileged,
+    /// Allow a user-owned executable (unprivileged GUI path).
+    UserOwned,
 }
 
 /// Build the `tokio::process::Command` for a long-running core/tun2socks child:
@@ -460,6 +518,7 @@ fn build_logged_command(
     env: &HashMap<String, String>,
     log_path: impl AsRef<Path>,
     kill_on_drop: bool,
+    trust: ExecTrust,
 ) -> std::io::Result<Command> {
     if argv.is_empty() {
         return Err(std::io::Error::new(
@@ -467,7 +526,7 @@ fn build_logged_command(
             "empty argv",
         ));
     }
-    let exe = verify_trusted_executable(Path::new(&argv[0]))?;
+    let exe = verify_trusted_executable(Path::new(&argv[0]), trust)?;
     let log_path = log_path.as_ref();
     let log = open_log_file_nofollow(log_path, true)?;
     let err = log.try_clone()?;
@@ -518,7 +577,11 @@ pub(crate) fn reject_symlink_components(path: &Path) -> std::io::Result<()> {
 /// On Windows, a reparse point is rejected before writing.
 fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
+        // Validate existing ancestors before and after creation so a symlinked
+        // ancestor cannot redirect create_dir_all into an attacker location.
+        reject_symlink_components(parent)?;
         std::fs::create_dir_all(parent)?;
+        reject_symlink_components(parent)?;
     }
     reject_symlink_components(path)?;
     #[cfg(unix)]
@@ -547,35 +610,52 @@ fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::f
     }
     #[cfg(target_os = "windows")]
     {
-        // Refuse to write through a reparse point (symlink/junction/mount).
-        if let Ok(md) = std::fs::symlink_metadata(path) {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // Open the final component as a reparse point so a symlink/junction is
+        // never followed (the pre-open metadata check alone is TOCTOU-prone).
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+        let validate = |f: &std::fs::File| -> std::io::Result<()> {
+            let md = f.metadata()?;
+            if !md.is_file() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "refusing to write log through a reparse point",
+                    "refusing to write log through a non-regular/reparse file",
                 ));
             }
-        }
-        // Windows std rejects append+truncate together; split the modes. The
-        // handle is only passed to the child as stdout/stderr, so append on
-        // the non-truncate path is the right default.
-        let mut opts = std::fs::OpenOptions::new();
+            Ok(())
+        };
+
         if truncate {
-            opts.write(true).create(true).truncate(true);
+            // Truncate first, then reopen with append-only access so the child's
+            // inherited handle keeps writing at EOF after an in-place trim. Both
+            // opens use FILE_FLAG_OPEN_REPARSE_POINT and validate the handle.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let f = opts.open(path)?;
+            validate(&f)?;
+            f.set_len(0)?;
+            drop(f);
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let f = opts.open(path)?;
+            validate(&f)?;
+            Ok(f)
         } else {
-            opts.write(true).create(true).append(true);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let f = opts.open(path)?;
+            validate(&f)?;
+            Ok(f)
         }
-        let f = opts.open(path)?;
-        let md = f.metadata()?;
-        if !md.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to write log through a non-regular file",
-            ));
-        }
-        Ok(f)
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
@@ -605,8 +685,9 @@ pub async fn spawn_logged(
     env: &HashMap<String, String>,
     log_path: impl AsRef<Path>,
     kill_on_drop: bool,
+    trust: ExecTrust,
 ) -> std::io::Result<Child> {
-    let mut cmd = build_logged_command(argv, env, log_path, kill_on_drop)?;
+    let mut cmd = build_logged_command(argv, env, log_path, kill_on_drop, trust)?;
     #[cfg(windows)]
     {
         job::spawn_in_job(&mut cmd)
@@ -2976,6 +3057,7 @@ mod tests {
             &HashMap::new(),
             &log,
             false,
+            ExecTrust::Privileged,
         )
         .await
         .unwrap();
@@ -3000,6 +3082,7 @@ mod tests {
             &HashMap::new(),
             &log,
             false,
+            ExecTrust::Privileged,
         )
         .await
         .unwrap();
@@ -3030,9 +3113,15 @@ mod tests {
     async fn spawn_logged_resumes_the_suspended_child() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("c.log");
-        let mut child = spawn_logged(&cmd("echo ran"), &HashMap::new(), &log, false)
-            .await
-            .unwrap();
+        let mut child = spawn_logged(
+            &cmd("echo ran"),
+            &HashMap::new(),
+            &log,
+            false,
+            ExecTrust::Privileged,
+        )
+        .await
+        .unwrap();
         let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
             .await
             .expect("child still suspended")
@@ -3047,9 +3136,15 @@ mod tests {
     async fn spawn_logged_puts_the_child_in_the_parent_job() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("c.log");
-        let mut child = spawn_logged(&cmd("ping -n 30 127.0.0.1"), &HashMap::new(), &log, true)
-            .await
-            .unwrap();
+        let mut child = spawn_logged(
+            &cmd("ping -n 30 127.0.0.1"),
+            &HashMap::new(),
+            &log,
+            true,
+            ExecTrust::Privileged,
+        )
+        .await
+        .unwrap();
         assert!(in_job(&child, job::parent_job().unwrap()));
         child.kill().await.unwrap();
     }
@@ -3106,9 +3201,15 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let argv = [exe, "--exact".into(), "proc::tests::job_role".into()];
                 let env = HashMap::from([(JOB_ROLE.to_owned(), "child".to_owned())]);
-                let child = spawn_logged(&argv, &env, dir.path().join("c.log"), false)
-                    .await
-                    .unwrap();
+                let child = spawn_logged(
+                    &argv,
+                    &env,
+                    dir.path().join("c.log"),
+                    false,
+                    ExecTrust::Privileged,
+                )
+                .await
+                .unwrap();
                 println!("child-pid={}", child.id().unwrap());
                 tokio::time::sleep(std::time::Duration::from_secs(120)).await;
             }
@@ -3193,7 +3294,7 @@ mod tests {
 
         let argv = vec![test_true_bin()];
         let env = HashMap::new();
-        let result = spawn_logged(&argv, &env, &log_path, false).await;
+        let result = spawn_logged(&argv, &env, &log_path, false, ExecTrust::Privileged).await;
 
         let victim_after = std::fs::read_to_string(&victim).unwrap();
         assert_eq!(
@@ -3224,7 +3325,7 @@ mod tests {
 
         let argv = vec![bin.to_string_lossy().into_owned()];
         let env = HashMap::new();
-        let result = spawn_logged(&argv, &env, &log_path, false).await;
+        let result = spawn_logged(&argv, &env, &log_path, false, ExecTrust::Privileged).await;
 
         assert!(
             result.is_err(),

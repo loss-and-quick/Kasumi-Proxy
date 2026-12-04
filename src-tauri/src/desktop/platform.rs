@@ -220,7 +220,7 @@ impl DesktopPlatform {
     /// stayed up. Shared by the native and external-tun bring-ups.
     async fn spawn_core_verify(&self, bin: &str, cfg: &str, log: &Path) -> anyhow::Result<()> {
         let dat_dir = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        let mut child = spawn_core(bin, cfg, log, &dat_dir, false).await?;
+        let mut child = spawn_core(bin, cfg, log, &dat_dir, false, self.exec_trust()).await?;
         let pid = child.id().unwrap_or(0) as i32;
         if let Err(e) = write_pidfile(&self.p.pidfile, pid).await {
             let _ = child.kill().await;
@@ -446,6 +446,14 @@ impl AppFilterCapability for DesktopPlatform {
 impl Platform for DesktopPlatform {
     fn paths(&self) -> &BackendPaths {
         &self.p.backend
+    }
+
+    fn exec_trust(&self) -> kasumi_backend::proc::ExecTrust {
+        if crate::desktop::capabilities::is_privileged_data_path() {
+            kasumi_backend::proc::ExecTrust::Privileged
+        } else {
+            kasumi_backend::proc::ExecTrust::UserOwned
+        }
     }
 
     fn host_traits(&self) -> HostTraits {
@@ -721,9 +729,6 @@ impl Platform for DesktopPlatform {
             std::fs::create_dir_all(parent)
                 .map_err(|e| anyhow::anyhow!("failed to prepare test config dir: {e}"))?;
         }
-        crate::desktop::privhelper::fs::write_regular_nofollow(&cfg_path, config.as_bytes())
-            .map_err(|e| anyhow::anyhow!("failed to write test config: {e}"))?;
-
         // Running privileged (the helper), bind the test core's outbound to the
         // physical uplink so it escapes an active tun at the socket layer
         // (SO_BINDTODEVICE / bind_interface) — no per-test OS routing, no collision
@@ -736,10 +741,16 @@ impl Platform for DesktopPlatform {
         // once at startup), so there's no per-spawn cap handling here: under root the
         // child already has every cap; under the caps-only launcher it gets NET_RAW
         // from the ambient set; unprivileged dev skips the bind entirely (above).
-        let _bound = can_bind_uplink() && inject_uplink_bind(engine, &cfg_path).await;
+        //
+        // Transform in memory and write once so a failure cannot leave a protected
+        // config behind that was never uplink-bound, and so there is no read/rewrite
+        // window on the helper-owned path.
+        let cfg_text = bound_test_config_text(engine, config).await;
+        crate::desktop::privhelper::fs::write_regular_nofollow(&cfg_path, cfg_text.as_bytes())
+            .map_err(|e| anyhow::anyhow!("failed to write test config: {e}"))?;
         let bin = self.core_bin(engine).to_owned();
         let dat = self.p.backend.dat_dir.to_string_lossy().into_owned();
-        spawn_local_test_core(&bin, &cfg_path, &log_path, &dat).await
+        spawn_local_test_core(&bin, &cfg_path, &log_path, &dat, self.exec_trust()).await
     }
 
     async fn probe_tls_dial(
@@ -791,6 +802,24 @@ fn can_escape_tun() -> bool {
     {
         can_bind_uplink()
     }
+}
+
+/// Compute the test-core config with uplink binding applied in memory, so the
+/// caller can write the final config once without a read/rewrite window. Returns
+/// the original config when no uplink bind is available or applicable.
+async fn bound_test_config_text(engine: Engine, config: &str) -> String {
+    if !can_bind_uplink() {
+        return config.to_owned();
+    }
+    let Some(dev) = routing::uplink_device().await else {
+        return config.to_owned();
+    };
+    let source = routing::uplink_source(&dev).await;
+    let Ok(mut cfg) = serde_json::from_str::<Value>(config) else {
+        return config.to_owned();
+    };
+    kasumi_core::outbound_bind::bind_uplink_outbounds(engine, &mut cfg, &dev, &source);
+    serde_json::to_string(&cfg).unwrap_or_else(|_| config.to_owned())
 }
 
 /// Rewrite a core's config to bind every outbound that dials the network (see
