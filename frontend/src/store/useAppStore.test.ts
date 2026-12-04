@@ -3976,6 +3976,54 @@ describe("pending write ids across a reload", () => {
     expect(last && "newId" in last ? last.newId : undefined).not.toBe(failedNewId);
   });
 
+  it("keeps a retired clone tombstone when a replacement clone write is also refused", async () => {
+    useAppStore.setState({
+      profiles: [makeVless({ meta: { id: "p1", remarks: "One" } })],
+      groups: [],
+      subscriptions: [],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+    });
+
+    // First clone fails, so record P is stored.
+    bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
+    await expect(useAppStore.getState().cloneProfile("p1")).rejects.toThrow();
+    const failed = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[0];
+    const pNewId = failed && "newId" in failed ? failed.newId : undefined;
+    const recordWithP = store.getItem(STORAGE_KEY);
+
+    // Retry succeeds, but retirement removal is refused -> P tombstoned, P still in storage.
+    const removeItem = store.removeItem.bind(store);
+    store.removeItem = () => {
+      throw new Error("quota");
+    };
+    await useAppStore.getState().cloneProfile("p1");
+    expect(store.getItem(STORAGE_KEY)).toBe(recordWithP);
+
+    // Next clone record write is also refused; P's tombstone must stay masked.
+    const setItem = store.setItem.bind(store);
+    store.setItem = () => {
+      throw new Error("quota");
+    };
+    await useAppStore
+      .getState()
+      .cloneProfile("p1")
+      .catch(() => undefined);
+    store.setItem = setItem;
+    store.removeItem = removeItem;
+
+    // Once storage accepts writes again, the next clone must not reuse retired P.
+    await useAppStore.getState().cloneProfile("p1");
+    const last = bridge.mutate.mock.calls[bridge.mutate.mock.calls.length - 1]?.[0];
+    const lastNewId = last && "newId" in last ? last.newId : undefined;
+    expect(lastNewId).toBeTruthy();
+    expect(lastNewId).not.toBe(pNewId);
+
+    // The retired record is gone after the successful write/removal.
+    const stored = JSON.parse(store.getItem(STORAGE_KEY) ?? "{}");
+    expect(stored.clones?.p1?.newId ?? null).not.toBe(pNewId);
+  });
+
   it("does not read an inherited property as a clone record", async () => {
     // A profile id can be anything the backup carried, including `constructor`.
     useAppStore.setState({

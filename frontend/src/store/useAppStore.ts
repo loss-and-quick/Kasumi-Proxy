@@ -457,6 +457,9 @@ function requestIdFor(key: string): string | Promise<string> {
   if (recorded) {
     if (readStoredWrites()?.edits[key] === recorded) return recorded;
     if (pendingStorage() === undefined) return recorded;
+    const next = readPendingWrites();
+    next.edits[key] = recorded;
+    if (writePendingWrites(next, { written: { edits: [key] } })) return recorded;
     throw new PendingWritesUnreadableError();
   }
   if (!overlay.readFailed) {
@@ -489,6 +492,9 @@ async function waitForReadableRequestId(key: string): Promise<string> {
     if (recorded) {
       if (readStoredWrites()?.edits[key] === recorded) return recorded;
       if (pendingStorage() === undefined) return recorded;
+      const next = readPendingWrites();
+      next.edits[key] = recorded;
+      if (writePendingWrites(next, { written: { edits: [key] } })) return recorded;
       throw new PendingWritesUnreadableError();
     }
     if (readStoredWrites() !== null) {
@@ -536,6 +542,9 @@ function resolvePendingClone(
       return stored.clones[sourceId];
     }
     if (pendingStorage() === undefined) return clone;
+    const next = readPendingWrites();
+    next.clones[sourceId] = clone;
+    if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
     throw new PendingWritesUnreadableError();
   }
   if (!overlay.readFailed) {
@@ -580,6 +589,9 @@ async function waitForReadablePendingClone(
         return stored.clones[sourceId];
       }
       if (pendingStorage() === undefined) return clone;
+      const next = readPendingWrites();
+      next.clones[sourceId] = clone;
+      if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
       throw new PendingWritesUnreadableError();
     }
     if (readStoredWrites() !== null) {
@@ -621,6 +633,9 @@ function resolvePendingRoute(
         return stored.routes[name];
       }
       if (pendingStorage() === undefined) return route;
+      const next = readPendingWrites();
+      next.routes[name] = route;
+      if (writePendingWrites(next, { written: { routes: [name] } })) return route;
       throw new PendingWritesUnreadableError();
     }
   }
@@ -669,6 +684,9 @@ async function waitForReadablePendingRoute(
           return stored.routes[name];
         }
         if (pendingStorage() === undefined) return route;
+        const next = readPendingWrites();
+        next.routes[name] = route;
+        if (writePendingWrites(next, { written: { routes: [name] } })) return route;
         throw new PendingWritesUnreadableError();
       }
     }
