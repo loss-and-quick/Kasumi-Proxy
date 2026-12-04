@@ -53,11 +53,9 @@ pub async fn spawn(
             "no helper binary for the resolved tun engine",
         )
     })?;
-    let trust = if crate::desktop::capabilities::is_privileged_data_path() {
-        kasumi_backend::proc::ExecTrust::Privileged
-    } else {
-        kasumi_backend::proc::ExecTrust::UserOwned
-    };
+    // The tun helper is launched by whoever owns the data path: the capability
+    // helper on Linux, the LocalSystem service on Windows (never this process).
+    let trust = crate::desktop::platform::exec_trust();
     let spawn = TunSpawn {
         bin,
         iface,

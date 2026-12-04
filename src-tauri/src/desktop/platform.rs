@@ -406,6 +406,25 @@ impl Default for DesktopPlatform {
 /// the helper is launched as root (pkexec) or as the GUI uid with file caps (NixOS
 /// wrappers). Fails closed on a query error (see
 /// [`capabilities::has_effective_net_raw`]).
+/// Whether this process runs the data path with elevated rights, which decides how
+/// strictly an executable it launches is vetted. On Linux the capability helper owns
+/// the data path; on Windows it runs in the LocalSystem service, so the in-process
+/// desktop is never the privileged owner.
+pub(crate) fn exec_trust() -> kasumi_backend::proc::ExecTrust {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::desktop::capabilities::is_privileged_data_path() {
+            kasumi_backend::proc::ExecTrust::Privileged
+        } else {
+            kasumi_backend::proc::ExecTrust::UserOwned
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    }
+}
+
 fn can_bind_uplink() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -449,11 +468,7 @@ impl Platform for DesktopPlatform {
     }
 
     fn exec_trust(&self) -> kasumi_backend::proc::ExecTrust {
-        if crate::desktop::capabilities::is_privileged_data_path() {
-            kasumi_backend::proc::ExecTrust::Privileged
-        } else {
-            kasumi_backend::proc::ExecTrust::UserOwned
-        }
+        exec_trust()
     }
 
     fn host_traits(&self) -> HostTraits {
