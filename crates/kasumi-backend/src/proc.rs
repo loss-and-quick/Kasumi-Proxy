@@ -319,24 +319,136 @@ fn die_with_parent() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Verify an executable is trusted before a privileged helper launches it: must
+/// be a regular file, not group/other writable, executable, and root-owned (in
+/// release builds) or owned by root/euid (in debug builds). All ancestor
+/// directories must be root-owned and not group/other writable in release builds;
+/// in debug builds the euid is also accepted for dev workflows.
+fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    if path.components().count() == 1
+        && !path.is_absolute()
+        && let Some(paths) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(path);
+            if let Ok(c) = candidate.canonicalize()
+                && c.is_file()
+            {
+                return Ok(c);
+            }
+        }
+    }
+    path.canonicalize()
+}
+
+fn verify_trusted_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let canonical = resolve_executable(path)?;
+    let md = std::fs::metadata(&canonical)?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "executable is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = md.mode();
+        if mode & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "executable is group/other-writable (mode {:o})",
+                    mode & 0o7777
+                ),
+            ));
+        }
+        if mode & 0o111 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable is not executable",
+            ));
+        }
+        let uid = md.uid();
+        let euid = unsafe { libc::geteuid() };
+        let trusted_uid = uid == 0 || (cfg!(debug_assertions) && uid == euid);
+        if !trusted_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable is not owned by a trusted user",
+            ));
+        }
+        for ancestor in canonical.ancestors().skip(1) {
+            let dmd = std::fs::metadata(ancestor)?;
+            if !dmd.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "executable path ancestor is not a directory",
+                ));
+            }
+            let duid = dmd.uid();
+            let dmode = dmd.mode();
+            let trusted_dir_uid = duid == 0 || (cfg!(debug_assertions) && duid == euid);
+            if !trusted_dir_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "executable path ancestor is not owned by a trusted user",
+                ));
+            }
+            // Reject group/other-writable ancestors. Allow root-owned sticky dirs
+            // (e.g. /tmp 1777, NixOS /nix/store 1775) where the sticky bit prevents
+            // replacing other users' files; in debug builds also allow sticky dirs
+            // owned by the euid for tempdir-based test/dev workflows.
+            let group_writable = dmode & 0o020 != 0;
+            let other_writable = dmode & 0o002 != 0;
+            let sticky = dmode & 0o1000 != 0;
+            let sticky_ok = sticky && (duid == 0 || (cfg!(debug_assertions) && duid == euid));
+            if (group_writable || other_writable) && !sticky_ok {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "executable path ancestor is group/other-writable",
+                ));
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable is a reparse point",
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
 /// Build the `tokio::process::Command` for a long-running core/tun2socks child:
 /// argv + env, stdin null, stdout+stderr redirected (truncating) to `log_path`, and
 /// the `kill_on_drop` flag. On Unix it stamps `PR_SET_PDEATHSIG` (see
 /// [`die_with_parent`]) into the forked child, so every data-path child is reaped
-/// when its parent helper dies — no per-call-site pre_exec plumbing.
+/// when its parent helper dies — no per-call-site pre_exec plumbing. The log file
+/// is opened with `O_NOFOLLOW` so a planted symlink cannot redirect a privileged
+/// truncation/write.
 fn build_logged_command(
     argv: &[String],
     env: &HashMap<String, String>,
     log_path: impl AsRef<Path>,
     kill_on_drop: bool,
 ) -> std::io::Result<Command> {
-    // Truncate the file so a fresh spawn starts with a clean log, then open in
-    // append mode so any in-place trim during this run keeps writes at EOF rather
-    // than at a stale file offset.
-    std::fs::File::create(&log_path)?;
-    let log = std::fs::OpenOptions::new().append(true).open(&log_path)?;
+    if argv.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty argv",
+        ));
+    }
+    let exe = verify_trusted_executable(Path::new(&argv[0]))?;
+    let log_path = log_path.as_ref();
+    let log = open_log_file_nofollow(log_path, true)?;
     let err = log.try_clone()?;
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = Command::new(&exe);
     cmd.args(&argv[1..]);
     set_env(&mut cmd, env);
     cmd.stdin(Stdio::null());
@@ -350,6 +462,100 @@ fn build_logged_command(
         cmd.pre_exec(die_with_parent);
     }
     Ok(cmd)
+}
+
+/// Reject if any existing component of `path` is a symlink/reparse point. This
+/// covers directory symlinks (the leaf is separately protected by O_NOFOLLOW on
+/// Unix / reparse-point attribute check on Windows). The walk is best-effort:
+/// missing components are ignored (they will be created). There is a TOCTOU
+/// window between this check and the actual open; the leaf-side no-follow open
+/// is the hard guarantee.
+pub(crate) fn reject_symlink_components(path: &Path) -> std::io::Result<()> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlinked path component: {}", cur.display()),
+                ));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Open a log file for write+append, refusing to follow a trailing symlink.
+/// When `truncate` is true the file is truncated (fresh spawn); otherwise it is
+/// opened/created preserving content. The handle is always append-mode so
+/// in-place trims keep writes at EOF. On Unix, `O_NOFOLLOW` rejects a symlink
+/// final component (ELOOP) and the opened fd is verified to be a regular file.
+/// On Windows, a reparse point is rejected before writing.
+fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    reject_symlink_components(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).append(true);
+        // O_TRUNC via custom_flags: std rejects append+truncate as an OpenOptions
+        // combination, but Linux allows O_APPEND|O_TRUNC (truncate on open, append
+        // on writes) which is exactly what we want.
+        let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if truncate {
+            flags |= libc::O_TRUNC;
+        }
+        opts.custom_flags(flags);
+        opts.mode(0o600);
+        let f = opts.open(path)?;
+        let md = f.metadata()?;
+        if !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write log through a non-regular file",
+            ));
+        }
+        Ok(f)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Refuse to write through a reparse point (symlink/junction/mount).
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to write log through a reparse point",
+                ));
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).append(true);
+        if truncate {
+            opts.truncate(true);
+        }
+        let f = opts.open(path)?;
+        let md = f.metadata()?;
+        if !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write log through a non-regular file",
+            ));
+        }
+        Ok(f)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).append(true);
+        if truncate {
+            opts.truncate(true);
+        }
+        opts.open(path)
+    }
 }
 
 /// Spawn a long-running process (core/tun2socks) with `env`, its stdout+stderr
@@ -2925,5 +3131,72 @@ mod tests {
             .await;
         }
         panic!("child {pid} outlived its killed parent");
+    }
+
+    fn test_true_bin() -> String {
+        for p in [
+            "/run/current-system/sw/bin/true",
+            "/usr/bin/true",
+            "/bin/true",
+        ] {
+            if std::path::Path::new(p).exists() {
+                return p.to_string();
+            }
+        }
+        "true".to_string()
+    }
+
+    /// Acceptance #2 (symlink redirection): a symlink planted at a runtime log
+    /// path must not redirect a privileged truncation/write. Today
+    /// `build_logged_command` does `File::create` which follows symlinks, so this
+    /// fails before the fix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_logged_does_not_follow_symlink_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "sensitive").unwrap();
+        let log_path = dir.path().join("core.log");
+        std::os::unix::fs::symlink(&victim, &log_path).unwrap();
+
+        let argv = vec![test_true_bin()];
+        let env = HashMap::new();
+        let result = spawn_logged(&argv, &env, &log_path, false).await;
+
+        let victim_after = std::fs::read_to_string(&victim).unwrap();
+        assert_eq!(
+            victim_after, "sensitive",
+            "victim file was truncated/followed through symlink (spawn result: {result:?})"
+        );
+        // A secure implementation rejects the symlink rather than silently
+        // following it.
+        assert!(
+            result.is_err(),
+            "spawn_logged must reject a symlinked log path, got: {result:?}"
+        );
+    }
+
+    /// Acceptance #3: a user-writable replacement executable must not be
+    /// launched by the privileged helper. Today spawn_logged launches whatever
+    /// path it is given, so this fails before the fix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_logged_refuses_user_writable_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("evil-core");
+        std::fs::copy(test_true_bin(), &bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let log_path = dir.path().join("core.log");
+
+        let argv = vec![bin.to_string_lossy().into_owned()];
+        let env = HashMap::new();
+        let result = spawn_logged(&argv, &env, &log_path, false).await;
+
+        assert!(
+            result.is_err(),
+            "a user-writable executable must be refused, got: {result:?}"
+        );
     }
 }
