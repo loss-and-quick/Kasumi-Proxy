@@ -40,6 +40,7 @@ const STRICT_CARVEOUT_PREF: &str = "8500";
 const PRIO_LISTENER: &str = "1017";
 
 /// The per-app capture configuration the routing rules are built from.
+#[derive(Clone, Default)]
 pub struct AppFilter {
     pub capture_mode: AppCaptureMode,
     /// `"pkg:uid"` → mode.

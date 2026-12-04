@@ -1229,6 +1229,8 @@ const pt = {
   "store.service.selectActiveFirst": "Selecione primeiro um perfil ativo",
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Não foi possível ler as alterações salvas; tente novamente quando o armazenamento estiver legível, pois limpar os dados do app remove os IDs de repetição salvos.",
   "store.routingEditNoRestart":
     "A rota do perfil em execução não foi afetada — não é preciso reiniciar",
   "store.service.restarted": "Reiniciado",
@@ -1285,6 +1287,10 @@ const pt = {
   "store.backup.invalidStructure": "Estrutura de backup inválida",
   "store.backup.newerVersion":
     "Este backup é de uma versão mais recente do app. Atualize o app para restaurá-lo",
+  "store.backup.replaceOutcomeUnverifiable":
+    "A restauração anterior pode já ter sido aplicada, mas o resultado dela não pode mais ser verificado. Confirme Substituir novamente para iniciar uma nova restauração.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "A mesclagem anterior pode já ter sido aplicada, mas o resultado dela não pode mais ser verificado. Confirme Mesclar novamente para iniciar uma nova mesclagem.",
   "store.backup.restored": "Backup restaurado",
   "store.backup.merged": "Backup mesclado",
   "store.backup.profilesSkipped": plural("count", {

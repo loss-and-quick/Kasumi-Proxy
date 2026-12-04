@@ -1191,6 +1191,8 @@ const vi = {
   "store.service.selectActiveFirst": "Hãy chọn một hồ sơ đang hoạt động trước",
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Không đọc được các thay đổi đã lưu; hãy thử lại khi bộ nhớ đọc được, vì xóa dữ liệu ứng dụng sẽ xóa ID thử lại đã lưu.",
   "store.routingEditNoRestart":
     "Tuyến của hồ sơ đang chạy không bị ảnh hưởng — không cần khởi động lại",
   "store.service.restarted": "Đã khởi động lại",
@@ -1243,6 +1245,10 @@ const vi = {
   "store.backup.invalidStructure": "Cấu trúc sao lưu không hợp lệ",
   "store.backup.newerVersion":
     "Bản sao lưu này từ phiên bản ứng dụng mới hơn. Hãy cập nhật ứng dụng để khôi phục",
+  "store.backup.replaceOutcomeUnverifiable":
+    "Lần khôi phục trước có thể đã được áp dụng, nhưng không thể xác minh kết quả nữa. Hãy xác nhận Thay thế lại để bắt đầu khôi phục mới.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "Lần gộp trước có thể đã được áp dụng, nhưng không thể xác minh kết quả nữa. Hãy xác nhận Gộp lại để bắt đầu lần gộp mới.",
   "store.backup.restored": "Đã khôi phục bản sao lưu",
   "store.backup.merged": "Đã gộp bản sao lưu",
   "store.backup.profilesSkipped": plural("count", {

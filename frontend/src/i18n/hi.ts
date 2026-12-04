@@ -1183,6 +1183,8 @@ const hi = {
   "store.service.selectActiveFirst": "पहले एक सक्रिय प्रोफ़ाइल चुनें",
   "store.service.error": "सेवा त्रुटि: {error}",
   "store.write.failed": "सहेजा नहीं जा सका: {error}",
+  "store.write.pendingWritesUnreadable":
+    "सहेजे गए बदलाव नहीं पढ़े जा सके; स्टोरेज पढ़ने योग्य होने पर फिर कोशिश करें, क्योंकि ऐप डेटा साफ़ करने से सहेजे गए रीट्राई ID हट जाते हैं।",
   "store.routingEditNoRestart": "सक्रिय प्रोफ़ाइल का रूट नहीं बदला — पुनरारंभ की आवश्यकता नहीं",
   "store.service.restarted": "पुनः प्रारंभ किया गया",
   "store.service.stoppedProfileRemoved": "सेवा रोक दी गई क्योंकि सक्रिय प्रोफ़ाइल हटा दी गई थी",
@@ -1233,6 +1235,10 @@ const hi = {
   "store.backup.invalidJson": "अमान्य बैकअप JSON",
   "store.backup.invalidStructure": "अमान्य बैकअप संरचना",
   "store.backup.newerVersion": "यह बैकअप ऐप के नए संस्करण का है। इसे बहाल करने के लिए ऐप अपडेट करें",
+  "store.backup.replaceOutcomeUnverifiable":
+    "पिछला रीस्टोर शायद पहले ही लागू हो चुका है, लेकिन उसका परिणाम अब सत्यापित नहीं किया जा सकता। नया रीस्टोर शुरू करने के लिए फिर से Replace की पुष्टि करें।",
+  "store.backup.mergeOutcomeUnverifiable":
+    "पिछला मर्ज शायद पहले ही लागू हो चुका है, लेकिन उसका परिणाम अब सत्यापित नहीं किया जा सकता। नया मर्ज शुरू करने के लिए फिर से Merge की पुष्टि करें।",
   "store.backup.restored": "बैकअप पुनर्स्थापित किया गया",
   "store.backup.merged": "बैकअप मर्ज किया गया",
   "store.backup.profilesSkipped": plural("count", {

@@ -27,7 +27,7 @@ import type {
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
-import { isServiceUp } from "../lib/bridge";
+import { isCoreRunning, isServiceUp } from "../lib/bridge";
 import { bridge } from "../lib/bridge-provider";
 import { BASE_GROUP_ID, type GroupChoice } from "../lib/groups";
 import { showNativeToast } from "../lib/ksu-webui";
@@ -37,7 +37,857 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorMessage, ReportedError } from "./errors";
+import { errorMessage, PendingWritesUnreadableError, ReportedError } from "./errors";
+
+/** Where a pending retry's ids live, so a page reload does not change them.
+ *
+ *  The backend matches a retry against the record an interrupted commit left behind
+ *  (`app-state.receipt`), and that record is keyed by the request id: a reload that
+ *  invented a new id would let the same edit apply twice. Persisting it is safe in the
+ *  other direction too — the backend drops the record once the commit lands, so a stale
+ *  id matches nothing and the edit simply applies as a normal one.
+ *
+ *  `localStorage` (not `sessionStorage`): a webview reload and a dev-server reload both
+ *  keep it, and losing the ids when the app is closed is fine.
+ */
+const PENDING_WRITES_KEY = "kasumi-proxy.pending-writes";
+
+/** The ids — and the name — of the clone this client is in the middle of making. The
+ *  remarks are kept with them: recomputing them on a retry (a renamed source, another
+ *  locale) would change the intent, so the backend would see a different edit while the
+ *  stored new profile id is already taken. */
+interface PendingClone {
+  newId: string;
+  requestId: string;
+  remarks: string;
+}
+
+/** A route creation this client has not heard a success for yet. The route id and the
+ *  request id are kept together: a retry that recomputed either would ask the backend for
+ *  a second route instead of the one whose commit already landed. `init` is the draft's
+ *  route content; a same-name creation with different content is a different draft. */
+interface PendingRoute {
+  id: string;
+  requestId: string;
+  name: string;
+  init: Partial<Route>;
+}
+
+interface PendingEdit {
+  requestId: string;
+  at: number;
+}
+
+/** Every write this client has not heard a success for yet, keyed by the edit's key (a
+ *  route creation by its name, which is what the sheet resends). */
+interface PendingWrites {
+  edits: Record<string, PendingEdit>;
+  clones: Record<string, PendingClone>;
+  routes: Record<string, PendingRoute>;
+}
+
+const emptyPendingWrites = (): PendingWrites => ({
+  edits: {},
+  clones: {},
+  routes: Object.create(null) as Record<string, PendingRoute>,
+});
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFilledString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** The stored bookkeeping, only the entries that still look like ours. Anything else
+ *  under the key — another version, a hand-edited file, garbage — is ignored: this is
+ *  an optimisation for retries, never a reason to fail a write. */
+/** The storage this session can persist to, when the platform has one. */
+function pendingStorage(): Storage | undefined {
+  try {
+    return globalThis.localStorage ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The identity a tombstone must match before it hides a stored record. A bare key
+ *  is not enough: another webview can store a newer record under the same key after
+ *  this session decided to retire the old one, and deleting it on a later write would
+ *  make its retry take a fresh request id. */
+interface DeletedEdit {
+  requestId: string;
+}
+
+interface DeletedClone {
+  newId: string;
+  requestId: string;
+}
+
+interface DeletedRoute {
+  id: string;
+  requestId: string;
+}
+
+/** What this session could not persist — no storage, or one that refused the write.
+ *  While it is dirty it is authoritative: the values it holds override what storage
+ *  still says, and the keys it tombstones are gone even though storage still lists
+ *  them. An empty in-memory map alone cannot say "deleted", which is how a completed
+ *  clone used to come back on the next read. */
+interface Overlay {
+  dirty: boolean;
+  /** The last storage read failed, so storage contents are unknown; do not overwrite
+   *  them with a partial map until a successful read permits a merge. */
+  readFailed: boolean;
+  edits: Map<string, PendingEdit>;
+  deletedEdits: Map<string, DeletedEdit[]>;
+  clones: Map<string, PendingClone>;
+  deletedClones: Map<string, DeletedClone[]>;
+  routes: Map<string, PendingRoute>;
+  deletedRoutes: Map<string, DeletedRoute[]>;
+}
+
+const overlay: Overlay = {
+  dirty: false,
+  readFailed: false,
+  edits: new Map(),
+  clones: new Map(),
+  deletedEdits: new Map(),
+  deletedClones: new Map(),
+  routes: new Map(),
+  deletedRoutes: new Map(),
+};
+
+function clearOverlay() {
+  overlay.dirty = false;
+  overlay.readFailed = false;
+  overlay.edits.clear();
+  overlay.clones.clear();
+  overlay.deletedEdits.clear();
+  overlay.deletedClones.clear();
+  overlay.routes.clear();
+  overlay.deletedRoutes.clear();
+}
+
+function addDeletedEdit(key: string, tombstone: DeletedEdit) {
+  const list = overlay.deletedEdits.get(key) ?? [];
+  if (!list.some((t) => t.requestId === tombstone.requestId)) list.push(tombstone);
+  overlay.deletedEdits.set(key, list);
+  overlay.edits.delete(key);
+}
+
+function addDeletedClone(key: string, tombstone: DeletedClone) {
+  const list = overlay.deletedClones.get(key) ?? [];
+  if (!list.some((t) => t.newId === tombstone.newId && t.requestId === tombstone.requestId)) {
+    list.push(tombstone);
+  }
+  overlay.deletedClones.set(key, list);
+  overlay.clones.delete(key);
+}
+
+function addDeletedRoute(key: string, tombstone: DeletedRoute) {
+  const list = overlay.deletedRoutes.get(key) ?? [];
+  if (!list.some((t) => t.id === tombstone.id && t.requestId === tombstone.requestId)) {
+    list.push(tombstone);
+  }
+  overlay.deletedRoutes.set(key, list);
+  overlay.routes.delete(key);
+}
+
+function clearMatchingDeletedEdit(key: string, requestId: string) {
+  const list = overlay.deletedEdits.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.requestId !== requestId);
+  if (next.length === 0) overlay.deletedEdits.delete(key);
+  else overlay.deletedEdits.set(key, next);
+}
+
+function clearMatchingDeletedClone(key: string, clone: PendingClone) {
+  const list = overlay.deletedClones.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.newId !== clone.newId || t.requestId !== clone.requestId);
+  if (next.length === 0) overlay.deletedClones.delete(key);
+  else overlay.deletedClones.set(key, next);
+}
+
+function clearMatchingDeletedRoute(key: string, route: PendingRoute) {
+  const list = overlay.deletedRoutes.get(key);
+  if (!list) return;
+  const next = list.filter((t) => t.id !== route.id || t.requestId !== route.requestId);
+  if (next.length === 0) overlay.deletedRoutes.delete(key);
+  else overlay.deletedRoutes.set(key, next);
+}
+
+/** Only the entries storage holds, ignoring the overlay. Returns null when storage
+ *  cannot be read, so callers keep their changes in the overlay instead of overwriting
+ *  records they could not see. */
+function readStoredWrites(): PendingWrites | null {
+  const pending = emptyPendingWrites();
+  const storage = pendingStorage();
+  if (!storage) return pending;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(PENDING_WRITES_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return pending;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Corrupt bytes are unknown contents, like a thrown getItem: keeping them
+    // unreadable lets the wait/deadline path fail safely instead of silently
+    // overwriting records that may still be inside.
+    return null;
+  }
+  if (!isPlainObject(parsed)) return pending;
+  if (isPlainObject(parsed.edits)) {
+    for (const [key, value] of Object.entries(parsed.edits)) {
+      if (isFilledString(value)) {
+        // Legacy format: requestId string with no recorded attempt time.
+        pending.edits[key] = { requestId: value, at: 0 };
+      } else if (isPlainObject(value) && isFilledString(value.requestId)) {
+        pending.edits[key] = {
+          requestId: value.requestId,
+          at: typeof value.at === "number" && Number.isFinite(value.at) ? value.at : 0,
+        };
+      }
+    }
+  }
+  if (isPlainObject(parsed.clones)) {
+    for (const [key, value] of Object.entries(parsed.clones)) {
+      if (
+        isPlainObject(value) &&
+        isFilledString(value.newId) &&
+        isFilledString(value.requestId) &&
+        isFilledString(value.remarks)
+      ) {
+        pending.clones[key] = {
+          newId: value.newId,
+          requestId: value.requestId,
+          remarks: value.remarks,
+        };
+      }
+    }
+  }
+  if (isPlainObject(parsed.routes)) {
+    for (const [key, value] of Object.entries(parsed.routes)) {
+      if (
+        isPlainObject(value) &&
+        isFilledString(value.id) &&
+        isFilledString(value.requestId) &&
+        isFilledString(value.name)
+      ) {
+        pending.routes[key] = {
+          id: value.id,
+          requestId: value.requestId,
+          name: value.name,
+          init: isPlainObject(value.init) ? (value.init as Partial<Route>) : {},
+        };
+      }
+    }
+  }
+  return pending;
+}
+
+/** The stored map with this session's unsaved changes applied on top. A failed
+ *  storage read leaves the stored contents unknown, so only the overlay is trusted
+ *  until a later successful read permits a merge. */
+function readPendingWrites(): PendingWrites {
+  const stored = readStoredWrites();
+  const pending = stored ?? emptyPendingWrites();
+  if (stored === null) {
+    overlay.readFailed = true;
+    overlay.dirty = true;
+  }
+  if (!overlay.dirty) return pending;
+  return applyOverlay(pending);
+}
+
+/** The keys a call really removed, beside the full content it wants stored. A deletion
+ *  is stated, never inferred: storage is read again inside this function only when it
+ *  refuses the write, and a record another webview stored in between would then look
+ *  like one of ours to drop — hiding it from this page, where its retry then takes a
+ *  fresh request id and can apply the edit twice. */
+interface PendingWriteChange {
+  /** The keys this call itself wrote. Only these are kept in the overlay when storage
+   *  refuses the write: copying the whole map would pin values this page read before
+   *  another one replaced them, and the next accepted write would put the older ones
+   *  back — restoring a request id another page already retired. */
+  written?: { edits?: string[]; clones?: string[]; routes?: string[] };
+  deleted?: {
+    edits?: Record<string, DeletedEdit>;
+    clones?: Record<string, DeletedClone>;
+    routes?: Record<string, DeletedRoute>;
+  };
+}
+
+/** The entries of `all` this call wrote, and nothing else. */
+function writtenEntries<T>(all: Record<string, T>, keys: string[] | undefined): Map<string, T> {
+  const kept = new Map<string, T>();
+  for (const key of keys ?? []) {
+    // Own property only, like every other read of a stored map.
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+    if (Object.prototype.hasOwnProperty.call(all, key)) kept.set(key, all[key]);
+  }
+  return kept;
+}
+
+function applyOverlay(base: PendingWrites): PendingWrites {
+  for (const [key, tombstones] of overlay.deletedEdits) {
+    const stored = base.edits[key];
+    if (stored !== undefined && tombstones.some((t) => t.requestId === stored.requestId)) {
+      delete base.edits[key];
+    }
+  }
+  for (const [key, value] of overlay.edits) {
+    // A durable unresolved record wins over an unsent overlay entry: another webview
+    // may have persisted it while this page could not write. Only publish the unsent
+    // record when storage holds no durable record for this key.
+    if (base.edits[key] === undefined) base.edits[key] = value;
+  }
+  for (const [key, tombstones] of overlay.deletedClones) {
+    const stored = base.clones[key];
+    if (
+      stored &&
+      tombstones.some((t) => t.newId === stored.newId && t.requestId === stored.requestId)
+    ) {
+      delete base.clones[key];
+    }
+  }
+  for (const [key, value] of overlay.clones) {
+    if (base.clones[key] === undefined) base.clones[key] = value;
+  }
+  for (const [key, tombstones] of overlay.deletedRoutes) {
+    const stored = base.routes[key];
+    if (stored && tombstones.some((t) => t.id === stored.id && t.requestId === stored.requestId)) {
+      delete base.routes[key];
+    }
+  }
+  for (const [key, value] of overlay.routes) {
+    if (base.routes[key] === undefined) base.routes[key] = value;
+  }
+  return base;
+}
+
+function writePendingWrites(next: PendingWrites, change: PendingWriteChange = {}): boolean {
+  const storage = pendingStorage();
+  if (storage) {
+    let toWrite = next;
+    if (overlay.readFailed) {
+      const stored = readStoredWrites();
+      if (stored === null) {
+        // Still unreadable: keep only this call's changes in the overlay until a
+        // successful read permits a merge, otherwise we'd overwrite records we
+        // could not see.
+        overlay.dirty = true;
+        overlay.readFailed = true;
+        for (const [key, tombstone] of Object.entries(change.deleted?.edits ?? {})) {
+          addDeletedEdit(key, tombstone);
+        }
+        for (const [key, tombstone] of Object.entries(change.deleted?.clones ?? {})) {
+          addDeletedClone(key, tombstone);
+        }
+        for (const [key, tombstone] of Object.entries(change.deleted?.routes ?? {})) {
+          addDeletedRoute(key, tombstone);
+        }
+        for (const [key, value] of writtenEntries(next.edits, change.written?.edits)) {
+          overlay.edits.set(key, value);
+          clearMatchingDeletedEdit(key, value.requestId);
+        }
+        for (const [key, value] of writtenEntries(next.clones, change.written?.clones)) {
+          overlay.clones.set(key, value);
+          clearMatchingDeletedClone(key, value);
+        }
+        for (const [key, value] of writtenEntries(next.routes, change.written?.routes)) {
+          overlay.routes.set(key, value);
+          clearMatchingDeletedRoute(key, value);
+        }
+        return false;
+      }
+      toWrite = applyOverlay(stored);
+      for (const [key, tombstone] of Object.entries(change.deleted?.edits ?? {})) {
+        if (toWrite.edits[key]?.requestId === tombstone.requestId) delete toWrite.edits[key];
+      }
+      for (const [key, tombstone] of Object.entries(change.deleted?.clones ?? {})) {
+        const storedClone = toWrite.clones[key];
+        if (
+          storedClone?.newId === tombstone.newId &&
+          storedClone.requestId === tombstone.requestId
+        ) {
+          delete toWrite.clones[key];
+        }
+      }
+      for (const [key, tombstone] of Object.entries(change.deleted?.routes ?? {})) {
+        const storedRoute = toWrite.routes[key];
+        if (storedRoute?.id === tombstone.id && storedRoute.requestId === tombstone.requestId) {
+          delete toWrite.routes[key];
+        }
+      }
+      for (const [key, value] of writtenEntries(next.edits, change.written?.edits)) {
+        toWrite.edits[key] = value;
+      }
+      for (const [key, value] of writtenEntries(next.clones, change.written?.clones)) {
+        toWrite.clones[key] = value;
+      }
+      for (const [key, value] of writtenEntries(next.routes, change.written?.routes)) {
+        toWrite.routes[key] = value;
+      }
+    }
+    const emptied =
+      Object.keys(toWrite.edits).length === 0 &&
+      Object.keys(toWrite.clones).length === 0 &&
+      Object.keys(toWrite.routes).length === 0;
+    try {
+      if (emptied) {
+        try {
+          storage.removeItem(PENDING_WRITES_KEY);
+        } catch {
+          // removeItem can throw on some implementations; writing the empty map
+          // still retires the record. If that also fails, storage refuses writes and
+          // the retirement survives only in this session's overlay (a reload can
+          // restore the old record).
+          storage.setItem(PENDING_WRITES_KEY, JSON.stringify(toWrite));
+        }
+      } else {
+        storage.setItem(PENDING_WRITES_KEY, JSON.stringify(toWrite));
+      }
+      clearOverlay();
+      return true;
+    } catch {
+      // A storage that refuses the write (private mode, quota): keep an authoritative
+      // copy of what this page wants, its own deletions included, until storage accepts
+      // one. Other pages' records stay visible: they are still in storage, and nothing
+      // here says they are gone.
+    }
+  }
+  overlay.dirty = true;
+  for (const [key, tombstone] of Object.entries(change.deleted?.edits ?? {})) {
+    addDeletedEdit(key, tombstone);
+  }
+  for (const [key, tombstone] of Object.entries(change.deleted?.clones ?? {})) {
+    addDeletedClone(key, tombstone);
+  }
+  for (const [key, tombstone] of Object.entries(change.deleted?.routes ?? {})) {
+    addDeletedRoute(key, tombstone);
+  }
+  for (const [key, value] of writtenEntries(next.edits, change.written?.edits)) {
+    overlay.edits.set(key, value);
+    clearMatchingDeletedEdit(key, value.requestId);
+  }
+  for (const [key, value] of writtenEntries(next.clones, change.written?.clones)) {
+    overlay.clones.set(key, value);
+    clearMatchingDeletedClone(key, value);
+  }
+  for (const [key, value] of writtenEntries(next.routes, change.written?.routes)) {
+    overlay.routes.set(key, value);
+    clearMatchingDeletedRoute(key, value);
+  }
+  // No storage device at all: keep the session overlay and allow dispatch, since there
+  // is nowhere to persist a retry id across a reload anyway.
+  return !storage;
+}
+
+// Every change is a fresh read-modify-write of the stored map rather than a copy held in
+// memory: another webview on the same device writes the same key, and a cached copy
+// would both miss its records and overwrite them on the next write.
+
+type ResolvedRequestId = { edit: PendingEdit; isRetry: boolean };
+
+/// The request id for an edit: the one already recorded for it, or a new one that is
+/// recorded **before** it is sent. A reload between the backend committing the write
+/// and the promise settling must still retry under the same id, or the retry would
+/// apply the edit a second time. When storage contents are unknown, wait for them to
+/// become readable before allocating a fresh id — dispatching under a new id while
+/// the original record may still be in unreadable storage can double-apply a
+/// non-idempotent edit. The normal readable path stays synchronous so mutate
+/// dispatch timing is unchanged. A new id is dispatched only after storage accepts it;
+/// a durable retry keeps its recorded id. The resolved record and its retry status come
+/// from the same read, so a transient storage failure cannot make an existing retry look
+/// like a fresh write.
+function requestIdFor(key: string): ResolvedRequestId | Promise<ResolvedRequestId> {
+  const writes = readPendingWrites();
+  const recorded = writes.edits[key];
+  if (recorded) {
+    const stored = readStoredWrites();
+    const durable = stored?.edits[key];
+    if (durable?.requestId === recorded.requestId) return { edit: recorded, isRetry: true };
+    if (pendingStorage() === undefined) return { edit: recorded, isRetry: true };
+    if (durable) {
+      const tombstones = overlay.deletedEdits.get(key) ?? [];
+      if (!tombstones.some((t) => t.requestId === durable.requestId)) {
+        // Another webview persisted a different unresolved id for this key. Keep it so
+        // this unsent in-memory id cannot overwrite a durable retry record.
+        overlay.edits.delete(key);
+        return { edit: durable, isRetry: true };
+      }
+    }
+    const next = readPendingWrites();
+    next.edits[key] = recorded;
+    if (writePendingWrites(next, { written: { edits: [key] } }))
+      return { edit: recorded, isRetry: true };
+    throw new PendingWritesUnreadableError();
+  }
+  if (!overlay.readFailed) {
+    const entry = { requestId: uid(), at: Date.now() };
+    writes.edits[key] = entry;
+    if (writePendingWrites(writes, { written: { edits: [key] } }))
+      return { edit: entry, isRetry: false };
+    throw new PendingWritesUnreadableError();
+  }
+  // overlay.readFailed is sticky across a successful read; re-check so a
+  // recovered storage can reveal the original id or confirm there is none.
+  const recovered = readStoredWrites();
+  if (recovered !== null) {
+    const durable = recovered.edits[key];
+    if (durable) {
+      overlay.edits.set(key, durable);
+      return { edit: durable, isRetry: true };
+    }
+    const entry = { requestId: uid(), at: Date.now() };
+    writes.edits[key] = entry;
+    if (writePendingWrites(writes, { written: { edits: [key] } }))
+      return { edit: entry, isRetry: false };
+    throw new PendingWritesUnreadableError();
+  }
+  return waitForReadableRequestId(key);
+}
+
+async function waitForReadableRequestId(key: string): Promise<ResolvedRequestId> {
+  let deadline: number | null = null;
+  for (;;) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
+      throw new PendingWritesUnreadableError();
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    const writes = readPendingWrites();
+    const recorded = writes.edits[key];
+    if (recorded) {
+      const stored = readStoredWrites();
+      const durable = stored?.edits[key];
+      if (durable?.requestId === recorded.requestId) return { edit: recorded, isRetry: true };
+      if (pendingStorage() === undefined) return { edit: recorded, isRetry: true };
+      if (durable) {
+        const tombstones = overlay.deletedEdits.get(key) ?? [];
+        if (!tombstones.some((t) => t.requestId === durable.requestId)) {
+          // Another webview persisted a different unresolved id for this key. Keep it so
+          // this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.edits.delete(key);
+          return { edit: durable, isRetry: true };
+        }
+      }
+      const next = readPendingWrites();
+      next.edits[key] = recorded;
+      if (writePendingWrites(next, { written: { edits: [key] } }))
+        return { edit: recorded, isRetry: true };
+      throw new PendingWritesUnreadableError();
+    }
+    const recovered = readStoredWrites();
+    if (recovered !== null) {
+      const durable = recovered.edits[key];
+      if (durable) {
+        overlay.edits.set(key, durable);
+        return { edit: durable, isRetry: true };
+      }
+      const entry = { requestId: uid(), at: Date.now() };
+      writes.edits[key] = entry;
+      if (writePendingWrites(writes, { written: { edits: [key] } }))
+        return { edit: entry, isRetry: false };
+      throw new PendingWritesUnreadableError();
+    }
+  }
+}
+
+/// Retire the record of a request that finished, but only while it is still that
+/// request's: another retry may have recorded its own id in the meantime. When storage
+/// cannot be read, the retirement is still queued as an identity-matched tombstone so a
+/// later successful read can drop it without touching a replacement write.
+function forgetFailedWrite(key: string, requestId: string) {
+  const writes = readPendingWrites();
+  const current = writes.edits[key];
+  if (current !== undefined && current.requestId !== requestId) return;
+  if (current === undefined && !overlay.readFailed) return;
+  delete writes.edits[key];
+  writePendingWrites(writes, { deleted: { edits: { [key]: { requestId } } } });
+}
+
+/// The clone record for a source: the durable one already recorded, or a new one that
+/// is recorded before it is sent. When storage is unreadable, wait for a readable result
+/// or report the error — allocating a fresh id while the original record may still be in
+/// unreadable storage can create a second copy on retry.
+function resolvePendingClone(
+  sourceId: string,
+  make: () => PendingClone,
+): PendingClone | Promise<PendingClone> {
+  const writes = readPendingWrites();
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+  if (Object.prototype.hasOwnProperty.call(writes.clones, sourceId)) {
+    const clone = writes.clones[sourceId];
+    const stored = readStoredWrites();
+    if (
+      stored !== null &&
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+      Object.prototype.hasOwnProperty.call(stored.clones, sourceId) &&
+      stored.clones[sourceId].newId === clone.newId &&
+      stored.clones[sourceId].requestId === clone.requestId
+    ) {
+      return stored.clones[sourceId];
+    }
+    if (pendingStorage() === undefined) return clone;
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+    if (stored !== null && Object.prototype.hasOwnProperty.call(stored.clones, sourceId)) {
+      const storedClone = stored.clones[sourceId];
+      const tombstones = overlay.deletedClones.get(sourceId) ?? [];
+      const tombstoned = tombstones.some(
+        (t) => t.newId === storedClone.newId && t.requestId === storedClone.requestId,
+      );
+      if (!tombstoned) {
+        // Another webview persisted a different unresolved record for this source.
+        // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+        overlay.clones.delete(sourceId);
+        return storedClone;
+      }
+    }
+    const next = readPendingWrites();
+    next.clones[sourceId] = clone;
+    if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
+    throw new PendingWritesUnreadableError();
+  }
+  if (!overlay.readFailed) {
+    const clone = make();
+    writes.clones[sourceId] = clone;
+    if (writePendingWrites(writes, { written: { clones: [sourceId] } })) return clone;
+    throw new PendingWritesUnreadableError();
+  }
+  if (readStoredWrites() !== null) {
+    const clone = make();
+    const next = readPendingWrites();
+    next.clones[sourceId] = clone;
+    if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
+    throw new PendingWritesUnreadableError();
+  }
+  return waitForReadablePendingClone(sourceId, make);
+}
+
+async function waitForReadablePendingClone(
+  sourceId: string,
+  make: () => PendingClone,
+): Promise<PendingClone> {
+  let deadline: number | null = null;
+  for (;;) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
+      throw new PendingWritesUnreadableError();
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    const writes = readPendingWrites();
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+    if (Object.prototype.hasOwnProperty.call(writes.clones, sourceId)) {
+      const clone = writes.clones[sourceId];
+      const stored = readStoredWrites();
+      if (
+        stored !== null &&
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+        Object.prototype.hasOwnProperty.call(stored.clones, sourceId) &&
+        stored.clones[sourceId].newId === clone.newId &&
+        stored.clones[sourceId].requestId === clone.requestId
+      ) {
+        return stored.clones[sourceId];
+      }
+      if (pendingStorage() === undefined) return clone;
+      // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+      if (stored !== null && Object.prototype.hasOwnProperty.call(stored.clones, sourceId)) {
+        const storedClone = stored.clones[sourceId];
+        const tombstones = overlay.deletedClones.get(sourceId) ?? [];
+        const tombstoned = tombstones.some(
+          (t) => t.newId === storedClone.newId && t.requestId === storedClone.requestId,
+        );
+        if (!tombstoned) {
+          // Another webview persisted a different unresolved record for this source.
+          // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.clones.delete(sourceId);
+          return storedClone;
+        }
+      }
+      const next = readPendingWrites();
+      next.clones[sourceId] = clone;
+      if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
+      throw new PendingWritesUnreadableError();
+    }
+    if (readStoredWrites() !== null) {
+      const clone = make();
+      const next = readPendingWrites();
+      next.clones[sourceId] = clone;
+      if (writePendingWrites(next, { written: { clones: [sourceId] } })) return clone;
+      throw new PendingWritesUnreadableError();
+    }
+  }
+}
+
+function routeDraftMatches(stored: PendingRoute, init: Partial<Route>): boolean {
+  return JSON.stringify(stored.init) === JSON.stringify(init);
+}
+
+/// A route creation still waiting for its answer, for the same draft. A same-name
+/// creation with different content is a different draft and must get its own ids.
+/// The record must be durable before dispatch.
+function resolvePendingRoute(
+  name: string,
+  init: Partial<Route>,
+  make: () => PendingRoute,
+): PendingRoute | Promise<PendingRoute> {
+  const writes = readPendingWrites();
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+  if (Object.prototype.hasOwnProperty.call(writes.routes, name)) {
+    const route = writes.routes[name];
+    if (routeDraftMatches(route, init)) {
+      const stored = readStoredWrites();
+      if (
+        stored !== null &&
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+        Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+        stored.routes[name].id === route.id &&
+        stored.routes[name].requestId === route.requestId &&
+        routeDraftMatches(stored.routes[name], init)
+      ) {
+        return stored.routes[name];
+      }
+      if (pendingStorage() === undefined) return route;
+      if (
+        stored !== null &&
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+        Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+        routeDraftMatches(stored.routes[name], init)
+      ) {
+        const storedRoute = stored.routes[name];
+        const tombstones = overlay.deletedRoutes.get(name) ?? [];
+        const tombstoned = tombstones.some(
+          (t) => t.id === storedRoute.id && t.requestId === storedRoute.requestId,
+        );
+        if (!tombstoned) {
+          // Another webview persisted a different unresolved record for the same draft.
+          // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+          overlay.routes.delete(name);
+          return storedRoute;
+        }
+      }
+      const next = readPendingWrites();
+      next.routes[name] = route;
+      if (writePendingWrites(next, { written: { routes: [name] } })) return route;
+      throw new PendingWritesUnreadableError();
+    }
+  }
+  if (!overlay.readFailed) {
+    const route = make();
+    writes.routes[name] = route;
+    if (writePendingWrites(writes, { written: { routes: [name] } })) return route;
+    throw new PendingWritesUnreadableError();
+  }
+  if (readStoredWrites() !== null) {
+    const route = make();
+    const next = readPendingWrites();
+    next.routes[name] = route;
+    if (writePendingWrites(next, { written: { routes: [name] } })) return route;
+    throw new PendingWritesUnreadableError();
+  }
+  return waitForReadablePendingRoute(name, init, make);
+}
+
+async function waitForReadablePendingRoute(
+  name: string,
+  init: Partial<Route>,
+  make: () => PendingRoute,
+): Promise<PendingRoute> {
+  let deadline: number | null = null;
+  for (;;) {
+    deadline ??= performance.now() + 2_000;
+    if (performance.now() >= deadline) {
+      throw new PendingWritesUnreadableError();
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    const writes = readPendingWrites();
+    // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+    if (Object.prototype.hasOwnProperty.call(writes.routes, name)) {
+      const route = writes.routes[name];
+      if (routeDraftMatches(route, init)) {
+        const stored = readStoredWrites();
+        if (
+          stored !== null &&
+          // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+          Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+          stored.routes[name].id === route.id &&
+          stored.routes[name].requestId === route.requestId &&
+          routeDraftMatches(stored.routes[name], init)
+        ) {
+          return stored.routes[name];
+        }
+        if (pendingStorage() === undefined) return route;
+        if (
+          stored !== null &&
+          // biome-ignore lint/suspicious/noPrototypeBuiltins: no `Object.hasOwn` in the lib target
+          Object.prototype.hasOwnProperty.call(stored.routes, name) &&
+          routeDraftMatches(stored.routes[name], init)
+        ) {
+          const storedRoute = stored.routes[name];
+          const tombstones = overlay.deletedRoutes.get(name) ?? [];
+          const tombstoned = tombstones.some(
+            (t) => t.id === storedRoute.id && t.requestId === storedRoute.requestId,
+          );
+          if (!tombstoned) {
+            // Another webview persisted a different unresolved record for the same draft.
+            // Keep it so this unsent in-memory id cannot overwrite a durable retry record.
+            overlay.routes.delete(name);
+            return storedRoute;
+          }
+        }
+        const next = readPendingWrites();
+        next.routes[name] = route;
+        if (writePendingWrites(next, { written: { routes: [name] } })) return route;
+        throw new PendingWritesUnreadableError();
+      }
+    }
+    if (readStoredWrites() !== null) {
+      const route = make();
+      const next = readPendingWrites();
+      next.routes[name] = route;
+      if (writePendingWrites(next, { written: { routes: [name] } })) return route;
+      throw new PendingWritesUnreadableError();
+    }
+  }
+}
+
+/// Retire `name`'s record, but only while it is still this call's: another page (or a
+/// later creation) keeps its own ids. When storage cannot be read, queue the retirement
+/// as an identity-matched tombstone so a later successful read can drop it without
+/// touching a replacement write.
+function forgetPendingRoute(name: string, route: PendingRoute) {
+  const writes = readPendingWrites();
+  const stored = writes.routes[name];
+  if (stored && (stored.id !== route.id || stored.requestId !== route.requestId)) return;
+  if (!stored && !overlay.readFailed) return;
+  delete writes.routes[name];
+  writePendingWrites(writes, {
+    deleted: { routes: { [name]: { id: route.id, requestId: route.requestId } } },
+  });
+}
+
+/// Retire `sourceId`'s record, but only while it is still this call's: a record another
+/// clone wrote since (this session or another webview) keeps its own ids. When storage
+/// cannot be read, queue the retirement as an identity-matched tombstone so a later
+/// successful read can drop it without touching a replacement write.
+function forgetPendingClone(sourceId: string, clone: PendingClone) {
+  const writes = readPendingWrites();
+  const stored = writes.clones[sourceId];
+  if (stored && (stored.newId !== clone.newId || stored.requestId !== clone.requestId)) return;
+  if (!stored && !overlay.readFailed) return;
+  delete writes.clones[sourceId];
+  writePendingWrites(writes, {
+    deleted: { clones: { [sourceId]: { newId: clone.newId, requestId: clone.requestId } } },
+  });
+}
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -569,36 +1419,64 @@ export const useAppStore = create<Store>((set, get) => {
     intent: MutationIntent,
     prevRouteId: string | undefined,
     prevActiveRoute: Route | undefined,
-    assignmentsSettled: boolean,
+    assignmentsSettledBefore: boolean,
   ): Promise<void> => {
     if (!ROUTING_KINDS.has(intent.kind) || !isServiceUp(get().service.state)) return;
     await routeAssignmentsPromise;
-    if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute, assignmentsSettled)) {
+    // Recheck: a refresh may have settled or restarted while this mutation was in flight.
+    if (
+      !routingEditTouchesRunningPath(
+        intent,
+        prevRouteId,
+        prevActiveRoute,
+        assignmentsSettledBefore && routeAssignmentsAreSettled(),
+      )
+    ) {
       get().notify(translateCurrent("store.routingEditNoRestart"));
     }
   };
-  const mutateState = (
+  // A failed write keeps its request id (see `PENDING_WRITES_KEY`) so its retry is the
+  // same edit after a reload as before it; an edit that succeeded has nothing left to
+  // retry and forgets its id.
+  const mutateState = async (
     intent: MutationIntent,
-    opts: { notifyRouting?: boolean } = {},
+    opts: { notifyRouting?: boolean; requestId?: string } = {},
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
-    return bridge
-      .mutate(intent)
-      .then(async (next) => {
-        applyState(next);
-        if (notifyRouting) {
-          await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
-        }
-        return next;
-      })
-      .catch((e: unknown) => {
+    // The id of this write, recorded before it is sent (see `requestIdFor`): a reload
+    // between the commit and the answer must not invent a new one.
+    const key = JSON.stringify(intent);
+    try {
+      let requestId = opts.requestId;
+      if (!requestId) {
+        const r = requestIdFor(key);
+        const resolved = r instanceof Promise ? await r : r;
+        requestId = resolved.edit.requestId;
+      }
+      const next = await bridge.mutate(intent, requestId);
+      forgetFailedWrite(key, requestId);
+      applyState(next);
+      if (notifyRouting) {
+        await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
+      }
+      return next;
+    } catch (e: unknown) {
+      // The id was recorded before the send, so a failure only has to keep it; the
+      // records of other edits are untouched.
+      if (e instanceof PendingWritesUnreadableError) {
+        logError("pending writes unreadable", {}, errorStack(e));
+        get().notify(translateCurrent("store.write.pendingWritesUnreadable"));
+      } else {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        throw new ReportedError(e);
-      });
+      }
+      throw new ReportedError(e);
+    }
   };
-  const mutate = (intent: MutationIntent, opts?: { notifyRouting?: boolean }): Promise<void> =>
-    mutateState(intent, opts).then(() => undefined);
+  const mutate = (
+    intent: MutationIntent,
+    opts?: { notifyRouting?: boolean; requestId?: string },
+  ): Promise<void> => mutateState(intent, opts).then(() => undefined);
   // Settings edits are merged and written in order. Each write sends the whole
   // settings block, built from the store, which only updates once the backend
   // answers; two edits in a row (or in one tick) would otherwise each start from
@@ -786,7 +1664,10 @@ export const useAppStore = create<Store>((set, get) => {
   };
 
   const stopServiceIfRunning = async (reason?: string) => {
-    if (!isServiceUp(get().service.state)) return;
+    const service = get().service;
+    // A failed state can still have an attached running core (the state fails closed
+    // when the saved pair cannot be read). Stopping must reach that core too.
+    if (!isServiceUp(service.state) && !isCoreRunning(service)) return;
     set({ busy: true });
     try {
       syncService(await bridge.stop());
@@ -892,6 +1773,14 @@ export const useAppStore = create<Store>((set, get) => {
       } catch (e: unknown) {
         logWarn("could not list the asset files on disk", {}, errorStack(e));
       }
+      // The daemon fetches subscriptions and geo assets headlessly; reload the
+      // persisted state whenever it pushes about one. Register before the migration
+      // write so a blocked migration does not leave the UI deaf to later pushes.
+      if (!daemonPushWatchStarted) {
+        daemonPushWatchStarted = true;
+        bridge.onSubApplied((info) => void onDaemonSubApplied(info));
+        bridge.onAssetsUpdated((info) => void onDaemonAssetsUpdated(info));
+      }
       if (
         needsMigration ||
         assetFiles.length !== state.assetFiles.length ||
@@ -899,26 +1788,24 @@ export const useAppStore = create<Store>((set, get) => {
         settings.routingMode !== state.settings.routingMode
       ) {
         set({ assetFiles });
-        // One-time client migration: persist the corrected state wholesale via the
-        // bulk replace intent (the only non-granular write path).
-        await mutate({
-          kind: "replaceState",
-          // The UI doesn't carry `schemaVersion` (backend-owned); assert the all-fields
-          // phase the intent wants, which the backend re-stamps on write.
-          state: {
-            ...state,
+        // One-time client migration: patch only the migrated fields on the
+        // current state. A full ReplaceState snapshot would overwrite concurrent
+        // writes (e.g. a group rename) that landed after this snapshot was read.
+        // The migration is idempotent, so it does not need a durable pending-write
+        // record: blocking on an unwritable (e.g. quota-exceeded) store would break
+        // in-session startup for a mutation that is safe to re-apply.
+        await mutate(
+          {
+            kind: "migrateState",
             assetFiles,
-            settings,
+            // Only the setting the migration actually re-shapes travels with it: a
+            // whole settings payload would replay values a concurrent save changed
+            // after this snapshot was read.
+            routingMode: settings.routingMode,
             version: __MODULE_VERSION__,
-          } as AppState_Serialize,
-        });
-      }
-      // The daemon fetches subscriptions and geo assets headlessly; reload the
-      // persisted state whenever it pushes about one.
-      if (!daemonPushWatchStarted) {
-        daemonPushWatchStarted = true;
-        bridge.onSubApplied((info) => void onDaemonSubApplied(info));
-        bridge.onAssetsUpdated((info) => void onDaemonAssetsUpdated(info));
+          },
+          { requestId: uid() },
+        );
       }
     },
     refreshReadiness() {
@@ -1003,7 +1890,9 @@ export const useAppStore = create<Store>((set, get) => {
     async toggleService() {
       const { service, activeId } = get();
       try {
-        if (isServiceUp(service.state)) {
+        // A running engine can be stopped whatever the run state says: the state fails
+        // closed when the saved pair cannot be read, while the core keeps running.
+        if (isServiceUp(service.state) || isCoreRunning(service)) {
           set({ busy: true });
           syncService(await bridge.stop());
           pushActivity("stop_circle", translateCurrent("activity.serviceStopped"), "var(--error)");
@@ -1074,15 +1963,37 @@ export const useAppStore = create<Store>((set, get) => {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedProfileDeleted"));
       await mutate({ kind: "removeProfiles", ids });
     },
-    cloneProfile(id) {
+    async cloneProfile(id) {
       const src = get().profiles.find((p) => p.meta.id === id);
       if (!src) return Promise.resolve();
-      return mutate({
-        kind: "cloneProfile",
-        id,
-        newId: uid(),
-        remarks: `${src.meta.remarks} (${translateCurrent("store.profile.copySuffix")})`,
-      });
+      // The new id is fixed before the write so a retry is the same edit: a fresh id
+      // per attempt would look like a different clone and be applied on top of the one
+      // the failed attempt already committed. The record must be durable before
+      // dispatch, otherwise a reload can lose it and reapply the clone.
+      let clone: PendingClone;
+      try {
+        clone = await resolvePendingClone(id, () => ({
+          newId: uid(),
+          requestId: uid(),
+          remarks: `${src.meta.remarks} (${translateCurrent("store.profile.copySuffix")})`,
+        }));
+      } catch (e: unknown) {
+        if (e instanceof PendingWritesUnreadableError) {
+          logError("pending writes unreadable", {}, errorStack(e));
+          get().notify(translateCurrent("store.write.pendingWritesUnreadable"));
+        } else {
+          get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        }
+        throw new ReportedError(e);
+      }
+      // A failure keeps this clone's record, so its retry is the same clone — same new
+      // id, same request id, same remarks — under the same request; a success retires
+      // this call's record and leaves any other clone's alone.
+      await mutate(
+        { kind: "cloneProfile", id, newId: clone.newId, remarks: clone.remarks },
+        { requestId: clone.requestId },
+      );
+      forgetPendingClone(id, clone);
     },
     moveProfiles(ids, groupId) {
       return mutate({ kind: "moveProfiles", ids, groupId });
@@ -1497,9 +2408,35 @@ export const useAppStore = create<Store>((set, get) => {
       return mutate({ kind: "upsertRoute", route });
     },
     async addRoute(name, init = {}) {
-      const id = uid();
-      await mutate({ kind: "upsertRoute", route: { ...newRoute(id, name), ...init, id } });
-      return id;
+      // A create that failed keeps its route id and request id: a retry with fresh ones
+      // asks for a second route instead of the one whose commit already landed. A
+      // same-name creation with different content is a different draft. The record must
+      // be durable before dispatch, otherwise a reload can lose it and reapply the route.
+      let record: PendingRoute;
+      try {
+        record = await resolvePendingRoute(name, init, () => ({
+          id: uid(),
+          requestId: uid(),
+          name,
+          init,
+        }));
+      } catch (e: unknown) {
+        if (e instanceof PendingWritesUnreadableError) {
+          logError("pending writes unreadable", {}, errorStack(e));
+          get().notify(translateCurrent("store.write.pendingWritesUnreadable"));
+        } else {
+          get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        }
+        throw new ReportedError(e);
+      }
+      await mutate(
+        { kind: "upsertRoute", route: { ...newRoute(record.id, name), ...init, id: record.id } },
+        {
+          requestId: record.requestId,
+        },
+      );
+      forgetPendingRoute(name, record);
+      return record.id;
     },
     removeRoute(id) {
       return mutate({ kind: "removeRoute", id });
@@ -1596,23 +2533,74 @@ export const useAppStore = create<Store>((set, get) => {
       const raw = parsedJson as Record<string, unknown>;
       const hasRoutes = "routes" in raw;
       const keepRoutes = !hasRoutes && !("routingRules" in raw);
-      const incoming: AppState_Serialize = {
-        ...parsedState,
-        // Possibly an older shape; the backend migrates them before typing them.
-        profiles: (profiles ?? []) as Profile[],
-        ruleBlocks: keepRoutes ? get().ruleBlocks : (parsedState.ruleBlocks ?? []),
-        routes: keepRoutes ? get().routes : (parsedState.routes ?? []),
-        routingRules: hasRoutes ? undefined : parsedState.routingRules,
-        assetFiles: "assetFiles" in raw ? parsedState.assetFiles : get().assetFiles,
-      };
-      if (mode === "replace" && isServiceUp(get().service.state)) {
-        await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
-      }
+      // A restore is a write like any other: retrying the same backup file repeats its
+      // request id, so the backend does not apply it a second time. The identity is
+      // the file contents and mode only — never live defaults filled in for omitted
+      // fields — and only the small hash key is kept in browser storage.
+      const hashBuf = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(`${mode}\0${json}`),
+      );
+      const hashHex = Array.from(new Uint8Array(hashBuf), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+      const key = `restore:${hashHex}`;
+      const IMPORT_RECEIPT_WINDOW_MS = 120_000;
       let restored: BackupRestored;
       try {
-        restored = await bridge.importBackup(incoming, mode);
+        // Resolve the durable retry record and its request id together before any
+        // service side effect. A failed storage read must not make an existing retry
+        // look like a fresh import: that would stop the core and, after the receipt
+        // window, could replay the import over newer settings.
+        const r = requestIdFor(key);
+        const { edit: recordedEdit, isRetry } = r instanceof Promise ? await r : r;
+        if (
+          isRetry &&
+          (recordedEdit.at <= 0 || Date.now() - recordedEdit.at >= IMPORT_RECEIPT_WINDOW_MS)
+        ) {
+          // The backend keeps import receipts for 120 s. After that window the
+          // outcome is unverifiable: reusing the id could take the write path and
+          // overwrite newer settings. Drop the stale record and require a fresh,
+          // explicitly confirmed import.
+          forgetFailedWrite(key, recordedEdit.requestId);
+          get().notify(
+            translateCurrent(
+              mode === "replace"
+                ? "store.backup.replaceOutcomeUnverifiable"
+                : "store.backup.mergeOutcomeUnverifiable",
+            ),
+          );
+          return;
+        }
+        const requestId = recordedEdit.requestId;
+        const service = get().service;
+        if (
+          mode === "replace" &&
+          (isServiceUp(service.state) || isCoreRunning(service)) &&
+          !isRetry
+        ) {
+          await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
+        }
+        // Read the live lists after the last await, so the omitted fields match the store at dispatch.
+        const incoming: AppState_Serialize = {
+          ...parsedState,
+          // Possibly an older shape; the backend migrates them before typing them.
+          profiles: (profiles ?? []) as Profile[],
+          ruleBlocks: keepRoutes ? get().ruleBlocks : (parsedState.ruleBlocks ?? []),
+          routes: keepRoutes ? get().routes : (parsedState.routes ?? []),
+          routingRules: hasRoutes ? undefined : parsedState.routingRules,
+          assetFiles: "assetFiles" in raw ? parsedState.assetFiles : get().assetFiles,
+        };
+        restored = await bridge.importBackup(incoming, mode, requestId);
+        forgetFailedWrite(key, requestId);
       } catch (e: unknown) {
-        get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        // As for a mutation: the id is already recorded, so a failure only has to keep it.
+        if (e instanceof PendingWritesUnreadableError) {
+          logError("pending writes unreadable", {}, errorStack(e));
+          get().notify(translateCurrent("store.write.pendingWritesUnreadable"));
+        } else {
+          get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        }
         throw new ReportedError(e);
       }
       applyState(restored.state);

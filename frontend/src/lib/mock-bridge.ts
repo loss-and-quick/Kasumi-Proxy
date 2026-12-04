@@ -366,10 +366,12 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return Promise.resolve(snapshot());
   },
 
-  mutate(intent) {
+  mutate(intent, _requestId) {
     // The caller may still hold the intent it passed: write what it said at the time.
     const requested = structuredClone(intent);
     return serialized(async () => {
+      // The schema migrations live only in Rust, so the WASM bridge applies the same
+      // policy the backend does.
       state = await wasm.applyMutation(state, requested, false);
       if (requested.kind === "setSettings" && serviceState.state === "connected") {
         serviceState = { ...serviceState, pendingRestart: true };
@@ -586,7 +588,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return new Blob([json], { type: "application/json" });
   },
 
-  importBackup(backup, mode) {
+  importBackup(backup, mode, _requestId) {
     // The caller may still hold the backup it passed: import what it said at the time.
     const input = structuredClone(backup);
     return serialized(async () => {

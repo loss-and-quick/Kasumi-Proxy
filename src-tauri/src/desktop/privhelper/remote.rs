@@ -213,6 +213,10 @@ impl Platform for RemotePlatform {
         self.local.host_traits()
     }
 
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.local.sync_dir(dir).await
+    }
+
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
         self.call(PrivRequest::StopDataPath {
             keep_service_state: opts.keep_service_state,

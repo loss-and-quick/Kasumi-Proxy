@@ -23,7 +23,8 @@ use crate::route::{
     upsert_route,
 };
 use crate::state::{
-    AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
+    AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingMode, RoutingRule,
+    Subscription,
 };
 use crate::sub_apply::{
     deduplicate_profiles_scoped, migrate_profiles_to_new_group, remove_profiles_by_sub_id,
@@ -278,6 +279,18 @@ pub enum MutationIntent {
     /// escape hatch for one-time client migrations on hydrate; not the per-edit path.
     ReplaceState {
         state: Box<AppState>,
+    },
+    /// Apply the client migration to the current state in place. Unlike
+    /// ReplaceState this patches only the migrated fields, so writes made by
+    /// another client after the migration snapshot was read are not overwritten.
+    #[serde(rename_all = "camelCase")]
+    /// The one-time client migration: it only touches the fields the migration
+    /// actually re-shapes, so re-applying it cannot replay unrelated settings a
+    /// concurrent save changed after the snapshot was read.
+    MigrateState {
+        asset_files: Vec<AssetFile>,
+        routing_mode: RoutingMode,
+        version: String,
     },
 }
 
@@ -840,6 +853,15 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         },
         MutationIntent::ReplaceState { state: replacement } => {
             *state = (**replacement).clone();
+        }
+        MutationIntent::MigrateState {
+            asset_files,
+            routing_mode,
+            version,
+        } => {
+            state.asset_files = asset_files.clone();
+            state.settings.routing_mode = *routing_mode;
+            state.version = Some(version.clone());
         }
     }
 }

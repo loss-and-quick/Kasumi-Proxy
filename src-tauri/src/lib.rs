@@ -590,33 +590,47 @@ fn specta_builder() -> Builder<tauri::Wry> {
 /// point so the debug build, the `codegen` example, and the drift test stay in
 /// lock-step (run it with `cargo run -p kasumi-desktop --example codegen`).
 pub fn export_generated() {
-    let bindings = concat!(
+    // One export at a time: the exporter writes into the shared output file and the
+    // normalization reads it back, so two runs in parallel (a debug build and the
+    // `codegen` example, say) could otherwise trim a half-written file — or replace a
+    // finished one with the empty tail of the other's read.
+    static EXPORTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _exporting = EXPORTING.lock().unwrap_or_else(|e| e.into_inner());
+
+    const GENERATED_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../frontend/src/generated");
+    const BINDINGS_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../frontend/src/generated/bindings.ts"
     );
     specta_builder()
-        .export(specta_typescript::Typescript::default(), bindings)
+        .export(specta_typescript::Typescript::default(), BINDINGS_PATH)
         .expect("export typescript bindings");
-    // specta wraps long unions with a trailing " | " before the line break; a
-    // trailing space is noise in a diff, so the committed file has none.
-    if let Ok(text) = std::fs::read_to_string(bindings) {
-        let trimmed = trim_trailing_space(&text);
-        if trimmed != text {
-            std::fs::write(bindings, trimmed).expect("trim generated bindings");
-        }
+    // The TS exporter separates the members of a union with "| " before the line
+    // break, which leaves a trailing space on everyone of them. Strip it, so a
+    // regenerated file never carries whitespace a diff has to flag.
+    let bindings = std::fs::read_to_string(BINDINGS_PATH).expect("read the exported bindings");
+    let trimmed = format!(
+        "{}\n",
+        bindings
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // Each file is written beside its target and renamed into place, so a reader never
+    // sees a truncated one.
+    for (name, contents) in [
+        ("bindings.ts", trimmed),
+        ("schemas.ts", schemas::render()),
+        ("defaults.ts", defaults::render()),
+    ] {
+        let path = std::path::Path::new(GENERATED_DIR).join(name);
+        let temp = path.with_extension("ts.tmp");
+        std::fs::write(&temp, contents).expect("write the generated file");
+        std::fs::rename(&temp, &path).expect("replace the generated file");
     }
-    std::fs::write(schemas::SCHEMAS_PATH, schemas::render()).expect("export zod schemas");
-    std::fs::write(defaults::DEFAULTS_PATH, defaults::render()).expect("export defaults");
-}
-
-/// `text` with every line's trailing whitespace removed, keeping its line endings.
-fn trim_trailing_space(text: &str) -> String {
-    text.split_inclusive('\n')
-        .map(|line| match line.strip_suffix("\n") {
-            Some(body) => format!("{}\n", body.trim_end()),
-            None => line.trim_end().to_string(),
-        })
-        .collect()
+    let _ = schemas::SCHEMAS_PATH;
+    let _ = defaults::DEFAULTS_PATH;
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

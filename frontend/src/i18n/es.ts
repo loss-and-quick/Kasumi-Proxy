@@ -1234,6 +1234,8 @@ const es = {
   "store.service.selectActiveFirst": "Selecciona primero un perfil activo",
   "store.service.error": "Error del servicio: {error}",
   "store.write.failed": "No se pudo guardar: {error}",
+  "store.write.pendingWritesUnreadable":
+    "No se pudieron leer los cambios guardados; reintenta cuando el almacenamiento sea legible, ya que borrar los datos de la app elimina los ID de reintento guardados.",
   "store.routingEditNoRestart":
     "La ruta del perfil en ejecución no cambia: no hace falta reiniciar",
   "store.service.restarted": "Reiniciado",
@@ -1290,6 +1292,10 @@ const es = {
   "store.backup.invalidStructure": "Estructura de copia no válida",
   "store.backup.newerVersion":
     "Esta copia es de una versión más reciente de la app. Actualiza la app para restaurarla",
+  "store.backup.replaceOutcomeUnverifiable":
+    "Es posible que la restauración anterior ya se haya aplicado, pero su resultado ya no se puede verificar. Confirma Reemplazar otra vez para iniciar una nueva restauración.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "Es posible que la combinación anterior ya se haya aplicado, pero su resultado ya no se puede verificar. Confirma Combinar otra vez para iniciar una nueva combinación.",
   "store.backup.restored": "Copia restaurada",
   "store.backup.merged": "Copia combinada",
   "store.backup.profilesSkipped": plural("count", {

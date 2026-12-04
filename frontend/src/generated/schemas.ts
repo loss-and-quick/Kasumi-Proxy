@@ -1332,6 +1332,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	rules: z.array(RoutingRule_SerializeSchema),
 	mode: ImportModeSchema,
 }), z.object({
+	kind: z.literal("migrateState"),
+	assetFiles: z.array(AssetFileSchema),
+	routingMode: RoutingMode_SerializeSchema,
+	version: z.string(),
+}), z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),
 	groupId: z.string(),
@@ -1494,6 +1499,7 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("importBackup"),
 	backup: AppState_SerializeSchema,
 	mode: ImportModeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("listApps"),
 }), z.object({
@@ -1505,6 +1511,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("mutate"),
 	intent: MutationIntent_SerializeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("openUrl"),
 	url: z.string(),
@@ -1652,6 +1659,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	blockId: z.string(),
 	rules: z.array(RoutingRule_DeserializeSchema),
 	mode: ImportModeSchema,
+}), z.object({
+	kind: z.literal("migrateState"),
+	assetFiles: z.array(AssetFileSchema),
+	routingMode: RoutingMode_DeserializeSchema,
+	version: z.string(),
 }), z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),
@@ -1811,6 +1823,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 	cmd: z.literal("importBackup"),
 	backup: AppState_DeserializeSchema,
 	mode: ImportModeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("listApps"),
 }), z.object({
@@ -1822,6 +1835,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("mutate"),
 	intent: MutationIntent_DeserializeSchema,
+	requestId: z.string(),
 }), z.object({
 	cmd: z.literal("openUrl"),
 	url: z.string(),

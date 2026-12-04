@@ -629,6 +629,9 @@ mod serve_conn_tests {
         fn host_traits(&self) -> HostTraits {
             unimplemented!()
         }
+        async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
         async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
             Ok(())
         }

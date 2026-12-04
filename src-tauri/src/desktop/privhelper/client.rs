@@ -493,6 +493,9 @@ mod tests {
                 valid_until: None,
             })
         }
+        async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// End-to-end over a real unix socket: client request → server dispatch → stub
@@ -1015,6 +1018,9 @@ mod tests {
             fn host_traits(&self) -> HostTraits {
                 unimplemented!()
             }
+            async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+                Ok(())
+            }
             async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
                 self.starts.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
@@ -1140,6 +1146,9 @@ mod tests {
             fn host_traits(&self) -> HostTraits {
                 unimplemented!()
             }
+            async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+                Ok(())
+            }
             async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
                 self.starts.fetch_add(1, Ordering::SeqCst);
                 self.start_entered.notify_one();
@@ -1252,6 +1261,9 @@ mod tests {
             }
             fn host_traits(&self) -> HostTraits {
                 unimplemented!()
+            }
+            async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+                Ok(())
             }
             async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
                 self.starts.fetch_add(1, Ordering::SeqCst);

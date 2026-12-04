@@ -15,6 +15,7 @@ import type {
   BlockCatchAllReport,
   Capabilities,
   ConnectionProbe,
+  CoreEngine,
   CoreResolution,
   FetchMode,
   HopConflict,
@@ -111,6 +112,20 @@ export type ServiceState = RunState;
  *  distinct from `=== "connected"`, which is "actually reaching the internet". */
 export const isServiceUp = (s: ServiceState): boolean => s !== "stopped" && s !== "failed";
 
+/** Whether a core process is actually running, whatever the state says. A `failed`
+ *  data path can still have its engine up — the saved state may be unreadable, which
+ *  fails the run state closed while the tunnel keeps working — and a running engine
+ *  has to stay stoppable. `engine` carries that on the wire independently. */
+export const isCoreRunning = (s: { engine: CoreEngine | null }): boolean => s.engine != null;
+
+/** Whether the Stop / Restart action applies: a core is running and no action of ours
+ *  is in flight. A data path that failed closed on an unreadable saved state still has
+ *  its core up, and the user has to be able to stop it. */
+export const isStoppable = (
+  status: { state: ServiceState; engine: CoreEngine | null },
+  busy: boolean,
+): boolean => !busy && (isServiceUp(status.state) || isCoreRunning(status));
+
 export interface AppEntry {
   pkg: string;
   uid: number;
@@ -184,7 +199,10 @@ export interface Bridge {
   // renders. No full-state shipping, no local invariant logic. Bulk replaces
   // (one-time client migration on hydrate, file backup restore) use the
   // `replaceState` / `importBackup` intents — there is no separate writeState.
-  mutate(intent: MutationIntent_Serialize): Promise<AppState>;
+  // `requestId` names this request: a retry of the same edit repeats its id, so the
+  // backend can tell it from another client's identical intent. `useAppStore` always
+  // passes one; a caller that omits it gets a fresh id and no retry guarantee.
+  mutate(intent: MutationIntent_Serialize, requestId?: string): Promise<AppState>;
 
   // subscriptions
   fetchSubscription(
@@ -291,7 +309,12 @@ export interface Bridge {
   exportBackup(): Promise<Blob>;
   // Restore a backup through the backend's migrations. Profiles that still don't
   // fit are left out and counted in `skippedProfiles`.
-  importBackup(backup: AppState_Serialize, mode: ImportMode): Promise<BackupRestored>;
+  // `requestId` names this restore, like `mutate`: a retry repeats its id.
+  importBackup(
+    backup: AppState_Serialize,
+    mode: ImportMode,
+    requestId?: string,
+  ): Promise<BackupRestored>;
 }
 
 /** Parse a raw service-status payload into a typed `ServiceStatus`. */

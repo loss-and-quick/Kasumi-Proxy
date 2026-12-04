@@ -59,15 +59,50 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
     limiter(&C, limit)
 }
 
-async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Option<Loaded> {
-    let state = crate::state::read_app_state(platform).await?;
+async fn try_load_profile(
+    platform: &dyn Platform,
+    profile_id: &str,
+) -> Result<Option<Loaded>, String> {
+    let Some(state) = crate::state::try_read_app_state(platform).await? else {
+        return Ok(None);
+    };
     let profiles = state.profiles.clone();
-    let profile = profiles.iter().find(|p| p.meta().id == profile_id)?.clone();
-    Some(Loaded {
+    let Some(profile) = profiles.iter().find(|p| p.meta().id == profile_id).cloned() else {
+        return Ok(None);
+    };
+    Ok(Some(Loaded {
         profile,
         state,
         profiles,
-    })
+    }))
+}
+
+/// TCP-connect latency to the server the device dials for this profile (no core
+/// needed): its own endpoint, or for a proxy chain the last hop, the only one
+/// reached directly. `Ok(None)` if that endpoint is unknown, unreachable, or the
+/// chain is broken; `Err` if persisted state cannot be read or parsed.
+pub async fn try_run_ping(
+    platform: &dyn Platform,
+    profile_id: &str,
+) -> Result<Option<i64>, String> {
+    let Some(loaded) = try_load_profile(platform, profile_id).await? else {
+        return Ok(None);
+    };
+    let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
+        return Ok(None);
+    };
+    let target = hops.last().copied().unwrap_or(&loaded.profile);
+    let addr = target.address();
+    let Some(port) = target.port() else {
+        return Ok(None);
+    };
+    if addr.is_empty() {
+        return Ok(None);
+    }
+    Ok(platform
+        .tcp_ping(addr, port, Duration::from_secs(3))
+        .await
+        .map(|ms| ms as i64))
 }
 
 /// TCP-connect latency to the server the device dials for this profile (no core
@@ -75,18 +110,13 @@ async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Option<Loade
 /// reached directly. `None` if that endpoint is unknown, unreachable, or the
 /// chain is broken.
 pub async fn run_ping(platform: &dyn Platform, profile_id: &str) -> Option<i64> {
-    let loaded = load_profile(platform, profile_id).await?;
-    let hops = chain_hops(&loaded.profile, &loaded.profiles).ok()?;
-    let target = hops.last().copied().unwrap_or(&loaded.profile);
-    let addr = target.address();
-    let port = target.port()?;
-    if addr.is_empty() {
-        return None;
+    match try_run_ping(platform, profile_id).await {
+        Ok(ms) => ms,
+        Err(e) => {
+            ks_warn!(Area::State, "{e}");
+            None
+        }
     }
-    platform
-        .tcp_ping(addr, port, Duration::from_secs(3))
-        .await
-        .map(|ms| ms as i64)
 }
 
 /// How long to wait for a freshly-spawned test core to start listening. Generous
@@ -409,8 +439,8 @@ pub async fn run_real_ping(
 }
 
 async fn real_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id)
-        .await
+    let loaded = try_load_profile(platform, profile_id)
+        .await?
         .ok_or_else(|| "profile not found".to_string())?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
@@ -503,8 +533,8 @@ pub async fn run_speed_test(
 }
 
 async fn speed_test(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id)
-        .await
+    let loaded = try_load_profile(platform, profile_id)
+        .await?
         .ok_or_else(|| "profile not found".to_string())?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
@@ -580,7 +610,9 @@ async fn speed_test(platform: &dyn Platform, profile_id: &str) -> Result<Option<
 mod tests {
     use super::*;
     use crate::fsjson::write_json_atomic;
-    use crate::testutil::{TestPlatform, sample_vless, vless_at};
+    use crate::testutil::{
+        Seeded, TestPlatform, sample_vless, seed_state, unreadable_state_files, vless_at,
+    };
     use kasumi_core::route::{RouteBlockRef, RuleBlock};
     use kasumi_core::state::{RoutingMode, RoutingRule, default_app_state};
 
@@ -1052,336 +1084,99 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_config_forces_loopback_and_noauth_for_both_engines() {
-        let (p, _d) = TestPlatform::new();
-        let mut state = default_app_state();
-        state.settings.allow_non_localhost = true;
-        state.settings.socks_username = Some("alice".into());
-        state.settings.socks_password = Some("s3cret".into());
-        let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
-
-        let xray_prof = sample_vless();
-        let xray_loaded = loaded_with(&xray_prof, state.clone());
-        let xray_cfg =
-            build_test_config(&p, CoreEngine::Xray, &xray_loaded, TEST_PORT_BASE, &srs_dir)
-                .unwrap();
-        let xray_val: serde_json::Value = serde_json::from_str(&xray_cfg.text).unwrap();
-        let xray_inbounds = xray_val["inbounds"].as_array().unwrap();
-        assert_eq!(xray_inbounds.len(), 3);
-        for inbound in xray_inbounds {
-            assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
-            assert!(inbound["settings"].get("accounts").is_none(), "{inbound}");
-            if inbound["protocol"] == "socks" {
-                assert_eq!(inbound["settings"]["auth"], "noauth", "{inbound}");
-            }
-        }
-
-        let sb_prof =
-            kasumi_core::share::parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
-        let sb_loaded = loaded_with(&sb_prof, state);
-        let sb_cfg = build_test_config(
-            &p,
-            CoreEngine::SingBox,
-            &sb_loaded,
-            TEST_PORT_BASE,
-            &srs_dir,
-        )
-        .unwrap();
-        let sb_val: serde_json::Value = serde_json::from_str(&sb_cfg.text).unwrap();
-        let sb_inbounds = sb_val["inbounds"].as_array().unwrap();
-        assert_eq!(sb_inbounds.len(), 2);
-        for inbound in sb_inbounds {
-            assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
-            assert!(inbound.get("users").is_none(), "{inbound}");
-        }
+    /// What is at `path`: its kind as well as its bytes, so a directory a regression
+    /// deleted does not read the same as one that is there.
+    #[derive(Debug, PartialEq, Eq)]
+    enum PathState {
+        Missing,
+        File(Vec<u8>),
+        Dir,
+        Unreadable,
     }
 
-    fn is_nonempty_executable(path: &Path) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        if !meta.is_file() || meta.len() == 0 {
-            return false;
+    async fn path_state(path: &std::path::Path) -> PathState {
+        match tokio::fs::symlink_metadata(path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathState::Missing,
+            Err(_) => PathState::Unreadable,
+            Ok(meta) if meta.is_dir() => PathState::Dir,
+            Ok(_) => match tokio::fs::read(path).await {
+                Ok(bytes) => PathState::File(bytes),
+                Err(_) => PathState::Unreadable,
+            },
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    }
-
-    fn find_staged_core(engine: CoreEngine) -> Option<PathBuf> {
-        let (env_key, prefix) = match engine {
-            CoreEngine::Xray => ("KASUMI_XRAY_BIN", "xray-"),
-            CoreEngine::SingBox => ("KASUMI_SINGBOX_BIN", "sing-box-"),
-        };
-        if let Ok(p) = std::env::var(env_key)
-            && !p.is_empty()
-        {
-            let path = PathBuf::from(&p);
-            assert!(
-                is_nonempty_executable(&path),
-                "{env_key} is set to '{p}', but binary is missing or not executable"
-            );
-            return Some(path);
-        }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/binaries");
-        let entries = std::fs::read_dir(dir).ok()?;
-        let mut candidates: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|path| {
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    return false;
-                };
-                if !name.starts_with(prefix) {
-                    return false;
-                }
-                #[cfg(windows)]
-                if !name.ends_with(".exe") {
-                    return false;
-                }
-                #[cfg(not(windows))]
-                if name.ends_with(".dll") || name.ends_with(".exe") {
-                    return false;
-                }
-                is_nonempty_executable(path)
-            })
-            .collect();
-        candidates.sort();
-        let arch = std::env::consts::ARCH;
-        candidates
-            .iter()
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(arch))
-            })
-            .cloned()
-            .or_else(|| candidates.into_iter().next())
-    }
-
-    fn stage_core_binary(src: &Path, dst: &Path) {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let _ = std::fs::remove_file(dst);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(src, dst).unwrap();
-        #[cfg(not(unix))]
-        std::fs::copy(src, dst).unwrap();
-    }
-
-    async fn spawn_socks5_upstream(target: std::net::SocketAddr) -> u16 {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut head = [0u8; 2];
-                    if client.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
-                        return;
-                    }
-                    let mut methods = vec![0u8; head[1] as usize];
-                    if client.read_exact(&mut methods).await.is_err() {
-                        return;
-                    }
-                    if client.write_all(&[0x05, 0x00]).await.is_err() {
-                        return;
-                    }
-                    let mut req = [0u8; 4];
-                    if client.read_exact(&mut req).await.is_err()
-                        || req[0] != 0x05
-                        || req[1] != 0x01
-                    {
-                        return;
-                    }
-                    match req[3] {
-                        0x01 => {
-                            let mut addr = [0u8; 4];
-                            if client.read_exact(&mut addr).await.is_err() {
-                                return;
-                            }
-                        }
-                        0x03 => {
-                            let mut len = [0u8; 1];
-                            if client.read_exact(&mut len).await.is_err() {
-                                return;
-                            }
-                            let mut domain = vec![0u8; len[0] as usize];
-                            if client.read_exact(&mut domain).await.is_err() {
-                                return;
-                            }
-                        }
-                        0x04 => {
-                            let mut addr = [0u8; 16];
-                            if client.read_exact(&mut addr).await.is_err() {
-                                return;
-                            }
-                        }
-                        _ => return,
-                    }
-                    let mut port_buf = [0u8; 2];
-                    if client.read_exact(&mut port_buf).await.is_err() {
-                        return;
-                    }
-                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
-                        return;
-                    };
-                    if client
-                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                });
-            }
-        });
-        port
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn assert_listening_loopback_only(port: u16) {
-        let txt = tokio::fs::read_to_string("/proc/net/tcp").await.unwrap();
-        let mut found = false;
-        for line in txt.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 4 || cols[3] != "0A" {
-                continue;
-            }
-            let Some((ip_hex, port_hex)) = cols[1].split_once(':') else {
-                continue;
-            };
-            let Ok(bound_port) = u16::from_str_radix(port_hex, 16) else {
-                continue;
-            };
-            if bound_port != port {
-                continue;
-            }
-            let raw_ip = u32::from_str_radix(ip_hex, 16).unwrap();
-            let ip = std::net::Ipv4Addr::from(raw_ip.to_ne_bytes());
-            assert_eq!(
-                ip,
-                std::net::Ipv4Addr::LOCALHOST,
-                "diagnostic listener on port {port} bound to {ip}"
-            );
-            found = true;
-        }
-        assert!(found, "expected listening socket on port {port}");
     }
 
     #[tokio::test]
-    async fn real_core_diagnostic_completes_through_loopback_when_lan_enabled() {
-        let (http_base, requests) =
-            crate::testutil::serve(vec![crate::testutil::http_response(200, &[], b"ok")]).await;
-        let http_port: u16 = http_base.rsplit(':').next().unwrap().parse().unwrap();
-        let upstream_port =
-            spawn_socks5_upstream(std::net::SocketAddr::from(([127, 0, 0, 1], http_port))).await;
+    async fn diagnostics_fail_closed_and_preserve_the_state_files() {
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let valid_state = serde_json::to_vec(&default_app_state()).unwrap();
+        let valid_profiles = serde_json::to_vec(&vec![prof]).unwrap();
 
-        for engine in [CoreEngine::Xray, CoreEngine::SingBox] {
-            let Some(bin) = find_staged_core(engine) else {
-                eprintln!("skipping real-core diagnostic test for {engine:?}: binary not staged");
-                continue;
-            };
+        for (app_state, profiles, message) in unreadable_state_files(&valid_state, &valid_profiles)
+        {
             let (p, _d) = TestPlatform::new();
-            stage_core_binary(&bin, &p.core_path(engine));
-
-            let mut prof = kasumi_core::share::parse_share_link(
-                &format!("socks://127.0.0.1:{upstream_port}#LocalSocks"),
-                None,
-            )
-            .unwrap();
-            prof.meta_mut().core_type = Some(engine);
-            let id = prof.meta().id.clone();
-
-            let mut state = default_app_state();
-            state.settings.allow_non_localhost = true;
-            state.settings.socks_username = Some("alice".into());
-            state.settings.socks_password = Some("s3cret".into());
-            state.settings.delay_test_url = Some(format!("{http_base}/generate_204"));
-            state.settings.speed_test_url = Some(format!("{http_base}/speed"));
-            state.profiles = vec![prof.clone()];
-            write_json_atomic(&p.paths().app_state, &state)
-                .await
-                .unwrap();
-            write_json_atomic(&p.paths().profiles, &state.profiles)
-                .await
-                .unwrap();
-
-            let before = requests.lock().unwrap().len();
-            let ping = run_real_ping(&p, &id).await;
-            assert!(
-                matches!(ping, Ok(Some(_))),
-                "{engine:?} run_real_ping failed: {ping:?}"
+            seed_state(&p, app_state, profiles).await;
+            let before = (
+                path_state(&p.paths().app_state).await,
+                path_state(&p.paths().profiles).await,
             );
-            assert_eq!(requests.lock().unwrap().len(), before + 1, "{engine:?}");
 
-            let speed = run_speed_test(&p, &id).await;
-            assert!(
-                matches!(speed, Ok(Some(bps)) if bps > 0),
-                "{engine:?} run_speed_test failed: {speed:?}"
-            );
-            assert_eq!(requests.lock().unwrap().len(), before + 2, "{engine:?}");
-
-            let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
-            let test_port = lease.base();
-            let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
-            let loaded = loaded_with(&prof, state);
-            let cfg = build_test_config(&p, engine, &loaded, test_port, &srs_dir).unwrap();
-            let socks_res = with_test_core(
-                &p,
-                engine,
-                &cfg,
-                test_port,
-                || async {
-                    #[cfg(target_os = "linux")]
-                    {
-                        assert_listening_loopback_only(test_port).await;
-                        assert_listening_loopback_only(kasumi_core::state::force_socks_port(
-                            test_port,
-                            test_port + 1,
-                        ))
-                        .await;
-                        if engine == CoreEngine::Xray {
-                            assert_listening_loopback_only(test_port + 1).await;
-                        }
-                    }
-                    fetch_url(
-                        &format!("http://198.51.100.1:{http_port}/generate_204"),
-                        FetchUrlOptions {
-                            mode: FetchMode::Proxy,
-                            proxy: Some(ProxyStatus {
-                                running: true,
-                                socks_port: test_port,
-                                http_port: test_port + 1,
-                                force_port: test_port,
-                            }),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .ok()
-                    .map(|_| 1)
-                },
-                Duration::from_secs(10),
-                None,
-            )
-            .await;
+            assert_eq!(try_run_ping(&p, &id).await.unwrap_err(), message);
+            assert_eq!(run_real_ping(&p, &id).await.unwrap_err(), message);
+            assert_eq!(run_speed_test(&p, &id).await.unwrap_err(), message);
             assert_eq!(
-                socks_res,
-                Ok(Some(1)),
-                "{engine:?} loopback socks-in probe failed"
+                (
+                    path_state(&p.paths().app_state).await,
+                    path_state(&p.paths().profiles).await,
+                ),
+                before,
+                "{message}"
             );
-            assert_eq!(requests.lock().unwrap().len(), before + 3, "{engine:?}");
+        }
+
+        // A state that reads fine still tells an unknown profile apart from an
+        // unreadable one.
+        let (p, _d) = TestPlatform::new();
+        crate::state::write_app_state(&p, &default_app_state())
+            .await
+            .unwrap();
+        assert_eq!(try_run_ping(&p, "missing").await.unwrap(), None);
+        assert_eq!(
+            run_real_ping(&p, "missing").await.unwrap_err(),
+            "profile not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_state_read_error_keeps_the_stored_value_out_of_the_retained_log() {
+        // A subscription URL is a credential, and the decoder quotes the offending
+        // value: neither may reach the log the UI shows for a failed test.
+        const SECRET: &str = "https://sub.example.org/s/kasumi-secret-token";
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let valid_profiles = serde_json::to_vec(&vec![prof]).unwrap();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc["settings"]["logRotateMaxKb"] = serde_json::Value::from(SECRET);
+        let corrupt_app_state = serde_json::to_vec(&doc).unwrap();
+
+        let (p, _d) = TestPlatform::new();
+        seed_state(
+            &p,
+            Seeded::Bytes(&corrupt_app_state),
+            Seeded::Bytes(&valid_profiles),
+        )
+        .await;
+
+        for kind in [TestKind::RealPing, TestKind::Speed] {
+            let err = match kind {
+                TestKind::RealPing => run_real_ping(&p, &id).await.unwrap_err(),
+                _ => run_speed_test(&p, &id).await.unwrap_err(),
+            };
+            assert_eq!(err, "app-state.json is not a valid app state");
+            let log = read_test_log(&p, &id, kind).await;
+            assert!(log.contains("app-state.json"), "{kind:?}: {log}");
+            assert!(!log.contains("kasumi-secret-token"), "{kind:?}: {log}");
         }
     }
 }

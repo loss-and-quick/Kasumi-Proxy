@@ -3,6 +3,7 @@
 //! and no per-interface byte counters.
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -94,6 +95,51 @@ impl DesktopOs for WindowsOs {
             locale,
             ..Default::default()
         }
+    }
+
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: `wide` is a NUL-terminated path outliving the call, and a successful
+            // call returns a unique handle this task then owns.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `handle` is a valid handle just returned by `CreateFileW` and owned by
+            // this task, so handing it to an `OwnedHandle` closes it exactly once.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            // SAFETY: `handle` is a live file handle; a zero return means it reported an error.
+            if unsafe { FlushFileBuffers(handle.as_raw_handle()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 

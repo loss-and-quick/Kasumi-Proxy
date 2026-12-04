@@ -1359,6 +1359,8 @@ const ru = {
   "store.service.selectActiveFirst": "Сначала выберите активный профиль",
   "store.service.error": "Ошибка сервиса: {error}",
   "store.write.failed": "Не удалось сохранить: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Не удалось прочитать сохранённые изменения; повторите, когда хранилище станет доступно, так как очистка данных приложения удаляет сохранённые ID повторов.",
   "store.routingEditNoRestart": "Маршрут запущенного профиля не затронут — перезапуск не нужен",
   "store.service.restarted": "Перезапущено",
   "store.service.stoppedProfileRemoved":
@@ -1423,6 +1425,10 @@ const ru = {
   "store.backup.invalidStructure": "Некорректная структура резервной копии",
   "store.backup.newerVersion":
     "Резервная копия из более новой версии приложения. Обновите приложение, чтобы восстановить её",
+  "store.backup.replaceOutcomeUnverifiable":
+    "Предыдущая попытка восстановления, возможно, уже была применена, но её результат больше нельзя проверить. Подтвердите замену ещё раз, чтобы начать новое восстановление.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "Предыдущая попытка объединения, возможно, уже была применена, но её результат больше нельзя проверить. Подтвердите объединение ещё раз, чтобы начать новое объединение.",
   "store.backup.restored": "Резервная копия восстановлена",
   "store.backup.merged": "Резервная копия объединена",
   "store.backup.profilesSkipped": plural("count", {

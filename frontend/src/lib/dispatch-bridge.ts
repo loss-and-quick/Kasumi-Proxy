@@ -12,6 +12,7 @@ import type { Command_Deserialize, Profile, Response_Serialize } from "../genera
 import type { AppEntry, AppState, Bridge, ConnectionProbe, ResourceUpdateMode } from "./bridge";
 import { parseCapabilities, parseServiceStatus } from "./bridge";
 import { profileAddress, profilePort } from "./profile-utils";
+import { uid } from "./utils";
 
 // The transport speaks the two concrete serde phases, not the `Serialize |
 // Deserialize` union aliases: a command is what the backend *deserializes*
@@ -201,8 +202,8 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // ensure, or persist (the read counterpart of the single Mutate write path).
       return asState(await dispatch({ cmd: "readState" }));
     },
-    async mutate(intent) {
-      return asState(await dispatch({ cmd: "mutate", intent }));
+    async mutate(intent, requestId = uid()) {
+      return asState(await dispatch({ cmd: "mutate", intent, requestId }));
     },
 
     async fetchSubscription(url, opts) {
@@ -397,8 +398,8 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       const state = await this.readState();
       return new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
     },
-    async importBackup(backup, mode) {
-      const r = await dispatch({ cmd: "importBackup", backup, mode });
+    async importBackup(backup, mode, requestId = uid()) {
+      const r = await dispatch({ cmd: "importBackup", backup, mode, requestId });
       if (r.kind !== "backupRestored") wrongKind(r, "backupRestored");
       return r.value;
     },

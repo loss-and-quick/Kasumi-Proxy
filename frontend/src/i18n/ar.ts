@@ -1430,6 +1430,8 @@ const ar = {
   "store.service.selectActiveFirst": "اختر ملفًا تعريفيًا نشطًا أولًا",
   "store.service.error": "خطأ في الخدمة: {error}",
   "store.write.failed": "تعذّر الحفظ: {error}",
+  "store.write.pendingWritesUnreadable":
+    "تعذّر قراءة التغييرات المحفوظة؛ أعد المحاولة عندما تصبح مساحة التخزين قابلة للقراءة، لأن مسح بيانات التطبيق يزيل معرّفات إعادة المحاولة المحفوظة.",
   "store.routingEditNoRestart": "مسار الملف النشط لم يتأثر — لا حاجة إلى إعادة التشغيل",
   "store.service.restarted": "تمت إعادة التشغيل",
   "store.service.stoppedProfileRemoved": "تم إيقاف الخدمة لأن الملف التعريفي النشط تمت إزالته",
@@ -1517,6 +1519,10 @@ const ar = {
   "store.backup.invalidStructure": "بنية النسخة الاحتياطية غير صالحة",
   "store.backup.newerVersion":
     "هذه النسخة الاحتياطية من إصدار أحدث من التطبيق. حدّث التطبيق لاستعادتها",
+  "store.backup.replaceOutcomeUnverifiable":
+    "ربما تكون عملية الاستعادة السابقة قد طُبّقت بالفعل، لكن لم يعد بالإمكان التحقق من نتيجتها. أكّد الاستبدال مرة أخرى لبدء استعادة جديدة.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "ربما تكون عملية الدمج السابقة قد طُبّقت بالفعل، لكن لم يعد بالإمكان التحقق من نتيجتها. أكّد الدمج مرة أخرى لبدء دمج جديد.",
   "store.backup.restored": "تمت استعادة النسخة الاحتياطية",
   "store.backup.merged": "تم دمج النسخة الاحتياطية",
   "store.backup.profilesSkipped": plural("count", {

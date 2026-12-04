@@ -1148,6 +1148,8 @@ const zh = {
   "store.service.selectActiveFirst": "请先选择活动配置",
   "store.service.error": "服务错误：{error}",
   "store.write.failed": "保存失败：{error}",
+  "store.write.pendingWritesUnreadable":
+    "无法读取已保存的更改；请在存储可读后重试，因为清除应用数据会删除已保存的重试 ID。",
   "store.routingEditNoRestart": "运行中档案的路由未受影响 — 无需重启",
   "store.service.restarted": "已重启",
   "store.service.stoppedProfileRemoved": "活动配置被移除，因此服务已停止",
@@ -1197,6 +1199,10 @@ const zh = {
   "store.backup.invalidJson": "备份 JSON 无效",
   "store.backup.invalidStructure": "备份结构无效",
   "store.backup.newerVersion": "此备份来自更新版本的应用。请先更新应用再恢复",
+  "store.backup.replaceOutcomeUnverifiable":
+    "之前的恢复可能已经应用，但其结果已无法确认。请再次确认替换以开始新的恢复。",
+  "store.backup.mergeOutcomeUnverifiable":
+    "之前的合并可能已经应用，但其结果已无法确认。请再次确认合并以开始新的合并。",
   "store.backup.restored": "备份已恢复",
   "store.backup.merged": "备份已合并",
   "store.backup.profilesSkipped": plural("count", {

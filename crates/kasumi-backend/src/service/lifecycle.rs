@@ -2,18 +2,24 @@
 //! running-config baseline behind `pending_restart`.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
 use kasumi_core::state::AppState;
 
 use crate::commands::{self, CommandError, Response};
-use crate::lifecycle::resolve_and_write_config;
+use crate::lifecycle::resolve_and_write_config_from_state;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
-use kasumi_log::{Area, ks_error, ks_info};
+use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
 use super::Service;
+
+/// How often [`Service::settle_pending_restart`] re-reads the saved pair before
+/// assuming it is stale, and how long it waits between attempts.
+const SETTLE_READ_ATTEMPTS: usize = 3;
+const SETTLE_READ_BACKOFF: Duration = Duration::from_millis(10);
 
 /// The lifecycle operations, run directly (no locking) by [`Service`]. Callers that
 /// need serialization take the lock first.
@@ -57,6 +63,51 @@ impl Service {
         ks_info!(Area::Lifecycle, "{verb} requested");
         match cmd {
             LifecycleCmd::Start(id) | LifecycleCmd::Restart(id) => {
+                // The pair this start builds from is read — and a save a crash left
+                // unfinished is finished — before the running core is touched, and the
+                // config is written from that same snapshot right away. Tearing a healthy
+                // core down and only then reading the state could fail there (a save that
+                // leaves an interrupted commit is refused) with nothing left running, and
+                // a read after the stop would let the config and the exclusions disagree.
+                let (built, profile_id) = {
+                    let _state = self.state_write.lock().await;
+                    let saved =
+                        match crate::state::try_read_app_state_for_write(&*self.platform).await {
+                            Ok(saved) => saved,
+                            Err(e) => {
+                                ks_error!(Area::Lifecycle, "{verb} refused: {e}");
+                                // The read finishes an interrupted commit before it can fail,
+                                // and that commit may have switched the active profile: the core
+                                // keeps running the old one, so reconcile before the error goes
+                                // out. The guard is already held.
+                                self.refresh_from_saved_state().await;
+                                return Err(e);
+                            }
+                        };
+                    let Some(saved) = saved else {
+                        ks_error!(Area::Lifecycle, "{verb} refused: app-state not found");
+                        return Err("app-state not found".to_string());
+                    };
+                    match resolve_and_write_config_from_state(
+                        &*self.platform,
+                        &saved,
+                        id.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(built) => built,
+                        Err(e) => {
+                            ks_error!(Area::Lifecycle, "{verb} refused: {}", e.0);
+                            // The read above may have finished a commit that switched the
+                            // active profile: the core keeps running the old one, so what
+                            // is saved has to be reconciled here rather than reported as
+                            // the running profile with nothing pending. The guard is
+                            // already held, and the core is left running.
+                            self.refresh_from_saved_state().await;
+                            return Err(e.0);
+                        }
+                    }
+                };
                 {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
@@ -65,19 +116,28 @@ impl Service {
                     // pointed at a dead port.
                     self.platform.clear_os_proxy().await;
                 }
-                self.platform
+                if let Err(e) = self
+                    .platform
                     .stop_data_path(StopDataPath {
                         keep_service_state: true,
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                {
+                    // The old core is still running, and the read above may have
+                    // finished a commit that changed the active profile: reconcile the
+                    // data path with what is saved before the error goes out. Under the
+                    // state-write lock, or a save landing between the read and the
+                    // comparison would let this clear the flag it just set.
+                    {
+                        let _state = self.state_write.lock().await;
+                        self.refresh_from_saved_state().await;
+                    }
+                    return Err(e.to_string());
+                }
                 // Nothing runs until the new start lands, so nothing can be stale:
                 // an edit made just before (a profile switch) or during this start
                 // must not raise "restart to apply" over the restart itself.
                 self.note_data_path_stopped();
-                let (built, profile_id) = resolve_and_write_config(&*self.platform, id.as_deref())
-                    .await
-                    .map_err(|e| e.0)?;
                 ks_info!(
                     Area::Lifecycle,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",
@@ -163,13 +223,53 @@ impl Service {
         self.pending_restart.store(false, Ordering::SeqCst);
     }
 
+    /// Reconcile the running data path with the saved pair, for a refusal that may have
+    /// finished an interrupted commit on its way out. The caller holds `state_write`
+    /// (routing through `settle_pending_restart` would take it again), and a pair that
+    /// cannot be read leaves the flag as it is.
+    pub(super) async fn refresh_from_saved_state(&self) {
+        if let Some(saved) = crate::state::read_app_state(&*self.platform).await {
+            self.refresh_pending_restart(&saved).await;
+            return;
+        }
+        // A pair that cannot be read says nothing, and the caller has no other
+        // reconciliation on this path: a running core nobody can prove matches is
+        // exactly what the flag is for (the same fallback `settle_pending_restart` uses).
+        if self.set_pending_restart(true) {
+            ks_warn!(
+                Area::Lifecycle,
+                "saved state is unreadable; a restart is pending"
+            );
+            self.emit_status().await;
+        }
+    }
+
     /// Re-diff the fresh baseline against the saved state. The start built its
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
     async fn settle_pending_restart(&self) {
         let _g = self.state_write.lock().await;
-        if let Some(state) = crate::state::read_app_state(&*self.platform).await {
-            self.refresh_pending_restart(&state).await;
+        // The saved pair is the only truth about what should run, and the status frame
+        // reports the stored flag instead of recomputing it: a transiently unreadable
+        // pair must not leave the flag stale for good. Read the latest snapshot a few
+        // times, then assume it is stale — a running core nobody can prove matches is
+        // exactly what the flag is for. An older snapshot is never used: each attempt
+        // re-reads rather than reusing one taken before the lock.
+        for attempt in 0..SETTLE_READ_ATTEMPTS {
+            if let Some(state) = crate::state::read_app_state(&*self.platform).await {
+                self.refresh_pending_restart(&state).await;
+                return;
+            }
+            if attempt + 1 < SETTLE_READ_ATTEMPTS {
+                tokio::time::sleep(SETTLE_READ_BACKOFF).await;
+            }
+        }
+        if self.set_pending_restart(true) {
+            ks_warn!(
+                Area::Lifecycle,
+                "saved state is unreadable; a restart is pending"
+            );
+            self.emit_status().await;
         }
     }
 
@@ -183,23 +283,19 @@ impl Service {
         let Some(running) = self.running_config.lock().unwrap().clone() else {
             return;
         };
-        let running_missing = !state
-            .profiles
-            .iter()
-            .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return;
         };
-        // A state that can't build (e.g. the active profile was just removed or
-        // switched to an unbuildable fallback) still leaves the running core stale
-        // when the running profile is gone or no longer active.
-        let Ok(next_cfg) = commands::build_profile_config(&*self.platform, active_id).await else {
-            if (running_missing || active_id != running.profile_id)
-                && self.set_pending_restart(true)
-            {
+        // A state that can't build still leaves the running core stale: the saved
+        // profile may have changed into a form this platform refuses, so the running
+        // config can no longer be proven to match it.
+        let Ok(next_cfg) =
+            commands::build_profile_config_from_state(&*self.platform, state, active_id)
+        else {
+            if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return;
@@ -283,7 +379,12 @@ impl LifecycleControl for Service {
             self.emit_status().await;
         }
     }
-    async fn note_state_saved(&self, state: &AppState) {
-        self.refresh_pending_restart(state).await;
+    async fn note_state_saved(&self, _state: &AppState) {
+        *self.status_projection.lock().unwrap() = None;
+        self.settle_pending_restart().await;
+    }
+    async fn reconcile_saved_state(&self) {
+        *self.status_projection.lock().unwrap() = None;
+        self.settle_pending_restart().await;
     }
 }

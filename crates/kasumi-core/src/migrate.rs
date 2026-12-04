@@ -35,6 +35,33 @@ const MIGRATIONS: &[MigrationStep] = &[
 /// The schema version the current code writes (the length of the ladder).
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
+/// An explicit `schemaVersion` this build cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaStampError {
+    /// The stamp is present but is not a schema number.
+    Malformed,
+    /// Written by a newer app, whose migrations this build does not have.
+    TooNew { found: u64 },
+}
+
+/// Refuse an explicit `schemaVersion` this build cannot interpret, before the
+/// ladder runs. An absent stamp and the legacy `0` are dated from the document's
+/// own fields by [`stored_version`]; a malformed stamp and one above
+/// [`SCHEMA_VERSION`] are errors, because clamping them would silently rewrite a
+/// document whose shape this build does not know.
+pub fn check_schema_version(v: &Value) -> Result<(), SchemaStampError> {
+    let Some(stamp) = v.get("schemaVersion") else {
+        return Ok(());
+    };
+    let Some(version) = stamp.as_u64() else {
+        return Err(SchemaStampError::Malformed);
+    };
+    if version > u64::from(SCHEMA_VERSION) {
+        return Err(SchemaStampError::TooNew { found: version });
+    }
+    Ok(())
+}
+
 /// Run every migration step from the document's [stored version](stored_version)
 /// up to [`SCHEMA_VERSION`], then stamp the current version. No-op once current.
 pub fn migrate_app_state(v: &mut Value) {
@@ -830,6 +857,33 @@ mod tests {
         assert!(v["transport"].get("network").is_none(), "network re-tagged");
         let p: Profile = serde_json::from_value(v).unwrap();
         assert_eq!(p.transport().unwrap().network(), crate::enums::Network::Ws);
+    }
+
+    #[test]
+    fn explicit_schema_stamp_is_validated_before_the_ladder_runs() {
+        for bad in [json!("bad"), json!(-1), json!(1.5), Value::Null] {
+            let doc = json!({ "schemaVersion": bad, "profiles": [] });
+            assert_eq!(
+                check_schema_version(&doc),
+                Err(SchemaStampError::Malformed),
+                "{bad}"
+            );
+        }
+        let newer = json!({ "schemaVersion": SCHEMA_VERSION + 1 });
+        assert_eq!(
+            check_schema_version(&newer),
+            Err(SchemaStampError::TooNew {
+                found: u64::from(SCHEMA_VERSION) + 1
+            })
+        );
+        // An absent stamp and the legacy `0` are dated from the document itself.
+        for ok in [
+            json!({ "profiles": [] }),
+            json!({ "schemaVersion": 0 }),
+            json!({ "schemaVersion": SCHEMA_VERSION }),
+        ] {
+            assert_eq!(check_schema_version(&ok), Ok(()), "{ok}");
+        }
     }
 
     #[test]

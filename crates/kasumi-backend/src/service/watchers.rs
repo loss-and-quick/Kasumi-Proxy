@@ -52,6 +52,16 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// process writes.
 const TRIM_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Whether the watchdog should run connectivity probes for the current state.
+/// Missing state defaults to enabled; unreadable/corrupt state skips probing.
+pub(super) async fn should_probe_connectivity(platform: &dyn crate::platform::Platform) -> bool {
+    match crate::state::try_read_state_shell(platform, platform.paths()).await {
+        Ok(Some(s)) => s.settings.connectivity_check,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// Whether a recorded state means a data-path was brought up (or is coming up) and
 /// not yet stopped; `Stopped` and `Failed` leave nothing running to reap.
 fn recorded_running(state: RunState) -> bool {
@@ -80,11 +90,23 @@ impl Service {
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
+        if self.auto_started.load(Ordering::SeqCst) {
+            return;
+        }
+        // A pair that cannot be read right now says nothing about the user's
+        // preference: the attempt stays available so a later watch (the network and
+        // resume watches both retry it) can consume it once the state reads.
+        let Ok(state) =
+            crate::state::try_read_state_shell(&*self.platform, self.platform.paths()).await
+        else {
+            return;
+        };
+        // Definitive from here on: missing state and a disabled preference both mean
+        // there is nothing to start, now or later.
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(state) = crate::state::read_state_shell(&self.platform.paths().app_state).await
-        else {
+        let Some(state) = state else {
             return;
         };
         if state.active_id.is_none() || !state.settings.auto_start {
@@ -260,10 +282,7 @@ impl Service {
                 // Probe at once for a fresh core, every tick while it can't reach the
                 // internet (so recovery shows quickly), and every PROBE_INTERVAL once
                 // it can. Nothing is sent when the user turned the check off.
-                let check = crate::state::read_state_shell(&this.platform.paths().app_state)
-                    .await
-                    .is_none_or(|s| s.settings.connectivity_check);
-                if !check {
+                if !should_probe_connectivity(&*this.platform).await {
                     continue;
                 }
                 let due = match this.connectivity() {
@@ -287,7 +306,7 @@ impl Service {
                 let probe = Arc::clone(&this);
                 tokio::spawn(async move {
                     let _slot = slot;
-                    if probe.probe_and_store().await.1 {
+                    if let Ok((_, true)) = probe.probe_and_store(false).await {
                         probe.emit_status().await;
                     }
                 });
@@ -336,6 +355,7 @@ impl Service {
                     &*this.platform,
                     this.as_ref(),
                     &this.serialize,
+                    &this.state_write,
                     &mut attempts,
                     &on_updated,
                 )

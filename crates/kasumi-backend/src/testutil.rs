@@ -1,9 +1,9 @@
 //! Shared test scaffolding: a [`Platform`] backed by a tempdir, and a couple of
 //! sample profiles. Compiled only under `cfg(test)`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
@@ -20,6 +20,9 @@ use crate::platform::{
 };
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
 
+/// Serializes tests that clear or inspect the process-wide `kasumi_log` buffer.
+pub(crate) static LOG_BUFFER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A `Platform` whose paths live in a tempdir. `core_path` points under a `bin/`
 /// dir that doesn't exist, so diagnostics that require a real core binary take
 /// their failure path deterministically.
@@ -35,6 +38,25 @@ pub struct TestPlatform {
     unavailable: Mutex<&'static [Protocol]>,
     /// Engines `tune_config` was called for, in order.
     tuned: Mutex<Vec<CoreEngine>>,
+    /// When set, the write queue reports its failure at the flush, as a `write_all` that
+    /// only queued its last write does. `Some(0)` fails the next flush, `Some(n)` skips n.
+    fail_file_flush: Mutex<Option<usize>>,
+    /// A stamp reported instead of the filesystem's, so a test can tell which source the
+    /// status cache used.
+    stamp_override: Mutex<Option<crate::platform::StateFileStamp>>,
+    /// How many times the status cache asked for a stamp.
+    stamp_reads: AtomicUsize,
+    /// State file names whose removal fails, for the "marker could not be removed"
+    /// branch.
+    fail_removals: Mutex<Vec<String>>,
+    /// State file names whose read fails once, as an unreadable file would.
+    fail_reads: Mutex<Vec<String>>,
+    /// State file names whose read fails once after N successful reads (0 = fail next).
+    fail_reads_after: Mutex<Vec<(String, usize)>>,
+    /// Optional countdown of `sync_dir` calls before failing once (0 = fail next call).
+    fail_sync_after: Mutex<Option<usize>>,
+    /// Engine reported by `service_state`; defaults to a running Xray.
+    service_engine: Mutex<Option<CoreEngine>>,
 }
 
 /// What the identity hooks of [`TestPlatform`] return, and the calls they saw.
@@ -79,6 +101,50 @@ impl TestPlatform {
         self.identity.lock().unwrap().calls.clone()
     }
 
+    /// Fail one `sync_dir` call after `skip` successful calls (`0` fails the next call).
+    pub fn fail_next_sync_dir(&self, skip: usize) {
+        *self.fail_sync_after.lock().unwrap() = Some(skip);
+    }
+
+    /// Refuse to read the state file with this file name (once).
+    pub fn fail_state_file_read(&self, name: &str) {
+        self.fail_reads.lock().unwrap().push(name.to_owned());
+    }
+
+    /// Refuse to read the state file with this file name once, after `skip`
+    /// successful reads of that name.
+    pub fn fail_state_file_read_after(&self, name: &str, skip: usize) {
+        self.fail_reads_after
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), skip));
+    }
+
+    /// Report this stamp for every state file instead of the filesystem's.
+    pub fn report_stamp(&self, stamp: crate::platform::StateFileStamp) {
+        *self.stamp_override.lock().unwrap() = Some(stamp);
+    }
+
+    /// How many stamps the status cache asked for.
+    pub fn stamp_reads(&self) -> usize {
+        self.stamp_reads.load(Ordering::SeqCst)
+    }
+
+    /// Make the next durable write fail at its flush, before the rename publishes it.
+    pub fn fail_file_flush(&self) {
+        *self.fail_file_flush.lock().unwrap() = Some(0);
+    }
+
+    /// Fail one durable write at its flush after `skip` successful flushes.
+    pub fn fail_file_flush_after(&self, skip: usize) {
+        *self.fail_file_flush.lock().unwrap() = Some(skip);
+    }
+
+    /// Refuse to remove the state file with this file name (once).
+    pub fn fail_state_file_removal(&self, name: &str) {
+        self.fail_removals.lock().unwrap().push(name.to_owned());
+    }
+
     pub fn new() -> (Self, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_path_buf();
@@ -106,9 +172,22 @@ impl TestPlatform {
                 identity: Mutex::new(IdentityFixture::default()),
                 unavailable: Mutex::new(&[]),
                 tuned: Mutex::new(Vec::new()),
+                fail_removals: Mutex::new(Vec::new()),
+                fail_file_flush: Mutex::new(None),
+                stamp_override: Mutex::new(None),
+                stamp_reads: AtomicUsize::new(0),
+                fail_reads: Mutex::new(Vec::new()),
+                fail_reads_after: Mutex::new(Vec::new()),
+                fail_sync_after: Mutex::new(None),
+                service_engine: Mutex::new(Some(CoreEngine::Xray)),
             },
             dir,
         )
+    }
+
+    /// Set the engine reported by `service_state`.
+    pub fn set_service_engine(&self, engine: Option<CoreEngine>) {
+        *self.service_engine.lock().unwrap() = engine;
     }
 }
 
@@ -136,6 +215,7 @@ impl Platform for TestPlatform {
         Ok(())
     }
     async fn service_state(&self) -> anyhow::Result<ServiceState> {
+        let engine = *self.service_engine.lock().unwrap();
         Ok(ServiceState {
             // Process-up truth; the Service refines this to Connected/NoInternet.
             state: RunState::Connecting,
@@ -143,7 +223,7 @@ impl Platform for TestPlatform {
             upload_bytes: 1,
             download_bytes: 2,
             uptime_sec: 3,
-            engine: Some(CoreEngine::Xray),
+            engine,
             tether_offload_bypass: false,
         })
     }
@@ -196,6 +276,121 @@ impl Platform for TestPlatform {
     async fn machine_id(&self) -> Option<String> {
         self.identity.lock().unwrap().machine_id.clone()
     }
+    async fn state_file_stamp(&self, path: &Path) -> Option<crate::platform::StateFileStamp> {
+        self.stamp_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(stamp) = *self.stamp_override.lock().unwrap() {
+            return Some(stamp);
+        }
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(crate::platform::StateFileStamp {
+                        len: 0,
+                        modified: None,
+                        mode: None,
+                        identity: None,
+                        change_ns: None,
+                    }),
+                };
+            }
+            Err(_) => {
+                return Some(crate::platform::StateFileStamp {
+                    len: 0,
+                    modified: None,
+                    mode: None,
+                    identity: None,
+                    change_ns: None,
+                });
+            }
+        };
+        #[cfg(unix)]
+        let (mode, identity, change_ns) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = Some(meta.permissions().mode());
+            let identity = Some(meta.ino());
+            let change_ns = meta
+                .ctime()
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(meta.ctime_nsec()))
+                .map(i128::from);
+            (mode, identity, change_ns)
+        };
+        #[cfg(not(unix))]
+        let (mode, identity, change_ns) = (None, None, None);
+        Some(crate::platform::StateFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            mode,
+            identity,
+            change_ns,
+        })
+    }
+
+    fn fail_file_flush(&self) -> bool {
+        let mut armed = self.fail_file_flush.lock().unwrap();
+        match *armed {
+            Some(0) => {
+                *armed = None;
+                true
+            }
+            Some(n) => {
+                *armed = Some(n - 1);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn fail_state_file_read(&self, path: &Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut armed = self.fail_reads.lock().unwrap();
+        if let Some(i) = armed.iter().position(|n| *n == name) {
+            armed.remove(i);
+            return true;
+        }
+        drop(armed);
+        let mut armed = self.fail_reads_after.lock().unwrap();
+        if let Some(i) = armed.iter().position(|(n, _)| *n == name) {
+            if armed[i].1 == 0 {
+                armed.remove(i);
+                return true;
+            }
+            armed[i].1 -= 1;
+        }
+        false
+    }
+
+    fn fail_state_file_removal(&self, path: &Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut armed = self.fail_removals.lock().unwrap();
+        match armed.iter().position(|n| *n == name) {
+            Some(i) => {
+                armed.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+    async fn sync_dir(&self, _dir: &Path) -> std::io::Result<()> {
+        let mut guard = self.fail_sync_after.lock().unwrap();
+        if let Some(remaining) = *guard {
+            if remaining == 0 {
+                *guard = None;
+                return Err(std::io::Error::other("injected sync_dir failure"));
+            }
+            *guard = Some(remaining - 1);
+        }
+        Ok(())
+    }
 }
 
 /// A representative xray profile (vless/tcp/tls).
@@ -216,6 +411,73 @@ pub fn vless_at(port: u16) -> Profile {
         None,
     )
     .unwrap()
+}
+
+/// How a state file is left on disk by [`seed_state`]: its bytes, a directory in
+/// its place (a file that cannot be read), or nothing at all.
+#[derive(Clone, Copy)]
+pub enum Seeded<'a> {
+    Bytes(&'a [u8]),
+    Dir,
+    Absent,
+}
+
+/// Put `app-state.json` and `profiles.json` on disk in the given shapes.
+pub async fn seed_state(platform: &impl Platform, app_state: Seeded<'_>, profiles: Seeded<'_>) {
+    let paths = platform.paths();
+    for (path, seed) in [(&paths.app_state, app_state), (&paths.profiles, profiles)] {
+        match seed {
+            Seeded::Bytes(bytes) => tokio::fs::write(path, bytes).await.unwrap(),
+            Seeded::Dir => tokio::fs::create_dir_all(path).await.unwrap(),
+            Seeded::Absent => {}
+        }
+    }
+}
+
+/// Every way the stored pair can be unreadable — corrupt, non-array, unreadable,
+/// and missing — as the bytes to seed, with the fixed message a read owes the
+/// caller for it.
+pub fn unreadable_state_files<'a>(
+    app_state: &'a [u8],
+    profiles: &'a [u8],
+) -> Vec<(Seeded<'a>, Seeded<'a>, &'static str)> {
+    vec![
+        (
+            Seeded::Bytes(b"{ not json"),
+            Seeded::Bytes(profiles),
+            "app-state.json is not valid JSON",
+        ),
+        (
+            Seeded::Bytes(b"{}"),
+            Seeded::Bytes(profiles),
+            "app-state.json is not a valid app state",
+        ),
+        (
+            Seeded::Dir,
+            Seeded::Bytes(profiles),
+            "app-state.json cannot be read",
+        ),
+        (
+            Seeded::Absent,
+            Seeded::Bytes(profiles),
+            "app-state.json is missing while profiles.json exists",
+        ),
+        (
+            Seeded::Bytes(app_state),
+            Seeded::Bytes(b"{ not json"),
+            "profiles.json is not valid JSON",
+        ),
+        (
+            Seeded::Bytes(app_state),
+            Seeded::Bytes(b"{}"),
+            "profiles.json is not a valid profile list",
+        ),
+        (
+            Seeded::Bytes(app_state),
+            Seeded::Dir,
+            "profiles.json cannot be read",
+        ),
+    ]
 }
 
 /// A [`serve`] response that resets the connection instead of answering.

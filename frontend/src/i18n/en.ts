@@ -1236,6 +1236,8 @@ const en = {
   "store.service.selectActiveFirst": "Select an active profile first",
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
+  "store.write.pendingWritesUnreadable":
+    "Couldn't read saved changes; retry when storage is readable, as clearing app data removes saved retry IDs.",
   "store.routingEditNoRestart": "The running profile's route is untouched — no restart needed",
   "store.service.restarted": "Restarted",
   "store.service.stoppedProfileRemoved": "Service stopped because the active profile was removed",
@@ -1291,6 +1293,10 @@ const en = {
   "store.backup.invalidStructure": "Invalid backup structure",
   "store.backup.newerVersion":
     "This backup is from a newer app version. Update the app to restore it",
+  "store.backup.replaceOutcomeUnverifiable":
+    "The previous restore may already have been applied, but its result can no longer be verified. Confirm Replace again to start a new restore.",
+  "store.backup.mergeOutcomeUnverifiable":
+    "The previous merge may already have been applied, but its result can no longer be verified. Confirm Merge again to start a new merge.",
   "store.backup.restored": "Backup restored",
   "store.backup.merged": "Backup merged",
   "store.backup.profilesSkipped": plural("count", {

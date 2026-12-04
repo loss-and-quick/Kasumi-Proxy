@@ -417,6 +417,9 @@ mod tests {
         fn host_traits(&self) -> HostTraits {
             unimplemented!()
         }
+        async fn sync_dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
         async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
             struct DropFlag(Option<Arc<AtomicBool>>);
             impl Drop for DropFlag {

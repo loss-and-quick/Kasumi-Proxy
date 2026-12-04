@@ -17,7 +17,7 @@ import {
   Spinner,
 } from "../../components";
 import { useT } from "../../i18n";
-import { isServiceUp } from "../../lib/bridge";
+import { isServiceUp, isStoppable } from "../../lib/bridge";
 import { coreConflictText } from "../../lib/core-conflict";
 import { formatRate, formatUptime } from "../../lib/format";
 import { profileEndpointLabel } from "../../lib/profile-utils";
@@ -120,8 +120,10 @@ export default function Overview({
   const connecting = service.state === "connecting" || busy;
   const up = isServiceUp(service.state); // core is up: connecting | connected | noInternet
   // The core runs and no action of ours is in flight: it can be stopped or restarted,
-  // also while its first connectivity check is still pending.
-  const stoppable = up && !busy;
+  // also while its first connectivity check is still pending — and also when the run
+  // state failed closed because the saved state cannot be read, since the engine the
+  // user would want to stop is still there.
+  const stoppable = isStoppable(service, busy);
   const warn = (connecting || noInternet) && !connected; // amber tone
   const stateLabel = connected
     ? t("overview.running")
@@ -392,7 +394,9 @@ export default function Overview({
               <Btn
                 variant={stoppable ? "error" : "filled"}
                 onClick={toggleService}
-                disabled={busy || (!up && !ready)}
+                // Stop needs no readiness check: a core the user can stop must stay
+                // stoppable even when the saved state that readiness reads is broken.
+                disabled={busy || (!stoppable && !ready)}
                 style={{
                   flex: 2,
                   height: 52,
