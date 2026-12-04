@@ -442,11 +442,11 @@ export const useAppStore = create<Store>((set, get) => {
     const now = Date.now();
     const nextEntry: ProfileTest = { ...prev, ...patch };
     if ("ping" in patch) {
-      nextEntry.pingMeasuredAt = now;
+      nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
       nextEntry.pingRestored = false;
     }
     if ("speed" in patch) {
-      nextEntry.speedMeasuredAt = now;
+      nextEntry.speedMeasuredAt = patch.speed === null ? null : now;
       nextEntry.speedRestored = false;
     }
     const next = { ...s.testResults, [id]: nextEntry };

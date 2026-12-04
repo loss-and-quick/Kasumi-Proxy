@@ -2941,5 +2941,41 @@ describe("useAppStore", () => {
         speedMeasuredAt: measuredAt,
       });
     });
+
+    it("null tcp ping does not corrupt persisted results for other profiles on reload", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const p2 = makeVless({ meta: { id: "p2" } });
+      const measuredAt = 1_700_000_000_000;
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: { ping: 123, speed: null, pingMeasuredAt: measuredAt, speedMeasuredAt: null },
+            p2: { ping: 200, speed: null, pingMeasuredAt: measuredAt, speedMeasuredAt: null },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1, p2] }));
+      await useAppStore.getState().hydrate();
+
+      bridge.ping.mockResolvedValueOnce(0);
+      await useAppStore.getState().testProfile("p1", "tcpPing");
+
+      bridge.readState.mockResolvedValue(makeState({ profiles: [p1, p2] }));
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.p2).toEqual({
+        ping: 200,
+        speed: null,
+        pingMeasuredAt: measuredAt,
+        speedMeasuredAt: null,
+        pingRestored: true,
+        speedRestored: false,
+      });
+      const p1Result = useAppStore.getState().testResults.p1;
+      expect(p1Result?.ping ?? null).toBeNull();
+      expect(p1Result?.pingMeasuredAt ?? null).toBeNull();
+    });
   });
 });
