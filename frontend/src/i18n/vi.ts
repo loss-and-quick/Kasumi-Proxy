@@ -1192,7 +1192,7 @@ const vi = {
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
   "store.write.pendingWritesUnreadable":
-    "Không đọc được các thay đổi đã lưu. Hãy thử xóa dữ liệu ứng dụng.",
+    "Không đọc được các thay đổi đã lưu; hãy thử lại khi bộ nhớ đọc được, vì xóa dữ liệu ứng dụng sẽ xóa ID thử lại đã lưu.",
   "store.routingEditNoRestart":
     "Tuyến của hồ sơ đang chạy không bị ảnh hưởng — không cần khởi động lại",
   "store.service.restarted": "Đã khởi động lại",

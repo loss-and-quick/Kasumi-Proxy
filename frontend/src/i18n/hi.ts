@@ -1183,7 +1183,8 @@ const hi = {
   "store.service.selectActiveFirst": "पहले एक सक्रिय प्रोफ़ाइल चुनें",
   "store.service.error": "सेवा त्रुटि: {error}",
   "store.write.failed": "सहेजा नहीं जा सका: {error}",
-  "store.write.pendingWritesUnreadable": "सहेजे गए बदलाव नहीं पढ़े जा सके। ऐप डेटा साफ़ करके देखें।",
+  "store.write.pendingWritesUnreadable":
+    "सहेजे गए बदलाव नहीं पढ़े जा सके; स्टोरेज पढ़ने योग्य होने पर फिर कोशिश करें, क्योंकि ऐप डेटा साफ़ करने से सहेजे गए रीट्राई ID हट जाते हैं।",
   "store.routingEditNoRestart": "सक्रिय प्रोफ़ाइल का रूट नहीं बदला — पुनरारंभ की आवश्यकता नहीं",
   "store.service.restarted": "पुनः प्रारंभ किया गया",
   "store.service.stoppedProfileRemoved": "सेवा रोक दी गई क्योंकि सक्रिय प्रोफ़ाइल हटा दी गई थी",

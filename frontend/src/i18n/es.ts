@@ -1235,7 +1235,7 @@ const es = {
   "store.service.error": "Error del servicio: {error}",
   "store.write.failed": "No se pudo guardar: {error}",
   "store.write.pendingWritesUnreadable":
-    "No se pudieron leer los cambios guardados. Prueba a borrar los datos de la aplicación.",
+    "No se pudieron leer los cambios guardados; reintenta cuando el almacenamiento sea legible, ya que borrar los datos de la app elimina los ID de reintento guardados.",
   "store.routingEditNoRestart":
     "La ruta del perfil en ejecución no cambia: no hace falta reiniciar",
   "store.service.restarted": "Reiniciado",

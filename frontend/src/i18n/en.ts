@@ -1236,7 +1236,8 @@ const en = {
   "store.service.selectActiveFirst": "Select an active profile first",
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
-  "store.write.pendingWritesUnreadable": "Couldn't read saved changes. Try clearing the app data.",
+  "store.write.pendingWritesUnreadable":
+    "Couldn't read saved changes; retry when storage is readable, as clearing app data removes saved retry IDs.",
   "store.routingEditNoRestart": "The running profile's route is untouched — no restart needed",
   "store.service.restarted": "Restarted",
   "store.service.stoppedProfileRemoved": "Service stopped because the active profile was removed",
