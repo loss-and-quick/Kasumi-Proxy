@@ -1700,6 +1700,19 @@ pub fn parse_share_links(text: &str, group_id: Option<&str>) -> Vec<Profile> {
         .collect()
 }
 
+/// Parse share links and drop profiles whose protocol is unavailable on the target.
+pub fn parse_share_links_available(
+    text: &str,
+    group_id: Option<&str>,
+    unavailable: &[crate::profile::Protocol],
+) -> Vec<Profile> {
+    let mut profiles = parse_share_links(text, group_id);
+    if !unavailable.is_empty() {
+        profiles.retain(|p| !unavailable.contains(&p.protocol()));
+    }
+    profiles
+}
+
 // ======================= build =======================
 
 /// Why a profile cannot be exported as a share link.
@@ -2381,5 +2394,17 @@ mod tests {
         );
         let p = parse_share_link(&vmess, None).unwrap();
         assert_eq!(p.tls().unwrap().security, Security::None);
+    }
+
+    #[test]
+    fn parse_share_links_available_filters_unavailable_protocols() {
+        let text = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp#ok\n\
+                    trojan://pw@example.com:443#trojan";
+        let all = parse_share_links(text, None);
+        assert_eq!(all.len(), 2);
+
+        let filtered = parse_share_links_available(text, None, &[crate::profile::Protocol::Trojan]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].protocol(), crate::profile::Protocol::Vless);
     }
 }

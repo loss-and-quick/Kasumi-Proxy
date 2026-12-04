@@ -201,6 +201,16 @@ pub fn subscription_fetch_url(url: &str) -> Result<Cow<'_, str>, LinkDecryptErro
     }
 }
 
+/// Decrypt an encrypted subscription link and return the plain fetch URL.
+pub fn reveal_subscription_url(url: &str) -> Result<String, String> {
+    if !is_encrypted_url(url) {
+        return Err("not an encrypted link".into());
+    }
+    subscription_fetch_url(url)
+        .map(|s| s.into_owned())
+        .map_err(|e| e.to_string())
+}
+
 /// An import sorted by kind, for the add sheet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -692,5 +702,11 @@ mod tests {
         assert!(r.subscriptions.is_empty());
         assert_eq!(r.share_text, "https://a.example/s and some words");
         assert_eq!(resolve_import_text("  \n "), ResolvedImport::default());
+    }
+
+    #[test]
+    fn reveal_subscription_url_rejects_plain_links() {
+        let err = reveal_subscription_url("https://example.com/sub").unwrap_err();
+        assert_eq!(err, "not an encrypted link");
     }
 }

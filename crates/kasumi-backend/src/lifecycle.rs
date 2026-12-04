@@ -136,37 +136,11 @@ pub async fn resolve_and_write_config(
 
 // ---------- geo assets (geodat2srs) ----------
 
-/// The geo asset `.dat` basenames a built core config requires to run.
-pub fn required_geo_assets(engine: CoreEngine, cfg_text: &str) -> HashSet<&'static str> {
-    let mut needed = HashSet::new();
-    match engine {
-        CoreEngine::SingBox => {
-            let srs = referenced_srs(cfg_text);
-            for name in srs {
-                if name.starts_with("geosite-") {
-                    needed.insert("geosite.dat");
-                } else if name.starts_with("geoip-") {
-                    needed.insert("geoip.dat");
-                }
-            }
-        }
-        CoreEngine::Xray => {
-            if cfg_text.contains("\"geosite:")
-                || cfg_text.contains("\"ext:geosite.dat:")
-                || cfg_text.contains("\"geosite.dat\"")
-            {
-                needed.insert("geosite.dat");
-            }
-            if cfg_text.contains("\"geoip:")
-                || cfg_text.contains("\"!geoip:")
-                || cfg_text.contains("\"ext:geoip.dat:")
-                || cfg_text.contains("\"geoip.dat\"")
-            {
-                needed.insert("geoip.dat");
-            }
-        }
-    }
-    needed
+pub use kasumi_core::readiness::{referenced_srs, required_geo_assets};
+
+/// Matches a `"path": "…/foo.srs"` value in a config.
+fn srs_path_re() -> Regex {
+    Regex::new(r#""path":\s*"([^"]*\.srs)""#).unwrap()
 }
 
 /// Find which geo asset files required by the config are missing on the platform.
@@ -202,21 +176,6 @@ pub fn validate_geo_assets(
         "missing required geo asset(s): {}",
         missing.join(", ")
     )))
-}
-
-/// Matches a `"path": "…/foo.srs"` value in a config.
-fn srs_path_re() -> Regex {
-    Regex::new(r#""path":\s*"([^"]*\.srs)""#).unwrap()
-}
-
-/// The `.srs` basenames a sing-box config references (e.g. `geosite-ru.srs`).
-pub fn referenced_srs(cfg_text: &str) -> HashSet<String> {
-    let re = srs_path_re();
-    re.captures_iter(cfg_text)
-        .filter_map(|c| c.get(1))
-        .filter_map(|m| m.as_str().rsplit(['/', '\\']).next())
-        .map(str::to_owned)
-        .collect()
 }
 
 async fn list_srs(dir: &Path, prefix: &str) -> Vec<String> {
