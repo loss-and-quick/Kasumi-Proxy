@@ -458,6 +458,31 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
     }
 }
 
+/// Apply one mutation to `prev` and return the canonical next state: validate,
+/// apply the intent, reject a newly introduced local-port collision, then run the
+/// write fixups. A backup import also stamps the current schema version so every
+/// shell persists the same restored state.
+pub fn run_mutation_in_memory(
+    prev: &AppState,
+    intent: &MutationIntent,
+    supports_proxy_modes: bool,
+) -> Result<AppState, String> {
+    validate_mutation(prev, intent)?;
+    let mut next = prev.clone();
+    apply_mutation(&mut next, intent);
+    if let Some(clash) = next
+        .settings
+        .new_port_collision(&prev.settings, supports_proxy_modes)
+    {
+        return Err(clash.to_string());
+    }
+    crate::state::apply_write_fixups(&mut next);
+    if matches!(intent, MutationIntent::ImportBackup { .. }) {
+        next.schema_version = crate::migrate::SCHEMA_VERSION;
+    }
+    Ok(next)
+}
+
 /// Apply one [`MutationIntent`] to `state` in place. Pure: no I/O. Invariants that
 /// span the edit (dangling `active_id`, orphaned-group profiles) are left to the
 /// write-side middleware chain, which runs after this.
@@ -1058,6 +1083,14 @@ pub fn provider_configs_count(state: &AppState, sub_id: &str) -> u32 {
     };
     u32::try_from(crate::sub_changes::provider_configs_of(&state.profiles, sub).count())
         .unwrap_or(u32::MAX)
+}
+
+/// Ownership details for a subscription, computed from the canonical state.
+pub fn sub_ownership_info(state: &AppState, sub_id: &str) -> crate::contract::SubOwnershipInfo {
+    crate::contract::SubOwnershipInfo {
+        empty_owned_group: owned_group_left_empty(state, sub_id),
+        provider_config_count: provider_configs_count(state, sub_id),
+    }
 }
 
 /// A group made for a subscription carries its name until the user renames the
