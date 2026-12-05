@@ -5,10 +5,14 @@ use std::collections::HashSet;
 
 use regex::Regex;
 
+use crate::chain::chain_hops;
 use crate::contract::{ReadinessIssue, ReadinessReport};
 use crate::core::resolve_core;
-use crate::enums::CoreEngine;
-use crate::profile::Profile;
+use crate::core_config::build_core_config;
+use crate::data_path_plan::HostTraits;
+use crate::enums::{CoreEngine, wire_value};
+use crate::profile::{Profile, Protocol};
+use crate::route::resolve_route;
 use crate::state::AppState;
 
 /// The geo asset `.dat` basenames a built core config requires to run.
@@ -165,6 +169,102 @@ pub fn no_active_profile_report(profile_id: Option<String>) -> ReadinessReport {
     }
 }
 
+/// A profile, or a hop of its chain, whose protocol this platform's cores can't
+/// run fails here with the reason rather than as a core that dies on startup.
+pub fn refuse_unavailable(
+    profile: &Profile,
+    profiles: &[Profile],
+    unavailable: &[Protocol],
+) -> Result<(), String> {
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    let hops = chain_hops(profile, profiles).unwrap_or_default();
+    match std::iter::once(profile)
+        .chain(hops)
+        .find(|p| unavailable.contains(&p.protocol()))
+    {
+        Some(p) => Err(unavailable_reason(p)),
+        None => Ok(()),
+    }
+}
+
+fn unavailable_reason(p: &Profile) -> String {
+    let name = &p.meta().remarks;
+    match p.protocol() {
+        Protocol::Naive => format!(
+            "\"{name}\" is a Naive profile, which can't run on this device: \
+             Naive isn't available on Android, where the bundled sing-box is built without it"
+        ),
+        other => format!(
+            "\"{name}\" uses {}, which this device's cores can't run",
+            wire_value(&other)
+        ),
+    }
+}
+
+/// Geo asset `.dat` basenames required by `cfg_text` that `has_asset` reports absent, sorted.
+pub fn missing_geo_assets(
+    engine: CoreEngine,
+    cfg_text: &str,
+    mut has_asset: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let needed = required_geo_assets(engine, cfg_text);
+    if needed.is_empty() {
+        return Vec::new();
+    }
+    let mut missing: Vec<String> = needed
+        .into_iter()
+        .filter(|filename| !has_asset(filename))
+        .map(str::to_owned)
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// Run the full startup readiness check for `profile_id` (or `state.active_id`):
+/// profile resolution, port collision, core conflict, unavailable-protocol check,
+/// config build + platform tuning, and optional geo-asset presence check.
+pub fn check_readiness_with(
+    state: &AppState,
+    profile_id: Option<&str>,
+    host: HostTraits,
+    unavailable: &[Protocol],
+    srs_dir: &str,
+    tune: impl FnOnce(CoreEngine, &mut serde_json::Value),
+    check_assets: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<ReadinessReport, String> {
+    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
+        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
+            check.set_config_error(msg);
+        } else {
+            let rules = resolve_route(state, profile);
+            match build_core_config(
+                profile,
+                &state.settings,
+                &rules,
+                &state.profiles,
+                srs_dir,
+                host,
+            ) {
+                Ok(mut built) => {
+                    tune(engine, &mut built.config);
+                    if let Some(has_asset) = check_assets {
+                        let cfg_text = serde_json::to_string_pretty(&built.config)
+                            .map_err(|e| e.to_string())?;
+                        check.set_missing_geo_assets(missing_geo_assets(
+                            engine, &cfg_text, has_asset,
+                        ));
+                    }
+                }
+                Err(msg) => check.set_config_error(msg),
+            }
+        }
+    }
+    Ok(check.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +370,233 @@ mod tests {
             i,
             ReadinessIssue::MissingGeoAssets { assets } if assets == &vec!["geosite.dat".to_string()]
         )));
+    }
+
+    #[test]
+    fn refuse_unavailable_checks_direct_profile_and_chain_hops() {
+        use crate::share::parse_share_link;
+
+        let naive = parse_share_link("naive+https://u:p@n.example:443#NaiveNode", None).unwrap();
+        let tuic =
+            parse_share_link("tuic://u:pw@t.example:443?sni=t.example#TuicNode", None).unwrap();
+        let mut exit_via_naive = parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls#Exit",
+            None,
+        )
+        .unwrap();
+        exit_via_naive.meta_mut().via = Some(naive.meta().id.clone());
+
+        let mut exit_via_tuic = exit_via_naive.clone();
+        exit_via_tuic.meta_mut().id = "exit-tuic".into();
+        exit_via_tuic.meta_mut().via = Some(tuic.meta().id.clone());
+
+        let profiles = vec![
+            naive.clone(),
+            tuic.clone(),
+            exit_via_naive.clone(),
+            exit_via_tuic.clone(),
+        ];
+
+        assert!(refuse_unavailable(&naive, &profiles, &[]).is_ok());
+        assert!(refuse_unavailable(&exit_via_naive, &profiles, &[Protocol::Tuic]).is_ok());
+
+        let err_naive = refuse_unavailable(&naive, &profiles, &[Protocol::Naive]).unwrap_err();
+        assert!(err_naive.contains("\"NaiveNode\""));
+        assert!(err_naive.contains("Naive isn't available on Android"));
+
+        let err_tuic = refuse_unavailable(&tuic, &profiles, &[Protocol::Tuic]).unwrap_err();
+        assert_eq!(
+            err_tuic,
+            "\"TuicNode\" uses tuic, which this device's cores can't run"
+        );
+
+        let err_hop_naive =
+            refuse_unavailable(&exit_via_naive, &profiles, &[Protocol::Naive]).unwrap_err();
+        assert!(err_hop_naive.contains("\"NaiveNode\""));
+        assert!(err_hop_naive.contains("Naive isn't available on Android"));
+
+        let err_hop_tuic =
+            refuse_unavailable(&exit_via_tuic, &profiles, &[Protocol::Tuic]).unwrap_err();
+        assert_eq!(
+            err_hop_tuic,
+            "\"TuicNode\" uses tuic, which this device's cores can't run"
+        );
+    }
+
+    #[test]
+    fn missing_geo_assets_filters_and_sorts() {
+        let xray_cfg = r#"{"routing":{"rules":[{"domain":["geosite:ru"]},{"ip":["geoip:cn"]}]}}"#;
+        assert_eq!(
+            missing_geo_assets(CoreEngine::Xray, xray_cfg, |_| false),
+            vec!["geoip.dat".to_string(), "geosite.dat".to_string()]
+        );
+        assert_eq!(
+            missing_geo_assets(CoreEngine::Xray, xray_cfg, |f| f == "geoip.dat"),
+            vec!["geosite.dat".to_string()]
+        );
+        assert!(missing_geo_assets(CoreEngine::Xray, xray_cfg, |_| true).is_empty());
+
+        let sb_cfg = r#"{"route":{"rule_set":[{"path":"/srs/geosite-ru.srs"},{"path":"/srs/geoip-ru.srs"}]}}"#;
+        assert_eq!(
+            missing_geo_assets(CoreEngine::SingBox, sb_cfg, |f| f == "geosite.dat"),
+            vec!["geoip.dat".to_string()]
+        );
+
+        let plain_cfg = r#"{"routing":{"rules":[{"domain":["example.com"]}]}}"#;
+        assert!(missing_geo_assets(CoreEngine::Xray, plain_cfg, |_| false).is_empty());
+    }
+
+    #[test]
+    fn check_readiness_with_covers_all_outcomes() {
+        use crate::data_path_plan::TEST_HOST;
+        use crate::route::{RouteBlockRef, RuleBlock};
+        use crate::share::parse_share_link;
+        use crate::state::{RoutingMode, RoutingRule};
+
+        let vless = parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni=s#Vless",
+            None,
+        )
+        .unwrap();
+        let naive = parse_share_link("naive+https://u:p@n.example:443#Naive", None).unwrap();
+        let bad_custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "bad-custom", "remarks": "BadCustom", "groupId": "g-main" },
+            "raw": "{not json",
+        }))
+        .unwrap();
+
+        // 1. Unavailable protocol error skips config build and tune.
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![naive.clone()];
+        state.active_id = Some(naive.meta().id.clone());
+        let mut tuned = false;
+        let mut has_asset = |_: &str| false;
+        let report = check_readiness_with(
+            &state,
+            None,
+            TEST_HOST,
+            &[Protocol::Naive],
+            "",
+            |_, _| tuned = true,
+            Some(&mut has_asset),
+        )
+        .unwrap();
+        assert!(!tuned);
+        assert!(!report.ok);
+        assert_eq!(report.engine, Some(CoreEngine::SingBox));
+        assert!(matches!(
+            report.issues.as_slice(),
+            [ReadinessIssue::ConfigError { message }] if message.contains("Naive isn't available on Android")
+        ));
+
+        // 2. Config build error skips tune and reports ConfigError.
+        state.profiles = vec![bad_custom.clone()];
+        state.active_id = Some(bad_custom.meta().id.clone());
+        let mut tuned = false;
+        let report = check_readiness_with(
+            &state,
+            None,
+            TEST_HOST,
+            &[],
+            "",
+            |_, _| tuned = true,
+            Some(&mut has_asset),
+        )
+        .unwrap();
+        assert!(!tuned);
+        assert!(!report.ok);
+        assert_eq!(report.engine, Some(CoreEngine::Xray));
+        assert!(matches!(
+            report.issues.as_slice(),
+            [ReadinessIssue::ConfigError { .. }]
+        ));
+
+        // 3. Missing geo assets runs tune and reports MissingGeoAssets.
+        let mut geo_state = crate::state::default_app_state();
+        geo_state.profiles = vec![vless.clone()];
+        geo_state.active_id = Some(vless.meta().id.clone());
+        geo_state.settings.routing_mode = RoutingMode::Rules;
+        geo_state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![RoutingRule {
+                id: "r1".into(),
+                remarks: "geo".into(),
+                enabled: true,
+                outbound_tag: "direct".into(),
+                domain: Some(vec!["geosite:ru".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        }];
+        geo_state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+
+        let mut tuned = false;
+        let mut missing_all = |_: &str| false;
+        let report = check_readiness_with(
+            &geo_state,
+            None,
+            TEST_HOST,
+            &[],
+            "",
+            |_, _| tuned = true,
+            Some(&mut missing_all),
+        )
+        .unwrap();
+        assert!(tuned);
+        assert!(!report.ok);
+        assert_eq!(
+            report.issues,
+            vec![ReadinessIssue::MissingGeoAssets {
+                assets: vec!["geosite.dat".into()]
+            }]
+        );
+
+        // 4. check_assets: None skips asset check even when geo rules are present.
+        let mut tuned = false;
+        let report = check_readiness_with(
+            &geo_state,
+            None,
+            TEST_HOST,
+            &[],
+            "",
+            |_, _| tuned = true,
+            None,
+        )
+        .unwrap();
+        assert!(tuned);
+        assert!(report.ok);
+        assert!(report.issues.is_empty());
+
+        // 5. Clean ok when assets are present (or none needed).
+        let mut clean_state = crate::state::default_app_state();
+        clean_state.profiles = vec![vless.clone()];
+        clean_state.active_id = Some(vless.meta().id.clone());
+        let mut tuned_engine = None;
+        let mut present_all = |_: &str| true;
+        let report = check_readiness_with(
+            &clean_state,
+            None,
+            TEST_HOST,
+            &[],
+            "",
+            |engine, _| tuned_engine = Some(engine),
+            Some(&mut present_all),
+        )
+        .unwrap();
+        assert_eq!(tuned_engine, Some(CoreEngine::Xray));
+        assert!(report.ok);
+        assert!(report.issues.is_empty());
+        assert_eq!(report.engine, Some(CoreEngine::Xray));
     }
 }
