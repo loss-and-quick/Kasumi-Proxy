@@ -641,7 +641,6 @@ async fn apply(
     .ok()?;
     let mut next = out.state;
     let refreshed = out.refreshed_ids;
-
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
     let _ = crate::commands::persist_with_chain(platform, &current, &mut next).await;

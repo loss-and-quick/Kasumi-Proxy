@@ -9,7 +9,7 @@ use fancy_regex::Regex;
 use crate::custom_sanitize::{differs_only_in_reality_pick, provider_outbounds_identity};
 use crate::enums::Security;
 use crate::profile::{CustomOrigin, Profile};
-use crate::state::{BASE_GROUP_ID, Subscription};
+use crate::state::{AppState, BASE_GROUP_ID, Subscription};
 
 /// A compiled profile filter (a leading `(?i)` selects case-insensitive).
 #[derive(Debug)]
@@ -424,6 +424,99 @@ pub fn repoint_dropped_via(profiles: &mut [Profile], replaced: &HashMap<String, 
         .collect();
     for (p, via) in profiles.iter_mut().zip(next) {
         p.meta_mut().via = via;
+    }
+}
+
+/// Dedup profiles in `scope` and repoint every surviving reference to a dropped copy
+/// at the copy that stayed. The replacement map is the dedup's own answer, so two
+/// copies that differ only in meta still resolve to the right survivor. A no-op when
+/// nothing was deduplicated.
+pub fn dedup_profiles_in_state(
+    state: &mut AppState,
+    active_id: Option<&str>,
+    scope: DedupScope<'_>,
+) {
+    let (kept, replaced) = deduplicate_profiles_scoped_with_map(&state.profiles, active_id, scope);
+    if replaced.is_empty() {
+        return;
+    }
+    state.profiles = kept;
+    repoint_dropped_profile_refs(state, &replaced);
+}
+
+/// Repoint every profile-id reference in `state` that names a dropped duplicate to
+/// the surviving copy named by `replaced` (dropped id -> kept id).
+///
+/// This covers every place an `AppState` can name a profile id: profile `via`
+/// chain links, route profile pins (`routes[*].profiles`), route `final_outbound`,
+/// rule-block rule `outbound_tag`s, legacy flat `routing_rules[*].outbound_tag`s,
+/// and `active_id`.
+///
+/// Precedence for route profile pins: when a dropped duplicate is pinned but its
+/// surviving copy is already pinned somewhere in any route, the survivor's own pin
+/// wins and the duplicate's pin is dropped. This keeps a single route ownership for
+/// the survivor instead of creating two routes pointing at the same profile. When
+/// the survivor is not pinned anywhere, the duplicate's pin is moved to the
+/// survivor.
+pub fn repoint_dropped_profile_refs(state: &mut AppState, replaced: &HashMap<String, String>) {
+    if replaced.is_empty() {
+        return;
+    }
+
+    repoint_dropped_via(&mut state.profiles, replaced);
+
+    if let Some(id) = state.active_id.as_deref()
+        && let Some(kept) = replaced.get(id)
+    {
+        state.active_id = Some(kept.clone());
+    }
+
+    // A survivor that is already pinned keeps its own pin; a dropped copy's pin only
+    // moves to the survivor when the survivor is not pinned anywhere yet.
+    let survivor_already_pinned: HashSet<String> = state
+        .routes
+        .iter()
+        .flat_map(|r| r.profiles.iter())
+        .filter(|id| !replaced.contains_key(id.as_str()))
+        .cloned()
+        .collect();
+    let mut emitted: HashSet<String> = HashSet::new();
+    for route in &mut state.routes {
+        let mut next = Vec::with_capacity(route.profiles.len());
+        for id in std::mem::take(&mut route.profiles) {
+            if let Some(kept) = replaced.get(&id) {
+                if survivor_already_pinned.contains(kept) || !emitted.insert(kept.clone()) {
+                    continue;
+                }
+                next.push(kept.clone());
+            } else if emitted.insert(id.clone()) {
+                next.push(id);
+            }
+            // else: duplicate pin, drop.
+        }
+        route.profiles = next;
+    }
+
+    for route in &mut state.routes {
+        if let Some(kept) = replaced.get(&route.final_outbound) {
+            route.final_outbound = kept.clone();
+        }
+    }
+
+    for rule in state
+        .rule_blocks
+        .iter_mut()
+        .flat_map(|b| b.rules.iter_mut())
+    {
+        if let Some(kept) = replaced.get(&rule.outbound_tag) {
+            rule.outbound_tag = kept.clone();
+        }
+    }
+
+    for rule in &mut state.routing_rules {
+        if let Some(kept) = replaced.get(&rule.outbound_tag) {
+            rule.outbound_tag = kept.clone();
+        }
     }
 }
 
@@ -967,6 +1060,203 @@ mod tests {
         // No scope → dedup across everything (only first endpoint survives).
         let (kept_all, _) = deduplicate_profiles_scoped(&[a, b, c], None, DedupScope::All);
         assert_eq!(kept_all.len(), 1);
+    }
+
+    fn route(id: &str, profiles: &[&str], final_outbound: &str) -> crate::route::Route {
+        crate::route::Route {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            profiles: profiles.iter().map(|s| (*s).to_string()).collect(),
+            groups: Vec::new(),
+            blocks: vec![crate::route::RouteBlockRef {
+                block_id: "b1".into(),
+                enabled: true,
+            }],
+            final_outbound: final_outbound.into(),
+            source_sub_id: None,
+        }
+    }
+
+    fn rule(id: &str, outbound_tag: &str) -> crate::state::RoutingRule {
+        crate::state::RoutingRule {
+            id: id.into(),
+            remarks: String::new(),
+            enabled: true,
+            outbound_tag: outbound_tag.into(),
+            domain: None,
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        }
+    }
+
+    fn assert_no_stale_profile_ref(state: &AppState, stale: &str) {
+        assert!(
+            !state.profiles.iter().any(|p| p.meta().id == stale),
+            "stale profile still present"
+        );
+        assert_ne!(state.active_id.as_deref(), Some(stale));
+        for p in &state.profiles {
+            assert_ne!(
+                p.meta().via.as_deref(),
+                Some(stale),
+                "stale via in {}",
+                p.meta().id
+            );
+        }
+        for r in &state.routes {
+            assert!(
+                !r.profiles.iter().any(|id| id == stale),
+                "stale route pin in {}",
+                r.id
+            );
+            assert_ne!(r.final_outbound, stale, "stale finalOutbound in {}", r.id);
+        }
+        for b in &state.rule_blocks {
+            for rule in &b.rules {
+                assert_ne!(
+                    rule.outbound_tag, stale,
+                    "stale outboundTag in block {} rule {}",
+                    b.id, rule.id
+                );
+            }
+        }
+        for rule in &state.routing_rules {
+            assert_ne!(rule.outbound_tag, stale, "stale legacy outboundTag");
+        }
+    }
+
+    #[test]
+    fn refresh_dedup_repoints_rule_and_final_outbound_to_survivor() {
+        // Existing manual hop (survivor) and a sub-owned old copy. The refresh
+        // recreates the sub copy under a new id; dedup collapses it against the
+        // manual survivor. A rule and a route final outbound that ended up naming
+        // the fresh duplicate must name the survivor after dedup.
+        let mut manual = p("trojan://pw@hop.example:443#Manual%20Hop");
+        manual.meta_mut().id = "manual-hop".into();
+        manual.meta_mut().group_id = "g-main".into();
+        let mut old = p("trojan://pw@hop.example:443#Hop");
+        old.meta_mut().id = "old-hop".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        old.meta_mut().group_id = "g-main".into();
+
+        let s = sub("s1", Some("g-main"));
+
+        // Refresh creates a fresh copy (new id) of the same endpoint. Same remarks as
+        // the old sub profile so the refresh identity match resolves it; different
+        // remarks from the manual copy so the dedup relies on the config key, not name.
+        let fresh = vec![p("trojan://pw@hop.example:443#Hop")];
+        let mapped = map_fetched_subscription_profiles(&fresh, &s, &profile_filter_regex(""));
+
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![manual.clone(), old.clone()];
+        state.subscriptions = vec![s.clone()];
+        state.rule_blocks = vec![crate::route::RuleBlock {
+            id: "b1".into(),
+            name: "Main".into(),
+            rules: vec![rule("r1", "old-hop")],
+            source_sub_id: None,
+        }];
+        state.routes = vec![
+            crate::route::default_route(),
+            route("route-work", &[], "old-hop"),
+        ];
+
+        let res = apply_subscription_profiles(
+            &state.profiles,
+            &state.subscriptions,
+            state.active_id.as_deref(),
+            &s,
+            &mapped,
+            "now",
+        );
+        let old_profiles = std::mem::replace(&mut state.profiles, res.profiles);
+        state.subscriptions = res.subscriptions;
+        state.active_id = res.active_id;
+        let refreshed = refreshed_ids(&old_profiles, &s.id, s.group_id.as_deref(), &mapped);
+        crate::route::repoint_profile_ids(&mut state, &|id| {
+            refreshed
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Some(id.to_owned()))
+        });
+
+        // After refresh repoint (before dedup) the refs name the fresh id.
+        let fresh_id = state
+            .profiles
+            .iter()
+            .find(|p| p.meta().id != "manual-hop")
+            .unwrap()
+            .meta()
+            .id
+            .clone();
+        assert_eq!(state.rule_blocks[0].rules[0].outbound_tag, fresh_id);
+        assert_eq!(state.routes[1].final_outbound, fresh_id);
+
+        let active_id = state.active_id.clone();
+        dedup_profiles_in_state(
+            &mut state,
+            active_id.as_deref(),
+            DedupScope::for_subscription_group(s.group_id.as_deref()),
+        );
+        crate::state::apply_write_fixups(&mut state);
+
+        assert!(state.profiles.iter().any(|p| p.meta().id == "manual-hop"));
+        assert!(!state.profiles.iter().any(|p| p.meta().id == fresh_id));
+        assert_eq!(state.rule_blocks[0].rules[0].outbound_tag, "manual-hop");
+        assert_eq!(state.routes[1].final_outbound, "manual-hop");
+        assert_no_stale_profile_ref(&state, &fresh_id);
+        assert_no_stale_profile_ref(&state, "old-hop");
+    }
+
+    #[test]
+    fn dedup_repoints_route_pin_and_drops_duplicate_when_survivor_already_pinned() {
+        // The survivor is already pinned to route A. The duplicate is pinned to
+        // route B. After dedup the survivor's own pin (route A) wins and the
+        // duplicate's pin is dropped, so no two routes point at the same profile.
+        let mut survivor = p("trojan://pw@hop.example:443#Hop");
+        survivor.meta_mut().id = "survivor".into();
+        survivor.meta_mut().group_id = "g-main".into();
+        let mut dup = p("trojan://pw@hop.example:443#Hop-dup");
+        dup.meta_mut().id = "dup".into();
+        dup.meta_mut().group_id = "g-main".into();
+
+        let mut state = crate::state::default_app_state();
+        state.profiles = vec![survivor, dup];
+        state.rule_blocks = vec![crate::route::RuleBlock {
+            id: "b1".into(),
+            name: "Main".into(),
+            rules: vec![rule("r1", "dup")],
+            source_sub_id: None,
+        }];
+        state.routes = vec![
+            crate::route::default_route(),
+            route("route-a", &["survivor"], "proxy"),
+            route("route-b", &["dup"], "dup"),
+        ];
+
+        dedup_profiles_in_state(&mut state, None, DedupScope::Group("g-main"));
+        crate::state::apply_write_fixups(&mut state);
+
+        assert!(state.profiles.iter().any(|p| p.meta().id == "survivor"));
+        assert!(!state.profiles.iter().any(|p| p.meta().id == "dup"));
+        let a = state.routes.iter().find(|r| r.id == "route-a").unwrap();
+        let b = state.routes.iter().find(|r| r.id == "route-b").unwrap();
+        assert_eq!(a.profiles, vec!["survivor".to_string()]);
+        assert!(
+            b.profiles.is_empty(),
+            "duplicate pin must not steal survivor's route"
+        );
+        // The rule/outbound ref is repointed (single-valued, no pin conflict).
+        assert_eq!(state.rule_blocks[0].rules[0].outbound_tag, "survivor");
+        // The route final_outbound is repointed too.
+        assert_eq!(b.final_outbound, "survivor");
+        assert_no_stale_profile_ref(&state, "dup");
     }
 
     #[test]
