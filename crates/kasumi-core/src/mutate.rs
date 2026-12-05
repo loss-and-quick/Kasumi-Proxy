@@ -546,10 +546,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             active_id,
             group_id,
         } => {
-            let scope = match group_id.as_deref() {
-                Some(g) => DedupScope::Group(g),
-                None => DedupScope::All,
-            };
+            let scope = DedupScope::for_manual_dedup(group_id.as_deref());
             let (kept, _) =
                 deduplicate_profiles_scoped(&state.profiles, active_id.as_deref(), scope);
             state.profiles = kept;

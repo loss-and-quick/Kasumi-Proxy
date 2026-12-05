@@ -447,6 +447,8 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 &fetched_at,
                 SubApplyOptions {
                     dedup_scope: DedupScope::for_subscription_group(sub.group_id.as_deref()),
+                    // The WASM request has no unavailable-protocol inventory field;
+                    // adding one would be a contract addition, not this refactor.
                     unavailable_protocols: &[],
                     withhold_unavailable: false,
                     allow_provider_configs: sub.allow_provider_configs,

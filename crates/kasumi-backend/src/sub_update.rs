@@ -37,6 +37,7 @@ use kasumi_core::sub_changes::{
 };
 use kasumi_core::sub_ingest::{
     IngestError, IngestInput, StoredSubMeta, ingest, limits, record_after, stored_for_url,
+    withhold_unavailable_profiles,
 };
 use kasumi_core::sub_policy::{apply_auto, effective_interval_minutes};
 
@@ -431,7 +432,7 @@ async fn fetch_and_map(
     };
     // The stored meta stays keyed by the link as saved; the fragment and `?key=`
     // are read from the URL it leads to.
-    let ingested = ingest(&IngestInput {
+    let mut ingested = ingest(&IngestInput {
         url: &url,
         headers: &res.headers,
         body: &res.body,
@@ -448,6 +449,7 @@ async fn fetch_and_map(
             needs_consent: matches!(e, IngestError::UnsupportedPayload(_)),
         }
     })?;
+    withhold_unavailable_profiles(&mut ingested, platform.unavailable_protocols());
     let mut warnings = ingested.warnings.clone();
     if let Some(host) = used_fallback {
         warnings.insert(0, SubWarning::UsedFallback { host });
@@ -639,13 +641,6 @@ async fn apply(
     .ok()?;
     let mut next = out.state;
     let refreshed = out.refreshed_ids;
-    if out.unavailable_profiles_withheld > 0
-        && let Some(updated) = next.subscriptions.iter_mut().find(|x| x.id == sub.id)
-    {
-        updated.warnings.push(SubWarning::UnavailableProtocols {
-            count: out.unavailable_profiles_withheld as u32,
-        });
-    }
 
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
@@ -2596,7 +2591,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backend_apply_withholds_unavailable_profiles_and_records_warning() {
+    async fn fetch_and_map_counts_unavailable_before_profile_filter() {
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[kasumi_core::profile::Protocol::Naive]);
+        let mut stored = sub("s1", "http://127.0.0.1:9/");
+        stored.filter = "(?i)keep".into();
+        // Naive would be filtered out by name, but unavailable counting happens before filter.
+        let body = "naive+https://user:pass@n.example:443#Drop\nvless://11111111-1111-1111-1111-111111111111@e.example:443?security=tls&type=tcp#Keep\n";
+        let (base, _requests) = serve(vec![http_response(200, &[], body.as_bytes())]).await;
+        stored.url = base;
+        let cookies = jar();
+        let filter = compile_subscription_filter(&stored.filter).unwrap();
+        let fetched = fetch_and_map(
+            &p,
+            &RequestIdentityDefaults::default(),
+            &cookies,
+            &stored,
+            &filter,
+            MergeMode::Full,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(fetched.mapped.len(), 1);
+        assert_eq!(fetched.mapped[0].meta().remarks, "Keep");
+        assert!(
+            fetched
+                .outcome
+                .warnings
+                .contains(&SubWarning::UnavailableProtocols { count: 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_apply_withholds_unavailable_profiles() {
         let (p, _d) = TestPlatform::new();
         p.set_unavailable(&[kasumi_core::profile::Protocol::Naive]);
         let mut state = default_app_state();
@@ -2620,11 +2647,6 @@ mod tests {
             .expect("apply succeeds");
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
-        assert!(
-            next.subscriptions[0]
-                .warnings
-                .contains(&SubWarning::UnavailableProtocols { count: 1 })
-        );
     }
 
     #[tokio::test]

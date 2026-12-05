@@ -206,6 +206,9 @@ pub fn deduplicate_profiles_with_map(
     (kept, replaced)
 }
 
+/// Group selector sent by the frontend "All profiles" view for manual dedup.
+pub const DEDUP_ALL_GROUPS_SENTINEL: &str = "all";
+
 /// Which profiles a scoped dedup compares. Making this explicit at the call site
 /// avoids the old `Option<&str>` trap where `None` silently meant "every group",
 /// which is wrong for a subscription that simply has no explicit group id (its
@@ -219,6 +222,16 @@ pub enum DedupScope<'a> {
 }
 
 impl<'a> DedupScope<'a> {
+    /// Scope for the manual "remove duplicates" action. The frontend sends
+    /// [`DEDUP_ALL_GROUPS_SENTINEL`] for the All view; a real group id scopes to
+    /// that group only.
+    pub fn for_manual_dedup(group_id: Option<&'a str>) -> Self {
+        match group_id {
+            Some(DEDUP_ALL_GROUPS_SENTINEL) | None => Self::All,
+            Some(g) => Self::Group(g),
+        }
+    }
+
     /// The dedup scope for a subscription: its own group, or the base group when
     /// it has none. A groupless subscription's profiles are stamped into the base
     /// group, so scoping to `All` would wrongly dedup copies in unrelated groups.
@@ -880,6 +893,53 @@ mod tests {
                 .as_deref(),
             Some("manual-hop")
         );
+    }
+
+    #[test]
+    fn manual_dedup_scope_recognizes_all_sentinel() {
+        assert_eq!(
+            DedupScope::for_manual_dedup(Some(DEDUP_ALL_GROUPS_SENTINEL)),
+            DedupScope::All
+        );
+        assert_eq!(DedupScope::for_manual_dedup(None), DedupScope::All);
+        assert_eq!(
+            DedupScope::for_manual_dedup(Some("g1")),
+            DedupScope::Group("g1")
+        );
+    }
+
+    #[test]
+    fn manual_dedup_all_sentinel_dedups_across_groups() {
+        let mut a = p("trojan://pw@ex.com:443#A");
+        let mut b = p("trojan://pw@ex.com:443#B");
+        let mut c = p("trojan://pw@ex.com:443#C");
+        a.meta_mut().id = "a".into();
+        a.meta_mut().group_id = "g1".into();
+        b.meta_mut().id = "b".into();
+        b.meta_mut().group_id = "g1".into();
+        c.meta_mut().id = "c".into();
+        c.meta_mut().group_id = "g2".into();
+
+        let (kept_all, _) = deduplicate_profiles_scoped(
+            &[a.clone(), b.clone(), c.clone()],
+            None,
+            DedupScope::for_manual_dedup(Some(DEDUP_ALL_GROUPS_SENTINEL)),
+        );
+        let ids: Vec<String> = kept_all.iter().map(|x| x.meta().id.clone()).collect();
+        assert_eq!(ids, vec!["a".to_string()]);
+
+        let (kept_none, _) = deduplicate_profiles_scoped(
+            &[a.clone(), b.clone(), c.clone()],
+            None,
+            DedupScope::for_manual_dedup(None),
+        );
+        let ids_none: Vec<String> = kept_none.iter().map(|x| x.meta().id.clone()).collect();
+        assert_eq!(ids_none, vec!["a".to_string()]);
+
+        let (kept_group, _) =
+            deduplicate_profiles_scoped(&[a, b, c], None, DedupScope::for_manual_dedup(Some("g1")));
+        let ids_group: Vec<String> = kept_group.iter().map(|x| x.meta().id.clone()).collect();
+        assert_eq!(ids_group, vec!["a".to_string(), "c".to_string()]);
     }
 
     #[test]
