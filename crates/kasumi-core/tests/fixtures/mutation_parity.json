@@ -506,6 +506,314 @@
       }
     },
     {
+      "name": "deduplicateProfiles repoints rule outboundTag, route finalOutbound and profile pin to survivor",
+      "state": {
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "survivor",
+              "remarks": "Manual hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "dup",
+              "remarks": "Dup hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "rb1",
+            "name": "Block",
+            "rules": [
+              {
+                "id": "rule1",
+                "remarks": "use hop",
+                "enabled": true,
+                "outboundTag": "dup",
+                "domain": [
+                  "example.com"
+                ]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [
+              {
+                "blockId": "rb1",
+                "enabled": true
+              }
+            ],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-work",
+            "name": "Work",
+            "enabled": true,
+            "profiles": [
+              "dup"
+            ],
+            "groups": [],
+            "blocks": [
+              {
+                "blockId": "rb1",
+                "enabled": true
+              }
+            ],
+            "finalOutbound": "dup"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "deduplicateProfiles",
+        "groupId": "g-main"
+      },
+      "expected": {
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "survivor",
+              "remarks": "Manual hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "rb1",
+            "name": "Block",
+            "rules": [
+              {
+                "id": "rule1",
+                "remarks": "use hop",
+                "enabled": true,
+                "outboundTag": "survivor",
+                "domain": [
+                  "example.com"
+                ]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [
+              {
+                "blockId": "rb1",
+                "enabled": true
+              }
+            ],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-work",
+            "name": "Work",
+            "enabled": true,
+            "profiles": [
+              "survivor"
+            ],
+            "groups": [],
+            "blocks": [
+              {
+                "blockId": "rb1",
+                "enabled": true
+              }
+            ],
+            "finalOutbound": "survivor"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deduplicateProfiles keeps survivor's own route pin and drops duplicate's conflicting pin",
+      "state": {
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "survivor",
+              "remarks": "Manual hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "dup",
+              "remarks": "Dup hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "rb1",
+            "name": "Block",
+            "rules": []
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-a",
+            "name": "A",
+            "enabled": true,
+            "profiles": [
+              "survivor"
+            ],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-b",
+            "name": "B",
+            "enabled": true,
+            "profiles": [
+              "dup"
+            ],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "dup"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "deduplicateProfiles",
+        "groupId": "g-main"
+      },
+      "expected": {
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          }
+        ],
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "survivor",
+              "remarks": "Manual hop",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "hop.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "rb1",
+            "name": "Block",
+            "rules": []
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-a",
+            "name": "A",
+            "enabled": true,
+            "profiles": [
+              "survivor"
+            ],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "proxy"
+          },
+          {
+            "id": "route-b",
+            "name": "B",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "survivor"
+          }
+        ]
+      }
+    },
+    {
       "name": "removeSub with deleteGroup true removes empty owned group and owned profiles",
       "state": {
         "groups": [

@@ -26,8 +26,7 @@ use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
 };
 use crate::sub_apply::{
-    DedupScope, deduplicate_profiles_scoped, migrate_profiles_to_new_group,
-    remove_profiles_by_sub_id,
+    DedupScope, dedup_profiles_in_state, migrate_profiles_to_new_group, remove_profiles_by_sub_id,
 };
 use crate::sub_changes::{
     import_routing_link, remove_provider_routing, resolve_changes, withdraw_provider_configs,
@@ -547,9 +546,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             group_id,
         } => {
             let scope = DedupScope::for_manual_dedup(group_id.as_deref());
-            let (kept, _) =
-                deduplicate_profiles_scoped(&state.profiles, active_id.as_deref(), scope);
-            state.profiles = kept;
+            dedup_profiles_in_state(state, active_id.as_deref(), scope);
         }
 
         MutationIntent::AddGroup { id, name, sub_id } => {

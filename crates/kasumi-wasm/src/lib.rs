@@ -1254,4 +1254,184 @@ mod tests {
             serde_json::to_value(&pipeline.state).unwrap()
         );
     }
+    #[test]
+    fn apply_subscription_dedup_repoints_rule_final_outbound_and_pin() {
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        state.groups.push(Group {
+            id: "g-sub".into(),
+            name: "Sub".into(),
+            sub_id: Some("s1".into()),
+        });
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-sub".into()),
+            ..Default::default()
+        });
+
+        // Manual survivor (different remarks, same config key as the refreshed copy).
+        let mut manual =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Manual%20Hop", None)
+                .unwrap();
+        manual.meta_mut().id = "manual-hop".into();
+        manual.meta_mut().group_id = "g-sub".into();
+
+        // Old sub-owned copy the refresh recreates under a new id.
+        let mut old =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        old.meta_mut().id = "old-hop".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        old.meta_mut().group_id = "g-sub".into();
+
+        state.profiles = vec![manual, old];
+        state.rule_blocks.push(RuleBlock {
+            id: "rb1".into(),
+            name: "Block".into(),
+            rules: vec![RoutingRule {
+                id: "rule1".into(),
+                remarks: "via hop".into(),
+                enabled: true,
+                outbound_tag: "old-hop".into(),
+                domain: Some(vec!["example.com".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        });
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "rb1".into(),
+            enabled: true,
+        }];
+        state.routes.push(Route {
+            id: "work".into(),
+            name: "Work".into(),
+            enabled: true,
+            profiles: vec!["old-hop".into()],
+            groups: vec![],
+            blocks: vec![kasumi_core::route::RouteBlockRef {
+                block_id: "rb1".into(),
+                enabled: true,
+            }],
+            final_outbound: "old-hop".into(),
+            source_sub_id: None,
+        });
+
+        let fresh =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Hop", None).unwrap();
+        let res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(res["ok"], true, "{}", res);
+        let next: AppState = serde_json::from_value(res["value"].clone()).unwrap();
+
+        assert_eq!(next.profiles.len(), 1);
+        assert_eq!(next.profiles[0].meta().id, "manual-hop");
+
+        let work = next.routes.iter().find(|r| r.id == "work").unwrap();
+        assert_eq!(work.final_outbound, "manual-hop");
+        assert_eq!(work.profiles, vec!["manual-hop".to_string()]);
+        assert_eq!(next.rule_blocks[0].rules[0].outbound_tag, "manual-hop");
+
+        let stale_ids = ["old-hop"];
+        for stale in stale_ids {
+            assert!(next.profiles.iter().all(|p| p.meta().id != stale));
+            assert!(
+                next.routes
+                    .iter()
+                    .all(|r| r.final_outbound != stale && !r.profiles.iter().any(|id| id == stale))
+            );
+            assert!(
+                next.rule_blocks
+                    .iter()
+                    .flat_map(|b| b.rules.iter())
+                    .all(|r| r.outbound_tag != stale)
+            );
+        }
+        // The fresh recreated id must not survive either.
+        assert!(
+            next.routes
+                .iter()
+                .all(|r| r.final_outbound == "manual-hop" || r.final_outbound == "proxy")
+        );
+    }
+
+    #[test]
+    fn manual_dedup_repoints_rule_final_outbound_and_pin() {
+        let mut state = default_app_state();
+        let mut survivor =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Manual%20Hop", None)
+                .unwrap();
+        survivor.meta_mut().id = "survivor".into();
+        survivor.meta_mut().group_id = "g-main".into();
+        let mut dup =
+            kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#Dup", None).unwrap();
+        dup.meta_mut().id = "dup".into();
+        dup.meta_mut().group_id = "g-main".into();
+
+        state.profiles = vec![survivor, dup];
+        state.rule_blocks.push(RuleBlock {
+            id: "rb1".into(),
+            name: "Block".into(),
+            rules: vec![RoutingRule {
+                id: "rule1".into(),
+                remarks: String::new(),
+                enabled: true,
+                outbound_tag: "dup".into(),
+                domain: None,
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        });
+        state.routes.push(Route {
+            id: "work".into(),
+            name: "Work".into(),
+            enabled: true,
+            profiles: vec!["dup".into()],
+            groups: vec![],
+            blocks: vec![],
+            final_outbound: "dup".into(),
+            source_sub_id: None,
+        });
+
+        let res = call_json(json!({
+            "op": "applyMutation",
+            "state": state,
+            "intent": { "kind": "deduplicateProfiles", "groupId": "g-main" }
+        }));
+        assert_eq!(res["ok"], true, "{}", res);
+        let next: AppState = serde_json::from_value(res["value"].clone()).unwrap();
+
+        assert_eq!(next.profiles.len(), 1);
+        assert_eq!(next.profiles[0].meta().id, "survivor");
+        let work = next.routes.iter().find(|r| r.id == "work").unwrap();
+        assert_eq!(work.final_outbound, "survivor");
+        assert_eq!(work.profiles, vec!["survivor".to_string()]);
+        assert_eq!(next.rule_blocks[0].rules[0].outbound_tag, "survivor");
+        assert!(next.profiles.iter().all(|p| p.meta().id != "dup"));
+        assert!(next.routes.iter().all(|r| r.final_outbound != "dup"));
+        assert!(
+            next.rule_blocks
+                .iter()
+                .flat_map(|b| b.rules.iter())
+                .all(|r| r.outbound_tag != "dup")
+        );
+    }
 }

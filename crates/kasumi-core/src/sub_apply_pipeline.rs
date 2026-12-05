@@ -9,8 +9,8 @@ use crate::profile::Profile;
 use crate::route::repoint_profile_ids;
 use crate::state::{AppState, Subscription, apply_write_fixups};
 use crate::sub_apply::{
-    DedupScope, apply_profile_safety_filters, apply_subscription_profiles,
-    deduplicate_profiles_scoped_with_map, refreshed_ids, repoint_dropped_via,
+    DedupScope, apply_profile_safety_filters, apply_subscription_profiles, dedup_profiles_in_state,
+    refreshed_ids,
 };
 
 /// Platform-provided decisions for one subscription apply.
@@ -137,13 +137,8 @@ where
     let mut dedup_dropped_profile_ids = Vec::new();
     if options.dedup_on_update {
         let before: HashSet<String> = next.profiles.iter().map(|p| p.meta().id.clone()).collect();
-        let (kept, replaced) = deduplicate_profiles_scoped_with_map(
-            &next.profiles,
-            next.active_id.as_deref(),
-            options.dedup_scope,
-        );
-        next.profiles = kept;
-        repoint_dropped_via(&mut next.profiles, &replaced);
+        let active_id = next.active_id.clone();
+        dedup_profiles_in_state(&mut next, active_id.as_deref(), options.dedup_scope);
         let after: HashSet<String> = next.profiles.iter().map(|p| p.meta().id.clone()).collect();
         dedup_dropped_profile_ids = before.difference(&after).cloned().collect();
         dedup_dropped_profile_ids.sort();
