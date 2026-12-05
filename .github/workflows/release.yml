@@ -178,13 +178,21 @@ jobs:
         # bun workspace rooted at the repo — install from root against the single bun.lock.
         run: bun install --frozen-lockfile
 
+      # Frontend tests load kasumi_wasm.wasm (built via pretest -> build:wasm), and
+      # the core-compat gate below runs cargo test on the host target.
+      - name: Setup Rust
+        if: steps.changes.outputs.skip != 'true'
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-gnu,wasm32-unknown-unknown
+
       - name: Lint & test
         # Gate the release on a green frontend before any version is bumped or tagged.
         if: steps.changes.outputs.skip != 'true'
         run: |
           bunx biome check
           bun run frontend/scripts/check-i18n.ts
-          ( cd frontend && bunx vitest run )
+          ( cd frontend && bun run test )
 
       # ── Block the auto-bump when a new core's config schema drifted from our
       #    generators. "Sync core pins" above already wrote the new versions into
@@ -192,12 +200,6 @@ jobs:
       #    config-validation harness against them. A rejected config fails the job
       #    before any version is bumped or tagged — so we never ship a release whose
       #    pinned core rejects the configs we generate. Only runs when cores moved. ──
-      - name: Setup Rust (core-compat gate)
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.bins_changed == 'true'
-        uses: ./.github/actions/setup-rust
-        with:
-          targets: x86_64-unknown-linux-gnu
-
       - name: Stage geoip/geosite data
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.bins_changed == 'true'
         run: |
