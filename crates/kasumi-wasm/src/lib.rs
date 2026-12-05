@@ -15,19 +15,17 @@ use kasumi_core::profile::{Profile, Protocol, switch_protocol, validate_profile}
 use kasumi_core::request_identity::{AutoHwid, DeviceFacts, HwidSource, IdentityInput};
 use kasumi_core::route::{
     Route, RuleBlock, analyze_rule_block, build_route_share, normalize_routes, parse_route_package,
-    parse_routing_rules_json, repoint_profile_ids, resolve_route, resolve_route_assignments,
+    parse_routing_rules_json, resolve_route, resolve_route_assignments,
 };
 use kasumi_core::share::{export_share_link, extract_uris};
 use kasumi_core::singbox_config::matches_every_connection;
 use kasumi_core::state::{
-    AdvancedSettings, AppState, Group, RoutingRule, Subscription, apply_write_fixups,
-    default_app_state,
+    AdvancedSettings, AppState, Group, RoutingRule, Subscription, default_app_state,
 };
 use kasumi_core::sub_apply::{
-    apply_subscription_profiles, deduplicate_profiles_scoped_with_map,
-    map_fetched_subscription_profiles, profile_filter_regex, provider_config_profile,
-    refreshed_ids, repoint_dropped_via,
+    DedupScope, apply_profile_safety_filters, map_subscription_profiles, refreshed_ids,
 };
+use kasumi_core::sub_apply_pipeline::{SubApplyOptions, run_subscription_apply_pipeline};
 use kasumi_core::sub_changes::routing_package;
 use kasumi_core::sub_meta_types::RoutingImport;
 use kasumi_core::sub_policy::check_subscription_url_security;
@@ -430,7 +428,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             serde_json::to_value(resolved.view).map_err(|e| e.to_string())
         }
         WasmRequest::ApplySubscriptionProfiles {
-            mut state,
+            state,
             sub_id,
             fresh_raw,
             fetched_at,
@@ -441,43 +439,24 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 .find(|s| s.id == sub_id)
                 .cloned()
                 .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
-            let filter = profile_filter_regex(&sub.filter);
-            let mut mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
-            // The permission may have been withdrawn while the fetch was in flight:
-            // the provider configs are dropped, the ordinary profiles still apply.
-            if !sub.allow_provider_configs {
-                mapped.retain(|p| !provider_config_profile(p));
-            }
-            let res = apply_subscription_profiles(
-                &state.profiles,
-                &state.subscriptions,
-                state.active_id.as_deref(),
-                &sub,
+            let mapped = map_subscription_profiles(&sub, &fresh_raw)?;
+            let out = run_subscription_apply_pipeline(
+                &state,
+                &sub_id,
                 &mapped,
                 &fetched_at,
-            );
-            let old_profiles = std::mem::replace(&mut state.profiles, res.profiles);
-            state.subscriptions = res.subscriptions;
-            state.active_id = res.active_id;
-            let refreshed = refreshed_ids(&old_profiles, &sub.id, sub.group_id.as_deref(), &mapped);
-            repoint_profile_ids(&mut state, &|id| {
-                refreshed
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| Some(id.to_owned()))
-            });
-            if state.settings.dedup_on_update {
-                let (kept, replaced) = deduplicate_profiles_scoped_with_map(
-                    &state.profiles,
-                    state.active_id.as_deref(),
-                    sub.group_id.as_deref(),
-                );
-                state.profiles = kept;
-                // A dropped copy of a hop must not silently turn a chain direct.
-                repoint_dropped_via(&mut state.profiles, &replaced);
-            }
-            apply_write_fixups(&mut state);
-            serde_json::to_value(*state).map_err(|e| e.to_string())
+                SubApplyOptions {
+                    dedup_scope: DedupScope::for_subscription_group(sub.group_id.as_deref()),
+                    // The WASM request has no unavailable-protocol inventory field;
+                    // adding one would be a contract addition, not this refactor.
+                    unavailable_protocols: &[],
+                    withhold_unavailable: false,
+                    allow_provider_configs: sub.allow_provider_configs,
+                    dedup_on_update: state.settings.dedup_on_update,
+                },
+                |_next, _changed| {},
+            )?;
+            serde_json::to_value(out.state).map_err(|e| e.to_string())
         }
         WasmRequest::RefreshedProfileIds {
             state,
@@ -490,13 +469,11 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 .find(|s| s.id == sub_id)
                 .cloned()
                 .ok_or_else(|| format!("subscription not found: {sub_id}"))?;
-            let filter = profile_filter_regex(&sub.filter);
-            let mut mapped = map_fetched_subscription_profiles(&fresh_raw, &sub, &filter);
+            let mut mapped = map_subscription_profiles(&sub, &fresh_raw)?;
             // The permission may have been withdrawn while the fetch was in flight:
             // the provider configs are dropped, the ordinary profiles still apply.
-            if !sub.allow_provider_configs {
-                mapped.retain(|p| !provider_config_profile(p));
-            }
+            // WASM has no unavailable-protocol inventory to supply.
+            apply_profile_safety_filters(&mut mapped, &[], false, sub.allow_provider_configs);
             serde_json::to_value(refreshed_ids(
                 &state.profiles,
                 &sub.id,
@@ -1173,5 +1150,108 @@ mod tests {
         assert!(next.routes[0].profiles.is_empty());
         let work = next.routes.iter().find(|r| r.id == "work").unwrap();
         assert_eq!(work.profiles, vec![b_new_id]);
+    }
+
+    #[test]
+    fn apply_subscription_rejects_invalid_filter() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            filter: "[broken".into(),
+            ..Default::default()
+        });
+        let fresh =
+            kasumi_core::share::parse_share_link("vless://u@ex.com:443?type=tcp#Node", None)
+                .unwrap();
+        let res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "invalid profile filter");
+    }
+
+    #[test]
+    fn refreshed_profile_ids_rejects_invalid_filter() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            filter: "[broken".into(),
+            ..Default::default()
+        });
+        let fresh =
+            kasumi_core::share::parse_share_link("vless://u@ex.com:443?type=tcp#Node", None)
+                .unwrap();
+        let res = call_json(json!({
+            "op": "refreshedProfileIds",
+            "state": state,
+            "subId": "s1",
+            "freshRaw": [fresh]
+        }));
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "invalid profile filter");
+    }
+
+    #[test]
+    fn apply_subscription_matches_pipeline_output() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let fresh =
+            kasumi_core::share::parse_share_link("trojan://pw@dup.example:443#Node", None).unwrap();
+
+        let wasm_res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state.clone(),
+            "subId": "s1",
+            "freshRaw": [fresh.clone()],
+            "fetchedAt": "2026-06-14T00:00:00Z"
+        }));
+        assert_eq!(wasm_res["ok"], true);
+        let wasm_state: AppState = serde_json::from_value(wasm_res["value"].clone()).unwrap();
+
+        let sub = state.subscriptions[0].clone();
+        let mapped =
+            kasumi_core::sub_apply::map_subscription_profiles(&sub, std::slice::from_ref(&fresh))
+                .unwrap();
+        let pipeline = kasumi_core::sub_apply_pipeline::run_subscription_apply_pipeline(
+            &state,
+            "s1",
+            &mapped,
+            "2026-06-14T00:00:00Z",
+            kasumi_core::sub_apply_pipeline::SubApplyOptions {
+                dedup_scope: kasumi_core::sub_apply::DedupScope::for_subscription_group(
+                    sub.group_id.as_deref(),
+                ),
+                unavailable_protocols: &[],
+                withhold_unavailable: false,
+                allow_provider_configs: sub.allow_provider_configs,
+                dedup_on_update: state.settings.dedup_on_update,
+            },
+            |_next, _changed| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&wasm_state).unwrap(),
+            serde_json::to_value(&pipeline.state).unwrap()
+        );
     }
 }

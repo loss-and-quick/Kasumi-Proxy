@@ -20,15 +20,18 @@ use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
 use kasumi_core::profile::Profile;
 use kasumi_core::request_identity::{IdentityInput, RequestIdentityDefaults};
-use kasumi_core::route::{repoint_profile_ids, resolve_route};
+use kasumi_core::route::resolve_route;
+#[cfg(test)]
+use kasumi_core::state::BASE_GROUP_ID;
 use kasumi_core::state::{
-    AppState, AuditEntry, AuditOutcome, BASE_GROUP_ID, SubErrorKind, SubWarning, Subscription,
+    AppState, AuditEntry, AuditOutcome, SubErrorKind, SubWarning, Subscription,
 };
+#[cfg(test)]
+use kasumi_core::sub_apply::profile_filter_regex;
 use kasumi_core::sub_apply::{
-    ProfileFilter, apply_subscription_profiles, deduplicate_profiles_scoped_with_map,
-    map_fetched_subscription_profiles, profile_filter_regex, provider_config_profile,
-    refreshed_ids, repoint_dropped_via,
+    DedupScope, ProfileFilter, compile_subscription_filter, map_fetched_subscription_profiles,
 };
+use kasumi_core::sub_apply_pipeline::{SubApplyOptions, run_subscription_apply_pipeline};
 use kasumi_core::sub_changes::{
     consented_keys, host_of, offer_changes, offer_provider_configs, push_audit, routing_off,
 };
@@ -106,12 +109,12 @@ pub async fn tick(
 
     for sub in due {
         last_attempt.insert(sub.id.clone(), now);
-        let filter = profile_filter_regex(&sub.filter);
         // A non-empty filter that didn't compile would match everything; skip it
         // rather than import the whole subscription. The UI surfaces it on edit.
-        if !sub.filter.trim().is_empty() && filter.is_unfiltered() {
-            continue;
-        }
+        let filter = match compile_subscription_filter(&sub.filter) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
         ks_info!(Area::Sub, "sub-update {}: fetching", sub.remarks);
         // Happ's background update keeps meta keys a response omits.
         let identity = &state.settings.request_identity;
@@ -199,11 +202,13 @@ pub async fn update_subscription(
         let e = SubFetchError::plain("subscription URL is required");
         return record_and_reload(platform, serialize, state_write, sub_id, e).await;
     }
-    let filter = profile_filter_regex(&sub.filter);
-    if !sub.filter.trim().is_empty() && filter.is_unfiltered() {
-        let e = SubFetchError::plain("invalid profile filter");
-        return record_and_reload(platform, serialize, state_write, sub_id, e).await;
-    }
+    let filter = match compile_subscription_filter(&sub.filter) {
+        Ok(f) => f,
+        Err(msg) => {
+            let e = SubFetchError::plain(&msg);
+            return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+        }
+    };
 
     let identity = &state.settings.request_identity;
     match fetch_and_map(platform, identity, cookies, &sub, &filter, MergeMode::Full).await {
@@ -580,93 +585,63 @@ async fn apply(
     if require_enabled && !cur_sub.enabled {
         return None;
     }
-    // The fetch took seconds: the user may have withdrawn the permission to import
-    // this subscription's provider configs while it was in flight. Those rows are
-    // dropped; the subscription's ordinary profiles still apply.
-    let mapped: Vec<Profile> = if cur_sub.allow_provider_configs {
-        mapped
-    } else {
-        mapped
-            .into_iter()
-            .filter(|p| !provider_config_profile(p))
-            .collect()
-    };
 
-    let res = apply_subscription_profiles(
-        &current.profiles,
-        &current.subscriptions,
-        current.active_id.as_deref(),
-        &cur_sub,
+    let outcome_ref = outcome.as_ref();
+    let out = run_subscription_apply_pipeline(
+        &current,
+        &sub.id,
         &mapped,
         &now_iso(),
-    );
-    let mut next = current.clone();
-    // Routes and rules that name one of this subscription's profiles follow it
-    // to its new id, as the active id does.
-    let refreshed = refreshed_ids(
-        &current.profiles,
-        &cur_sub.id,
-        cur_sub.group_id.as_deref(),
-        &mapped,
-    );
-    repoint_profile_ids(&mut next, &|id| {
-        refreshed
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| Some(id.to_owned()))
-    });
-    next.profiles = res.profiles;
-    next.subscriptions = res.subscriptions;
-    next.active_id = res.active_id.clone();
-    if let Some(o) = &outcome
-        && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
-    {
-        let mut updated = next.subscriptions[i].clone();
-        // Only a subscription's very first fetch may switch auto-update on, not
-        // the first one after an upgrade or a lost sub-meta.json.
-        let first_import = o.imported && cur_sub.last_updated.is_empty();
-        let disposition = o.record.content_disposition.as_deref();
-        apply_auto(&mut updated, &o.record.meta, disposition, first_import);
-        updated.warnings.clone_from(&o.warnings);
-        updated.body_encrypted = o.record.encrypted;
-        let now = now_iso();
-        let offers = offer_changes(
-            &next,
-            &updated,
-            o.previous.as_ref(),
-            &o.record.meta,
-            &o.routing,
-            &now,
-        );
-        updated.pending_changes = offers.pending;
-        push_audit(&mut updated, offers.audit);
-        rename_owned_group(&mut next, &updated);
-        next.subscriptions[i] = updated;
-        // `happ://routing/off` needs no consent: it only switches off what this
-        // subscription's own routing turned on.
-        if o.routing.contains(&RoutingAction::Off) && routing_off(&mut next, &sub.id) {
-            let entry = AuditEntry {
-                at: now,
-                key: "routing".into(),
-                outcome: AuditOutcome::AutoApplied,
-                summary: "happ://routing/off".into(),
-            };
-            push_audit(&mut next.subscriptions[i], vec![entry]);
-        }
-    }
-    if current.settings.dedup_on_update {
-        // A subscription with no group of its own lives in the base one: scoping the
-        // dedup to those profiles leaves a copy the user moved elsewhere alone.
-        let (kept, replaced) = deduplicate_profiles_scoped_with_map(
-            &next.profiles,
-            next.active_id.as_deref(),
-            Some(cur_sub.group_id.as_deref().unwrap_or(BASE_GROUP_ID)),
-        );
-        next.profiles = kept;
-        // A dropped copy of a hop must not silently turn a chain direct: the dedup's
-        // own map says which copy stayed.
-        repoint_dropped_via(&mut next.profiles, &replaced);
-    }
+        SubApplyOptions {
+            dedup_scope: DedupScope::for_subscription_group(cur_sub.group_id.as_deref()),
+            unavailable_protocols: platform.unavailable_protocols(),
+            withhold_unavailable: true,
+            allow_provider_configs: cur_sub.allow_provider_configs,
+            dedup_on_update: current.settings.dedup_on_update,
+        },
+        |next, _changed_sub| {
+            if let Some(o) = outcome_ref
+                && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
+            {
+                let mut updated = next.subscriptions[i].clone();
+                // Only a subscription's very first fetch may switch auto-update on, not
+                // the first one after an upgrade or a lost sub-meta.json.
+                let first_import = o.imported && cur_sub.last_updated.is_empty();
+                let disposition = o.record.content_disposition.as_deref();
+                apply_auto(&mut updated, &o.record.meta, disposition, first_import);
+                updated.warnings.clone_from(&o.warnings);
+                updated.body_encrypted = o.record.encrypted;
+                let now = now_iso();
+                let offers = offer_changes(
+                    next,
+                    &updated,
+                    o.previous.as_ref(),
+                    &o.record.meta,
+                    &o.routing,
+                    &now,
+                );
+                updated.pending_changes = offers.pending;
+                push_audit(&mut updated, offers.audit);
+                rename_owned_group(next, &updated);
+                next.subscriptions[i] = updated;
+                // `happ://routing/off` needs no consent: it only switches off what this
+                // subscription's own routing turned on.
+                if o.routing.contains(&RoutingAction::Off) && routing_off(next, &sub.id) {
+                    let entry = AuditEntry {
+                        at: now,
+                        key: "routing".into(),
+                        outcome: AuditOutcome::AutoApplied,
+                        summary: "happ://routing/off".into(),
+                    };
+                    push_audit(&mut next.subscriptions[i], vec![entry]);
+                }
+            }
+        },
+    )
+    .ok()?;
+    let mut next = out.state;
+    let refreshed = out.refreshed_ids;
+
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
     let _ = crate::commands::persist_with_chain(platform, &current, &mut next).await;
@@ -2552,6 +2527,126 @@ mod tests {
             .find(|x| x.meta().id == "chained")
             .unwrap();
         assert_eq!(chained.meta().via.as_deref(), Some("manual-hop"));
+    }
+
+    #[tokio::test]
+    async fn backend_apply_matches_wasm_shell_for_the_same_profiles() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        let mut stored = sub("s1", "u");
+        stored.group_id = None;
+        state.subscriptions = vec![stored.clone()];
+        state.groups.push(kasumi_core::state::Group {
+            id: "g2".into(),
+            name: "Two".into(),
+            sub_id: None,
+        });
+        let mut other = sample_vless();
+        other.meta_mut().id = "other".into();
+        other.meta_mut().group_id = "g2".into();
+        state.profiles = vec![other];
+        write_app_state(&p, &state).await.unwrap();
+
+        let fresh = sample_vless();
+        let mapped = map_fetched_subscription_profiles(
+            std::slice::from_ref(&fresh),
+            &stored,
+            &profile_filter_regex(""),
+        );
+        let lc = RecordingLifecycle::new();
+        let mut backend = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
+            .await
+            .expect("apply succeeds");
+
+        let wasm = kasumi_wasm::dispatch_json_str(
+            &serde_json::json!({
+                "op": "applySubscriptionProfiles",
+                "state": state,
+                "subId": "s1",
+                "freshRaw": [fresh],
+                "fetchedAt": "2026-06-14T00:00:00Z"
+            })
+            .to_string(),
+        );
+        let wasm: serde_json::Value = serde_json::from_str(&wasm).unwrap();
+        assert_eq!(wasm["ok"], true);
+        let wasm: AppState = serde_json::from_value(wasm["value"].clone()).unwrap();
+
+        // The shells have different clocks; the pure pipeline is otherwise the
+        // same state transition for identical input.
+        backend
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == "s1")
+            .unwrap()
+            .last_updated = wasm
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "s1")
+            .unwrap()
+            .last_updated
+            .clone();
+        assert_eq!(backend, wasm);
+    }
+
+    #[tokio::test]
+    async fn fetch_and_map_counts_unavailable_before_profile_filter() {
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[kasumi_core::profile::Protocol::Naive]);
+        let mut stored = sub("s1", "http://127.0.0.1:9/");
+        stored.filter = "(?i)keep".into();
+        // Naive would be filtered out by name, but unavailable counting happens before filter.
+        let body = "naive+https://user:pass@n.example:443#Drop\nvless://11111111-1111-1111-1111-111111111111@e.example:443?security=tls&type=tcp#Keep\n";
+        let (base, _requests) = serve(vec![http_response(200, &[], body.as_bytes())]).await;
+        stored.url = base;
+        let cookies = jar();
+        let filter = compile_subscription_filter(&stored.filter).unwrap();
+        let fetched = fetch_and_map(
+            &p,
+            &RequestIdentityDefaults::default(),
+            &cookies,
+            &stored,
+            &filter,
+            MergeMode::Full,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(fetched.mapped.len(), 1);
+        assert_eq!(fetched.mapped[0].meta().remarks, "Keep");
+        assert!(
+            fetched
+                .outcome
+                .warnings
+                .contains(&SubWarning::UnavailableProtocols { count: 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_apply_withholds_unavailable_profiles() {
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[kasumi_core::profile::Protocol::Naive]);
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        write_app_state(&p, &state).await.unwrap();
+        let naive = kasumi_core::share::parse_share_link(
+            "naive+https://user:pass@n.example:443#Naive",
+            None,
+        )
+        .unwrap();
+        let mapped = map_fetched_subscription_profiles(
+            &[naive, sample_vless()],
+            &stored,
+            &profile_filter_regex(""),
+        );
+
+        let lc = RecordingLifecycle::new();
+        let next = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
+            .await
+            .expect("apply succeeds");
+        assert_eq!(next.profiles.len(), 1);
+        assert_eq!(next.profiles[0].meta().remarks, "Home");
     }
 
     #[tokio::test]
