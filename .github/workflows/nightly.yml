@@ -128,7 +128,7 @@ jobs:
             bun install --frozen-lockfile
             bunx biome check
             bun run frontend/scripts/check-i18n.ts
-            ( cd frontend && bunx vitest run )
+            ( cd frontend && bun run test )
           '
 
       - name: Build debug zip
