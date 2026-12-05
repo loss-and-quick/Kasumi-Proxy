@@ -497,6 +497,9 @@ const en = {
   "settings.routeOnlySub": "Use sniffed domain for routing, not connection",
   "settings.strictRoute": "Strict routing (kill-switch)",
   "settings.strictRouteSub": "Force every app through the tunnel with no leaks.",
+  "settings.tunBypassLan": "Bypass private LAN subnets",
+  "settings.tunBypassLanSub":
+    "Keep private LAN subnets (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) off the TUN so local and cross-subnet LAN traffic stays direct. Turn off only if a private address must go through the proxy.",
   "settings.proxyTethering": "Proxy hotspot & tethering traffic",
   "settings.proxyTetheringSub":
     "Send devices on your hotspot, USB or Bluetooth tethering through the proxy. Applies within seconds; IPv4 only.",

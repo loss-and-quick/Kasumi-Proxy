@@ -650,6 +650,7 @@ export const DEFAULT_ADVANCED_SETTINGS = {
   "speedTestTimeoutMs": 15000,
   "strictRoute": false,
   "tunByCore": {},
+  "tunBypassLan": true,
   "tunConnectTimeoutMs": 10000,
   "tunMtu": 9000,
   "tunTcpBufferSize": 65536,

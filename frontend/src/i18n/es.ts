@@ -499,6 +499,9 @@ const es = {
   "settings.routeOnlySub": "Usar el dominio detectado para enrutar, no para la conexión",
   "settings.strictRoute": "Enrutamiento estricto (kill-switch)",
   "settings.strictRouteSub": "Fuerza todo el tráfico por el túnel sin fugas.",
+  "settings.tunBypassLan": "Omitir subredes LAN privadas",
+  "settings.tunBypassLanSub":
+    "Mantiene las subredes LAN privadas (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) fuera del TUN para que el tráfico local y entre subredes LAN sea directo. Desactívalo solo si una dirección privada debe pasar por el proxy.",
   "settings.proxyTethering": "Proxy para el tráfico de zona Wi-Fi y anclaje",
   "settings.proxyTetheringSub":
     "Envía por el proxy los dispositivos de tu zona Wi-Fi o anclaje USB/Bluetooth. Se aplica en segundos; solo IPv4.",

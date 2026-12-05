@@ -481,6 +481,9 @@ const vi = {
   "settings.routeOnlySub": "Dùng domain nhận diện được chỉ để định tuyến, không dùng cho kết nối",
   "settings.strictRoute": "Định tuyến nghiêm ngặt (kill-switch)",
   "settings.strictRouteSub": "Buộc mọi lưu lượng đi qua đường hầm, không rò rỉ.",
+  "settings.tunBypassLan": "Bỏ qua mạng con LAN riêng tư",
+  "settings.tunBypassLanSub":
+    "Giữ các mạng con LAN riêng tư (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) ngoài TUN để lưu lượng LAN cục bộ và liên mạng con đi trực tiếp. Chỉ tắt nếu một địa chỉ riêng tư phải đi qua proxy.",
   "settings.proxyTethering": "Proxy lưu lượng điểm phát sóng và chia sẻ kết nối",
   "settings.proxyTetheringSub":
     "Cho thiết bị dùng điểm phát Wi-Fi, USB hoặc Bluetooth đi qua proxy. Áp dụng trong vài giây; chỉ IPv4.",

@@ -714,6 +714,7 @@ pub async fn apply_external_tun_routing(
     bypass: &[String],
     capture_dns: bool,
     core_bin: &str,
+    _bypass_lan: bool,
     route_state_file: &str,
 ) -> anyhow::Result<()> {
     let Some((gw, uplink)) = read_default_route().await else {
@@ -879,7 +880,7 @@ pub async fn clear_singbox_autoroute(_tun_iface_file: &str, _tun2_iface_file: &s
 /// No-op on Windows: fwmark is a Linux concept and `route.default_mark` is never
 /// injected off-Linux — the core's escape here is route-based
 /// (`route_exclude_address` + wintun's own binding). Linux-seam signature match.
-pub async fn apply_escape_rules() {}
+pub async fn apply_escape_rules(_bypass_lan: bool) {}
 
 /// The physical uplink adapter name of the current default route — what a
 /// helper-spawned test core binds its outbound to (`bind_interface` /

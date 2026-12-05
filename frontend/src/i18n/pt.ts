@@ -499,6 +499,9 @@ const pt = {
   "settings.routeOnlySub": "Usar o domínio detectado para roteamento, não para a conexão",
   "settings.strictRoute": "Roteamento estrito (kill-switch)",
   "settings.strictRouteSub": "Força todo o tráfego pelo túnel sem vazamentos.",
+  "settings.tunBypassLan": "Ignorar sub-redes LAN privadas",
+  "settings.tunBypassLanSub":
+    "Mantém as sub-redes LAN privadas (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) fora do TUN para que o tráfego local e entre sub-redes LAN permaneça direto. Desative apenas se um endereço privado precisar passar pelo proxy.",
   "settings.proxyTethering": "Proxy para tráfego de ponto de acesso e tethering",
   "settings.proxyTetheringSub":
     "Envia pelo proxy os dispositivos do ponto de acesso Wi-Fi, USB ou Bluetooth. Aplica em segundos; só IPv4.",

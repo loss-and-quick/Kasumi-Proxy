@@ -60,6 +60,8 @@ pub struct ExternalTun {
     pub opts: TunOptions,
     /// A second helper bridges the force-proxy tun.
     pub force_tun: bool,
+    /// Keep private LAN subnets off the TUN via OS policy routing.
+    pub bypass_lan: bool,
     /// The per-uid app filter the OS routing in front of the helper applies, on a
     /// host that routes apps by uid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +89,7 @@ pub enum TunPlan {
     #[serde(rename_all = "camelCase")]
     Native {
         force_tun: bool,
+        bypass_lan: bool,
     },
     External(ExternalTun),
 }
@@ -140,12 +143,16 @@ impl DataPathPlan {
         let tun = if mode != ProxyMode::Tun {
             TunPlan::None
         } else if owns_native_tun(engine, tun_engine) {
-            TunPlan::Native { force_tun }
+            TunPlan::Native {
+                force_tun,
+                bypass_lan: s.tun_bypass_lan,
+            }
         } else {
             TunPlan::External(ExternalTun {
                 engine: tun_engine,
                 opts: s.tun_options(),
                 force_tun,
+                bypass_lan: s.tun_bypass_lan,
                 uid_filter: (host.app_routing == AppRouting::PerUid).then(|| UidFilter {
                     capture_mode: s.app_capture_mode,
                     entries: s.app_filter.clone(),
@@ -251,7 +258,13 @@ mod tests {
     fn only_singbox_on_its_own_tun_is_native() {
         let s = settings(TunEngine::SingboxTun, ProxyMode::Tun);
         let native = DataPathPlan::resolve(CoreEngine::SingBox, &s, ANDROID);
-        assert_eq!(native.tun, TunPlan::Native { force_tun: false });
+        assert_eq!(
+            native.tun,
+            TunPlan::Native {
+                force_tun: false,
+                bypass_lan: true,
+            }
+        );
         let sidecar = DataPathPlan::resolve(CoreEngine::Xray, &s, ANDROID);
         assert_eq!(
             sidecar.external().map(|e| e.engine),
@@ -315,5 +328,26 @@ mod tests {
         let line = serde_json::to_string(&plan).unwrap();
         assert!(!line.contains('\n'));
         assert_eq!(serde_json::from_str::<DataPathPlan>(&line).unwrap(), plan);
+    }
+
+    #[test]
+    fn bypass_lan_propagates_to_native_and_external_tun_plans() {
+        let mut s = settings(TunEngine::SingboxTun, ProxyMode::Tun);
+        s.tun_bypass_lan = false;
+        let native = DataPathPlan::resolve(CoreEngine::SingBox, &s, DESKTOP);
+        assert_eq!(
+            native.tun,
+            TunPlan::Native {
+                force_tun: false,
+                bypass_lan: false,
+            }
+        );
+
+        let ext = DataPathPlan::resolve(CoreEngine::Xray, &s, DESKTOP);
+        assert!(!ext.external().unwrap().bypass_lan);
+
+        s.proxy_mode = ProxyMode::System;
+        let non_tun = DataPathPlan::resolve(CoreEngine::SingBox, &s, DESKTOP);
+        assert_eq!(non_tun.tun, TunPlan::None);
     }
 }

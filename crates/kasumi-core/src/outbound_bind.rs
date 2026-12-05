@@ -545,6 +545,7 @@ mod tests {
             no_tun: true,
             force_tun: false,
             loopback_only: false,
+            no_private_bypass: false,
             srs_dir: "",
         };
         build_singbox_config(p, s, rules, all, opts).unwrap()

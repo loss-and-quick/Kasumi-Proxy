@@ -303,7 +303,10 @@ impl DesktopPlatform {
                 // escape (the core's own egress rides the physical default route).
                 return self.spawn_core_verify(&core_bin, &cfg, &log).await;
             }
-            TunPlan::Native { force_tun } => {
+            TunPlan::Native {
+                force_tun,
+                bypass_lan,
+            } => {
                 // Native sing-box tun: the core owns the tun; the server bypass is baked
                 // into the config (route_exclude_address) by prepare_singbox_config.
                 prepare_singbox_config(
@@ -325,7 +328,7 @@ impl DesktopPlatform {
                 // first connections (DNS bring-up, the server uplink) already carry the
                 // egress mark. Everything unmarked — any uid, root included — stays
                 // captured by the tun.
-                routing::apply_escape_rules().await;
+                routing::apply_escape_rules(*bypass_lan).await;
 
                 return self.spawn_core_verify(&core_bin, &cfg, &log).await;
             }
@@ -406,6 +409,7 @@ impl DesktopPlatform {
             &bypass,
             capture_dns,
             &core_bin,
+            ext.bypass_lan,
             &self.p.route_state_file,
         )
         .await?;

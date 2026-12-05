@@ -20,6 +20,7 @@ use kasumi_core::outbound_bind::UplinkSource;
 
 use crate::desktop::net::is_loopback;
 use crate::desktop::{run_out, silent};
+use kasumi_log::{Area, ks_warn};
 
 use super::os::{IP, TUN_ADDR};
 
@@ -27,14 +28,17 @@ use super::os::{IP, TUN_ADDR};
 /// the table holding one `default dev <tun>`), and the priority of the exclusions
 /// ahead of it. After the escape and LAN rules (`kasumi_core::singbox_config`),
 /// before the native sing-box ones. Older versions captured only DNS at the same
-/// table and priority, so one teardown clears either.
+/// table and used `8994`/`8995` for exclusions/capture, so teardown sweeps those
+/// legacy priorities too.
 const TUN_TABLE: &str = "2024";
 
 /// An external tun's core escapes by the fwmark the escape rules route past the
 /// tun, not by binding the uplink.
 pub const CORE_ESCAPES_BY_MARK: bool = true;
-const TUN_RULE_PRIO: &str = "8995";
-const EXCLUDE_RULE_PRIO: &str = "8994";
+const TUN_RULE_PRIO: &str = "8997";
+const EXCLUDE_RULE_PRIO: &str = "8996";
+const LEGACY_EXCLUDE_RULE_PRIO: &str = "8994";
+const LEGACY_TUN_RULE_PRIO: &str = "8995";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RouteState {
@@ -119,11 +123,12 @@ pub async fn apply_external_tun_routing(
     // system's resolvers gets them in `bypass`.
     _capture_dns: bool,
     _core_bin: &str,
+    bypass_lan: bool,
     route_state_file: &str,
 ) -> anyhow::Result<()> {
     clear_tun_capture().await;
     // The core's first dials already carry the mark, so the escape goes in first.
-    apply_escape_rules().await;
+    apply_escape_rules(bypass_lan).await;
 
     // `replace` (not `add`) so re-runs are idempotent and a tun that already has
     // its address (engines that self-assign) doesn't make this fail.
@@ -187,13 +192,139 @@ pub async fn clear_external_tun_routing(route_state_file: &str) {
     kasumi_backend::fs::remove_file(route_state_file).await;
 }
 
-/// Remove the capture and exclusion rules and the tun's table. Idempotent.
+/// Remove the capture and exclusion rules (including legacy priorities from
+/// before off-link LAN bypass) and the tun's table. Idempotent.
 async fn clear_tun_capture() {
-    for prio in [TUN_RULE_PRIO, EXCLUDE_RULE_PRIO] {
+    for prio in [
+        TUN_RULE_PRIO,
+        EXCLUDE_RULE_PRIO,
+        LEGACY_TUN_RULE_PRIO,
+        LEGACY_EXCLUDE_RULE_PRIO,
+    ] {
         while silent(&[IP, "rule", "del", "priority", prio]).await == 0 {}
         while silent(&[IP, "-6", "rule", "del", "priority", prio]).await == 0 {}
     }
     silent(&[IP, "route", "flush", "table", TUN_TABLE]).await;
+}
+
+fn ip_family_prefix(v6: bool) -> Vec<String> {
+    if v6 {
+        vec![IP.to_string(), "-6".to_string()]
+    } else {
+        vec![IP.to_string()]
+    }
+}
+
+/// Base escape + on-link LAN `ip rule add` argvs for one address family:
+/// - `8990`: `fwmark 0x4b53 goto 32766`
+/// - `8991`: `fwmark 0x4b53 unreachable`
+/// - `8992`: `not dport 53 lookup main suppress_prefixlength 0`
+fn escape_base_rule_argvs(v6: bool) -> Vec<Vec<String>> {
+    use kasumi_core::singbox_config::{
+        SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, SINGBOX_ESCAPE_MARK, SINGBOX_ESCAPE_RULE_PRIO,
+        SINGBOX_LAN_RULE_PRIO,
+    };
+
+    let prio = SINGBOX_ESCAPE_RULE_PRIO.to_string();
+    let backstop = SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO.to_string();
+    let lan = SINGBOX_LAN_RULE_PRIO.to_string();
+    let mark = format!("{SINGBOX_ESCAPE_MARK:#x}");
+    let rule = |parts: &[&str]| {
+        let mut argv = ip_family_prefix(v6);
+        argv.extend(parts.iter().map(|s| (*s).to_string()));
+        argv
+    };
+    vec![
+        rule(&[
+            "rule", "add", "priority", &prio, "fwmark", &mark, "goto", "32766",
+        ]),
+        rule(&[
+            "rule",
+            "add",
+            "priority",
+            &backstop,
+            "fwmark",
+            &mark,
+            "unreachable",
+        ]),
+        rule(&[
+            "rule",
+            "add",
+            "priority",
+            &lan,
+            "not",
+            "dport",
+            "53",
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            "0",
+        ]),
+    ]
+}
+
+/// `8995 nop` anchor rule argv for one address family. Installed before `8993`
+/// so `dport 53 goto 8995` always resolves even when `8996` is empty or
+/// sing-box has not installed `9000` yet.
+fn lan_private_anchor_argv(v6: bool) -> Vec<String> {
+    let anchor = kasumi_core::singbox_config::SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO.to_string();
+    let mut argv = ip_family_prefix(v6);
+    argv.extend(["rule", "add", "priority", &anchor, "nop"].map(str::to_string));
+    argv
+}
+
+/// Off-link private LAN bypass `ip rule add` argvs for one address family:
+/// - `8993`: `dport 53 goto 8995` (skips `8994` so DNS to private IPs enters TUN)
+/// - `8994`: `to <cidr> lookup main` for each private LAN CIDR of that family
+fn lan_private_rule_argvs(v6: bool) -> Vec<Vec<String>> {
+    use kasumi_core::singbox_config::{
+        SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO, SINGBOX_LAN_DNS_SKIP_RULE_PRIO,
+        SINGBOX_LAN_PRIVATE_RULE_PRIO,
+    };
+    use kasumi_core::tun::{PRIVATE_LAN_IPV4_CIDRS, PRIVATE_LAN_IPV6_CIDRS};
+
+    let skip = SINGBOX_LAN_DNS_SKIP_RULE_PRIO.to_string();
+    let anchor = SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO.to_string();
+    let private = SINGBOX_LAN_PRIVATE_RULE_PRIO.to_string();
+    let cidrs: &[&str] = if v6 {
+        &PRIVATE_LAN_IPV6_CIDRS
+    } else {
+        &PRIVATE_LAN_IPV4_CIDRS
+    };
+
+    let mut rules = Vec::with_capacity(1 + cidrs.len());
+    let mut skip_argv = ip_family_prefix(v6);
+    skip_argv.extend(
+        [
+            "rule", "add", "priority", &skip, "dport", "53", "goto", &anchor,
+        ]
+        .map(str::to_string),
+    );
+    rules.push(skip_argv);
+
+    for cidr in cidrs {
+        let mut argv = ip_family_prefix(v6);
+        argv.extend(
+            [
+                "rule", "add", "priority", &private, "to", cidr, "lookup", "main",
+            ]
+            .map(str::to_string),
+        );
+        rules.push(argv);
+    }
+    rules
+}
+
+/// Full ordered sequence of `ip rule add` argvs for one address family.
+/// When `bypass_lan` is true, `8995 nop` precedes `8993 goto 8995` and `8994`.
+#[cfg(test)]
+fn escape_rule_argvs(v6: bool, bypass_lan: bool) -> Vec<Vec<String>> {
+    let mut rules = escape_base_rule_argvs(v6);
+    if bypass_lan {
+        rules.push(lan_private_anchor_argv(v6));
+        rules.extend(lan_private_rule_argvs(v6));
+    }
+    rules
 }
 
 /// Install the fwmark escape rules for a tun the core escapes by mark: a native
@@ -211,72 +342,51 @@ async fn clear_tun_capture() {
 ///
 /// Right behind them goes the LAN rule (`SINGBOX_LAN_RULE_PRIO`): non-DNS traffic
 /// takes a specific main-table route when one exists, so the LAN and replies to
-/// connections opened from it stay off the tun. Idempotent — sweeps the
-/// priorities first.
-pub async fn apply_escape_rules() {
-    use kasumi_core::singbox_config::{
-        SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, SINGBOX_ESCAPE_MARK, SINGBOX_ESCAPE_RULE_PRIO,
-        SINGBOX_LAN_RULE_PRIO,
-    };
-
-    let prio = SINGBOX_ESCAPE_RULE_PRIO.to_string();
-    let backstop = SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO.to_string();
-    let lan = SINGBOX_LAN_RULE_PRIO.to_string();
-    let mark = format!("{SINGBOX_ESCAPE_MARK:#x}");
+/// connections opened from it stay off the tun. When `bypass_lan` is true, `8995 nop`
+/// is installed first, followed by `8993 dport 53 goto 8995` and `8994 to <cidr>
+/// lookup main` for off-link private LAN subnets. Idempotent — sweeps `8990..=8995`
+/// first.
+pub async fn apply_escape_rules(bypass_lan: bool) {
+    clear_escape_rules().await;
     for v6 in [false, true] {
-        let mut base = vec![IP];
-        if v6 {
-            base.push("-6");
+        for argv in escape_base_rule_argvs(v6) {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            silent(&refs).await;
         }
-        for p in [&prio, &backstop, &lan] {
-            let mut del = base.clone();
-            del.extend(["rule", "del", "priority", p]);
-            while silent(&del).await == 0 {}
+        if bypass_lan {
+            let anchor = lan_private_anchor_argv(v6);
+            let anchor_refs: Vec<&str> = anchor.iter().map(String::as_str).collect();
+            if silent(&anchor_refs).await == 0 {
+                for argv in lan_private_rule_argvs(v6) {
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    silent(&refs).await;
+                }
+            } else {
+                ks_warn!(
+                    Area::Platform,
+                    "ip {} rule nop unsupported; skipping off-link private LAN bypass",
+                    if v6 { "-6" } else { "-4" }
+                );
+            }
         }
-        let mut add = base.clone();
-        add.extend([
-            "rule", "add", "priority", &prio, "fwmark", &mark, "goto", "32766",
-        ]);
-        silent(&add).await;
-        let mut add = base.clone();
-        add.extend([
-            "rule",
-            "add",
-            "priority",
-            &backstop,
-            "fwmark",
-            &mark,
-            "unreachable",
-        ]);
-        silent(&add).await;
-        let mut add = base;
-        add.extend([
-            "rule",
-            "add",
-            "priority",
-            &lan,
-            "not",
-            "dport",
-            "53",
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "0",
-        ]);
-        silent(&add).await;
     }
 }
 
-/// Remove what [`apply_escape_rules`] installs, both families. Idempotent.
+/// Remove what [`apply_escape_rules`] installs (`8990..=8995`), both families. Idempotent.
 async fn clear_escape_rules() {
     use kasumi_core::singbox_config::{
-        SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, SINGBOX_ESCAPE_RULE_PRIO, SINGBOX_LAN_RULE_PRIO,
+        SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, SINGBOX_ESCAPE_RULE_PRIO,
+        SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO, SINGBOX_LAN_DNS_SKIP_RULE_PRIO,
+        SINGBOX_LAN_PRIVATE_RULE_PRIO, SINGBOX_LAN_RULE_PRIO,
     };
 
     for prio in [
         SINGBOX_ESCAPE_RULE_PRIO,
         SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO,
         SINGBOX_LAN_RULE_PRIO,
+        SINGBOX_LAN_DNS_SKIP_RULE_PRIO,
+        SINGBOX_LAN_PRIVATE_RULE_PRIO,
+        SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO,
     ] {
         let p = prio.to_string();
         while silent(&[IP, "rule", "del", "priority", &p]).await == 0 {}
@@ -501,6 +611,119 @@ mod tests {
         assert_eq!(
             parse_default_src("192.168.1.0/24 dev eno1 src 192.168.1.5"),
             None
+        );
+    }
+
+    #[test]
+    fn escape_rule_priorities_are_strictly_ordered() {
+        use kasumi_core::singbox_config::{
+            SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, SINGBOX_ESCAPE_RULE_PRIO,
+            SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO, SINGBOX_LAN_DNS_SKIP_RULE_PRIO,
+            SINGBOX_LAN_PRIVATE_RULE_PRIO, SINGBOX_LAN_RULE_PRIO, SINGBOX_MAIN_RULE_PRIO,
+        };
+
+        let exclude: u32 = EXCLUDE_RULE_PRIO.parse().unwrap();
+        let tun: u32 = TUN_RULE_PRIO.parse().unwrap();
+        assert_eq!(SINGBOX_ESCAPE_RULE_PRIO, 8990);
+        assert_eq!(SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO, 8991);
+        assert_eq!(SINGBOX_LAN_RULE_PRIO, 8992);
+        assert_eq!(SINGBOX_LAN_DNS_SKIP_RULE_PRIO, 8993);
+        assert_eq!(SINGBOX_LAN_PRIVATE_RULE_PRIO, 8994);
+        assert_eq!(SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO, 8995);
+        assert_eq!(exclude, 8996);
+        assert_eq!(tun, 8997);
+        assert!(SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO < exclude);
+        assert!(exclude < tun);
+        assert!(tun < SINGBOX_MAIN_RULE_PRIO);
+    }
+
+    #[test]
+    fn escape_rules_with_bypass_lan_install_nop_before_goto_for_both_families() {
+        let joined = |v6, bypass| -> Vec<String> {
+            escape_rule_argvs(v6, bypass)
+                .into_iter()
+                .map(|a| a.join(" "))
+                .collect()
+        };
+
+        let v4 = joined(false, true);
+        assert_eq!(
+            v4,
+            [
+                "ip rule add priority 8990 fwmark 0x4b53 goto 32766",
+                "ip rule add priority 8991 fwmark 0x4b53 unreachable",
+                "ip rule add priority 8992 not dport 53 lookup main suppress_prefixlength 0",
+                "ip rule add priority 8995 nop",
+                "ip rule add priority 8993 dport 53 goto 8995",
+                "ip rule add priority 8994 to 10.0.0.0/8 lookup main",
+                "ip rule add priority 8994 to 172.16.0.0/12 lookup main",
+                "ip rule add priority 8994 to 192.168.0.0/16 lookup main",
+                "ip rule add priority 8994 to 169.254.0.0/16 lookup main",
+            ]
+        );
+        let nop_idx = v4.iter().position(|r| r.contains("8995 nop")).unwrap();
+        let goto_idx = v4
+            .iter()
+            .position(|r| r.contains("8993 dport 53 goto 8995"))
+            .unwrap();
+        assert!(
+            nop_idx < goto_idx,
+            "nop anchor must be installed before goto"
+        );
+
+        let v6 = joined(true, true);
+        assert_eq!(
+            v6,
+            [
+                "ip -6 rule add priority 8990 fwmark 0x4b53 goto 32766",
+                "ip -6 rule add priority 8991 fwmark 0x4b53 unreachable",
+                "ip -6 rule add priority 8992 not dport 53 lookup main suppress_prefixlength 0",
+                "ip -6 rule add priority 8995 nop",
+                "ip -6 rule add priority 8993 dport 53 goto 8995",
+                "ip -6 rule add priority 8994 to fd00::/8 lookup main",
+                "ip -6 rule add priority 8994 to fe80::/10 lookup main",
+            ]
+        );
+        let nop_idx_v6 = v6.iter().position(|r| r.contains("8995 nop")).unwrap();
+        let goto_idx_v6 = v6
+            .iter()
+            .position(|r| r.contains("8993 dport 53 goto 8995"))
+            .unwrap();
+        assert!(nop_idx_v6 < goto_idx_v6);
+
+        // Never combine `not` with `to <cidr>` in one rule.
+        for r in v4.iter().chain(v6.iter()) {
+            assert!(
+                !(r.contains(" not ") && r.contains(" to ")),
+                "bad rule: {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_rules_without_bypass_lan_omit_private_lan_rules() {
+        let joined = |v6| -> Vec<String> {
+            escape_rule_argvs(v6, false)
+                .into_iter()
+                .map(|a| a.join(" "))
+                .collect()
+        };
+
+        assert_eq!(
+            joined(false),
+            [
+                "ip rule add priority 8990 fwmark 0x4b53 goto 32766",
+                "ip rule add priority 8991 fwmark 0x4b53 unreachable",
+                "ip rule add priority 8992 not dport 53 lookup main suppress_prefixlength 0",
+            ]
+        );
+        assert_eq!(
+            joined(true),
+            [
+                "ip -6 rule add priority 8990 fwmark 0x4b53 goto 32766",
+                "ip -6 rule add priority 8991 fwmark 0x4b53 unreachable",
+                "ip -6 rule add priority 8992 not dport 53 lookup main suppress_prefixlength 0",
+            ]
         );
     }
 }

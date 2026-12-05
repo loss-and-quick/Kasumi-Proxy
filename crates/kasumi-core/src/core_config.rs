@@ -58,8 +58,15 @@ pub fn build_core_config(
                 // Only the native tun lives in the core's config; an external
                 // engine or a non-tun mode leaves sing-box socks-only.
                 no_tun: !matches!(plan.tun, TunPlan::Native { .. }),
-                force_tun: matches!(plan.tun, TunPlan::Native { force_tun: true }),
+                force_tun: matches!(
+                    plan.tun,
+                    TunPlan::Native {
+                        force_tun: true,
+                        ..
+                    }
+                ),
                 loopback_only: false,
+                no_private_bypass: !matches!(plan.tun, TunPlan::None) && !settings.tun_bypass_lan,
                 srs_dir,
             },
         )?,
@@ -79,6 +86,7 @@ pub fn active_config_changed(prev: &CoreConfig, next: &CoreConfig) -> bool {
     prev.engine() != next.engine()
         || prev.tun != next.tun
         || prev.config != next.config
+        || prev.plan.tun != next.plan.tun
         || prev.plan.restart_key() != next.plan.restart_key()
 }
 
@@ -459,5 +467,66 @@ mod tests {
         let b = build_core_config(&sb, &s, &[], std::slice::from_ref(&sb), "", HOST).unwrap();
         assert_ne!(a.engine(), b.engine());
         assert!(active_config_changed(&a, &b));
+    }
+
+    #[test]
+    fn toggling_tun_bypass_lan_triggers_restart_only_in_tun_mode() {
+        let xray = parse_share_link("vless://u@e.x:443?type=tcp&security=tls&sni=s", None).unwrap();
+        let sb = parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+
+        for profile in [&xray, &sb] {
+            let s_on = AdvancedSettings {
+                proxy_mode: ProxyMode::Tun,
+                tun_bypass_lan: true,
+                ..Default::default()
+            };
+            let s_off = AdvancedSettings {
+                tun_bypass_lan: false,
+                ..s_on.clone()
+            };
+            let a = build_core_config(profile, &s_on, &[], std::slice::from_ref(profile), "", HOST)
+                .unwrap();
+            let b = build_core_config(
+                profile,
+                &s_off,
+                &[],
+                std::slice::from_ref(profile),
+                "",
+                HOST,
+            )
+            .unwrap();
+            assert!(active_config_changed(&a, &b));
+            assert_eq!(mutation_effect(&a, &b), MutationEffect::SetPending(true));
+
+            for mode in [ProxyMode::ProxyOnly, ProxyMode::System, ProxyMode::Pac] {
+                let m_on = AdvancedSettings {
+                    proxy_mode: mode,
+                    tun_bypass_lan: true,
+                    ..Default::default()
+                };
+                let m_off = AdvancedSettings {
+                    tun_bypass_lan: false,
+                    ..m_on.clone()
+                };
+                let ma =
+                    build_core_config(profile, &m_on, &[], std::slice::from_ref(profile), "", HOST)
+                        .unwrap();
+                let mb = build_core_config(
+                    profile,
+                    &m_off,
+                    &[],
+                    std::slice::from_ref(profile),
+                    "",
+                    HOST,
+                )
+                .unwrap();
+                assert!(!active_config_changed(&ma, &mb), "{mode:?}");
+                assert_eq!(
+                    mutation_effect(&ma, &mb),
+                    MutationEffect::SetPending(false),
+                    "{mode:?}"
+                );
+            }
+        }
     }
 }

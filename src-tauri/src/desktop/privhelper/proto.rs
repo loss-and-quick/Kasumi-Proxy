@@ -27,7 +27,7 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Wire envelope for a request sent from the GUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
