@@ -133,7 +133,7 @@ pub(crate) async fn tick(
                 let _g = serialize.lock().await;
                 // Headless: a user toggling the subscription off mid-fetch must
                 // abort the apply, so re-check `enabled` against the live state.
-                if let Some(next) = apply(
+                match apply(
                     platform,
                     lifecycle,
                     state_write,
@@ -144,22 +144,28 @@ pub(crate) async fn tick(
                 )
                 .await
                 {
-                    ks_info!(
-                        Area::Sub,
-                        "sub-update {}: applied {count} profiles",
-                        sub.remarks
-                    );
-                    // The provider may have renamed it.
-                    let remarks = next
-                        .subscriptions
-                        .iter()
-                        .find(|x| x.id == sub.id)
-                        .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
-                    on_applied(SubAppliedEvent {
-                        sub_id: sub.id.clone(),
-                        remarks,
-                        count,
-                    });
+                    Ok(Some(next)) => {
+                        ks_info!(
+                            Area::Sub,
+                            "sub-update {}: applied {count} profiles",
+                            sub.remarks
+                        );
+                        // The provider may have renamed it.
+                        let remarks = next
+                            .subscriptions
+                            .iter()
+                            .find(|x| x.id == sub.id)
+                            .map_or_else(|| sub.remarks.clone(), |x| x.remarks.clone());
+                        on_applied(SubAppliedEvent {
+                            sub_id: sub.id.clone(),
+                            remarks,
+                            count,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        ks_warn!(Area::Sub, "sub-update {}: apply failed: {}", sub.remarks, e);
+                    }
                 }
             }
             Err(e) => {
@@ -227,13 +233,14 @@ pub(crate) async fn update_subscription(
             .await;
             drop(_g);
             match applied {
-                Some(next) => Ok(next),
-                None => {
+                Ok(Some(next)) => Ok(next),
+                Ok(None) => {
                     let _write = state_write.lock().await;
                     read_app_state(platform)
                         .await
                         .ok_or_else(|| "state unavailable after apply".into())
                 }
+                Err(e) => Err(e),
             }
         }
         Err(e) => record_and_reload(platform, serialize, state_write, sub_id, e).await,
@@ -559,9 +566,10 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
 
 /// Apply a fetched-and-mapped body to the current state, persisting it and — when the
 /// active profile is affected and its rebuilt config changed — restarting the
-/// data-path. Returns the new persisted state (`None` if the subscription vanished, or
-/// was disabled mid-fetch while `require_enabled`). Runs inside the serializer: the
-/// fetch took seconds, so re-read the state the UI may have rewritten meanwhile.
+/// data-path. Returns the new persisted state (`Ok(None)` if the subscription vanished, or
+/// was disabled mid-fetch while `require_enabled`; `Err` if the state write failed, in
+/// which case nothing else is committed). Runs inside the serializer: the fetch took
+/// seconds, so re-read the state the UI may have rewritten meanwhile.
 /// `outcome` carries the provider meta to apply and the sub-meta entry to store.
 async fn apply(
     platform: &dyn Platform,
@@ -571,22 +579,27 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Option<AppState> {
+) -> Result<Option<AppState>, String> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
     // lifecycle-first order `run_lifecycle` takes them in.
     let write = state_write.lock().await;
-    let current = read_app_state(platform).await?;
+    let Some(current) = read_app_state(platform).await else {
+        return Ok(None);
+    };
     #[cfg(test)]
     pause_after_state_read(&sub.id).await;
-    let cur_sub = current
+    let Some(cur_sub) = current
         .subscriptions
         .iter()
         .find(|x| x.id == sub.id)
-        .cloned()?;
+        .cloned()
+    else {
+        return Ok(None);
+    };
     if require_enabled && !cur_sub.enabled {
-        return None;
+        return Ok(None);
     }
 
     let outcome_ref = outcome.as_ref();
@@ -640,13 +653,23 @@ async fn apply(
                 }
             }
         },
-    )
-    .ok()?;
+    );
+    let Some(out) = out.ok() else {
+        return Ok(None);
+    };
     let mut next = out.state;
     let refreshed = out.refreshed_ids;
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
-    let _ = crate::commands::persist_with_chain(platform, &current, &mut next, &write).await;
+    if let Err(e) = crate::commands::persist_with_chain(platform, &current, &mut next, &write).await
+    {
+        ks_warn!(
+            Area::Sub,
+            "sub-update {}: persisting state failed: {e}",
+            sub.remarks
+        );
+        return Err(format!("persisting subscription state failed: {e}"));
+    }
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
         if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
@@ -710,7 +733,7 @@ async fn apply(
             None => lifecycle.stop().await,
         };
     }
-    Some(next)
+    Ok(Some(next))
 }
 
 /// Rebuild the active profile's config before/after the update and report whether
@@ -906,6 +929,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         assert_eq!(*lc.saved_under_guard.lock().unwrap(), vec![true]);
@@ -1000,6 +1024,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         // The core keeps dialing `running`: the saved switch stays the user's.
@@ -1055,6 +1080,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         // The restart names the profile the core dials, not the saved one.
@@ -1094,6 +1120,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:hop-next"]);
@@ -1133,6 +1160,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         // The running profile's replacement is started, not stopped.
@@ -1173,6 +1201,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("apply returns the new state");
         assert_eq!(next.subscriptions[0].count, 1);
 
@@ -1214,6 +1243,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("apply returns the new state");
         assert_eq!(*lc.calls.lock().unwrap(), ["saved:fresh"]);
     }
@@ -1246,6 +1276,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("apply returns the new state");
         assert!(!stale.exists());
     }
@@ -1280,6 +1311,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("apply returns the new state");
 
         let after = read_app_state(&p).await.unwrap();
@@ -2450,6 +2482,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("first apply succeeds");
         assert_eq!(after_first.profiles.len(), 1);
         assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
@@ -2470,6 +2503,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("second apply succeeds");
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
@@ -2513,6 +2547,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         assert_eq!(
             after
@@ -2561,6 +2596,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .is_some()
         );
         assert!(
@@ -2595,7 +2631,7 @@ mod tests {
             drop(release);
         };
         let (applied, ()) = tokio::join!(applying, releasing);
-        assert!(applied.is_some());
+        assert!(applied.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2646,6 +2682,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let chained = after
             .profiles
@@ -2691,6 +2728,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
 
         let wasm = kasumi_wasm::dispatch_json_str(
@@ -2786,6 +2824,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
@@ -2830,6 +2869,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let ids: Vec<&str> = after
             .profiles
@@ -2873,6 +2913,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let manual0 = next0
             .profiles
@@ -2896,6 +2937,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let manual1 = next1
             .profiles
@@ -2920,6 +2962,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let manual2 = next2
             .profiles
@@ -2944,6 +2987,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("apply succeeds");
         let manual3 = next3
             .profiles
@@ -2952,5 +2996,90 @@ mod tests {
             .unwrap();
         assert_eq!(manual3.meta().via, None);
         assert_eq!(*lc3.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+    }
+
+    #[tokio::test]
+    async fn failed_state_write_leaves_state_and_meta_untouched() {
+        let (p, _d) = TestPlatform::new();
+        let mut old = sample_vless();
+        old.meta_mut().id = "old".into();
+        old.meta_mut().sub_id = Some("s1".into());
+        old.meta_mut().group_id = "g-main".into();
+
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        state.profiles = vec![old.clone()];
+        state.active_id = Some("old".into());
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut fresh = crate::testutil::vless_at(8443);
+        fresh.meta_mut().id = "fresh".into();
+        fresh.meta_mut().remarks = "Fresh".into();
+
+        // The first file write_app_state persists is profiles.json.
+        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        let lc = RecordingLifecycle::running("old");
+        let err = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fresh],
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty(), "persist failure must be reported: {err}");
+
+        let after = read_app_state(&p).await.unwrap();
+        let ids: Vec<&str> = after
+            .profiles
+            .iter()
+            .map(|x| x.meta().id.as_str())
+            .collect();
+        assert_eq!(ids, ["old"]);
+        assert_eq!(after.active_id.as_deref(), Some("old"));
+
+        let meta = crate::sub_meta::read_all(&p).await;
+        assert!(
+            !meta.contains_key("s1"),
+            "sub-meta must not be written: {meta:?}"
+        );
+        assert!(lc.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_subscription_surfaces_state_write_failure() {
+        let (p, _d) = TestPlatform::new();
+        let (base, _requests) = serve(vec![http_response(200, &[], LINK)]).await;
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &base)];
+        write_app_state(&p, &state).await.unwrap();
+
+        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        let err = update_subscription(
+            &p,
+            &lifecycle(),
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &jar(),
+            "s1",
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty(), "write failure must be surfaced: {err}");
+
+        let after = read_app_state(&p).await.unwrap();
+        assert!(after.profiles.is_empty());
+        assert_eq!(after.subscriptions[0].count, 0);
+        assert!(after.subscriptions[0].last_updated.is_empty());
+
+        let meta = crate::sub_meta::read_all(&p).await;
+        assert!(
+            !meta.contains_key("s1"),
+            "sub-meta must not be written: {meta:?}"
+        );
     }
 }
