@@ -387,18 +387,15 @@ async fn list_dir(platform: &dyn Platform, dir: &Path, suffix: &str) -> Vec<Stri
     out
 }
 
-/// Resolve a profile by id and build its launch config, then let the platform apply
-/// any OS-specific tweaks. The server-side replacement for the UI building config.
-pub(crate) async fn build_profile_config(
+/// Resolve a profile by id and build its launch config from a state snapshot,
+/// then let the platform apply any OS-specific tweaks. The server-side replacement
+/// for the UI building config.
+pub(crate) fn build_profile_config(
     platform: &dyn Platform,
+    state: &AppState,
     id: &str,
 ) -> Result<CoreConfig, CommandError> {
     let paths = platform.paths();
-    // The full read path (migration + normalization), so state written by an
-    // older version builds with the same routes the UI shows.
-    let state = crate::state::read_app_state(platform)
-        .await
-        .ok_or_else(|| err("app-state not found"))?;
     let profiles = &state.profiles;
     let profile = profiles
         .iter()
@@ -406,7 +403,7 @@ pub(crate) async fn build_profile_config(
         .ok_or_else(|| err(format!("profile not found: {id}")))?;
     kasumi_core::readiness::refuse_unavailable(profile, profiles, platform.unavailable_protocols())
         .map_err(err)?;
-    let rules = kasumi_core::route::resolve_route(&state, profile);
+    let rules = kasumi_core::route::resolve_route(state, profile);
     let srs_dir = paths.srs_dir.to_str().unwrap_or("");
     let settings = &state.settings;
     let host = platform.host_traits();
@@ -648,7 +645,10 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         Command::WsInfo => Ok(Response::WsInfo(read_json(platform, &paths.ws_info).await)),
 
         Command::DumpConfig { profile_id } => {
-            let built = build_profile_config(platform, &profile_id).await?;
+            let state = crate::state::read_app_state(platform)
+                .await
+                .ok_or_else(|| err("app-state not found"))?;
+            let built = build_profile_config(platform, &state, &profile_id)?;
             let text =
                 serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
             Ok(Response::Text(text))
@@ -1458,16 +1458,50 @@ mod tests {
         let naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
         let mut exit = vless();
         exit.meta_mut().via = Some(naive.meta().id.clone());
-        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
-            .await
-            .unwrap();
-        write_json_atomic(&p, &p.paths().profiles, &vec![naive.clone(), exit.clone()])
-            .await
-            .unwrap();
+        let mut state = default_app_state();
+        state.profiles = vec![naive.clone(), exit.clone()];
         for id in [naive.meta().id.clone(), exit.meta().id.clone()] {
-            let e = build_profile_config(&p, &id).await.unwrap_err();
+            let e = build_profile_config(&p, &state, &id).unwrap_err();
             assert!(e.0.contains("Naive isn't available on Android"), "{}", e.0);
         }
+    }
+
+    /// The build must come from the state the caller passes in, not from whatever
+    /// happens to be on disk — the bug this fixes read the disk twice.
+    #[tokio::test]
+    async fn build_profile_config_uses_the_passed_snapshot_not_disk() {
+        let (p, _d) = TestPlatform::new();
+        let disk_profile = vless();
+        let disk_id = disk_profile.meta().id.clone();
+        let mut disk_state = default_app_state();
+        disk_state.active_id = Some(disk_id.clone());
+        disk_state.profiles = vec![disk_profile];
+        write_json_atomic(&p, &p.paths().app_state, &disk_state)
+            .await
+            .unwrap();
+        write_json_atomic(&p, &p.paths().profiles, &disk_state.profiles)
+            .await
+            .unwrap();
+
+        // A different in-memory snapshot: different profile, different id.
+        let mem_profile = crate::testutil::vless_at(12345);
+        let mem_id = mem_profile.meta().id.clone();
+        assert_ne!(disk_id, mem_id);
+        let mut mem_state = default_app_state();
+        mem_state.active_id = Some(mem_id.clone());
+        mem_state.profiles = vec![mem_profile];
+
+        // Resolves the id that exists only in the snapshot.
+        let built = build_profile_config(&p, &mem_state, &mem_id).unwrap();
+        let cfg = serde_json::to_string(&built.config).unwrap();
+        assert!(
+            cfg.contains("12345"),
+            "built config should dial the in-memory profile's port: {cfg}"
+        );
+
+        // The id that exists only on disk is unknown to the snapshot.
+        let err = build_profile_config(&p, &mem_state, &disk_id).unwrap_err();
+        assert!(err.0.contains("profile not found"), "{}", err.0);
     }
 
     #[tokio::test]
