@@ -10,7 +10,7 @@ const es = {
   "app.loading": "Cargando…",
   "app.loadError.title": "No se pudo cargar el estado",
   "app.loadError.body":
-    "No se pudieron leer los archivos de estado de la aplicación. Repara los archivos dañados y vuelve a intentarlo. No se han cargado valores predeterminados.",
+    "No se pudo cargar el estado guardado de la aplicación. Revisa los detalles del error abajo y vuelve a intentarlo. No se han cargado valores predeterminados.",
   "app.loadError.retry": "Reintentar",
   "startup.helperOutdated.title": "El asistente es de otra versión",
   "startup.helperOutdated.body":

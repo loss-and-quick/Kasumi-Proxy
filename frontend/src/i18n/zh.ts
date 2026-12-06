@@ -9,8 +9,7 @@ const zh = {
   // app shell
   "app.loading": "加载中…",
   "app.loadError.title": "无法加载状态",
-  "app.loadError.body":
-    "无法读取已保存的应用状态或配置文件。请修复损坏的文件后重试。未加载默认状态。",
+  "app.loadError.body": "无法加载已保存的应用状态。请查看下方的错误详情后重试。未加载默认状态。",
   "app.loadError.retry": "重试",
   "startup.helperOutdated.title": "后台助手来自其他版本",
   "startup.helperOutdated.body":

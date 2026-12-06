@@ -12,7 +12,7 @@ const en = {
   "app.loading": "Loading…",
   "app.loadError.title": "Could not load app state",
   "app.loadError.body":
-    "The saved app state or profile files could not be read. Fix the corrupt files and try again. No default state was loaded.",
+    "The saved app state could not be loaded. Check the error details below and try again. No default state was loaded.",
   "app.loadError.retry": "Retry",
   "startup.helperOutdated.title": "The helper is from another version",
   "startup.helperOutdated.body":

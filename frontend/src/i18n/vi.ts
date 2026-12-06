@@ -10,7 +10,7 @@ const vi = {
   "app.loading": "Đang tải…",
   "app.loadError.title": "Không thể tải trạng thái",
   "app.loadError.body":
-    "Không thể đọc trạng thái đã lưu của ứng dụng hoặc tệp cấu hình. Hãy sửa các tệp bị hỏng rồi thử lại. Trạng thái mặc định chưa được tải.",
+    "Không thể tải trạng thái đã lưu của ứng dụng. Hãy kiểm tra chi tiết lỗi bên dưới rồi thử lại. Trạng thái mặc định chưa được tải.",
   "app.loadError.retry": "Thử lại",
   "startup.helperOutdated.title": "Trình trợ giúp thuộc phiên bản khác",
   "startup.helperOutdated.body":

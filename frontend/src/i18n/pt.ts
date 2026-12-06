@@ -10,7 +10,7 @@ const pt = {
   "app.loading": "Carregando…",
   "app.loadError.title": "Não foi possível carregar o estado",
   "app.loadError.body":
-    "Não foi possível ler os arquivos de estado ou perfis do aplicativo. Corrija os arquivos corrompidos e tente novamente. Nenhum estado padrão foi carregado.",
+    "Não foi possível carregar o estado salvo do aplicativo. Verifique os detalhes do erro abaixo e tente novamente. Nenhum estado padrão foi carregado.",
   "app.loadError.retry": "Tentar novamente",
   "startup.helperOutdated.title": "O assistente é de outra versão",
   "startup.helperOutdated.body":
