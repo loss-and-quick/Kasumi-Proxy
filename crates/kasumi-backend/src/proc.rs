@@ -364,6 +364,125 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
     path.canonicalize()
 }
 
+#[cfg(unix)]
+fn verify_unix_ancestor_dirs(canonical: &Path, strict_root: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let euid = unsafe { libc::geteuid() };
+    for ancestor in canonical.ancestors().skip(1) {
+        let dmd = std::fs::metadata(ancestor)?;
+        if !dmd.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is not a directory",
+            ));
+        }
+        let duid = dmd.uid();
+        let dmode = dmd.mode();
+        let trusted_dir_uid = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
+        if !trusted_dir_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is not owned by a trusted user",
+            ));
+        }
+        let group_writable = dmode & 0o020 != 0;
+        let other_writable = dmode & 0o002 != 0;
+        let sticky = dmode & 0o1000 != 0;
+        let sticky_owner_ok = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
+        let sticky_ok = sticky && sticky_owner_ok;
+        if (group_writable || other_writable) && !sticky_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is group/other-writable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
+    let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
+    let mut trusted_roots: Vec<String> = [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+        "WINDIR",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .map(|v| v.to_ascii_lowercase())
+    .collect();
+    for d in [
+        r"c:\program files".to_string(),
+        r"c:\program files (x86)".to_string(),
+        r"c:\windows".to_string(),
+    ] {
+        if !trusted_roots.iter().any(|r| r == &d) {
+            trusted_roots.push(d);
+        }
+    }
+    trusted_roots.iter().any(|root| {
+        let root = root.trim_end_matches('\\').trim_end_matches('/');
+        canon_lc == root
+            || canon_lc.starts_with(&format!("{root}\\"))
+            || canon_lc.starts_with(&format!("{root}/"))
+    })
+}
+
+pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let canonical = path.canonicalize()?;
+    let md = std::fs::metadata(&canonical)?;
+    if !md.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not a directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = md.mode();
+        if mode & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory is group/other-writable (mode {:o})",
+                    mode & 0o7777
+                ),
+            ));
+        }
+        let uid = md.uid();
+        if uid != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory is not owned by root",
+            ));
+        }
+        verify_unix_ancestor_dirs(&canonical, true)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory is a reparse point",
+            ));
+        }
+        if !is_under_trusted_windows_install_root(&canonical) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory is outside a trusted Windows install root",
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
 fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<std::path::PathBuf> {
     let canonical = resolve_executable(path)?;
     let md = std::fs::metadata(&canonical)?;
@@ -393,9 +512,9 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
             ));
         }
         let uid = md.uid();
-        let euid = unsafe { libc::geteuid() };
         match trust {
             ExecTrust::Privileged => {
+                let euid = unsafe { libc::geteuid() };
                 let trusted_uid = uid == 0 || (cfg!(debug_assertions) && uid == euid);
                 if !trusted_uid {
                     return Err(std::io::Error::new(
@@ -403,40 +522,12 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
                         "executable is not owned by a trusted user",
                     ));
                 }
-                for ancestor in canonical.ancestors().skip(1) {
-                    let dmd = std::fs::metadata(ancestor)?;
-                    if !dmd.is_dir() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is not a directory",
-                        ));
-                    }
-                    let duid = dmd.uid();
-                    let dmode = dmd.mode();
-                    let trusted_dir_uid = duid == 0 || (cfg!(debug_assertions) && duid == euid);
-                    if !trusted_dir_uid {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is not owned by a trusted user",
-                        ));
-                    }
-                    let group_writable = dmode & 0o020 != 0;
-                    let other_writable = dmode & 0o002 != 0;
-                    let sticky = dmode & 0o1000 != 0;
-                    let sticky_ok =
-                        sticky && (duid == 0 || (cfg!(debug_assertions) && duid == euid));
-                    if (group_writable || other_writable) && !sticky_ok {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is group/other-writable",
-                        ));
-                    }
-                }
+                verify_unix_ancestor_dirs(&canonical, false)?;
             }
             ExecTrust::UserOwned => {
                 // Unprivileged GUI launch: the user owns the core. Do not require
                 // root-owned dirs/files, but keep the basic file sanity checks above.
-                let _ = (uid, euid);
+                let _ = uid;
             }
         }
     }
@@ -450,46 +541,13 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
                 "executable is a reparse point",
             ));
         }
-        if matches!(trust, ExecTrust::Privileged) {
-            // A regular-file + no-reparse check is not enough: a user-writable
-            // install dir lets an unprivileged user replace the binary. Require the
-            // executable to resolve under a protected Windows install root.
-            // Full ACL walk is not implemented here (would need more windows-sys
-            // security APIs and careful DACL evaluation); this is the narrow sound
-            // alternative accepted by the review.
-            let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
-            let mut trusted_roots: Vec<String> = [
-                "ProgramFiles",
-                "ProgramFiles(x86)",
-                "ProgramW6432",
-                "SystemRoot",
-                "WINDIR",
-            ]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .map(|v| v.to_ascii_lowercase())
-            .collect();
-            for d in [
-                r"c:\program files".to_string(),
-                r"c:\program files (x86)".to_string(),
-                r"c:\windows".to_string(),
-            ] {
-                if !trusted_roots.iter().any(|r| r == &d) {
-                    trusted_roots.push(d);
-                }
-            }
-            let under_trusted_root = trusted_roots.iter().any(|root| {
-                let root = root.trim_end_matches('\\').trim_end_matches('/');
-                canon_lc == root
-                    || canon_lc.starts_with(&format!("{root}\\"))
-                    || canon_lc.starts_with(&format!("{root}/"))
-            });
-            if !under_trusted_root {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "executable is outside a trusted Windows install root",
-                ));
-            }
+        if matches!(trust, ExecTrust::Privileged)
+            && !is_under_trusted_windows_install_root(&canonical)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable is outside a trusted Windows install root",
+            ));
         }
     }
     Ok(canonical)
@@ -3336,5 +3394,55 @@ mod tests {
             result.is_err(),
             "a user-writable executable must be refused, got: {result:?}"
         );
+    }
+
+    #[test]
+    fn verify_trusted_dir_rejects_nonexistent_path() {
+        let err = verify_trusted_dir(Path::new("/no/such/kasumi-test-dir")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn verify_trusted_dir_rejects_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let result = verify_trusted_dir(&file);
+        assert!(result.is_err(), "regular file must be rejected: {result:?}");
+    }
+
+    #[test]
+    fn verify_trusted_dir_rejects_user_owned_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = verify_trusted_dir(dir.path());
+        assert!(
+            result.is_err(),
+            "user-owned tempdir must be rejected: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trusted_dir_accepts_root_owned_system_dir() {
+        use std::os::unix::fs::MetadataExt;
+
+        for candidate in ["/usr/bin", "/bin"] {
+            let path = Path::new(candidate);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(md) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !md.is_dir() || md.uid() != 0 || (md.mode() & 0o022) != 0 {
+                continue;
+            }
+            let result = verify_trusted_dir(path);
+            assert!(
+                result.is_ok(),
+                "trusted root-owned system dir {candidate} should be accepted: {result:?}"
+            );
+            return;
+        }
     }
 }
