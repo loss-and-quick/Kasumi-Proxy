@@ -13,6 +13,8 @@ use kasumi_core::tun::{
     TUN2_IPV6_CIDR,
 };
 
+use kasumi_log::{Area, ks_warn};
+
 use super::paths::{IP, IP6TABLES, IPTABLES};
 use super::tethering::clear_tethering;
 use super::{run_out, silent};
@@ -384,39 +386,84 @@ async fn clear_guards() {
     }
 }
 
-/// Older versions added the bypass-app port rejects straight to `OUTPUT`, one
-/// rule per uid and port. Removed on teardown only, to clean up after an upgrade.
-async fn clear_legacy_port_rules(filter: &AppFilter, socks_port: u16, http_port: u16) {
-    for (key, mode) in &filter.entries {
-        if *mode != AppFilterMode::Bypass {
+/// Older versions added bypass-app port rejects straight to `OUTPUT`, one rule per
+/// uid and port. Removed on teardown only, to clean up after an upgrade. The uids
+/// come from the live OUTPUT listing itself so an unreadable app-state cannot leave
+/// rules behind. Only the exact legacy spec matches — every token whitelisted, a
+/// single uid, tcp-reset — so another firewall's REJECT on the same port is never
+/// touched.
+fn legacy_port_rules(listing: &str, ports: &[u16]) -> Vec<Vec<String>> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.first().copied() != Some("-A") || words.get(1).copied() != Some("OUTPUT") {
+                return None;
+            }
+            // Whitelist the full token set: the delete reuses the line verbatim,
+            // so any option the legacy rules never had (`--sport`, `-d`, a `!`
+            // negation) means the rule is not ours and must stay untouched.
+            let (mut lo, mut tcp, mut owner, mut reject, mut tcp_reset) =
+                (false, false, false, false, false);
+            let mut dport: Option<u16> = None;
+            let mut single_uid = false;
+            let mut i = 2;
+            while i < words.len() {
+                let val = words.get(i + 1).copied().unwrap_or("");
+                match (words[i], val) {
+                    ("-o", "lo") => lo = true,
+                    ("-p", "tcp") => tcp = true,
+                    ("-m", "tcp") => {}
+                    ("-m", "owner") => owner = true,
+                    ("-j", "REJECT") => reject = true,
+                    ("--reject-with", "tcp-reset") => tcp_reset = true,
+                    ("--dport", v) => dport = v.parse::<u16>().ok(),
+                    // One uid, never a range — though some iptables versions print
+                    // a single uid as `10123-10123`.
+                    ("--uid-owner", v) => {
+                        single_uid = v.split_once('-').map_or_else(
+                            || v.parse::<u32>().is_ok(),
+                            |(a, b)| a == b && a.parse::<u32>().is_ok(),
+                        );
+                    }
+                    _ => return None,
+                }
+                i += 2;
+            }
+            if !(lo
+                && tcp
+                && owner
+                && reject
+                && tcp_reset
+                && single_uid
+                && dport.is_some_and(|p| ports.contains(&p)))
+            {
+                return None;
+            }
+            let mut del: Vec<String> = words.into_iter().map(str::to_owned).collect();
+            del[0] = "-D".to_owned();
+            Some(del)
+        })
+        .collect()
+}
+
+async fn clear_legacy_port_rules(socks_port: u16, http_port: u16) {
+    let ports = [socks_port, http_port];
+    for ipt in [IPTABLES, IP6TABLES] {
+        let (code, listing) = run_out(&[ipt, "-S", "OUTPUT"]).await;
+        if code != 0 {
+            // Without the listing the legacy rules cannot be enumerated; say so
+            // instead of letting the teardown report a clean stop.
+            ks_warn!(
+                Area::Platform,
+                "legacy port-rule cleanup skipped: {ipt} -S OUTPUT failed ({code})"
+            );
             continue;
         }
-        let Some(uid) = uid_of(key) else {
-            continue;
-        };
-        for port in [socks_port.to_string(), http_port.to_string()] {
-            for ipt in [IPTABLES, IP6TABLES] {
-                silent(&[
-                    ipt,
-                    "-D",
-                    "OUTPUT",
-                    "-o",
-                    "lo",
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &port,
-                    "-m",
-                    "owner",
-                    "--uid-owner",
-                    &uid,
-                    "-j",
-                    "REJECT",
-                    "--reject-with",
-                    "tcp-reset",
-                ])
-                .await;
-            }
+        for del in legacy_port_rules(&listing, &ports) {
+            let mut args = vec![ipt];
+            args.extend(del.iter().map(String::as_str));
+            silent(&args).await;
         }
     }
 }
@@ -505,7 +552,7 @@ pub async fn clear_routing_rules(st: &RoutingState) {
     // Whatever the tethering option installed, whether or not it is on right now:
     // the setting may have been flipped while the data path ran.
     clear_tethering().await;
-    clear_legacy_port_rules(&st.filter, st.socks_port, st.http_port).await;
+    clear_legacy_port_rules(st.socks_port, st.http_port).await;
 
     // IPv4 mark chain
     silent(&[IPTABLES, "-t", "mangle", "-D", "OUTPUT", "-j", MARK_CHAIN]).await;
@@ -1026,5 +1073,115 @@ mod tests {
         let ula: Ipv6Addr = "fd00::1".parse().unwrap();
         assert!(v6_on.iter().any(|c| v6_cidr_contains(c, ula)));
         assert!(!v6_off.iter().any(|c| v6_cidr_contains(c, ula)));
+    }
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn legacy_port_rules_yields_exact_delete_for_matching_line() {
+        let listing = "-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset\n";
+        assert_eq!(
+            legacy_port_rules(listing, &[10808, 10809]),
+            vec![words(
+                "-D OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset"
+            )]
+        );
+    }
+
+    #[test]
+    fn legacy_port_rules_ignores_non_matching_lines() {
+        let listing = "\
+-P OUTPUT ACCEPT
+-A OUTPUT -o lo -p tcp -m tcp --dport 9999 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -j REJECT --reject-with tcp-reset
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j ACCEPT
+-A INPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+-A OUTPUT -o wlan0 -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+";
+        assert!(legacy_port_rules(listing, &[10808, 10809]).is_empty());
+    }
+
+    #[test]
+    fn legacy_port_rules_collects_multiple_uids() {
+        let listing = "\
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+-A OUTPUT -o lo -p tcp -m tcp --dport 10809 -m owner --uid-owner 10200 -j REJECT --reject-with tcp-reset
+";
+        assert_eq!(
+            legacy_port_rules(listing, &[10808, 10809]),
+            vec![
+                words(
+                    "-D OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset"
+                ),
+                words(
+                    "-D OUTPUT -o lo -p tcp -m tcp --dport 10809 -m owner --uid-owner 10200 -j REJECT --reject-with tcp-reset"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_port_rules_parses_ipv6_listing_the_same_way() {
+        // ip6tables -S OUTPUT uses the same shape; only the family differs at the call site.
+        let listing = "-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset\n";
+        assert_eq!(
+            legacy_port_rules(listing, &[10808]),
+            vec![words(
+                "-D OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset"
+            )]
+        );
+    }
+
+    #[test]
+    fn legacy_port_rules_never_matches_a_negated_rule() {
+        // `! --dport 10808` is every port BUT ours; deleting it would remove a rule
+        // that does not even match the legacy traffic. Same for `! -o lo`.
+        let listing = "\
+-A OUTPUT -o lo -p tcp -m tcp ! --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+-A OUTPUT ! -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+";
+        assert!(legacy_port_rules(listing, &[10808, 10809]).is_empty());
+    }
+
+    #[test]
+    fn legacy_port_rules_requires_the_exact_reject_and_a_single_uid() {
+        let listing = "\
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with icmp-port-unreachable
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10000-19999 -j REJECT --reject-with tcp-reset
+";
+        assert!(legacy_port_rules(listing, &[10808, 10809]).is_empty());
+        assert!(legacy_port_rules("", &[10808]).is_empty());
+    }
+
+    #[test]
+    fn legacy_port_rules_accepts_the_doubled_single_uid_print_form() {
+        // Some iptables versions print a single uid as `10123-10123`.
+        let listing = "-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123-10123 -j REJECT --reject-with tcp-reset\n";
+        assert_eq!(
+            legacy_port_rules(listing, &[10808]),
+            vec![words(
+                "-D OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123-10123 -j REJECT --reject-with tcp-reset"
+            )]
+        );
+    }
+
+    #[test]
+    fn legacy_port_rules_rejects_rules_with_extra_match_options() {
+        // A third party's REJECT that carries any option the legacy rules never
+        // had is not ours: the verbatim delete would remove it.
+        let listing = "\
+-A OUTPUT -o lo -p tcp -m tcp --dport 10808 --sport 40000 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+-A OUTPUT -d 127.0.0.2/32 -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset
+";
+        assert!(legacy_port_rules(listing, &[10808, 10809]).is_empty());
+    }
+
+    #[test]
+    fn legacy_port_rules_yields_one_delete_per_duplicate_line() {
+        let line = "-A OUTPUT -o lo -p tcp -m tcp --dport 10808 -m owner --uid-owner 10123 -j REJECT --reject-with tcp-reset";
+        let listing = format!("{line}\n{line}\n");
+        assert_eq!(legacy_port_rules(&listing, &[10808]).len(), 2);
     }
 }

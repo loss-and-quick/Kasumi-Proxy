@@ -4,13 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use kasumi_backend::fs::os::{exists, read_text, remove_file, write_text};
+use kasumi_backend::fs::os::{exists, file_metadata, read_text, remove_file, write_text};
 use kasumi_backend::fsjson::os::{read_data_path_state, write_data_path_state};
 use kasumi_backend::lifecycle::{
     TunSpawn, inject_singbox_ifaces, missing_rule_sets, referenced_srs, spawn_core,
@@ -170,10 +171,6 @@ async fn getprop(name: &str) -> String {
     run_out(&["getprop", name]).await.1.trim().to_owned()
 }
 
-fn app_state_path() -> String {
-    format!("{DATADIR}/app-state.json")
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -200,9 +197,29 @@ async fn set_failed(reason: &str) {
 }
 
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
-    kasumi_backend::state::read_state_shell(Path::new(&app_state_path()))
+    let path = backend_paths().app_state;
+    let settings = kasumi_backend::state::read_state_shell(&path)
         .await
-        .map(|s| s.settings)
+        .map(|s| s.settings);
+    // The tethering watcher polls this every few seconds: warn once per
+    // corruption, not once per poll. A successful read re-arms the warning.
+    static WARNED_UNREADABLE: AtomicBool = AtomicBool::new(false);
+    if settings.is_some() {
+        WARNED_UNREADABLE.store(false, Ordering::Relaxed);
+    } else {
+        // Only a missing file may stay silent: a stat failure (permissions,
+        // SELinux) is exactly the case the warning is for, and `exists` folds
+        // it into "missing".
+        let missing = matches!(file_metadata(&path).await, Ok(None));
+        if !missing && !WARNED_UNREADABLE.swap(true, Ordering::Relaxed) {
+            ks_warn!(
+                Area::Platform,
+                "app-state is unreadable, defaults are in effect: {}",
+                path.display()
+            );
+        }
+    }
+    settings
 }
 
 async fn read_app_filter() -> AppFilter {
