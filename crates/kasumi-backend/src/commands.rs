@@ -23,7 +23,7 @@ use kasumi_core::contract::{
 use kasumi_core::core::chain_conflicts;
 use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
 use kasumi_core::data_path_plan::AppRouting;
-use kasumi_core::enums::{CoreEngine, wire_value};
+use kasumi_core::enums::CoreEngine;
 use kasumi_core::import_input::{ResolvedImport, resolve_import_text, withhold_unavailable};
 use kasumi_core::mutate::{Backup, ImportMode, MutationIntent};
 use kasumi_core::profile::{
@@ -408,7 +408,8 @@ pub(crate) async fn build_profile_config(
         .iter()
         .find(|p| p.meta().id == id)
         .ok_or_else(|| err(format!("profile not found: {id}")))?;
-    refuse_unavailable(platform, profile, profiles)?;
+    kasumi_core::readiness::refuse_unavailable(profile, profiles, platform.unavailable_protocols())
+        .map_err(err)?;
     let rules = kasumi_core::route::resolve_route(&state, profile);
     let srs_dir = paths.srs_dir.to_str().unwrap_or("");
     let settings = &state.settings;
@@ -417,55 +418,29 @@ pub(crate) async fn build_profile_config(
     // from a desktop backup still builds the tun an Android data path needs.
     let mut built =
         build_core_config(profile, settings, &rules, profiles, srs_dir, host).map_err(err)?;
-    if built.engine() == CoreEngine::SingBox {
-        apply_singbox_cache_file(
-            &mut built.config,
-            &paths.singbox_cache().to_string_lossy(),
-            settings,
-        );
-    }
-    if host.app_routing == AppRouting::PerProcess {
-        // Desktop: the per-app filter matches programs by executable (Android
-        // routes its uid entries in the platform instead).
-        kasumi_core::app_process::apply_process_filter(built.engine(), settings, &mut built.config);
-    }
-    platform.tune_config(built.engine(), &mut built.config);
+    tune_built_config(platform, settings, built.engine(), &mut built.config);
     Ok(built)
 }
 
-/// A profile, or a hop of its chain, whose protocol this platform's cores can't
-/// run fails here with the reason rather than as a core that dies on startup.
-fn refuse_unavailable(
+fn tune_built_config(
     platform: &dyn Platform,
-    profile: &Profile,
-    profiles: &[Profile],
-) -> Result<(), CommandError> {
-    let unavailable = platform.unavailable_protocols();
-    if unavailable.is_empty() {
-        return Ok(());
+    settings: &AdvancedSettings,
+    engine: CoreEngine,
+    config: &mut serde_json::Value,
+) {
+    if engine == CoreEngine::SingBox {
+        apply_singbox_cache_file(
+            config,
+            &platform.paths().singbox_cache().to_string_lossy(),
+            settings,
+        );
     }
-    let hops = kasumi_core::chain::chain_hops(profile, profiles).unwrap_or_default();
-    match std::iter::once(profile)
-        .chain(hops)
-        .find(|p| unavailable.contains(&p.protocol()))
-    {
-        Some(p) => Err(err(unavailable_reason(p))),
-        None => Ok(()),
+    if platform.host_traits().app_routing == AppRouting::PerProcess {
+        // Desktop: the per-app filter matches programs by executable (Android
+        // routes its uid entries in the platform instead).
+        kasumi_core::app_process::apply_process_filter(engine, settings, config);
     }
-}
-
-fn unavailable_reason(p: &Profile) -> String {
-    let name = &p.meta().remarks;
-    match p.protocol() {
-        Protocol::Naive => format!(
-            "\"{name}\" is a Naive profile, which can't run on this device: \
-             Naive isn't available on Android, where the bundled sing-box is built without it"
-        ),
-        other => format!(
-            "\"{name}\" uses {}, which this device's cores can't run",
-            wire_value(&other)
-        ),
-    }
+    platform.tune_config(engine, config);
 }
 
 /// Unified startup readiness check for a profile under current settings and routes.
@@ -476,29 +451,18 @@ pub(crate) async fn check_readiness(
     let state = crate::state::read_app_state(platform)
         .await
         .unwrap_or_else(default_app_state);
-
-    let (_profile, mut check) = kasumi_core::readiness::begin_readiness(
+    let srs_dir = platform.paths().srs_dir.to_str().unwrap_or("");
+    let mut has_asset = |f: &str| platform.has_asset(f);
+    kasumi_core::readiness::check_readiness_with(
         &state,
         profile_id,
-        platform.supports_proxy_modes(),
-    );
-
-    if let Some(engine) = check.engine() {
-        let id = check.profile_id.clone().unwrap_or_default();
-        match build_profile_config(platform, &id).await {
-            Ok(built) => {
-                let cfg_text = serde_json::to_string_pretty(&built.config)
-                    .map_err(|e| CommandError(e.to_string()))?;
-                let missing = crate::lifecycle::missing_geo_assets(platform, engine, &cfg_text);
-                check.set_missing_geo_assets(missing);
-            }
-            Err(e) => {
-                check.set_config_error(e.0);
-            }
-        }
-    }
-
-    Ok(check.finish())
+        platform.host_traits(),
+        platform.unavailable_protocols(),
+        srs_dir,
+        |engine, config| tune_built_config(platform, &state.settings, engine, config),
+        Some(&mut has_asset),
+    )
+    .map_err(err)
 }
 
 /// Run one command against `platform`, returning its typed reply.
@@ -2110,6 +2074,41 @@ mod tests {
         assert!(report.ok);
         assert!(report.issues.is_empty());
         assert!(report.engine.is_some());
+        assert_eq!(p.tuned(), vec![CoreEngine::Xray]);
+    }
+
+    #[tokio::test]
+    async fn check_readiness_unavailable_protocol() {
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[Protocol::Naive]);
+        let naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
+        let mut exit = vless();
+        exit.meta_mut().via = Some(naive.meta().id.clone());
+
+        let mut state = default_app_state();
+        state.active_id = Some(naive.meta().id.clone());
+        write_json_atomic(&p.paths().app_state, &state)
+            .await
+            .unwrap();
+        write_json_atomic(&p.paths().profiles, &vec![naive.clone(), exit.clone()])
+            .await
+            .unwrap();
+
+        for profile_id in [None, Some(exit.meta().id.clone())] {
+            let res = dispatch(&p, Command::CheckReadiness { profile_id })
+                .await
+                .unwrap();
+            let Response::Readiness(report) = res else {
+                panic!("expected Readiness response");
+            };
+            assert!(!report.ok);
+            assert!(matches!(
+                report.issues.as_slice(),
+                [ReadinessIssue::ConfigError { message }]
+                    if message.contains("Naive isn't available on Android")
+            ));
+        }
+        assert!(p.tuned().is_empty());
     }
 
     #[tokio::test]

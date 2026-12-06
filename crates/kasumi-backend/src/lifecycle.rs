@@ -149,17 +149,7 @@ pub fn missing_geo_assets(
     engine: CoreEngine,
     cfg_text: &str,
 ) -> Vec<String> {
-    let needed = required_geo_assets(engine, cfg_text);
-    if needed.is_empty() {
-        return Vec::new();
-    }
-    let mut missing: Vec<String> = needed
-        .into_iter()
-        .filter(|filename| !platform.has_asset(filename))
-        .map(str::to_owned)
-        .collect();
-    missing.sort();
-    missing
+    kasumi_core::readiness::missing_geo_assets(engine, cfg_text, |f| platform.has_asset(f))
 }
 
 /// Verify that every geo asset file required by the config is present on the platform.

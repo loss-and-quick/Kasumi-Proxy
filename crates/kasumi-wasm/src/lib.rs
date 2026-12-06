@@ -7,7 +7,7 @@ use kasumi_core::asset::{AssetDraftInput, validate_asset_draft};
 use kasumi_core::chain::chain_candidates;
 use kasumi_core::contract::{BackupRestored, HopConflict};
 use kasumi_core::core::chain_conflicts;
-use kasumi_core::core_config::{build_core_config, resolve_core_resolutions};
+use kasumi_core::core_config::resolve_core_resolutions;
 use kasumi_core::data_path_plan::{AppRouting, HostTraits};
 use kasumi_core::import_input::{resolve_import_text, withhold_unavailable};
 use kasumi_core::mutate::{Backup, ImportMode, MutationIntent};
@@ -15,7 +15,7 @@ use kasumi_core::profile::{Profile, Protocol, switch_protocol, validate_profile}
 use kasumi_core::request_identity::{AutoHwid, DeviceFacts, HwidSource, IdentityInput};
 use kasumi_core::route::{
     Route, RuleBlock, analyze_rule_block, build_route_share, normalize_routes, parse_route_package,
-    parse_routing_rules_json, resolve_route, resolve_route_assignments,
+    parse_routing_rules_json, resolve_route_assignments,
 };
 use kasumi_core::share::{export_share_link, extract_uris};
 use kasumi_core::singbox_config::matches_every_connection;
@@ -487,28 +487,22 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             profile_id,
             supports_proxy_modes,
         } => {
-            let (profile, mut check) = kasumi_core::readiness::begin_readiness(
+            let report = kasumi_core::readiness::check_readiness_with(
                 &state,
                 profile_id.as_deref(),
-                supports_proxy_modes,
-            );
-            if let (Some(profile), Some(_engine)) = (profile.as_ref(), check.engine()) {
-                let rules = resolve_route(&state, profile);
-                let host = HostTraits {
+                HostTraits {
                     proxy_modes: supports_proxy_modes,
                     app_routing: AppRouting::PerProcess,
-                };
-                match build_core_config(profile, &state.settings, &rules, &state.profiles, "", host)
-                {
-                    Ok(_built) => {
-                        // Asset presence cannot be verified here: the WebUI has no asset
-                        // inventory in the bridge. A follow-up should add that inventory
-                        // and report MissingGeoAssets like the backend does.
-                    }
-                    Err(message) => check.set_config_error(message),
-                }
-            }
-            serde_json::to_value(check.finish()).map_err(|e| e.to_string())
+                },
+                &[],
+                "",
+                |_, _| {},
+                // Asset presence cannot be verified here: the WebUI has no asset
+                // inventory in the bridge. A follow-up should add that inventory
+                // and report MissingGeoAssets like the backend does.
+                None,
+            )?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
     }
 }
@@ -1433,5 +1427,198 @@ mod tests {
                 .flat_map(|b| b.rules.iter())
                 .all(|r| r.outbound_tag != "dup")
         );
+    }
+
+    #[test]
+    fn check_readiness_clean_ok() {
+        use kasumi_core::contract::ReadinessReport;
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::route::RouteBlockRef;
+        use kasumi_core::state::RoutingMode;
+
+        let mut state = default_app_state();
+        let prof = kasumi_core::share::parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni=s#Node",
+            None,
+        )
+        .unwrap();
+        let id = prof.meta().id.clone();
+        state.profiles.push(prof);
+        state.active_id = Some(id.clone());
+
+        let res = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let report: ReadinessReport = serde_json::from_value(res["value"].clone()).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.profile_id.as_deref(), Some(id.as_str()));
+        assert_eq!(report.engine, Some(CoreEngine::Xray));
+        assert!(report.issues.is_empty());
+
+        // Geo rules do not trigger MissingGeoAssets in WebUI because asset presence is skipped.
+        state.settings.routing_mode = RoutingMode::Rules;
+        state.rule_blocks.push(RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![RoutingRule {
+                id: "r1".into(),
+                remarks: "geo".into(),
+                enabled: true,
+                outbound_tag: "direct".into(),
+                domain: Some(vec!["geosite:ru".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        });
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        let res_geo = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res_geo["ok"], true, "{res_geo}");
+        let report_geo: ReadinessReport = serde_json::from_value(res_geo["value"].clone()).unwrap();
+        assert!(report_geo.ok);
+        assert!(report_geo.issues.is_empty());
+    }
+
+    #[test]
+    fn check_readiness_no_active_profile() {
+        use kasumi_core::contract::{ReadinessIssue, ReadinessReport};
+
+        let state = default_app_state();
+        let res = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let report: ReadinessReport = serde_json::from_value(res["value"].clone()).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.profile_id, None);
+        assert_eq!(report.engine, None);
+        assert_eq!(report.issues, vec![ReadinessIssue::NoActiveProfile]);
+
+        let res_missing = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": "missing",
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res_missing["ok"], true, "{res_missing}");
+        let report_missing: ReadinessReport =
+            serde_json::from_value(res_missing["value"].clone()).unwrap();
+        assert!(!report_missing.ok);
+        assert_eq!(report_missing.profile_id.as_deref(), Some("missing"));
+        assert_eq!(report_missing.engine, None);
+        assert_eq!(report_missing.issues, vec![ReadinessIssue::NoActiveProfile]);
+    }
+
+    #[test]
+    fn check_readiness_port_collision() {
+        use kasumi_core::contract::{ReadinessIssue, ReadinessReport};
+        use kasumi_core::state::DEFAULT_LOCAL_SOCKS_PORT;
+
+        let mut state = default_app_state();
+        let prof = kasumi_core::share::parse_share_link(
+            "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni=s#Node",
+            None,
+        )
+        .unwrap();
+        let id = prof.meta().id.clone();
+        state.profiles.push(prof);
+        state.active_id = Some(id);
+        state.settings.local_http_port = Some(DEFAULT_LOCAL_SOCKS_PORT);
+
+        let res = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let report: ReadinessReport = serde_json::from_value(res["value"].clone()).unwrap();
+        assert!(!report.ok);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| matches!(i, ReadinessIssue::PortCollision(_)))
+        );
+
+        // PAC port collision only applies when supportsProxyModes is true.
+        state.settings.local_http_port = None;
+        state.settings.local_pac_port = Some(DEFAULT_LOCAL_SOCKS_PORT);
+        let res_no_pac = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        let report_no_pac: ReadinessReport =
+            serde_json::from_value(res_no_pac["value"].clone()).unwrap();
+        assert!(report_no_pac.ok);
+
+        let res_pac = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": true
+        }));
+        let report_pac: ReadinessReport = serde_json::from_value(res_pac["value"].clone()).unwrap();
+        assert!(!report_pac.ok);
+        assert!(
+            report_pac
+                .issues
+                .iter()
+                .any(|i| matches!(i, ReadinessIssue::PortCollision(_)))
+        );
+    }
+
+    #[test]
+    fn check_readiness_config_error() {
+        use kasumi_core::contract::{ReadinessIssue, ReadinessReport};
+        use kasumi_core::enums::CoreEngine;
+
+        let mut state = default_app_state();
+        let bad_custom: Profile = serde_json::from_value(json!({
+            "protocol": "custom",
+            "meta": { "id": "bad-custom", "remarks": "BadCustom", "groupId": "g-main" },
+            "raw": "{not json",
+        }))
+        .unwrap();
+        state.profiles.push(bad_custom);
+        state.active_id = Some("bad-custom".into());
+
+        let res = call_json(json!({
+            "op": "checkReadiness",
+            "state": state,
+            "profileId": null,
+            "supportsProxyModes": false
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let report: ReadinessReport = serde_json::from_value(res["value"].clone()).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.profile_id.as_deref(), Some("bad-custom"));
+        assert_eq!(report.engine, Some(CoreEngine::Xray));
+        assert!(matches!(
+            report.issues.as_slice(),
+            [ReadinessIssue::ConfigError { .. }]
+        ));
     }
 }
