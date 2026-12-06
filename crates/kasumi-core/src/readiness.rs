@@ -65,25 +65,25 @@ pub fn referenced_srs(cfg_text: &str) -> HashSet<String> {
 
 /// In-progress readiness check. The caller fills in the platform-specific config
 /// result (build error or missing geo assets) when [`Self::engine`] is present.
-pub struct ReadinessCheck {
-    pub profile_id: Option<String>,
-    pub engine: Option<CoreEngine>,
+struct ReadinessCheck {
+    profile_id: Option<String>,
+    engine: Option<CoreEngine>,
     issues: Vec<ReadinessIssue>,
 }
 
 impl ReadinessCheck {
     /// The resolved engine, when the caller needs to build a config for it.
-    pub fn engine(&self) -> Option<CoreEngine> {
+    fn engine(&self) -> Option<CoreEngine> {
         self.engine
     }
 
     /// Record a config build failure.
-    pub fn set_config_error(&mut self, message: String) {
+    fn set_config_error(&mut self, message: String) {
         self.issues.push(ReadinessIssue::ConfigError { message });
     }
 
     /// Record geo assets that are required but not available on the target.
-    pub fn set_missing_geo_assets(&mut self, mut assets: Vec<String>) {
+    fn set_missing_geo_assets(&mut self, mut assets: Vec<String>) {
         if assets.is_empty() {
             return;
         }
@@ -94,7 +94,7 @@ impl ReadinessCheck {
     }
 
     /// Finish the report.
-    pub fn finish(self) -> ReadinessReport {
+    fn finish(self) -> ReadinessReport {
         let ok = self.issues.is_empty();
         ReadinessReport {
             profile_id: self.profile_id,
@@ -107,7 +107,7 @@ impl ReadinessCheck {
 
 /// Resolve the profile and collect readiness issues that do not need a built
 /// config: missing profile, port collision, and core conflict.
-pub fn begin_readiness(
+fn begin_readiness(
     state: &AppState,
     profile_id: Option<&str>,
     supports_proxy_modes: bool,
@@ -157,16 +157,6 @@ pub fn begin_readiness(
             issues,
         },
     )
-}
-
-/// Convenience: a report for a missing active/selected profile.
-pub fn no_active_profile_report(profile_id: Option<String>) -> ReadinessReport {
-    ReadinessReport {
-        profile_id,
-        engine: None,
-        ok: false,
-        issues: vec![ReadinessIssue::NoActiveProfile],
-    }
 }
 
 /// A profile, or a hop of its chain, whose protocol this platform's cores can't
