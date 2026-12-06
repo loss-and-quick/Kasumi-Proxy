@@ -441,6 +441,11 @@ mod tests {
     #[test]
     fn is_eligible_for_self_setcap_rejects_unsafe_locations() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
         let bin = dir.path().join("kasumi-helper");
         std::fs::write(&bin, "").unwrap();
 
