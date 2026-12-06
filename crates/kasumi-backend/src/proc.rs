@@ -2218,10 +2218,16 @@ mod tests {
         let pid_path = dir.path().join("child.pid");
         // The shell records its own pid then replaces itself with sleep, so the
         // spawned child PID is the long-running process we expect run() to kill.
-        let script = format!("echo $$ > {} && exec sleep 60", pid_path.display());
+        let script = "echo $$ > \"$1\" && exec sleep 60";
         let started = std::time::Instant::now();
         let err = run(
-            &["sh".into(), "-c".into(), script],
+            &[
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                pid_path.display().to_string(),
+            ],
             RunOpts {
                 timeout: Some(Duration::from_millis(200)),
                 ..RunOpts::default()

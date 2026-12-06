@@ -275,13 +275,31 @@ impl Service {
             return;
         }
         self.platform.set_os_proxy(action.mode, &action.plan).await;
-        if self.os_proxy_generation.load(Ordering::SeqCst) == action.generation {
-            if let Some(running) = self.running_config.lock().unwrap().as_mut() {
-                running.config.plan.mode = action.mode;
+
+        // Commit the completed OS-proxy change under the state-write guard so a
+        // concurrent mutation cannot read or write the baseline/pending flag between
+        // the generation check and the update.
+        let write = self.state_write.lock().await;
+        let current = self.os_proxy_generation.load(Ordering::SeqCst);
+        let mut changed = false;
+        if let Some(running) = self.running_config.lock().unwrap().as_mut() {
+            // The OS call above changed the real system proxy to `action.mode`.
+            // Record that even when a newer mutation superseded this action, so the
+            // next decision compares against the actual OS state and can produce a
+            // corrective action.
+            running.config.plan.mode = action.mode;
+            if current == action.generation {
+                changed = self.pending_restart.swap(false, Ordering::SeqCst);
+            } else {
+                // A newer mutation superseded this action after the OS call changed the
+                // real proxy. The baseline now reflects that real OS state; flag restart so
+                // the next decision can produce a corrective action if needed.
+                changed = !self.pending_restart.swap(true, Ordering::SeqCst);
             }
-            if self.set_pending_restart(false) {
-                self.emit_status().await;
-            }
+        }
+        drop(write);
+        if changed {
+            self.emit_status().await;
         }
         drop(blocked);
     }

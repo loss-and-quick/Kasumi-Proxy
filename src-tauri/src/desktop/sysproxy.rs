@@ -201,6 +201,7 @@ mod linux {
 
     use super::backup::{self, ApplyDecision, ClearDecision};
     use crate::desktop::{run_out, silent};
+    use kasumi_log::{Area, ks_warn};
 
     const HOST: &str = "127.0.0.1";
     const IGNORE_GNOME: &str = "['localhost', '127.0.0.0/8', '::1']";
@@ -275,7 +276,9 @@ mod linux {
     /// Point the OS at the local socks/http inbound. `http_port` carries http + https,
     /// `socks_port` the socks proxy (a sing-box mixed inbound passes the same for both).
     pub async fn set_system_proxy(socks_port: u16, http_port: u16) {
-        ensure_backup().await;
+        if !ensure_backup().await {
+            return;
+        }
         gsettings_manual(socks_port, http_port).await;
         kde_manual(socks_port, http_port).await;
         env_apply(socks_port, http_port).await;
@@ -284,7 +287,9 @@ mod linux {
     /// Point the OS at a PAC auto-config URL (`pac` mode). Env vars can't express a
     /// PAC, so the env layer is cleared rather than set.
     pub async fn set_pac(pac_url: &str) {
-        ensure_backup().await;
+        if !ensure_backup().await {
+            return;
+        }
         gsettings_auto(pac_url).await;
         kde_pac(pac_url).await;
         env_clear().await;
@@ -300,8 +305,14 @@ mod linux {
         };
         match backup::decide_clear::<Snapshot>(backup::read_raw(&path).as_deref()) {
             ClearDecision::Restore(snap) => {
-                restore(&snap).await;
-                backup::delete(&path);
+                if restore(&snap).await {
+                    backup::delete(&path);
+                } else {
+                    ks_warn!(
+                        Area::Platform,
+                        "OS proxy restore failed; keeping backup record for retry"
+                    );
+                }
             }
             ClearDecision::BlankClear => {
                 blank_clear().await;
@@ -314,28 +325,36 @@ mod linux {
     /// Snapshot the current OS proxy on the first apply (no record yet). A later apply
     /// (restart / profile switch) finds the record present and skips this, so the
     /// snapshot always captures the user's state rather than ours.
-    async fn ensure_backup() {
+    async fn ensure_backup() -> bool {
         let Some(path) = backup::record_path() else {
-            return;
+            return true;
         };
         if let ApplyDecision::Snapshot = backup::decide_apply(path.exists()) {
-            let snap = snapshot().await;
-            backup::write(&path, &snap);
+            match snapshot().await {
+                Ok(snap) => {
+                    backup::write(&path, &snap);
+                    true
+                }
+                Err(()) => false,
+            }
+        } else {
+            true
         }
     }
 
-    async fn snapshot() -> Snapshot {
-        Snapshot {
-            gsettings: gsettings_snapshot().await,
-            kde: kde_snapshot().await,
-            env: env_snapshot().await,
-        }
+    async fn snapshot() -> Result<Snapshot, ()> {
+        Ok(Snapshot {
+            gsettings: gsettings_snapshot().await?,
+            kde: kde_snapshot().await?,
+            env: env_snapshot().await?,
+        })
     }
 
-    async fn restore(snap: &Snapshot) {
-        restore_gsettings(snap.gsettings.as_deref()).await;
-        restore_kde(snap.kde.as_deref()).await;
-        restore_env(&snap.env).await;
+    async fn restore(snap: &Snapshot) -> bool {
+        let g = restore_gsettings(snap.gsettings.as_deref()).await;
+        let k = restore_kde(snap.kde.as_deref()).await;
+        let e = restore_env(&snap.env).await;
+        g && k && e
     }
 
     /// Disable every layer. Idempotent — safe whatever was (or wasn't) set.
@@ -397,29 +416,48 @@ mod linux {
     /// Capture the gsettings proxy keys, or `None` when the schema is absent.
     /// `gsettings get` serializes string scalars single-quoted; those quotes are
     /// stripped so restore can pass the raw value back to `gsettings set`.
-    async fn gsettings_snapshot() -> Option<Vec<GEntry>> {
-        if !gnome_schema_present().await {
-            return None;
+    async fn gsettings_snapshot() -> Result<Option<Vec<GEntry>>, ()> {
+        let (code, out) = run_out(&["gsettings", "list-schemas"]).await;
+        if code == -1 {
+            if !which("gsettings") {
+                return Ok(None);
+            }
+            ks_warn!(
+                Area::Platform,
+                "gsettings list-schemas failed/timed out; skipping OS proxy snapshot"
+            );
+            return Err(());
         }
-        let mut out = Vec::new();
+        if code != 0 || !out.lines().any(|l| l.trim() == "org.gnome.system.proxy") {
+            return Ok(None);
+        }
+        let mut entries = Vec::new();
         for (schema, key) in GSETTINGS_KEYS {
             let (code, raw) = run_out(&["gsettings", "get", schema, key]).await;
-            if code == 0 {
-                out.push(GEntry {
-                    schema: (*schema).to_string(),
-                    key: (*key).to_string(),
-                    value: unquote(&raw),
-                });
+            if code != 0 {
+                if code == -1 {
+                    ks_warn!(
+                        Area::Platform,
+                        "gsettings get {schema} {key} failed/timed out; skipping OS proxy snapshot"
+                    );
+                    return Err(());
+                }
+                continue;
             }
+            entries.push(GEntry {
+                schema: (*schema).to_string(),
+                key: (*key).to_string(),
+                value: unquote(&raw),
+            });
         }
-        Some(out)
+        Ok(Some(entries))
     }
 
     /// Write each captured gsettings value back; if any write fails, disable the
     /// layer rather than leave it half-restored.
-    async fn restore_gsettings(entries: Option<&[GEntry]>) {
+    async fn restore_gsettings(entries: Option<&[GEntry]>) -> bool {
         let Some(entries) = entries else {
-            return;
+            return true;
         };
         let mut ok = true;
         for e in entries {
@@ -430,6 +468,7 @@ mod linux {
         if !ok {
             gsettings_none().await;
         }
+        ok
     }
 
     // ── layer 2: KDE kioslaverc (+ reparse so KIO apps reload) ──
@@ -508,14 +547,16 @@ mod linux {
 
     /// Capture the KDE proxy keys, or `None` off KDE / with no writer present. Keys
     /// absent from `kioslaverc` read as empty, which restore writes back verbatim.
-    async fn kde_snapshot() -> Option<Vec<Kv>> {
+    async fn kde_snapshot() -> Result<Option<Vec<Kv>>, ()> {
         if !is_kde() || kde_writer().is_none() {
-            return None;
+            return Ok(None);
         }
-        let reader = kde_reader()?;
+        let Some(reader) = kde_reader() else {
+            return Ok(None);
+        };
         let mut out = Vec::new();
         for key in KDE_KEYS {
-            let (_, raw) = run_out(&[
+            let (code, raw) = run_out(&[
                 reader,
                 "--file",
                 "kioslaverc",
@@ -525,22 +566,29 @@ mod linux {
                 key,
             ])
             .await;
+            if code == -1 {
+                ks_warn!(
+                    Area::Platform,
+                    "kreadconfig for {key} failed/timed out; skipping OS proxy snapshot"
+                );
+                return Err(());
+            }
             out.push(Kv {
                 key: (*key).to_string(),
                 value: raw.trim_end_matches('\n').to_string(),
             });
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Write each captured KDE value back and reparse; a failed write disables the
     /// layer rather than leave it half-restored.
-    async fn restore_kde(entries: Option<&[Kv]>) {
+    async fn restore_kde(entries: Option<&[Kv]>) -> bool {
         let Some(entries) = entries else {
-            return;
+            return true;
         };
         let Some(w) = kde_writer() else {
-            return;
+            return false;
         };
         let mut ok = true;
         for kv in entries {
@@ -552,6 +600,7 @@ mod linux {
             let _ = kde(w, "ProxyType", "0").await;
         }
         kde_reparse().await;
+        ok
     }
 
     /// Without this signal KIO apps keep the old proxy until restart.
@@ -615,22 +664,34 @@ mod linux {
     /// Capture the live-session values of the proxy env vars we clobber. The
     /// persistent `environment.d` file is ours by name and never snapshotted (it is
     /// simply removed on restore).
-    async fn env_snapshot() -> Vec<Kv> {
+    async fn env_snapshot() -> Result<Vec<Kv>, ()> {
         let (code, out) = run_out(&["systemctl", "--user", "show-environment"]).await;
         if code != 0 {
-            return Vec::new();
+            // -1 is a timeout or spawn failure (the command never produced a
+            // reliable answer). Treating that as "no proxy vars" would let an
+            // apply overwrite the user's real environment and then "restore" it
+            // to empty.
+            if code == -1 {
+                ks_warn!(
+                    Area::Platform,
+                    "systemctl --user show-environment failed/timed out; skipping OS proxy snapshot"
+                );
+                return Err(());
+            }
+            return Ok(Vec::new());
         }
-        filter_env(&out)
+        Ok(filter_env(&out))
     }
 
     /// Restore the live-session proxy env vars: set the ones that existed, unset the
     /// rest, drop our persistent file, then push the result to the D-Bus activation
     /// environment (which can only empty, not unset).
-    async fn restore_env(snap: &[Kv]) {
+    async fn restore_env(snap: &[Kv]) -> bool {
         if let Some(path) = env_file() {
             let _ = std::fs::remove_file(path);
         }
 
+        let mut ok = true;
         let present: Vec<&str> = snap.iter().map(|kv| kv.key.as_str()).collect();
         let sets: Vec<String> = snap
             .iter()
@@ -638,7 +699,7 @@ mod linux {
             .collect();
         if !sets.is_empty() {
             let refs: Vec<&str> = sets.iter().map(String::as_str).collect();
-            run_with(&["systemctl", "--user", "set-environment"], &refs).await;
+            ok &= run_with(&["systemctl", "--user", "set-environment"], &refs).await;
         }
 
         let absent: Vec<&str> = ENV_KEYS
@@ -647,20 +708,21 @@ mod linux {
             .filter(|k| !present.contains(k))
             .collect();
         if !absent.is_empty() {
-            run_with(&["systemctl", "--user", "unset-environment"], &absent).await;
+            ok &= run_with(&["systemctl", "--user", "unset-environment"], &absent).await;
         }
 
         let mut pushes = sets;
         pushes.extend(absent.iter().map(|k| format!("{k}=")));
         let refs: Vec<&str> = pushes.iter().map(String::as_str).collect();
-        run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        ok &= run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        ok
     }
 
     /// Run `base` with `extra` args appended (one process, args owned by the caller).
-    async fn run_with(base: &[&str], extra: &[&str]) {
+    async fn run_with(base: &[&str], extra: &[&str]) -> bool {
         let mut argv = base.to_vec();
         argv.extend_from_slice(extra);
-        silent(&argv).await;
+        silent(&argv).await == 0
     }
 
     // ── pure helpers ──
