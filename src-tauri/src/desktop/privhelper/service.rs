@@ -110,9 +110,9 @@ fn run_transient_inner() -> anyhow::Result<()> {
         let paths = crate::desktop::paths::DesktopPaths::resolve()?;
         let platform: Arc<dyn Platform> = Arc::new(
             if transient_exec_trust(paths.portable) == kasumi_backend::proc::ExecTrust::UserOwned {
-                DesktopPlatform::privileged_portable()?
+                DesktopPlatform::with_paths_mode(paths, false, true, true)?
             } else {
-                DesktopPlatform::privileged()?
+                DesktopPlatform::with_paths_mode(paths, false, true, false)?
             },
         );
         super::hlog::init(&platform.paths().run_dir);
@@ -553,9 +553,11 @@ fn grant_user_control() -> anyhow::Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::transient_exec_trust;
     use async_trait::async_trait;
     use kasumi_backend::net::ProxyStatus;
     use kasumi_backend::platform::{BackendPaths, Engine, PlatformCapabilities, StopDataPath};
+    use kasumi_backend::proc::ExecTrust;
     use kasumi_core::contract::ServiceState as DataPathState;
     use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
     use kasumi_core::enums::CoreEngine;
@@ -564,6 +566,12 @@ mod tests {
     use super::super::client::Client;
     use super::super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest};
     use super::*;
+
+    #[test]
+    fn transient_exec_trust_allows_only_portable() {
+        assert_eq!(transient_exec_trust(true), ExecTrust::UserOwned);
+        assert_eq!(transient_exec_trust(false), ExecTrust::Privileged);
+    }
 
     /// Counts teardowns and optionally pauses `start_data_path` to test overlap races.
     #[derive(Default)]
@@ -944,17 +952,5 @@ mod tests {
         };
 
         run(service, guis).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::transient_exec_trust;
-    use kasumi_backend::proc::ExecTrust;
-
-    #[test]
-    fn transient_exec_trust_allows_only_portable() {
-        assert_eq!(transient_exec_trust(true), ExecTrust::UserOwned);
-        assert_eq!(transient_exec_trust(false), ExecTrust::Privileged);
     }
 }

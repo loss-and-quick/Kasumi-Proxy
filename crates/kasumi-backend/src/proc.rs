@@ -402,8 +402,22 @@ fn verify_unix_ancestor_dirs(canonical: &Path, strict_root: bool) -> std::io::Re
 }
 
 #[cfg(target_os = "windows")]
+fn normalize_windows_path_for_compare(path: &str) -> String {
+    let mut p = path.replace('/', "\\");
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        p = format!(r"\\{rest}");
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest.to_owned();
+    }
+    if p.len() > 1 && p.ends_with('\\') {
+        p.pop();
+    }
+    p.to_ascii_lowercase()
+}
+
+#[cfg(target_os = "windows")]
 fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
-    let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
+    let canon_lc = normalize_windows_path_for_compare(&canonical.to_string_lossy());
     let mut trusted_roots: Vec<String> = [
         "ProgramFiles",
         "ProgramFiles(x86)",
@@ -413,7 +427,7 @@ fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
     ]
     .into_iter()
     .filter_map(|k| std::env::var(k).ok())
-    .map(|v| v.to_ascii_lowercase())
+    .map(|v| normalize_windows_path_for_compare(&v))
     .collect();
     for d in [
         r"c:\program files".to_string(),
@@ -424,12 +438,9 @@ fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
             trusted_roots.push(d);
         }
     }
-    trusted_roots.iter().any(|root| {
-        let root = root.trim_end_matches('\\').trim_end_matches('/');
-        canon_lc == root
-            || canon_lc.starts_with(&format!("{root}\\"))
-            || canon_lc.starts_with(&format!("{root}/"))
-    })
+    trusted_roots
+        .iter()
+        .any(|root| canon_lc == root || canon_lc.starts_with(&format!("{root}\\")))
 }
 
 pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
@@ -3444,5 +3455,55 @@ mod tests {
             );
             return;
         }
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn verify_trusted_dir_accepts_nix_store_bin_when_present() {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(entries) = std::fs::read_dir("/nix/store") else {
+            return;
+        };
+        let mut store_dirs = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+        let Some(store_bin) = (0..512).find_map(|_| store_dirs.next()) else {
+            return;
+        };
+        let md = std::fs::metadata(&store_bin).unwrap();
+        assert_eq!(md.uid(), 0);
+        assert_eq!(md.mode() & 0o022, 0);
+        let result = verify_trusted_dir(&store_bin);
+        assert!(
+            result.is_ok(),
+            "root-owned Nix store dir {} must be accepted through its sticky ancestor: {result:?}",
+            store_bin.display()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn trusted_windows_root_comparison_handles_verbatim_paths() {
+        assert_eq!(
+            normalize_windows_path_for_compare(r"\\?\C:\Program Files\Kasumi\bin"),
+            r"c:\program files\kasumi\bin"
+        );
+        assert_eq!(
+            normalize_windows_path_for_compare(r"C:\Windows\System32\"),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize_windows_path_for_compare(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        let path = std::path::PathBuf::from(r"\\?\C:\Program Files\Kasumi\bin");
+        assert!(
+            is_under_trusted_windows_install_root(&path),
+            "canonicalized verbatim install path must be accepted"
+        );
+        let outside = std::path::PathBuf::from(r"\\?\D:\Kasumi\bin");
+        assert!(
+            !is_under_trusted_windows_install_root(&outside),
+            "a user-chosen portable path outside protected roots must not be trusted"
+        );
     }
 }

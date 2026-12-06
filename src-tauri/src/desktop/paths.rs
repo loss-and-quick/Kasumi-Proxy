@@ -633,4 +633,24 @@ mod tests {
         );
         assert_eq!(resolved, override_dir);
     }
+
+    #[test]
+    fn resolve_bin_dir_release_mode_accepts_trusted_system_dir() {
+        let dir = std::path::PathBuf::from(r"C:\Windows\System32");
+        let Ok(canonical) = dir.canonicalize() else {
+            return;
+        };
+        let Ok(md) = std::fs::metadata(&canonical) else {
+            return;
+        };
+        if !md.is_dir() {
+            return;
+        }
+        let resolved = resolve_bin_dir(
+            r"C:\Program Files\Kasumi",
+            Some(canonical.to_string_lossy().into_owned()),
+            true,
+        );
+        assert_eq!(resolved, canonical.to_string_lossy().into_owned());
+    }
 }
