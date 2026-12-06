@@ -868,11 +868,12 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
 
 /// Apply one [`MutationIntent`] to the persisted state and return the new canonical
 /// `AppState`. Read current → run the pure mutation pipeline → persist the result.
-/// The caller (`Service`) holds the state-write lock so concurrent mutations don't
+/// The caller holds [`crate::state::StateWriteLock`] so concurrent mutations don't
 /// lose each other's update.
 pub(crate) async fn run_mutation(
     platform: &dyn Platform,
     intent: &MutationIntent,
+    write: &crate::state::StateWriteGuard<'_>,
 ) -> Result<AppState, CommandError> {
     let prev = crate::state::try_read_app_state(platform)
         .await
@@ -881,7 +882,7 @@ pub(crate) async fn run_mutation(
     let mut next =
         kasumi_core::mutate::run_mutation_in_memory(&prev, intent, platform.supports_proxy_modes())
             .map_err(err)?;
-    persist_with_chain(platform, &prev, &mut next)
+    persist_with_chain(platform, &prev, &mut next, write)
         .await
         .map_err(|e| err(e.to_string()))?;
     Ok(next)
@@ -896,6 +897,7 @@ pub(crate) async fn persist_with_chain(
     platform: &dyn Platform,
     prev: &AppState,
     next: &mut AppState,
+    _write: &crate::state::StateWriteGuard<'_>,
 ) -> std::io::Result<()> {
     crate::state_mw::default_chain().run(prev, next);
     crate::state::write_app_state(platform, next).await?;
@@ -961,6 +963,8 @@ mod tests {
     #[tokio::test]
     async fn mutate_applies_intent_persists_and_returns_canonical() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         // Seed a profile via an AddProfiles intent...
         let prof = vless();
         let id = prof.meta().id.clone();
@@ -969,6 +973,7 @@ mod tests {
             &MutationIntent::AddProfiles {
                 profiles: vec![prof],
             },
+            &write,
         )
         .await
         .unwrap();
@@ -981,12 +986,17 @@ mod tests {
             &MutationIntent::SetActive {
                 id: Some(id.clone()),
             },
+            &write,
         )
         .await
         .unwrap();
-        let after = run_mutation(&p, &MutationIntent::RemoveProfiles { ids: vec![id] })
-            .await
-            .unwrap();
+        let after = run_mutation(
+            &p,
+            &MutationIntent::RemoveProfiles { ids: vec![id] },
+            &write,
+        )
+        .await
+        .unwrap();
         assert!(after.profiles.is_empty());
         assert_eq!(after.active_id, None);
 
@@ -1002,13 +1012,15 @@ mod tests {
     #[tokio::test]
     async fn a_wholesale_replace_is_stored_at_the_current_schema() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         // The UI's hydrate sends its state without `schemaVersion`.
         let mut sent = serde_json::to_value(default_app_state()).unwrap();
         sent.as_object_mut().unwrap().remove("schemaVersion");
         let intent: MutationIntent =
             serde_json::from_value(serde_json::json!({ "kind": "replaceState", "state": sent }))
                 .unwrap();
-        run_mutation(&p, &intent).await.unwrap();
+        run_mutation(&p, &intent, &write).await.unwrap();
         let doc: serde_json::Value = crate::fsjson::read_json(&p, &p.paths().app_state)
             .await
             .unwrap();
@@ -1106,6 +1118,8 @@ mod tests {
     #[tokio::test]
     async fn settings_write_with_clashing_ports_is_refused() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let set = |settings: AdvancedSettings| MutationIntent::SetSettings {
             settings: Box::new(settings),
         };
@@ -1113,7 +1127,9 @@ mod tests {
             local_http_port: Some(DEFAULT_LOCAL_SOCKS_PORT),
             ..Default::default()
         };
-        let e = run_mutation(&p, &set(clashing.clone())).await.unwrap_err();
+        let e = run_mutation(&p, &set(clashing.clone()), &write)
+            .await
+            .unwrap_err();
         assert_eq!(e.0, "the SOCKS and HTTP ports are both 10808");
         // Nothing was written.
         let Response::State(state) = dispatch(&p, Command::ReadState).await.unwrap() else {
@@ -1139,7 +1155,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!p.supports_proxy_modes());
-        run_mutation(&p, &set(pac_on_socks)).await.unwrap();
+        run_mutation(&p, &set(pac_on_socks), &write).await.unwrap();
     }
 
     #[tokio::test]
@@ -2468,6 +2484,8 @@ mod tests {
     #[tokio::test]
     async fn run_mutation_rejects_duplicate_profile_ids() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let mut first = vless();
         first.meta_mut().id = "dup-id".into();
         first.meta_mut().group_id = "g-main".into();
@@ -2476,6 +2494,7 @@ mod tests {
             &MutationIntent::AddProfiles {
                 profiles: vec![first],
             },
+            &write,
         )
         .await
         .unwrap();
@@ -2488,6 +2507,7 @@ mod tests {
             &MutationIntent::AddProfiles {
                 profiles: vec![second],
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2504,6 +2524,7 @@ mod tests {
             &MutationIntent::ReplaceState {
                 state: Box::new(replacement),
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2516,6 +2537,7 @@ mod tests {
                 new_id: "dup-id".into(),
                 remarks: "Copy".into(),
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2535,6 +2557,7 @@ mod tests {
                 incoming: Box::new(backup),
                 mode: kasumi_core::mutate::ImportMode::Merge,
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2548,6 +2571,8 @@ mod tests {
     #[tokio::test]
     async fn run_mutation_fails_closed_and_preserves_files_when_state_is_corrupt() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let mut initial = default_app_state();
         let mut prof = vless();
         prof.meta_mut().id = "keep-me".into();
@@ -2568,6 +2593,7 @@ mod tests {
             &MutationIntent::SetActive {
                 id: Some("keep-me".into()),
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2599,6 +2625,7 @@ mod tests {
             &MutationIntent::SetActive {
                 id: Some("keep-me".into()),
             },
+            &write,
         )
         .await
         .unwrap_err();
@@ -2621,6 +2648,8 @@ mod tests {
         use kasumi_core::state::Subscription;
 
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let created = run_mutation(
             &p,
             &MutationIntent::UpsertSub {
@@ -2636,6 +2665,7 @@ mod tests {
                     name: "  Provider  ".into(),
                 }),
             },
+            &write,
         )
         .await
         .unwrap();
@@ -2665,6 +2695,7 @@ mod tests {
                     name: "provider".into(),
                 }),
             },
+            &write,
         )
         .await
         .unwrap();
@@ -2699,6 +2730,8 @@ mod tests {
         use kasumi_wasm::{WasmRequest, dispatch_request};
 
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let mut wasm_state = default_app_state();
 
         let intents = vec![
@@ -2728,7 +2761,7 @@ mod tests {
         ];
 
         for intent in intents {
-            let native = run_mutation(&p, &intent).await.unwrap();
+            let native = run_mutation(&p, &intent, &write).await.unwrap();
             let wasm_val = dispatch_request(WasmRequest::ApplyMutation {
                 state: Box::new(wasm_state),
                 intent: Box::new(intent),
@@ -2780,13 +2813,15 @@ mod tests {
         ];
 
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
         let mut harness = default_app_state();
         for (step, intent) in steps.iter().enumerate() {
             validate_mutation(&harness, intent).unwrap();
             apply_mutation(&mut harness, intent);
             apply_write_fixups(&mut harness);
 
-            let native = run_mutation(&p, intent).await.unwrap();
+            let native = run_mutation(&p, intent, &write).await.unwrap();
             assert_eq!(
                 native, harness,
                 "step {step} diverges from the harness: {intent:?}"
@@ -2828,7 +2863,7 @@ mod tests {
         validate_mutation(&harness, &atomic).unwrap();
         apply_mutation(&mut harness, &atomic);
         apply_write_fixups(&mut harness);
-        let native = run_mutation(&p, &atomic).await.unwrap();
+        let native = run_mutation(&p, &atomic, &write).await.unwrap();
         assert_eq!(native, harness, "the atomic save diverges from the harness");
         let owned = native.groups.iter().find(|g| g.id == "g-prov").unwrap();
         assert_eq!(owned.sub_id.as_deref(), Some("s1"));
@@ -2941,7 +2976,9 @@ mod tests {
                 );
             }
 
-            let result = run_mutation(&p, &case.intent).await;
+            let lock = crate::state::StateWriteLock::new();
+            let write = lock.lock().await;
+            let result = run_mutation(&p, &case.intent, &write).await;
             if let Some(expected_err) = &case.expected_error {
                 let err = result
                     .err()

@@ -19,7 +19,7 @@ use crate::fs::{read_bytes, try_remove_file};
 use crate::fsjson::write_bytes_atomic;
 use crate::net::{FetchUrlOptions, fetch_url};
 use crate::platform::Platform;
-use crate::state::read_app_state;
+use crate::state::{StateWriteLock, read_app_state};
 use crate::updater::{self, LifecycleControl, now_ms};
 use kasumi_log::{Area, ks_info, ks_warn};
 
@@ -129,14 +129,16 @@ fn is_due(asset: &AssetFile, last_attempt: Option<i64>, now: i64, interval_ms: i
 
 /// One pass: re-fetch every due asset on the global interval. `last_attempt` is the
 /// caller's persistent backoff map; `serialize` is the lifecycle lock shared with the
-/// command path so a write never interleaves with a start/stop. When any download
-/// changed the on-disk data and a core is running, its restart is marked pending.
-/// `on_updated` fires once per pass that refreshed anything, so an open UI reloads
-/// the `lastUpdated` stamps this writes.
-pub async fn tick(
+/// command path so a write never interleaves with a start/stop; `state_write`
+/// serializes the `last_updated` stamp against concurrent state writers. When any
+/// download changed the on-disk data and a core is running, its restart is marked
+/// pending. `on_updated` fires once per pass that refreshed anything, so an open UI
+/// reloads the `lastUpdated` stamps this writes.
+pub(crate) async fn tick(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
+    state_write: &StateWriteLock,
     last_attempt: &mut HashMap<String, i64>,
     on_updated: &(dyn Fn(AssetsUpdatedEvent) + Send + Sync),
 ) {
@@ -189,7 +191,7 @@ pub async fn tick(
         match apply_asset(platform, &asset.remarks, &body).await {
             Ok(changed) => {
                 refreshed.push(asset.remarks.clone());
-                mark_updated(platform, &asset.id, now).await;
+                mark_updated(platform, state_write, &asset.id, now).await;
                 if changed && core_running(platform).await {
                     ks_info!(
                         Area::Asset,
@@ -224,11 +226,55 @@ pub async fn core_running(platform: &dyn Platform) -> bool {
         .is_ok_and(|s| s.engine.is_some())
 }
 
+/// Test seam: hold `mark_updated` right after it read the state, so a test can
+/// observe that a concurrent edit waits for the state-write lock instead of landing
+/// inside the read-modify-write window. Armed only for one asset id; unarmed elsewhere.
+#[cfg(test)]
+pub(crate) struct MarkUpdatedPause {
+    pub asset_id: String,
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(crate) static MARK_UPDATED_PAUSE: std::sync::Mutex<Option<MarkUpdatedPause>> =
+    std::sync::Mutex::new(None);
+
+/// Serializes the tests that arm [`MARK_UPDATED_PAUSE`]: two armers at once would
+/// replace each other's channels, and one would wait for a signal the other holds.
+#[cfg(test)]
+pub(crate) static MARK_UPDATED_PAUSE_TESTS: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+async fn pause_after_state_read(asset_id: &str) {
+    let pause = {
+        let mut armed = MARK_UPDATED_PAUSE.lock().unwrap();
+        match armed.as_ref() {
+            Some(p) if p.asset_id == asset_id => armed.take(),
+            _ => None,
+        }
+    };
+    let Some(pause) = pause else {
+        return;
+    };
+    let _ = pause.reached.send(());
+    let _ = pause.release.await;
+}
+
 /// Stamp the asset's `last_updated` (epoch-ms) in the persisted state.
-async fn mark_updated(platform: &dyn Platform, asset_id: &str, now: i64) {
+pub(crate) async fn mark_updated(
+    platform: &dyn Platform,
+    state_write: &StateWriteLock,
+    asset_id: &str,
+    now: i64,
+) {
+    let write = state_write.lock().await;
     let Some(prev) = read_app_state(platform).await else {
         return;
     };
+    #[cfg(test)]
+    pause_after_state_read(asset_id).await;
     if !prev.asset_files.iter().any(|a| a.id == asset_id) {
         return;
     }
@@ -240,7 +286,7 @@ async fn mark_updated(platform: &dyn Platform, asset_id: &str, now: i64) {
     }
     // Same write tail as the intent path: run the write-side chain (invariants)
     // then persist, so the chain stays the one enforcement point across every write.
-    if let Err(e) = crate::commands::persist_with_chain(platform, &prev, &mut next).await {
+    if let Err(e) = crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
         // Without the stamp the asset is fetched again next tick; nothing else says
         // why the conversion is being redone.
         ks_warn!(
@@ -391,7 +437,15 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &mut last,
+            &|_| {},
+        )
+        .await;
         assert!(lc.calls().is_empty());
         assert!(last.is_empty());
     }
@@ -404,7 +458,15 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         let after = read_app_state(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_none());
@@ -422,9 +484,14 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
         let seen = StdMutex::new(Vec::new());
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|e| {
-            seen.lock().unwrap().push(e)
-        })
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &mut last,
+            &|e| seen.lock().unwrap().push(e),
+        )
         .await;
 
         // The file landed and was converted.
@@ -457,9 +524,14 @@ mod tests {
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
         let seen = StdMutex::new(Vec::new());
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|e| {
-            seen.lock().unwrap().push(e)
-        })
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &mut last,
+            &|e| seen.lock().unwrap().push(e),
+        )
         .await;
 
         // Re-fetching identical data must not churn the user's connection.
@@ -484,7 +556,8 @@ mod tests {
         p.fail_conversions(true);
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        let state_write = StateWriteLock::new();
+        tick(&p, &lc, &Mutex::new(()), &state_write, &mut last, &|_| {}).await;
 
         assert_eq!(server.hits(), 1);
         // Nothing was applied: the dat is back to the old bytes, no stamp, nothing pending.
@@ -506,7 +579,7 @@ mod tests {
         // restart is marked rather than the core left on the stale rule-sets for good.
         p.fail_conversions(false);
         last.clear();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(&p, &lc, &Mutex::new(()), &state_write, &mut last, &|_| {}).await;
 
         let on_disk = tokio::fs::read(p.paths().dat_dir.join("geoip.dat"))
             .await
@@ -533,7 +606,15 @@ mod tests {
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
-        tick(&p, &lc, &Mutex::new(()), &mut last, &|_| {}).await;
+        tick(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &mut last,
+            &|_| {},
+        )
+        .await;
 
         // The floor keeps a freshly-stamped asset out of this pass entirely.
         assert_eq!(server.hits(), 0);

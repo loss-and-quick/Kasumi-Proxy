@@ -1484,6 +1484,79 @@ async fn state_reads_wait_for_in_flight_state_write_lock() {
 }
 
 #[tokio::test]
+async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
+    use kasumi_core::mutate::MutationIntent;
+    use kasumi_core::state::AssetFile;
+
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = default_app_state();
+    let asset = AssetFile {
+        id: "geoip".into(),
+        remarks: "geoip.dat".into(),
+        url: "http://example.com/geoip.dat".into(),
+        last_updated: None,
+        locked: false,
+    };
+    state.asset_files = vec![asset];
+    crate::state::write_app_state(&*platform, &state)
+        .await
+        .unwrap();
+
+    let _seam = crate::asset_update::MARK_UPDATED_PAUSE_TESTS.lock().await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::asset_update::MARK_UPDATED_PAUSE.lock().unwrap() =
+        Some(crate::asset_update::MarkUpdatedPause {
+            asset_id: "geoip".into(),
+            reached,
+            release: release_rx,
+        });
+
+    let marking = tokio::spawn({
+        let p = platform.clone() as Arc<dyn Platform>;
+        let svc = Arc::clone(&svc);
+        async move { crate::asset_update::mark_updated(&*p, &svc.state_write, "geoip", 123456789).await }
+    });
+    reached_rx.await.unwrap();
+
+    let mut new_prof = sample_vless();
+    new_prof.meta_mut().id = "mutated-profile".into();
+    let mut mutating = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            svc.dispatch(Command::Mutate {
+                intent: Box::new(MutationIntent::AddProfiles {
+                    profiles: vec![new_prof],
+                }),
+            })
+            .await
+        }
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut mutating)
+            .await
+            .is_err(),
+        "mutation must wait for state_write lock held by mark_updated"
+    );
+
+    drop(release);
+    marking.await.unwrap();
+    assert!(mutating.await.unwrap().is_ok());
+
+    let final_state = crate::state::read_app_state(&*platform).await.unwrap();
+    assert_eq!(final_state.asset_files[0].last_updated, Some(123456789));
+    assert!(
+        final_state
+            .profiles
+            .iter()
+            .any(|p| p.meta().id == "mutated-profile")
+    );
+}
+
+#[tokio::test]
 async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
     use kasumi_core::mutate::MutationIntent;
     use kasumi_core::profile::Profile;
