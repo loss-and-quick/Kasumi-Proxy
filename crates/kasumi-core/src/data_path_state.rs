@@ -179,6 +179,15 @@ impl DataPathState {
         }
         slots
     }
+
+    /// Record a data-path failure while keeping the engine/tun selection, so
+    /// teardown still knows which helper to reap. Clears `started_at` because the
+    /// recorded process is no longer the healthy one that set it.
+    pub fn mark_failed(&mut self, reason: &str) {
+        self.run = RunState::Failed;
+        self.failure_reason = Some(reason.to_owned());
+        self.started_at = None;
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +276,23 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
         assert!(v.get("failureReason").is_none() && v.get("failure_reason").is_none());
         assert!(v.get("startedAt").is_none() && v.get("started_at").is_none());
+    }
+
+    #[test]
+    fn mark_failed_preserves_selection_and_clears_started_at() {
+        let mut doc = sample();
+        doc.run = RunState::Connected;
+        doc.mark_failed("boom");
+        assert_eq!(doc.run, RunState::Failed);
+        assert_eq!(doc.failure_reason.as_deref(), Some("boom"));
+        assert_eq!(doc.started_at, None);
+        // The engine/tun selection is the teardown's map; losing it would orphan
+        // the helper of the failed data path.
+        assert_eq!(doc.engine, Some(CoreEngine::Xray));
+        assert_eq!(doc.tun, TunSelection::Engine(TunEngine::Tun2socks));
+        assert!(doc.force_tun);
+        assert_eq!(doc.socks_port, 10808);
+        assert_eq!(doc.profile_id.as_deref(), Some("p1"));
     }
 
     #[test]

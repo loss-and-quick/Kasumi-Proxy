@@ -171,6 +171,37 @@ pub mod os {
     ) -> std::io::Result<()> {
         write_text_atomic(path, &state.to_json()).await
     }
+
+    /// Write the [`DataPathState`] atomically, logging instead of discarding a
+    /// failure. Used where a failed write must not abort the surrounding
+    /// operation (teardown, post-spawn bookkeeping, failure marking).
+    pub async fn write_data_path_state_logged(path: impl AsRef<Path>, state: &DataPathState) {
+        let path = path.as_ref();
+        if let Err(e) = write_data_path_state(path, state).await {
+            ks_warn!(
+                Area::State,
+                "failed to write data-path state {}: {e}",
+                path.display()
+            );
+        }
+    }
+
+    /// Mark the recorded data path failed, preserving the engine/tun selection so
+    /// teardown can still reap the helper. A write failure is logged because the
+    /// failure marker is best-effort bookkeeping, not a reason to abort teardown.
+    pub async fn mark_data_path_failed(path: impl AsRef<Path>, reason: &str) {
+        let path = path.as_ref();
+        let mut state = read_data_path_state(path).await.unwrap_or_default();
+        state.mark_failed(reason);
+        write_data_path_state_logged(path, &state).await;
+    }
+
+    /// Mark the data path failed and return the reason as an error.
+    pub async fn fail_data_path(path: impl AsRef<Path>, reason: &str) -> anyhow::Result<()> {
+        let path = path.as_ref();
+        mark_data_path_failed(path, reason).await;
+        anyhow::bail!("{reason}")
+    }
 }
 
 /// Read the persisted [`DataPathState`], or `None` when it is missing, corrupt or of
@@ -212,6 +243,47 @@ pub async fn write_data_path_state(
     state: &DataPathState,
 ) -> std::io::Result<()> {
     write_text_atomic(platform, path, &state.to_json()).await
+}
+
+/// Write the [`DataPathState`] atomically, logging instead of discarding a
+/// failure. Used where a failed write must not abort the surrounding
+/// operation (teardown, post-spawn bookkeeping, failure marking).
+pub async fn write_data_path_state_logged(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+    state: &DataPathState,
+) {
+    let path = path.as_ref();
+    if let Err(e) = write_data_path_state(platform, path, state).await {
+        ks_warn!(
+            Area::State,
+            "failed to write data-path state {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Mark the recorded data path failed, preserving the engine/tun selection so
+/// teardown can still reap the helper. A write failure is logged because the
+/// failure marker is best-effort bookkeeping, not a reason to abort teardown.
+pub async fn mark_data_path_failed(platform: &dyn Platform, path: impl AsRef<Path>, reason: &str) {
+    let path = path.as_ref();
+    let mut state = read_data_path_state(platform, path)
+        .await
+        .unwrap_or_default();
+    state.mark_failed(reason);
+    write_data_path_state_logged(platform, path, &state).await;
+}
+
+/// Mark the data path failed and return the reason as an error.
+pub async fn fail_data_path(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let path = path.as_ref();
+    mark_data_path_failed(platform, path, reason).await;
+    anyhow::bail!("{reason}")
 }
 
 /// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from an I/O

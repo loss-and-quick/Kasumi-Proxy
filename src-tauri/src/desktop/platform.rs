@@ -15,7 +15,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use kasumi_backend::fs::os::{exists, read_text, remove_file, write_text};
-use kasumi_backend::fsjson::os::{read_data_path_state, write_data_path_state};
+use kasumi_backend::fsjson::{
+    fail_data_path, mark_data_path_failed, read_data_path_state, write_data_path_state,
+    write_data_path_state_logged,
+};
 use kasumi_backend::lifecycle::{
     missing_rule_sets, random_tun_iface, referenced_srs, spawn_core, sync_geo_asset,
     verify_core_alive,
@@ -28,12 +31,13 @@ use kasumi_backend::platform::{
 use kasumi_backend::proc::{
     kill_if_running, pid_record_matches_any, pid_record_matches_bin, read_pid_record, write_pidfile,
 };
+use kasumi_backend::updater::now_secs;
 use kasumi_core::contract::{LogTarget, RunState, ServiceState};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits, TunPlan};
 use kasumi_core::data_path_state::DataPathState;
 use kasumi_core::enums::CoreEngine;
 use kasumi_core::request_identity::DeviceFacts;
-use kasumi_core::state::{DEFAULT_LOCAL_HTTP_PORT, ProxyMode};
+use kasumi_core::state::ProxyMode;
 
 use crate::desktop::paths::DesktopPaths;
 use crate::desktop::singbox::prepare_singbox_config;
@@ -148,34 +152,18 @@ impl DesktopPlatform {
     }
 
     async fn read_state(&self) -> Option<DataPathState> {
-        read_data_path_state(&self.p.data_path_state_file).await
-    }
-
-    async fn write_state(&self, state: &DataPathState) {
-        let _ = write_data_path_state(&self.p.data_path_state_file, state).await;
+        read_data_path_state(self, &self.p.data_path_state_file).await
     }
 
     /// Mark the running data-path failed, keeping the engine/tun it recorded so
     /// teardown still reaps the right helper. No bail (the caller decides).
     async fn set_failed(&self, reason: &str) {
-        let mut state = self.read_state().await.unwrap_or_default();
-        state.run = RunState::Failed;
-        state.failure_reason = Some(reason.to_owned());
-        state.started_at = None;
-        self.write_state(&state).await;
+        mark_data_path_failed(self, &self.p.data_path_state_file, reason).await;
     }
 
     async fn fail(&self, reason: &str) -> anyhow::Result<()> {
         ks_error!(Area::Platform, "data-path start failed: {reason}");
-        self.set_failed(reason).await;
-        anyhow::bail!("{reason}")
-    }
-
-    async fn http_port(&self) -> u16 {
-        kasumi_backend::state::read_state_shell_on(self)
-            .await
-            .and_then(|s| s.settings.local_http_port)
-            .unwrap_or(DEFAULT_LOCAL_HTTP_PORT)
+        fail_data_path(self, &self.p.data_path_state_file, reason).await
     }
 
     /// The user's TUN-exclude CIDRs (e.g. docker bridge networks) from the saved
@@ -213,16 +201,6 @@ impl DesktopPlatform {
             return Some(CoreEngine::SingBox);
         }
         None
-    }
-
-    /// The external tun helper binary the *running* data-path expects, or `None` when
-    /// the core owns its tun natively (or no document is recorded — nothing is up).
-    /// The tun/engine → helper decision is a lookup on the recorded document
-    /// ([`DataPathState::helpers`]); this shell only maps the resolved engine to
-    /// its binary via [`tun_engine`]. Used by the watchdog and teardown.
-    async fn expected_helper_bin(&self) -> Option<String> {
-        let state = self.read_state().await?;
-        expected_helper(&state, &self.p).map(str::to_owned)
     }
 
     /// Keep sing-box's geo `.srs` rule-sets in step with their `.dat` sources and
@@ -479,11 +457,14 @@ fn expected_helper<'a>(state: &DataPathState, p: &'a DesktopPaths) -> Option<&'a
     tun_engine::helper_bin(helper.engine, p)
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+/// When the data-path record is missing/corrupt/stale but the core is alive,
+/// only explicit external-tun evidence means a helper must still be running.
+/// `route_state_exists` is written only by the external-tun routing path.
+/// `xray_core_with_tun_iface` covers an xray external tun whose routing state
+/// was never written: xray never owns a tun natively and a proxy-only/no-tun
+/// xray never creates a tun iface, so this is never a native or no-tun data path.
+fn unknown_record_needs_helper(route_state_exists: bool, xray_core_with_tun_iface: bool) -> bool {
+    route_state_exists || xray_core_with_tun_iface
 }
 
 /// Desktop per-app filter: the launcher's programs, matched by process name in the
@@ -537,7 +518,15 @@ impl Platform for DesktopPlatform {
             .with_context(|| format!("create run dir {}", self.p.run_dir))?;
         // Fresh start: seed a stopped document so a stale value can't make status lie
         // before the first command. Drop the pre-document `service-started` marker.
-        self.write_state(&DataPathState::default()).await;
+        // Nothing is running yet, so a write failure is propagated rather than leaving
+        // a stale record behind.
+        write_data_path_state(
+            self,
+            &self.p.data_path_state_file,
+            &DataPathState::default(),
+        )
+        .await
+        .with_context(|| format!("write data-path state {}", self.p.data_path_state_file))?;
         let _ = remove_file(&format!("{}/service-started", self.p.run_dir)).await;
         // Older versions recorded the core engine in a marker file next to the configs.
         let _ = remove_file(&Path::new(&self.p.datadir).join("engine")).await;
@@ -565,8 +554,15 @@ impl Platform for DesktopPlatform {
         }
         // Record the bring-up (no started_at yet) so teardown/status know the engine +
         // tun before the core is even up. A no-tun mode records `NoTun`, so no helper
-        // is ever expected.
-        self.write_state(&plan.state(RunState::Connecting)).await;
+        // is ever expected. Propagate the write: starting an untracked core would leave
+        // the watchdog and teardown blind to it.
+        write_data_path_state(
+            self,
+            &self.p.data_path_state_file,
+            &plan.state(RunState::Connecting),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to record data-path state: {e}"))?;
         let result = self.start_proxy(plan).await;
         match result {
             Ok(()) => {
@@ -575,7 +571,9 @@ impl Platform for DesktopPlatform {
                 // drives uptime; the wire state stays Connecting until the Service's
                 // connectivity probe refines it to Connected / NoInternet.
                 state.started_at = Some(now_secs());
-                self.write_state(&state).await;
+                // The core is already running; tearing it down because the bookkeeping
+                // write failed would be worse than running with a missing started_at.
+                write_data_path_state_logged(self, &self.p.data_path_state_file, &state).await;
                 ks_info!(Area::Platform, "data-path running ({engine:?})");
                 Ok(())
             }
@@ -623,7 +621,14 @@ impl Platform for DesktopPlatform {
         let _ = remove_file(&self.p.tun_iface_file).await;
         let _ = remove_file(&self.p.tun2_iface_file).await;
         if !opts.keep_service_state {
-            self.write_state(&DataPathState::default()).await;
+            // Teardown must not abort because the state record couldn't be cleared;
+            // the processes are already gone, which is the important part.
+            write_data_path_state_logged(
+                self,
+                &self.p.data_path_state_file,
+                &DataPathState::default(),
+            )
+            .await;
         }
         Ok(())
     }
@@ -676,7 +681,8 @@ impl Platform for DesktopPlatform {
 
     async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
         let doc = self.read_state().await.unwrap_or_default();
-        let (socks_port, http_port, force_port) = doc.listening_ports(self.http_port().await);
+        let (socks_port, http_port, force_port) =
+            doc.listening_ports(kasumi_backend::state::read_http_port(self).await);
         let running = match read_pid_record(&self.p.pidfile).await {
             Some(record) => pid_record_matches_any(record, &self.p.core_bins()).await,
             None => false,
@@ -748,17 +754,43 @@ impl Platform for DesktopPlatform {
         if !pid_record_matches_any(core_record, &self.p.core_bins()).await {
             return Some(false);
         }
-        // An external-tun data-path also relies on its helper process; a native
-        // sing-box runs the tun itself, so there's nothing extra to check. When a
-        // helper is expected (marker, or an xray core with no marker after an
-        // upgrade) its pid must be present AND alive — a missing pidfile means the
-        // helper never came up, which is unhealthy, so the watchdog rebuilds it.
-        if let Some(helper_bin) = self.expected_helper_bin().await {
-            let Some(helper_record) = read_pid_record(&self.p.tun2socks_pidfile).await else {
-                return Some(false);
-            };
-            if !pid_record_matches_bin(helper_record, &helper_bin).await {
-                return Some(false);
+        // The core is up; an external-tun data path also needs its helper. A known
+        // record names the exact helper. A missing/corrupt/stale record (e.g. a
+        // version bump across an upgrade) must not disable the check: a live helper
+        // pidfile proves one was started, and on-disk external-tun markers without a
+        // pidfile prove one is missing. No-tun (proxy/system/pac) and native
+        // sing-box leave neither a helper pidfile nor external-tun markers.
+        let state = read_data_path_state(self, &self.p.data_path_state_file).await;
+        match state {
+            Some(state) => {
+                if let Some(helper_bin) = expected_helper(&state, &self.p) {
+                    let Some(helper_record) = read_pid_record(&self.p.tun2socks_pidfile).await
+                    else {
+                        return Some(false);
+                    };
+                    if !pid_record_matches_bin(helper_record, helper_bin).await {
+                        return Some(false);
+                    }
+                }
+            }
+            None => {
+                if let Some(helper_record) = read_pid_record(&self.p.tun2socks_pidfile).await {
+                    // A helper pidfile means an external helper was started for this
+                    // data path; it must still be the live helper process.
+                    if !pid_record_matches_any(helper_record, &self.p.helper_bins()).await {
+                        return Some(false);
+                    }
+                } else {
+                    let route_state_exists = exists(&self.p.route_state_file).await;
+                    let core_is_xray = pid_record_matches_bin(core_record, &self.p.xray_bin).await;
+                    let tun_iface_exists = exists(&self.p.tun_iface_file).await;
+                    if unknown_record_needs_helper(
+                        route_state_exists,
+                        core_is_xray && tun_iface_exists,
+                    ) {
+                        return Some(false);
+                    }
+                }
             }
         }
         Some(true)
@@ -1086,6 +1118,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unknown_record_proxy_only_xray_has_no_external_tun_evidence() {
+        // Proxy-only/system/pac xray: no route state, no tun iface file. A missing
+        // record must not make the watchdog expect a helper.
+        let route_state_exists = false;
+        let core_is_xray = true;
+        let tun_iface_exists = false;
+        assert!(!unknown_record_needs_helper(
+            route_state_exists,
+            core_is_xray && tun_iface_exists
+        ));
+    }
+
+    #[test]
+    fn unknown_record_native_singbox_tun_has_no_external_tun_evidence() {
+        // Native sing-box tun writes the tun iface name but never writes external
+        // routing state and never needs a helper.
+        let route_state_exists = false;
+        let core_is_xray = false;
+        let tun_iface_exists = true;
+        assert!(!unknown_record_needs_helper(
+            route_state_exists,
+            core_is_xray && tun_iface_exists
+        ));
+    }
+
+    #[test]
+    fn unknown_record_external_tun_evidence_requires_helper() {
+        // Fully started external tun: routing state exists.
+        assert!(unknown_record_needs_helper(true, false));
+        // Xray external tun that lost its routing state but still has its tun iface.
+        assert!(unknown_record_needs_helper(false, true));
     }
 
     #[test]
