@@ -15,15 +15,39 @@ pub mod tethering;
 
 pub use platform::AndroidPlatform;
 
+use std::time::Duration;
+
 use kasumi_backend::proc::{RunOpts, run};
 use kasumi_log::{Area, ks_debug, ks_warn};
+
+/// Short bound for OS helper commands (ip/iptables/pm/...). A hung command must
+/// not wedge the service.
+const OS_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run a shell command, discarding output and returning its exit code. The Android
 /// platform shells out to `ip`/`iptables`/`pm`/etc., so a tiny `&str`-slice wrapper
 /// over the backend's process layer keeps the call sites readable.
 pub(crate) async fn silent(args: &[&str]) -> i32 {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let code = kasumi_backend::proc::silent(&argv).await;
+    let code = match run(
+        &argv,
+        RunOpts {
+            timeout: Some(OS_CMD_TIMEOUT),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
+        Ok(r) => r.code,
+        Err(e) => {
+            ks_warn!(
+                Area::Platform,
+                "{} could not run: {e}",
+                kasumi_log::redact::in_text(&args.join(" "))
+            );
+            -1
+        }
+    };
     if code != 0 {
         // Not a warning: deleting a rule that is already gone is a normal 1 here,
         // and the routing layer leans on that. But a rule that should have been
@@ -41,7 +65,15 @@ pub(crate) async fn silent(args: &[&str]) -> i32 {
 /// Run a shell command, returning `(exit_code, stdout)`.
 pub(crate) async fn run_out(args: &[&str]) -> (i32, String) {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    match run(&argv, RunOpts::default()).await {
+    match run(
+        &argv,
+        RunOpts {
+            timeout: Some(OS_CMD_TIMEOUT),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
         Ok(r) => (r.code, r.stdout),
         // -1 is read as "no output", which is how a missing binary hides.
         Err(e) => {

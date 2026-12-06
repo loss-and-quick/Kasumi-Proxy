@@ -25,7 +25,7 @@ use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
 use kasumi_backend::fsjson::os::{read_json, write_text_atomic};
 
 use crate::desktop::net::is_loopback;
-use crate::desktop::{run_out, silent};
+use crate::desktop::silent;
 use kasumi_log::{Area, ks_info, ks_warn};
 
 use super::dns_guard;
@@ -209,13 +209,16 @@ fn guard_dns(tun_ifindex: u32, core_bin: &str) {
 pub(super) async fn powershell(script: &str) -> String {
     let script =
         format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {script}");
-    let (code, out) = run_out(&[
-        "powershell",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &script,
-    ])
+    let (code, out) = crate::desktop::run_out_with_timeout(
+        &[
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ],
+        crate::desktop::APP_ENUM_TIMEOUT,
+    )
     .await;
     if code != 0 {
         return String::new();

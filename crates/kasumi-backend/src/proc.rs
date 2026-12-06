@@ -8,9 +8,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::time::timeout;
 
 use crate::fs::os::{read_text, try_remove_file, write_text};
 
@@ -21,11 +23,23 @@ pub struct RunResult {
     pub stderr: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
 pub struct RunOpts {
     pub env: Option<HashMap<String, String>>,
     pub cwd: Option<String>,
     pub stdin: Option<String>,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            env: None,
+            cwd: None,
+            stdin: None,
+            timeout: Some(Duration::from_secs(30)),
+        }
+    }
 }
 
 /// Keep a spawned child from popping a console window. On Windows a GUI process
@@ -72,17 +86,74 @@ pub async fn run(argv: &[String], opts: RunOpts) -> std::io::Result<RunResult> {
     });
 
     let mut child = cmd.spawn()?;
-    if let Some(input) = &opts.stdin
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin.write_all(input.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    let out = child.wait_with_output().await?;
+    let mut stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let stdin_data = opts.stdin.as_deref();
+
+    let io_and_wait = async {
+        let (in_res, out_res, err_res, st) = tokio::join!(
+            async {
+                if let (Some(input), Some(mut stdin)) = (stdin_data, stdin_pipe.take()) {
+                    // Ignore BrokenPipe if the child exits before reading all of stdin,
+                    // matching wait_with_output's tolerance when the child closes early.
+                    if let Err(e) = stdin.write_all(input.as_bytes()).await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                    if let Err(e) = stdin.shutdown().await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            },
+            async {
+                if let Some(s) = stdout_pipe.as_mut() {
+                    s.read_to_end(&mut stdout_buf).await
+                } else {
+                    Ok(0)
+                }
+            },
+            async {
+                if let Some(s) = stderr_pipe.as_mut() {
+                    s.read_to_end(&mut stderr_buf).await
+                } else {
+                    Ok(0)
+                }
+            },
+            child.wait(),
+        );
+        in_res?;
+        out_res?;
+        err_res?;
+        st
+    };
+
+    let status = match opts.timeout {
+        Some(dur) => match timeout(dur, io_and_wait).await {
+            Ok(res) => res?,
+            Err(_elapsed) => {
+                // Timed out: kill the child and reap it to avoid zombies.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "command timed out",
+                ));
+            }
+        },
+        None => io_and_wait.await?,
+    };
+
     Ok(RunResult {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
     })
 }
 
@@ -2138,6 +2209,42 @@ mod tests {
     async fn silent_returns_exit_code() {
         assert_eq!(silent(&["true".into()]).await, 0);
         assert_eq!(silent(&["false".into()]).await, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_times_out_and_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("child.pid");
+        // The shell records its own pid then replaces itself with sleep, so the
+        // spawned child PID is the long-running process we expect run() to kill.
+        let script = format!("echo $$ > {} && exec sleep 60", pid_path.display());
+        let started = std::time::Instant::now();
+        let err = run(
+            &["sh".into(), "-c".into(), script],
+            RunOpts {
+                timeout: Some(Duration::from_millis(200)),
+                ..RunOpts::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run() should return promptly after timeout"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // run() must have killed and reaped the child before returning.
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert!(rc != 0, "timed out child should be dead, pid={pid}");
+        let err = std::io::Error::last_os_error();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
     }
 
     #[tokio::test]
