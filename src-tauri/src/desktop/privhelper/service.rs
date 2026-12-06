@@ -77,6 +77,14 @@ fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+pub(crate) fn transient_exec_trust(portable: bool) -> kasumi_backend::proc::ExecTrust {
+    if portable {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    } else {
+        kasumi_backend::proc::ExecTrust::Privileged
+    }
+}
+
 /// Portable mode: serve one GUI session over the per-GUI pipe given by `--pipe`,
 /// then exit. Spawned elevated by the GUI (no SCM), so it parses the same path args
 /// off its own command line. Never returns on success.
@@ -99,7 +107,14 @@ fn run_transient_inner() -> anyhow::Result<()> {
         .to_owned();
 
     tokio::runtime::Runtime::new()?.block_on(async {
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
+        let paths = crate::desktop::paths::DesktopPaths::resolve()?;
+        let platform: Arc<dyn Platform> = Arc::new(
+            if transient_exec_trust(paths.portable) == kasumi_backend::proc::ExecTrust::UserOwned {
+                DesktopPlatform::privileged_portable()?
+            } else {
+                DesktopPlatform::privileged()?
+            },
+        );
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
         ks_info!(Area::Helper, "transient helper starting: pipe={pipe}");
@@ -929,5 +944,17 @@ mod tests {
         };
 
         run(service, guis).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transient_exec_trust;
+    use kasumi_backend::proc::ExecTrust;
+
+    #[test]
+    fn transient_exec_trust_allows_only_portable() {
+        assert_eq!(transient_exec_trust(true), ExecTrust::UserOwned);
+        assert_eq!(transient_exec_trust(false), ExecTrust::Privileged);
     }
 }

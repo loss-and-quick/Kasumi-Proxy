@@ -80,6 +80,18 @@ async fn watch_gui(gui_pid: u32, platform: Arc<dyn Platform>) -> ! {
     }
 }
 
+pub(crate) fn linux_helper_exec_trust(
+    euid: u32,
+    portable: bool,
+    exe_dir_trusted: bool,
+) -> kasumi_backend::proc::ExecTrust {
+    if euid == 0 && (portable || !exe_dir_trusted) {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    } else {
+        kasumi_backend::proc::ExecTrust::Privileged
+    }
+}
+
 /// `kasumi-helper` main. Never returns on success (serves until the GUI exits).
 pub fn run_helper() -> ! {
     if let Err(e) = run() {
@@ -167,6 +179,19 @@ fn run() -> anyhow::Result<()> {
         std::env::set_var(ENV_BIN_DIR, &args.bin_dir);
     }
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+    let exe_dir_trusted = exe_dir
+        .as_deref()
+        .is_some_and(|d| kasumi_backend::proc::verify_trusted_dir(d).is_ok());
+    let portable = exe_dir
+        .as_deref()
+        .is_some_and(|d| d.join("portable.dat").exists());
+    let euid = unsafe { libc::geteuid() } as u32;
+    let use_portable_trust = linux_helper_exec_trust(euid, portable, exe_dir_trusted)
+        == kasumi_backend::proc::ExecTrust::UserOwned;
+
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         // The run dir holds the socket + the helper-owned state. Create it whether
@@ -174,8 +199,56 @@ fn run() -> anyhow::Result<()> {
         // self-setcap path); CAP_DAC_OVERRIDE covers a dir a prior root run left.
         tokio::fs::create_dir_all(&args.rundir).await?;
 
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
+        let platform: Arc<dyn Platform> = Arc::new(if use_portable_trust {
+            DesktopPlatform::privileged_portable()?
+        } else {
+            DesktopPlatform::privileged()?
+        });
         tokio::spawn(watch_gui(args.gui_pid, platform.clone()));
         server::serve(platform, &args.socket, Some(args.owner_uid)).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux_helper_exec_trust;
+    use kasumi_backend::proc::ExecTrust;
+
+    #[test]
+    fn linux_helper_exec_trust_matrix() {
+        // euid != 0 (cap-bearing helper) -> always Privileged.
+        assert_eq!(
+            linux_helper_exec_trust(1000, false, false),
+            ExecTrust::Privileged
+        );
+        assert_eq!(
+            linux_helper_exec_trust(1000, true, false),
+            ExecTrust::Privileged
+        );
+        assert_eq!(
+            linux_helper_exec_trust(1000, false, true),
+            ExecTrust::Privileged
+        );
+        assert_eq!(
+            linux_helper_exec_trust(1000, true, true),
+            ExecTrust::Privileged
+        );
+
+        // euid == 0 from a trusted non-portable install -> Privileged.
+        assert_eq!(
+            linux_helper_exec_trust(0, false, true),
+            ExecTrust::Privileged
+        );
+
+        // euid == 0 from portable or untrusted dir (pkexec/AppImage) -> UserOwned.
+        assert_eq!(linux_helper_exec_trust(0, true, true), ExecTrust::UserOwned);
+        assert_eq!(
+            linux_helper_exec_trust(0, false, false),
+            ExecTrust::UserOwned
+        );
+        assert_eq!(
+            linux_helper_exec_trust(0, true, false),
+            ExecTrust::UserOwned
+        );
+    }
 }
