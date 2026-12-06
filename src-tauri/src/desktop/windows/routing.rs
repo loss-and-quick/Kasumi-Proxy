@@ -22,7 +22,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
 
-use kasumi_backend::fsjson::{read_json, write_text_atomic};
+use kasumi_backend::fsjson::os::{read_json, write_text_atomic};
 
 use crate::desktop::net::is_loopback;
 use crate::desktop::{run_out, silent};
@@ -822,7 +822,7 @@ pub async fn clear_external_tun_routing(route_state_file: &str) {
 
     // The tun's address and the tun itself go with the adapter the helper owns on
     // process exit; the routes above are the state that would otherwise outlive us.
-    kasumi_backend::fs::remove_file(route_state_file).await;
+    let _ = kasumi_backend::fs::os::remove_file(route_state_file).await;
 }
 
 /// Remove legacy bypass routes recorded in a pre-refactor `RouteState` file (which

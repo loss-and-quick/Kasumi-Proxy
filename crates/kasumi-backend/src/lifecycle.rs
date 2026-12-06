@@ -20,7 +20,10 @@ use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
 use crate::commands::{CommandError, build_profile_config};
-use crate::fs::{exists, read_text, remove_file, write_text};
+use crate::fs::{
+    create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
+    write_text,
+};
 use crate::fsjson::write_text_atomic;
 use crate::platform::Platform;
 use crate::proc::{RunOpts, pid_matches_bin, run, spawn_logged};
@@ -107,7 +110,7 @@ pub async fn resolve_and_write_config(
     profile_id: Option<&str>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::read_state_shell(&paths.app_state).await;
+    let state = crate::state::read_state_shell_on(platform).await;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -128,7 +131,7 @@ pub async fn resolve_and_write_config(
     let cfg_text =
         serde_json::to_string_pretty(&built.config).map_err(|e| CommandError(e.to_string()))?;
     validate_geo_assets(platform, engine, &cfg_text)?;
-    write_text_atomic(cfg_path, &cfg_text)
+    write_text_atomic(platform, cfg_path, &cfg_text)
         .await
         .map_err(|e| CommandError(e.to_string()))?;
     Ok((built, id))
@@ -168,31 +171,24 @@ pub fn validate_geo_assets(
     )))
 }
 
-async fn list_srs(dir: &Path, prefix: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
-        while let Ok(Some(e)) = rd.next_entry().await {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(prefix) && name.ends_with(".srs") {
-                out.push(name);
-            }
-        }
-    }
-    out
+async fn list_srs(platform: &dyn Platform, dir: &Path, prefix: &str) -> Vec<String> {
+    list_names(platform, dir)
+        .await
+        .into_iter()
+        .filter(|name| name.starts_with(prefix) && name.ends_with(".srs"))
+        .collect()
 }
 
 /// `size-mtime` of `path`, or empty when it can't be stat'd.
-async fn dat_fingerprint(path: &Path) -> String {
-    let Ok(m) = tokio::fs::metadata(path).await else {
-        return String::new();
-    };
-    let mtime = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{}-{}", m.len(), mtime)
+async fn dat_fingerprint(platform: &dyn Platform, path: &Path) -> String {
+    match crate::fs::metadata(platform, path).await {
+        Ok(Some(m)) => format!("{}-{}", m.len, m.modified_secs),
+        Ok(None) => String::new(),
+        Err(e) => {
+            ks_debug!(Area::Asset, "cannot stat {}: {e}", path.display());
+            String::new()
+        }
+    }
 }
 
 /// Keep one geo kind's `.srs` in lock-step with its `.dat`, keeping only the
@@ -200,6 +196,7 @@ async fn dat_fingerprint(path: &Path) -> String {
 /// a handful). Regenerate when the `.dat` changed or a needed `.srs` is missing;
 /// purge when the `.dat` is gone. No-op without the bin.
 pub async fn sync_geo_asset(
+    platform: &dyn Platform,
     kind: &str,
     dat_dir: &Path,
     srs_dir: &Path,
@@ -209,36 +206,36 @@ pub async fn sync_geo_asset(
     let dat = dat_dir.join(format!("{kind}.dat"));
     let prefix = format!("{kind}-");
     let stamp = srs_dir.join(format!(".{kind}.srs.stamp"));
-    remove_file(srs_dir.join(format!(".{kind}.converted"))).await;
+    remove_file(platform, srs_dir.join(format!(".{kind}.converted"))).await;
 
-    let present = list_srs(srs_dir, &prefix).await;
+    let present = list_srs(platform, srs_dir, &prefix).await;
     let mut want_with: Vec<&String> = needed.iter().filter(|n| n.starts_with(&prefix)).collect();
     want_with.sort();
 
-    if !exists(&dat).await {
-        if !present.is_empty() || exists(&stamp).await {
+    if !exists(platform, &dat).await {
+        if !present.is_empty() || exists(platform, &stamp).await {
             for f in &present {
-                remove_file(srs_dir.join(f)).await;
+                remove_file(platform, srs_dir.join(f)).await;
             }
-            remove_file(&stamp).await;
+            remove_file(platform, &stamp).await;
         }
         return;
     }
-    if !exists(geodat2srs_bin).await {
+    if !exists(platform, geodat2srs_bin).await {
         return;
     }
 
     // Skip regen only when nothing changed AND every needed .srs is already here.
     let present_set: HashSet<&String> = present.iter().collect();
     let have_all = want_with.iter().all(|n| present_set.contains(*n));
-    let fp = dat_fingerprint(&dat).await;
+    let fp = dat_fingerprint(platform, &dat).await;
     let joined = want_with
         .iter()
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(",");
     let stamp_want = format!("{fp}|{joined}");
-    let have = read_text(&stamp)
+    let have = read_text(platform, &stamp)
         .await
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
@@ -247,8 +244,8 @@ pub async fn sync_geo_asset(
     }
 
     let tmp = srs_dir.join(format!(".{kind}.srs.tmp"));
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
-    if let Err(e) = tokio::fs::create_dir_all(&tmp).await {
+    let _ = remove_dir_all(platform, &tmp).await;
+    if let Err(e) = create_dir_all(platform, &tmp).await {
         ks_warn!(
             Area::Asset,
             "geo {kind}: could not stage the conversion in {}: {e}",
@@ -289,18 +286,15 @@ pub async fn sync_geo_asset(
     if converted {
         // Replace this prefix's set with exactly the needed files.
         for f in &present {
-            remove_file(srs_dir.join(f)).await;
+            remove_file(platform, srs_dir.join(f)).await;
         }
-        if let Ok(mut rd) = tokio::fs::read_dir(&tmp).await {
-            while let Ok(Some(e)) = rd.next_entry().await {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".srs") && needed.contains(&name) {
-                    let _ = tokio::fs::rename(tmp.join(&name), srs_dir.join(&name)).await;
-                }
+        for name in list_names(platform, &tmp).await {
+            if name.ends_with(".srs") && needed.contains(&name) {
+                let _ = rename_file(platform, tmp.join(&name), srs_dir.join(&name)).await;
             }
         }
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
-        if let Err(e) = write_text(&stamp, &stamp_want).await {
+        let _ = remove_dir_all(platform, &tmp).await;
+        if let Err(e) = write_text(platform, &stamp, &stamp_want).await {
             // Without the stamp the next boot reconverts; the log says why.
             ks_warn!(
                 Area::Asset,
@@ -308,8 +302,8 @@ pub async fn sync_geo_asset(
             );
         }
     } else {
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
-        remove_file(&stamp).await;
+        let _ = remove_dir_all(platform, &tmp).await;
+        remove_file(platform, &stamp).await;
     }
 }
 
@@ -323,7 +317,7 @@ fn tail_of(stderr: &str) -> Option<String> {
 }
 
 /// Local rule_set `.srs` files a sing-box config references but that are missing.
-pub async fn missing_rule_sets(cfg_text: &str) -> Vec<String> {
+pub async fn missing_rule_sets(platform: &dyn Platform, cfg_text: &str) -> Vec<String> {
     if !cfg_text.contains("\"rule_set\"") {
         return Vec::new();
     }
@@ -332,7 +326,7 @@ pub async fn missing_rule_sets(cfg_text: &str) -> Vec<String> {
     for cap in re.captures_iter(cfg_text) {
         if let Some(p) = cap.get(1) {
             let path = p.as_str();
-            if !exists(path).await {
+            if !exists(platform, path).await {
                 missing.push(path.to_owned());
             }
         }
@@ -346,21 +340,22 @@ pub async fn missing_rule_sets(cfg_text: &str) -> Vec<String> {
 /// prior start added, so re-runs don't stack duplicates) and persist them. The
 /// second name is `None` when the plan runs no force-proxy tun.
 pub async fn inject_singbox_ifaces(
+    platform: &dyn Platform,
     cfg_path: &Path,
     tun_iface_file: &Path,
     tun2_iface_file: &Path,
     force_tun: bool,
 ) -> std::io::Result<(String, Option<String>)> {
-    let raw = read_text(cfg_path).await.unwrap_or_default();
+    let raw = read_text(platform, cfg_path).await.unwrap_or_default();
     let strip = Regex::new(r#", "interface_name": "[^"]*""#).unwrap();
     let mut text = strip.replace_all(&raw, "").into_owned();
 
-    let tun = read_text(tun_iface_file)
+    let tun = read_text(platform, tun_iface_file)
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(random_tun_iface);
-    write_text(tun_iface_file, &tun).await?;
+    write_text(platform, tun_iface_file, &tun).await?;
     text = text.replacen(
         r#""tag": "tun-in""#,
         &format!(r#""tag": "tun-in", "interface_name": "{tun}""#),
@@ -368,12 +363,12 @@ pub async fn inject_singbox_ifaces(
     );
 
     let tun2 = if force_tun {
-        let t2 = read_text(tun2_iface_file)
+        let t2 = read_text(platform, tun2_iface_file)
             .await
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(random_tun_iface);
-        write_text(tun2_iface_file, &t2).await?;
+        write_text(platform, tun2_iface_file, &t2).await?;
         text = text.replacen(
             r#""tag": "tun-force""#,
             &format!(r#""tag": "tun-force", "interface_name": "{t2}""#),
@@ -381,10 +376,10 @@ pub async fn inject_singbox_ifaces(
         );
         Some(t2)
     } else {
-        remove_file(tun2_iface_file).await;
+        remove_file(platform, tun2_iface_file).await;
         None
     };
-    write_text(cfg_path, &text).await?;
+    write_text(platform, cfg_path, &text).await?;
     Ok((tun, tun2))
 }
 
@@ -435,9 +430,9 @@ pub async fn spawn_core(
 /// Spawn tun2socks bridging the tun to the local SOCKS port: render its YAML
 /// config (device/proxy/tuning — see `build_tun2socks_config`), write it next to
 /// the runtime state, then run `<bin> --config <cfg>`.
-async fn spawn_tun2socks(s: &TunSpawn<'_>) -> std::io::Result<Child> {
+async fn spawn_tun2socks(platform: &dyn Platform, s: &TunSpawn<'_>) -> std::io::Result<Child> {
     let yaml = build_tun2socks_config(s.iface, s.socks_port, s.opts);
-    write_text(s.cfg_path, &yaml).await?;
+    write_text(platform, s.cfg_path, &yaml).await?;
     let argv = [
         s.bin.to_owned(),
         "--config".into(),
@@ -475,20 +470,24 @@ pub struct TunSpawn<'a> {
 /// is one more arm — nothing else in the orchestration learns engine specifics.
 /// `SingboxTun` here is a *sidecar* sing-box fronting a non-sing-box core (the
 /// sing-box core owning its own tun is the native path and never reaches this).
-pub async fn spawn_tun_engine(tun: TunEngine, s: &TunSpawn<'_>) -> std::io::Result<Child> {
+pub async fn spawn_tun_engine(
+    platform: &dyn Platform,
+    tun: TunEngine,
+    s: &TunSpawn<'_>,
+) -> std::io::Result<Child> {
     match tun {
-        TunEngine::Tun2socks => spawn_tun2socks(s).await,
-        TunEngine::Hev => spawn_hev(s).await,
-        TunEngine::SingboxTun => spawn_singbox_bridge(s).await,
+        TunEngine::Tun2socks => spawn_tun2socks(platform, s).await,
+        TunEngine::Hev => spawn_hev(platform, s).await,
+        TunEngine::SingboxTun => spawn_singbox_bridge(platform, s).await,
     }
 }
 
 /// hev creates and addresses its own tun from a YAML config: render it, write it
 /// next to the runtime state, then run `<hev_bin> <cfg>`.
-async fn spawn_hev(s: &TunSpawn<'_>) -> std::io::Result<Child> {
+async fn spawn_hev(platform: &dyn Platform, s: &TunSpawn<'_>) -> std::io::Result<Child> {
     let ipv6 = s.ipv6.then(|| s.slot.ipv6());
     let yaml = build_hev_config(s.iface, s.slot.ipv4(), ipv6, s.socks_port, s.opts);
-    write_text(s.cfg_path, &yaml).await?;
+    write_text(platform, s.cfg_path, &yaml).await?;
     let argv = [s.bin.to_owned(), s.cfg_path.to_string_lossy().into_owned()];
     spawn_logged(
         &argv,
@@ -504,7 +503,7 @@ async fn spawn_hev(s: &TunSpawn<'_>) -> std::io::Result<Child> {
 /// render its config, write it, then run `<singbox_bin> run -c <cfg>`. Like tun2socks,
 /// it terminates a userspace tun and forwards to the core's SOCKS; the OS routing the
 /// shell installs drives traffic in.
-async fn spawn_singbox_bridge(s: &TunSpawn<'_>) -> std::io::Result<Child> {
+async fn spawn_singbox_bridge(platform: &dyn Platform, s: &TunSpawn<'_>) -> std::io::Result<Child> {
     let cfg = build_singbox_bridge_config(
         s.iface,
         s.slot.ipv4_cidr(),
@@ -513,7 +512,7 @@ async fn spawn_singbox_bridge(s: &TunSpawn<'_>) -> std::io::Result<Child> {
         i64::from(s.opts.mtu),
         &s.opts.log_level,
     );
-    write_text(s.cfg_path, &cfg).await?;
+    write_text(platform, s.cfg_path, &cfg).await?;
     // `sing-box run -c <cfg>`; the bridge config references no geo assets, so no env.
     let argv = core_argv(s.bin, &s.cfg_path.to_string_lossy());
     spawn_logged(&argv, &HashMap::new(), s.log_path, false, s.trust).await
@@ -623,17 +622,17 @@ mod tests {
 
     #[tokio::test]
     async fn missing_rule_sets_reports_absent_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let (p, dir) = TestPlatform::new();
         let here = dir.path().join("present.srs");
         std::fs::write(&here, b"x").unwrap();
         let cfg = format!(
             r#"{{"rule_set":[{{"path":"{}"}},{{"path":"/no/where/gone.srs"}}]}}"#,
             here.display()
         );
-        let missing = missing_rule_sets(&cfg).await;
+        let missing = missing_rule_sets(&p, &cfg).await;
         assert_eq!(missing, vec!["/no/where/gone.srs".to_string()]);
         // No rule_set key → nothing missing.
-        assert!(missing_rule_sets("{}").await.is_empty());
+        assert!(missing_rule_sets(&p, "{}").await.is_empty());
     }
 
     #[tokio::test]
@@ -644,10 +643,10 @@ mod tests {
         let mut state = default_app_state();
         state.active_id = Some(id.clone());
         state.settings.local_socks_port = Some(11080);
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 
@@ -666,13 +665,13 @@ mod tests {
         // The returned build mirrors what was written.
         assert_eq!(built.engine(), CoreEngine::Xray);
         assert!(built.config["outbounds"].is_array());
-        let cfg = read_text(&p.paths().xray_config).await.unwrap();
+        let cfg = read_text(&p, &p.paths().xray_config).await.unwrap();
         assert!(cfg.contains("outbounds"));
     }
 
     #[tokio::test]
     async fn inject_ifaces_adds_and_persists() {
-        let dir = tempfile::tempdir().unwrap();
+        let (p, dir) = TestPlatform::new();
         let cfg = dir.path().join("sb.json");
         let f1 = dir.path().join("tun1");
         let f2 = dir.path().join("tun2");
@@ -682,23 +681,27 @@ mod tests {
             r#"{ "inbounds": [{ "type": "tun", "tag": "tun-in" }, { "type": "tun", "tag": "tun-force" }] }"#,
         )
         .unwrap();
-        let (tun, tun2) = inject_singbox_ifaces(&cfg, &f1, &f2, true).await.unwrap();
+        let (tun, tun2) = inject_singbox_ifaces(&p, &cfg, &f1, &f2, true)
+            .await
+            .unwrap();
         assert!(tun2.is_some());
-        let text = read_text(&cfg).await.unwrap();
+        let text = read_text(&p, &cfg).await.unwrap();
         assert!(text.contains(&format!(r#""interface_name": "{tun}""#)));
         assert!(text.contains(&format!(r#""interface_name": "{}""#, tun2.unwrap())));
-        assert_eq!(read_text(&f1).await.as_deref(), Some(tun.as_str()));
+        assert_eq!(read_text(&p, &f1).await.as_deref(), Some(tun.as_str()));
 
         // Re-running reuses the persisted names and doesn't stack duplicates.
-        let (tun_again, _) = inject_singbox_ifaces(&cfg, &f1, &f2, true).await.unwrap();
+        let (tun_again, _) = inject_singbox_ifaces(&p, &cfg, &f1, &f2, true)
+            .await
+            .unwrap();
         assert_eq!(tun_again, tun);
-        let text2 = read_text(&cfg).await.unwrap();
+        let text2 = read_text(&p, &cfg).await.unwrap();
         assert_eq!(text2.matches(r#""interface_name""#).count(), 2);
     }
 
     #[tokio::test]
     async fn inject_ifaces_without_force_clears_tun2() {
-        let dir = tempfile::tempdir().unwrap();
+        let (p, dir) = TestPlatform::new();
         let cfg = dir.path().join("sb.json");
         let f1 = dir.path().join("tun1");
         let f2 = dir.path().join("tun2");
@@ -710,10 +713,12 @@ mod tests {
             r#"{ "inbounds": [{ "type": "tun", "tag": "tun-in" }] }"#,
         )
         .unwrap();
-        let (tun, tun2) = inject_singbox_ifaces(&cfg, &f1, &f2, false).await.unwrap();
+        let (tun, tun2) = inject_singbox_ifaces(&p, &cfg, &f1, &f2, false)
+            .await
+            .unwrap();
         assert!(tun2.is_none());
-        assert!(!exists(&f2).await);
-        let text = read_text(&cfg).await.unwrap();
+        assert!(!exists(&p, &f2).await);
+        let text = read_text(&p, &cfg).await.unwrap();
         assert_eq!(text.matches(r#""interface_name""#).count(), 1);
         assert!(text.contains(&format!(r#""interface_name": "{tun}""#)));
     }
@@ -814,10 +819,10 @@ mod tests {
             block_id: "b1".into(),
             enabled: true,
         }];
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 

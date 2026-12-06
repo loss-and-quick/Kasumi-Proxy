@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use kasumi_backend::fsjson::read_json;
+use kasumi_backend::fsjson::os::read_json;
 use kasumi_backend::{Command, CommandError, Platform, Response, dispatch};
 use kasumi_core::contract::WsInfo;
 

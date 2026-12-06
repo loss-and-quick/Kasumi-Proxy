@@ -68,7 +68,7 @@ impl Service {
                 return None;
             }
         };
-        let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
+        let state = crate::state::read_state_shell_on(&*self.platform).await;
         let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
         let active_id = state.and_then(|s| s.active_id);
         // A core that outlived the process which started it leaves no in-memory
@@ -149,7 +149,7 @@ impl Service {
             Ok(p) if p.running => p,
             _ => return Connectivity::Unknown,
         };
-        let state = crate::state::read_state_shell(&self.platform.paths().app_state).await;
+        let state = crate::state::read_state_shell_on(&*self.platform).await;
         let url = state
             .as_ref()
             .and_then(|s| s.settings.delay_test_url.clone())
@@ -226,7 +226,7 @@ impl Service {
     async fn probed_profile(&self) -> Option<String> {
         match self.running_profile_id() {
             Some(id) => Some(id),
-            None => crate::state::read_state_shell(&self.platform.paths().app_state)
+            None => crate::state::read_state_shell_on(&*self.platform)
                 .await
                 .and_then(|s| s.active_id),
         }

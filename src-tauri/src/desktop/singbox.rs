@@ -22,7 +22,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use kasumi_backend::fs::{read_text, write_text};
+#[cfg(test)]
+use crate::desktop::DesktopPlatform;
+use kasumi_backend::Platform;
+use kasumi_backend::fs::os::{read_text, write_text};
 use kasumi_backend::lifecycle::inject_singbox_ifaces;
 
 use crate::desktop::net::{cidr, is_literal_ip, is_loopback, resolve_ips};
@@ -85,12 +88,14 @@ fn inject_escape_mark(_cfg: &mut Value) -> bool {
 /// bypass and the egress fwmark into the on-disk sing-box config. Returns the main
 /// tun iface name.
 pub async fn prepare_singbox_config(
+    platform: &dyn Platform,
     cfg_path: &str,
     tun_iface_file: &str,
     tun2_iface_file: &str,
     force_tun: bool,
 ) -> anyhow::Result<String> {
     let (tun, _) = inject_singbox_ifaces(
+        platform,
         Path::new(cfg_path),
         Path::new(tun_iface_file),
         Path::new(tun2_iface_file),
@@ -207,7 +212,16 @@ mod tests {
         });
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
+        let paths = crate::desktop::paths::DesktopPaths::from_bases(
+            dir.path().to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+            "bin",
+            false,
+            None,
+        );
+        let platform = DesktopPlatform::with_paths(paths, false).unwrap();
         prepare_singbox_config(
+            &platform,
             cfg_path.to_str().unwrap(),
             tun1.to_str().unwrap(),
             tun2.to_str().unwrap(),

@@ -595,10 +595,10 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let prof = vless_at(port);
         let id = prof.meta().id.clone();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
         assert!(run_ping(&p, &id).await.is_some_and(|ms| ms >= 0));
@@ -623,10 +623,10 @@ mod tests {
             at(1, "broken", Some("broken")),
         ];
         let (p, _d) = TestPlatform::new();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &profiles)
+        write_json_atomic(&p, &p.paths().profiles, &profiles)
             .await
             .unwrap();
         assert!(run_ping(&p, "exit").await.is_some());
@@ -640,10 +640,10 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let prof = vless_at(443);
         let id = prof.meta().id.clone();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
         // TestPlatform's core_path points at a nonexistent binary → core can't
@@ -935,10 +935,10 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let prof = vless_at(443);
         let id = prof.meta().id.clone();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 
@@ -1308,10 +1308,10 @@ mod tests {
             state.settings.delay_test_url = Some(format!("{http_base}/generate_204"));
             state.settings.speed_test_url = Some(format!("{http_base}/speed"));
             state.profiles = vec![prof.clone()];
-            write_json_atomic(&p.paths().app_state, &state)
+            write_json_atomic(&p, &p.paths().app_state, &state)
                 .await
                 .unwrap();
-            write_json_atomic(&p.paths().profiles, &state.profiles)
+            write_json_atomic(&p, &p.paths().profiles, &state.profiles)
                 .await
                 .unwrap();
 

@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use kasumi_backend::fs::{exists, read_text, remove_file, write_text};
-use kasumi_backend::fsjson::{read_data_path_state, write_data_path_state};
+use kasumi_backend::fs::os::{exists, read_text, remove_file, write_text};
+use kasumi_backend::fsjson::os::{read_data_path_state, write_data_path_state};
 use kasumi_backend::lifecycle::{
     missing_rule_sets, random_tun_iface, referenced_srs, spawn_core, sync_geo_asset,
     verify_core_alive,
@@ -172,7 +172,7 @@ impl DesktopPlatform {
     }
 
     async fn http_port(&self) -> u16 {
-        kasumi_backend::state::read_state_shell(&self.p.backend.app_state)
+        kasumi_backend::state::read_state_shell_on(self)
             .await
             .and_then(|s| s.settings.local_http_port)
             .unwrap_or(DEFAULT_LOCAL_HTTP_PORT)
@@ -182,7 +182,7 @@ impl DesktopPlatform {
     /// settings, parsed into a list. Empty when unset — the proxy-server bypass
     /// still applies on its own.
     async fn tun_exclude_cidrs(&self) -> Vec<String> {
-        kasumi_backend::state::read_state_shell(&self.p.backend.app_state)
+        kasumi_backend::state::read_state_shell_on(self)
             .await
             .map(|s| s.settings.tun_exclude_cidrs())
             .unwrap_or_default()
@@ -233,9 +233,9 @@ impl DesktopPlatform {
         let geo = Path::new(&self.p.geodat2srs_bin);
         let dat = self.p.backend.dat_dir.as_path();
         let srs = self.p.backend.srs_dir.as_path();
-        sync_geo_asset("geoip", dat, srs, geo, &needed).await;
-        sync_geo_asset("geosite", dat, srs, geo, &needed).await;
-        if !missing_rule_sets(cfg_text).await.is_empty() {
+        sync_geo_asset(self, "geoip", dat, srs, geo, &needed).await;
+        sync_geo_asset(self, "geosite", dat, srs, geo, &needed).await;
+        if !missing_rule_sets(self, cfg_text).await.is_empty() {
             return self.fail("missing rule_set assets").await;
         }
         Ok(())
@@ -310,6 +310,7 @@ impl DesktopPlatform {
                 // Native sing-box tun: the core owns the tun; the server bypass is baked
                 // into the config (route_exclude_address) by prepare_singbox_config.
                 prepare_singbox_config(
+                    self,
                     &cfg,
                     &self.p.tun_iface_file,
                     &self.p.tun2_iface_file,
@@ -384,6 +385,7 @@ impl DesktopPlatform {
         // fwmark — its upstream is loopback (the core's SOCKS) and never hits routing
         // anyway.
         let mut helper = tun_engine::spawn(
+            self,
             ext.engine,
             &self.p,
             &iface,
@@ -527,18 +529,18 @@ impl Platform for DesktopPlatform {
         // a different base (XDG_RUNTIME_DIR / %LOCALAPPDATA%), so both must be created
         // explicitly. Propagate failures: a run-dir that can't be created surfaces as a
         // `failed:` state instead of silently misbehaving downstream.
-        tokio::fs::create_dir_all(&self.p.datadir)
+        self.create_dir_all(std::path::Path::new(&self.p.datadir))
             .await
             .with_context(|| format!("create data dir {}", self.p.datadir))?;
-        tokio::fs::create_dir_all(&self.p.run_dir)
+        self.create_dir_all(std::path::Path::new(&self.p.run_dir))
             .await
             .with_context(|| format!("create run dir {}", self.p.run_dir))?;
         // Fresh start: seed a stopped document so a stale value can't make status lie
         // before the first command. Drop the pre-document `service-started` marker.
         self.write_state(&DataPathState::default()).await;
-        remove_file(&format!("{}/service-started", self.p.run_dir)).await;
+        let _ = remove_file(&format!("{}/service-started", self.p.run_dir)).await;
         // Older versions recorded the core engine in a marker file next to the configs.
-        remove_file(&Path::new(&self.p.datadir).join("engine")).await;
+        let _ = remove_file(&Path::new(&self.p.datadir).join("engine")).await;
         Ok(())
     }
 
@@ -617,9 +619,9 @@ impl Platform for DesktopPlatform {
         // time inside `kill_if_running` so a recycled PID is never signalled.
         kill_if_running(&self.p.tun2socks_pidfile, &self.p.helper_bins(), true).await?;
         // Drop the pre-document `tun-engine` marker if an old version left one.
-        remove_file(&format!("{}/tun-engine", self.p.run_dir)).await;
-        remove_file(&self.p.tun_iface_file).await;
-        remove_file(&self.p.tun2_iface_file).await;
+        let _ = remove_file(&format!("{}/tun-engine", self.p.run_dir)).await;
+        let _ = remove_file(&self.p.tun_iface_file).await;
+        let _ = remove_file(&self.p.tun2_iface_file).await;
         if !opts.keep_service_state {
             self.write_state(&DataPathState::default()).await;
         }

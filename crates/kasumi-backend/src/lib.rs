@@ -30,6 +30,6 @@ pub mod updater;
 mod testutil;
 
 pub use commands::{Command, CommandError, Response, dispatch};
-pub use platform::{AppInfo, BackendPaths, Engine, Platform, PlatformCapabilities};
+pub use platform::{AppInfo, BackendPaths, Engine, FileMeta, Platform, PlatformCapabilities};
 pub use service::Service;
 pub use updater::LifecycleControl;

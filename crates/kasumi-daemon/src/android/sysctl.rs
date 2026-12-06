@@ -5,7 +5,7 @@
 
 use std::os::unix::fs::MetadataExt;
 
-use kasumi_backend::fs::{exists, read_text, write_text};
+use kasumi_backend::fs::os::{exists, read_text, write_text};
 
 use super::{run_out, silent};
 

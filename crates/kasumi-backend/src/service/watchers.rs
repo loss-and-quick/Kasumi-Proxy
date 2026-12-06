@@ -83,8 +83,7 @@ impl Service {
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(state) = crate::state::read_state_shell(&self.platform.paths().app_state).await
-        else {
+        let Some(state) = crate::state::read_state_shell_on(&*self.platform).await else {
             return;
         };
         if state.active_id.is_none() || !state.settings.auto_start {
@@ -260,7 +259,7 @@ impl Service {
                 // Probe at once for a fresh core, every tick while it can't reach the
                 // internet (so recovery shows quickly), and every PROBE_INTERVAL once
                 // it can. Nothing is sent when the user turned the check off.
-                let check = crate::state::read_state_shell(&this.platform.paths().app_state)
+                let check = crate::state::read_state_shell_on(&*this.platform)
                     .await
                     .is_none_or(|s| s.settings.connectivity_check);
                 if !check {

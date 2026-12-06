@@ -15,7 +15,10 @@ The repository layout, build instructions and requirements are in
   generated from Rust types. To change a type, default or enum, edit Rust and run codegen. Never
   copy values into TS by hand. A drift check in CI guards this.
 - **OS-specific code lives behind the `Platform` trait**: Android in `kasumi-daemon`, desktop in
-  `src-tauri`. `kasumi-core` does no IO, and `kasumi-backend` does IO only through `Platform`.
+  `src-tauri`. `kasumi-core` does no IO. Generic filesystem IO in `kasumi-backend` (state, configs,
+  assets, logs under `Platform::paths()`) goes through `Platform` (with `fs::os` and `fsjson::os`
+  providing the default OS implementations), process/handle management lives in `proc.rs`, and
+  network IO lives in `net.rs`.
 - **No build artifacts in git**: `module/bin/<abi>/`, `module/webroot/`, `src-tauri/binaries/`
   and `src-tauri/gen/`. Of `module/bin/` only `README.md` and `licenses/` are tracked.
 - **Comments** explain the domain *why*. Don't write "ported from TypeScript" or call test

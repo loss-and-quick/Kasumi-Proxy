@@ -198,7 +198,7 @@ impl Platform for RemotePlatform {
         // The GUI owns datadir (profiles, built configs); create it before the
         // Service writes there. The helper's BootInit creates run_dir + seeds the
         // lifecycle state on the root side.
-        tokio::fs::create_dir_all(&self.local.paths().data_dir).await?;
+        self.create_dir_all(&self.local.paths().data_dir).await?;
         self.call(PrivRequest::BootInit).await?;
         Ok(())
     }

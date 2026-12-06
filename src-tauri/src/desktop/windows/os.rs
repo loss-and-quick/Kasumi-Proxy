@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use kasumi_backend::fs::exists;
+use kasumi_backend::fs::os::exists;
 use kasumi_core::request_identity::DeviceFacts;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{

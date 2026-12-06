@@ -7,6 +7,7 @@ use std::path::Path;
 
 use tokio::process::Child;
 
+use kasumi_backend::Platform;
 use kasumi_backend::lifecycle::{TunSpawn, spawn_tun_engine};
 use kasumi_core::data_path_state::TunSlot;
 use kasumi_core::enums::TunEngine;
@@ -39,7 +40,9 @@ fn cfg_path(tun: TunEngine, p: &DesktopPaths) -> &str {
 /// Spawn the external helper for `tun`, bridging `iface` to the local SOCKS port.
 /// The desktop external-tun path is IPv4-only, so no IPv6 is handed to a
 /// self-addressing engine.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn(
+    platform: &dyn Platform,
     tun: TunEngine,
     p: &DesktopPaths,
     iface: &str,
@@ -65,5 +68,5 @@ pub async fn spawn(
         opts,
         trust,
     };
-    spawn_tun_engine(tun, &spawn).await
+    spawn_tun_engine(platform, tun, &spawn).await
 }

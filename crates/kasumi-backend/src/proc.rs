@@ -12,7 +12,7 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-use crate::fs::{read_text, try_remove_file, write_text};
+use crate::fs::os::{read_text, try_remove_file, write_text};
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
@@ -2147,7 +2147,7 @@ mod tests {
         assert_eq!(read_pid_record(dir.path().join("none")).await, None);
 
         let p = dir.path().join("pid");
-        crate::fs::write_text(&p, "  4321\n").await.unwrap();
+        crate::fs::os::write_text(&p, "  4321\n").await.unwrap();
         assert_eq!(read_pidfile(&p).await, 4321);
         assert_eq!(
             read_pid_record(&p).await,
@@ -2157,7 +2157,9 @@ mod tests {
             })
         );
 
-        crate::fs::write_text(&p, "4321:987654\n").await.unwrap();
+        crate::fs::os::write_text(&p, "4321:987654\n")
+            .await
+            .unwrap();
         assert_eq!(read_pidfile(&p).await, 4321);
         assert_eq!(
             read_pid_record(&p).await,
@@ -2168,7 +2170,7 @@ mod tests {
         );
 
         for bad in ["notapid", "0", "-1", "4321:", "4321:abc", "4321:1:2", "0:1"] {
-            crate::fs::write_text(&p, bad).await.unwrap();
+            crate::fs::os::write_text(&p, bad).await.unwrap();
             assert_eq!(read_pidfile(&p).await, 0, "{bad}");
             assert_eq!(read_pid_record(&p).await, None, "{bad}");
         }
@@ -2254,7 +2256,7 @@ mod tests {
         for bad_pid in [0, -1] {
             let pidfile = dir.path().join(format!("bad_{bad_pid}.pid"));
             assert!(write_pidfile(&pidfile, bad_pid).await.is_err());
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
         }
 
         #[cfg(unix)]
@@ -2264,7 +2266,7 @@ mod tests {
             exited.wait().await.unwrap();
             let pidfile = dir.path().join("exited_write.pid");
             assert!(write_pidfile(&pidfile, exited_pid).await.is_err());
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
         }
     }
 
@@ -2272,9 +2274,9 @@ mod tests {
     async fn kill_if_running_rejects_empty_bins_and_preserves_pidfile() {
         let dir = tempfile::tempdir().unwrap();
         let zero_pidfile = dir.path().join("empty_0.pid");
-        crate::fs::write_text(&zero_pidfile, "0").await.unwrap();
+        crate::fs::os::write_text(&zero_pidfile, "0").await.unwrap();
         assert!(kill_if_running(&zero_pidfile, &[], false).await.is_err());
-        assert!(crate::fs::exists(&zero_pidfile).await);
+        assert!(crate::fs::os::exists(&zero_pidfile).await);
 
         #[cfg(unix)]
         {
@@ -2282,11 +2284,11 @@ mod tests {
             let exited_pid = exited.id().unwrap() as i32;
             exited.wait().await.unwrap();
             let exited_pidfile = dir.path().join("empty_exited.pid");
-            crate::fs::write_text(&exited_pidfile, &format!("{exited_pid}:1"))
+            crate::fs::os::write_text(&exited_pidfile, &format!("{exited_pid}:1"))
                 .await
                 .unwrap();
             assert!(kill_if_running(&exited_pidfile, &[], false).await.is_err());
-            assert!(crate::fs::exists(&exited_pidfile).await);
+            assert!(crate::fs::os::exists(&exited_pidfile).await);
 
             let pidfile = dir.path().join("empty_live.pid");
             let mut child = Command::new("sleep")
@@ -2298,7 +2300,7 @@ mod tests {
             write_pidfile(&pidfile, pid).await.unwrap();
 
             assert!(kill_if_running(&pidfile, &[], false).await.is_err());
-            assert!(crate::fs::exists(&pidfile).await);
+            assert!(crate::fs::os::exists(&pidfile).await);
             assert!(child.try_wait().unwrap().is_none());
 
             let _ = child.kill().await;
@@ -2311,13 +2313,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for pid in [0, -1] {
             let pidfile = dir.path().join(format!("p_{pid}.pid"));
-            crate::fs::write_text(&pidfile, &pid.to_string())
+            crate::fs::os::write_text(&pidfile, &pid.to_string())
                 .await
                 .unwrap();
             kill_if_running(&pidfile, &["/no/such/binary".into()], false)
                 .await
                 .unwrap();
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
         }
 
         #[cfg(unix)]
@@ -2326,13 +2328,13 @@ mod tests {
             let pid = child.id().unwrap() as i32;
             child.wait().await.unwrap();
             let pidfile = dir.path().join("exited.pid");
-            crate::fs::write_text(&pidfile, &format!("{pid}:1"))
+            crate::fs::os::write_text(&pidfile, &format!("{pid}:1"))
                 .await
                 .unwrap();
             kill_if_running(&pidfile, &["/no/such/binary".into()], false)
                 .await
                 .unwrap();
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
         }
     }
 
@@ -2353,13 +2355,13 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        crate::fs::write_text(&live_pidfile, &pid.to_string())
+        crate::fs::os::write_text(&live_pidfile, &pid.to_string())
             .await
             .unwrap();
 
         assert!(kill_if_running(&live_pidfile, &[exe], false).await.is_err());
         assert!(
-            crate::fs::exists(&live_pidfile).await,
+            crate::fs::os::exists(&live_pidfile).await,
             "legacy PID-only pidfile for a live matching process must be preserved"
         );
         assert!(
@@ -2369,13 +2371,13 @@ mod tests {
 
         // (b1) Live mismatched process: remove stale pidfile and return Ok without signaling.
         let mismatch_pidfile = dir.path().join("legacy_mismatch.pid");
-        crate::fs::write_text(&mismatch_pidfile, &pid.to_string())
+        crate::fs::os::write_text(&mismatch_pidfile, &pid.to_string())
             .await
             .unwrap();
         kill_if_running(&mismatch_pidfile, &["/no/such/binary".into()], false)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&mismatch_pidfile).await);
+        assert!(!crate::fs::os::exists(&mismatch_pidfile).await);
         assert!(child.try_wait().unwrap().is_none());
 
         let _ = child.kill().await;
@@ -2386,13 +2388,13 @@ mod tests {
         let exited_pid = exited.id().unwrap() as i32;
         exited.wait().await.unwrap();
         let exited_pidfile = dir.path().join("legacy_exited.pid");
-        crate::fs::write_text(&exited_pidfile, &exited_pid.to_string())
+        crate::fs::os::write_text(&exited_pidfile, &exited_pid.to_string())
             .await
             .unwrap();
         kill_if_running(&exited_pidfile, &["/no/such/binary".into()], false)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&exited_pidfile).await);
+        assert!(!crate::fs::os::exists(&exited_pidfile).await);
 
         // (c) Zombie leader: preserve pidfile and return Err.
         let mut zombie = Command::new("true").spawn().unwrap();
@@ -2405,7 +2407,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let zombie_pidfile = dir.path().join("legacy_zombie.pid");
-        crate::fs::write_text(&zombie_pidfile, &zombie_pid.to_string())
+        crate::fs::os::write_text(&zombie_pidfile, &zombie_pid.to_string())
             .await
             .unwrap();
         assert!(
@@ -2413,7 +2415,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(crate::fs::exists(&zombie_pidfile).await);
+        assert!(crate::fs::os::exists(&zombie_pidfile).await);
         zombie.wait().await.unwrap();
     }
 
@@ -2436,7 +2438,7 @@ mod tests {
             let pidfile = dir
                 .path()
                 .join(format!("legacy_no_exe_{force_zombie_on_recheck}.pid"));
-            crate::fs::write_text(&pidfile, &pid.to_string())
+            crate::fs::os::write_text(&pidfile, &pid.to_string())
                 .await
                 .unwrap();
             let opts = imp::KillOpts {
@@ -2456,7 +2458,7 @@ mod tests {
                 "legacy PID-only record with missing exe link must not confirm exit"
             );
             assert!(
-                crate::fs::exists(&pidfile).await,
+                crate::fs::os::exists(&pidfile).await,
                 "pidfile must be preserved when process exit is unconfirmed"
             );
             assert!(
@@ -2514,7 +2516,7 @@ mod tests {
         kill_if_running(&pidfile, &["/no/such/binary".into()], false)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(!crate::fs::os::exists(&pidfile).await);
         assert!(
             child.try_wait().unwrap().is_none(),
             "mismatched process must never be signalled"
@@ -2543,7 +2545,7 @@ mod tests {
 
         for force_pidfd_enosys in [false, true] {
             let pidfile = dir.path().join(format!("reused_{force_pidfd_enosys}.pid"));
-            crate::fs::write_text(&pidfile, &format!("{pid}:{}", starttime + 1))
+            crate::fs::os::write_text(&pidfile, &format!("{pid}:{}", starttime + 1))
                 .await
                 .unwrap();
             let opts = imp::KillOpts {
@@ -2560,7 +2562,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "reused PID with changed start time must never be signalled"
@@ -2578,7 +2580,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("inspect_err.pid");
         let not_a_dir = dir.path().join("regular_file");
-        crate::fs::write_text(&not_a_dir, "x").await.unwrap();
+        crate::fs::os::write_text(&not_a_dir, "x").await.unwrap();
         let bad_candidate = not_a_dir.join("bin").to_string_lossy().into_owned();
 
         let mut child = Command::new("sleep")
@@ -2599,7 +2601,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(crate::fs::exists(&pidfile).await);
+        assert!(crate::fs::os::exists(&pidfile).await);
         assert!(child.try_wait().unwrap().is_none());
 
         // Another candidate matches despite the failing candidate: proceed to kill and remove pidfile.
@@ -2609,7 +2611,7 @@ mod tests {
         kill_if_running(&pidfile, &[bad_candidate, exe], false)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(!crate::fs::os::exists(&pidfile).await);
         let status = reaped.await.unwrap();
         assert!(!status.success());
     }
@@ -2639,7 +2641,7 @@ mod tests {
         let res = imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, false, &opts).await;
         assert!(res.is_err());
         assert!(
-            crate::fs::exists(&pidfile).await,
+            crate::fs::os::exists(&pidfile).await,
             "pidfile must be preserved when signalling fails"
         );
         assert!(child.try_wait().unwrap().is_none());
@@ -2675,7 +2677,7 @@ mod tests {
         let res = imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, true, &opts).await;
         assert!(res.is_err());
         assert!(
-            crate::fs::exists(&pidfile).await,
+            crate::fs::os::exists(&pidfile).await,
             "pidfile must be preserved when process stays alive past wait"
         );
         assert!(child.try_wait().unwrap().is_none());
@@ -2700,7 +2702,7 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
-        assert!(crate::fs::exists(&subdir).await);
+        assert!(crate::fs::os::exists(&subdir).await);
     }
 
     #[cfg(unix)]
@@ -2738,7 +2740,7 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
-        assert!(crate::fs::exists(&pidfile).await);
+        assert!(crate::fs::os::exists(&pidfile).await);
 
         // With pidfd, readiness confirms the whole process exited and removes pidfile.
         // Without pidfd support that state cannot be confirmed, so only assert it there.
@@ -2749,7 +2751,7 @@ mod tests {
             kill_if_running(&pidfile, &["/no/such/binary".into()], false)
                 .await
                 .unwrap();
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
         }
 
         child.wait().await.unwrap();
@@ -2795,7 +2797,7 @@ mod tests {
             "an unconfirmed zombie-leader exit must be an error"
         );
         assert!(
-            crate::fs::exists(&pidfile).await,
+            crate::fs::os::exists(&pidfile).await,
             "pidfile must be preserved"
         );
 
@@ -2838,7 +2840,7 @@ mod tests {
             "a live process whose exe link is gone has not exited"
         );
         assert!(
-            crate::fs::exists(&pidfile).await,
+            crate::fs::os::exists(&pidfile).await,
             "pidfile must be preserved"
         );
         assert!(
@@ -2929,7 +2931,7 @@ mod tests {
 
             let reaped = tokio::spawn(async move { child.wait().await.unwrap() });
             kill_if_running(&pidfile, &[exe], graceful).await.unwrap();
-            assert!(!crate::fs::exists(&pidfile).await);
+            assert!(!crate::fs::os::exists(&pidfile).await);
             assert!(!reaped.await.unwrap().success());
         }
 
@@ -2962,7 +2964,7 @@ mod tests {
         imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, true, &opts)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(!crate::fs::os::exists(&pidfile).await);
         assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
 
         // ENOSYS fallback kills via kill(2), and a concurrent reap is what lets the
@@ -2988,7 +2990,7 @@ mod tests {
         imp::kill_with_opts(pid, launch_id, &[exe], &pidfile, false, &opts)
             .await
             .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(!crate::fs::os::exists(&pidfile).await);
         assert_eq!(reaped.await.unwrap().signal(), Some(libc::SIGKILL));
     }
 
@@ -3031,7 +3033,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!crate::fs::exists(&pidfile).await);
+        assert!(!crate::fs::os::exists(&pidfile).await);
         assert!(
             child.try_wait().unwrap().is_none(),
             "process that exec'd a different binary during grace period must not receive SIGKILL"
@@ -3065,7 +3067,7 @@ mod tests {
         .await
         .unwrap();
         child.wait().await.unwrap();
-        let body = crate::fs::read_text(&log).await.unwrap();
+        let body = crate::fs::os::read_text(&log).await.unwrap();
         assert!(body.contains("hello"));
         assert!(body.contains("oops"));
     }
@@ -3090,7 +3092,7 @@ mod tests {
         .await
         .unwrap();
         child.wait().await.unwrap();
-        let body = crate::fs::read_text(&log).await.unwrap();
+        let body = crate::fs::os::read_text(&log).await.unwrap();
         assert!(body.contains("ran"));
     }
 
@@ -3130,7 +3132,7 @@ mod tests {
             .expect("child still suspended")
             .unwrap();
         assert!(status.success());
-        let body = crate::fs::read_text(&log).await.unwrap();
+        let body = crate::fs::os::read_text(&log).await.unwrap();
         assert!(body.contains("ran"));
     }
 

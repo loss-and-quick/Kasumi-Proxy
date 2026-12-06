@@ -1,5 +1,9 @@
-//! Atomic JSON read/write: write to a temp sibling then rename over the target so
-//! a crash mid-write never leaves a half-written `app-state.json`/`profiles.json`.
+//! Atomic JSON read/write routed through [`Platform`]: write to a temp sibling,
+//! flush + `sync_all`, rename over the target, and `sync_dir` on the parent so a
+//! crash mid-write never leaves a half-written `app-state.json`/`profiles.json`.
+//!
+//! Raw OS implementations live in [`os`] for [`Platform`]'s default methods and
+//! OS-level shell helpers.
 
 use std::path::Path;
 
@@ -7,17 +11,180 @@ use kasumi_core::data_path_state::DataPathState;
 use kasumi_log::{Area, ks_debug, ks_warn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::fs;
+
+use crate::platform::Platform;
+
+/// Raw OS atomic JSON/byte helpers backing [`Platform::write_file_atomic`] and
+/// OS-level helpers outside the backend orchestration seam.
+pub mod os {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use kasumi_core::data_path_state::DataPathState;
+    use kasumi_log::{Area, ks_debug, ks_warn};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use tokio::io::AsyncWriteExt;
+
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_sibling(path: &Path) -> PathBuf {
+        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let tmp_name = format!(".{name}.tmp.{pid}.{seq}");
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        }
+    }
+
+    /// Stage `data` into a temp sibling, flush + `sync_all`, and rename over `path`,
+    /// cleaning up the temp file on any failure. `inject_write_err` lets tests
+    /// simulate mid-write failures after the temp file is created.
+    pub(crate) async fn write_bytes_atomic_stage_with<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        if path.file_name().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid atomic write target: {}", path.display()),
+            ));
+        }
+        let tmp = temp_sibling(path);
+        let write_res: std::io::Result<()> = async {
+            let mut file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    inject_write_err()?;
+                    return Err(e);
+                }
+            };
+            inject_write_err()?;
+            file.write_all(data).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = write_res {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_bytes_atomic_stage(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        write_bytes_atomic_stage_with(path, data, || Ok(())).await
+    }
+
+    /// Atomic write of raw bytes (temp sibling, flush + `sync_all`, rename, `sync_dir`).
+    pub async fn write_bytes_atomic(path: impl AsRef<Path>, data: &[u8]) -> std::io::Result<()> {
+        let path = path.as_ref();
+        write_bytes_atomic_stage(path, data).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::fs::os::sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+
+    /// Write `data` atomically.
+    pub async fn write_text_atomic(path: impl AsRef<Path>, data: &str) -> std::io::Result<()> {
+        write_bytes_atomic(path, data.as_bytes()).await
+    }
+
+    /// Serialize `value` and write it atomically.
+    pub async fn write_json_atomic(
+        path: impl AsRef<Path>,
+        value: &impl Serialize,
+    ) -> std::io::Result<()> {
+        let data = serde_json::to_string(value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_text_atomic(path, &data).await
+    }
+
+    /// Parse `path` into `T`, or `None` if it's missing or not valid JSON for `T`.
+    pub async fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+        let path = path.as_ref();
+        let bytes = match crate::fs::os::read_file(path).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(e) => {
+                ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                ks_warn!(Area::State, "{} is not valid JSON: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Read the persisted [`DataPathState`], or `None` when missing, corrupt or unknown.
+    pub async fn read_data_path_state(path: impl AsRef<Path>) -> Option<DataPathState> {
+        let path = path.as_ref();
+        let bytes = match crate::fs::os::read_file(path).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(e) => {
+                ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+                return None;
+            }
+        };
+        match DataPathState::from_json(&bytes) {
+            Some(state) => Some(state),
+            None => {
+                ks_warn!(
+                    Area::State,
+                    "{} is not a data-path state this build recognises",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Write the [`DataPathState`] atomically.
+    pub async fn write_data_path_state(
+        path: impl AsRef<Path>,
+        state: &DataPathState,
+    ) -> std::io::Result<()> {
+        write_text_atomic(path, &state.to_json()).await
+    }
+}
 
 /// Read the persisted [`DataPathState`], or `None` when it is missing, corrupt or of
 /// another version — all of which mean "no data-path known". A file that exists and
 /// is none of those is recorded: "no data path known" is what makes the service
 /// start a second one.
-pub async fn read_data_path_state(path: impl AsRef<Path>) -> Option<DataPathState> {
+pub async fn read_data_path_state(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+) -> Option<DataPathState> {
     let path = path.as_ref();
-    let bytes = match fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    let bytes = match platform.read_file(path).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
         Err(e) => {
             ks_debug!(Area::State, "cannot read {}: {e}", path.display());
             return None;
@@ -40,22 +207,26 @@ pub async fn read_data_path_state(path: impl AsRef<Path>) -> Option<DataPathStat
 /// written by the privileged owner, so a rename-based write is fine (the ownership
 /// sweep re-chowns it after every start/stop request).
 pub async fn write_data_path_state(
+    platform: &dyn Platform,
     path: impl AsRef<Path>,
     state: &DataPathState,
 ) -> std::io::Result<()> {
-    write_text_atomic(path, &state.to_json()).await
+    write_text_atomic(platform, path, &state.to_json()).await
 }
 
 /// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from an I/O
 /// or JSON parse failure (`Err`).
 pub async fn try_read_json<T: DeserializeOwned>(
+    platform: &dyn Platform,
     path: impl AsRef<Path>,
 ) -> Result<Option<T>, String> {
     let path = path.as_ref();
-    let bytes = match fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    let Some(bytes) = platform
+        .read_file(path)
+        .await
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    else {
+        return Ok(None);
     };
     serde_json::from_slice(&bytes)
         .map(Some)
@@ -65,11 +236,14 @@ pub async fn try_read_json<T: DeserializeOwned>(
 /// Parse `path` into `T`, or `None` if it's missing or not valid JSON for `T`. A
 /// corrupt document is reported: every caller reads `None` as "nothing stored yet",
 /// which for app-state means the app behaves like a fresh install.
-pub async fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+pub async fn read_json<T: DeserializeOwned>(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+) -> Option<T> {
     let path = path.as_ref();
-    let bytes = match fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    let bytes = match platform.read_file(path).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
         Err(e) => {
             ks_debug!(Area::State, "cannot read {}: {e}", path.display());
             return None;
@@ -86,52 +260,66 @@ pub async fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Option<T>
 
 /// Serialize `value` and write it atomically.
 pub async fn write_json_atomic(
+    platform: &dyn Platform,
     path: impl AsRef<Path>,
     value: &impl Serialize,
 ) -> std::io::Result<()> {
     let data = serde_json::to_string(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_text_atomic(path, &data).await
+    write_text_atomic(platform, path, &data).await
 }
 
-/// Write `data` atomically (temp file + rename). The temp name carries the pid so
-/// concurrent writers to the same path don't clobber each other's temp file.
-pub async fn write_text_atomic(path: impl AsRef<Path>, data: &str) -> std::io::Result<()> {
-    write_bytes_atomic(path, data.as_bytes()).await
+/// Write `data` atomically (temp file + rename).
+pub async fn write_text_atomic(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+    data: &str,
+) -> std::io::Result<()> {
+    write_bytes_atomic(platform, path, data.as_bytes()).await
 }
 
 /// Atomic write of raw bytes (downloaded assets aren't text).
-pub async fn write_bytes_atomic(path: impl AsRef<Path>, data: &[u8]) -> std::io::Result<()> {
-    let path = path.as_ref();
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, data).await?;
-    fs::rename(&tmp, path).await
+pub async fn write_bytes_atomic(
+    platform: &dyn Platform,
+    path: impl AsRef<Path>,
+    data: &[u8],
+) -> std::io::Result<()> {
+    platform.write_file_atomic(path.as_ref(), data).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
     use super::*;
+    use crate::testutil::TestPlatform;
 
     #[tokio::test]
     async fn read_missing_or_garbage_is_none() {
+        let (platform, dir) = TestPlatform::new();
         assert!(
-            read_json::<serde_json::Value>("/no/such/json")
+            read_json::<serde_json::Value>(&platform, "/no/such/json")
                 .await
                 .is_none()
         );
-        let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("bad.json");
-        write_text_atomic(&p, "{ not json").await.unwrap();
-        assert!(read_json::<serde_json::Value>(&p).await.is_none());
+        write_text_atomic(&platform, &p, "{ not json")
+            .await
+            .unwrap();
+        assert!(
+            read_json::<serde_json::Value>(&platform, &p)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn write_json_then_read_roundtrips() {
-        let dir = tempfile::tempdir().unwrap();
+        let (platform, dir) = TestPlatform::new();
         let p = dir.path().join("state.json");
         let value = serde_json::json!({ "a": 1, "b": ["x", "y"] });
-        write_json_atomic(&p, &value).await.unwrap();
-        let back: serde_json::Value = read_json(&p).await.unwrap();
+        write_json_atomic(&platform, &p, &value).await.unwrap();
+        let back: serde_json::Value = read_json(&platform, &p).await.unwrap();
         assert_eq!(back, value);
         // No temp file is left behind after a successful rename.
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
@@ -140,5 +328,57 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_read_json_propagates_permission_denied_instead_of_none() {
+        let (platform, dir) = TestPlatform::new();
+        let p = dir.path().join("state.json");
+        write_json_atomic(&platform, &p, &serde_json::json!({ "ok": true }))
+            .await
+            .unwrap();
+
+        platform.fail_read(Some(ErrorKind::PermissionDenied));
+        let err = try_read_json::<serde_json::Value>(&platform, &p)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_bytes_atomic_cleans_temp_and_preserves_target_on_failures() {
+        let (platform, dir) = TestPlatform::new();
+        let p = dir.path().join("asset.bin");
+        write_bytes_atomic(&platform, &p, b"live-v1").await.unwrap();
+
+        // Injected write failure (ENOSPC) leaves live file intact and cleans temp sibling.
+        platform.fail_write(Some(ErrorKind::StorageFull));
+        let err = write_bytes_atomic(&platform, &p, b"partial-v2")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        platform.fail_write(None);
+        assert_eq!(std::fs::read(&p).unwrap(), b"live-v1");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // Injected sync_dir failure after rename propagates cleanly, installs the new
+        // bytes, and leaves no temp sibling.
+        platform.fail_sync_dir(Some(ErrorKind::Other));
+        let err = write_bytes_atomic(&platform, &p, b"live-v2")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert_eq!(std::fs::read(&p).unwrap(), b"live-v2");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }
