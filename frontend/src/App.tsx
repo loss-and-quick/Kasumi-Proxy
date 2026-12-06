@@ -80,6 +80,7 @@ function getInitialTab(): Tab {
 export default function App() {
   const hydrate = useAppStore((s) => s.hydrate);
   const hydrated = useAppStore((s) => s.hydrated);
+  const hydrateError = useAppStore((s) => s.hydrateError);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const t = useT();
@@ -201,7 +202,33 @@ export default function App() {
       )}
 
       <div className="app-main" key={tab}>
-        {!hydrated ? loadingScreen : <Suspense fallback={loadingScreen}>{currentScreen}</Suspense>}
+        {!hydrated && hydrateError ? (
+          <div
+            className="app-region screen-enter"
+            role="alert"
+            style={{
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 16,
+              padding: 24,
+              textAlign: "center",
+            }}
+          >
+            <Icon name="error" />
+            <div style={{ fontSize: 18, fontWeight: 600 }}>{t("app.loadError.title")}</div>
+            <div style={{ maxWidth: 440, color: "var(--on-surface-variant)", fontSize: 14 }}>
+              {t("app.loadError.body")}
+            </div>
+            <div style={{ color: "var(--on-surface-faint)", fontSize: 12 }}>{hydrateError}</div>
+            <Btn variant="tonal" icon="refresh" onClick={() => void hydrate()}>
+              {t("app.loadError.retry")}
+            </Btn>
+          </div>
+        ) : !hydrated ? (
+          loadingScreen
+        ) : (
+          <Suspense fallback={loadingScreen}>{currentScreen}</Suspense>
+        )}
       </div>
 
       {!isWide && navVisible && (

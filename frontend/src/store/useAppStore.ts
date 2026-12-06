@@ -283,6 +283,7 @@ interface Store extends AppState {
   downloadRate: number;
   caps: Capabilities | null;
   hydrated: boolean;
+  hydrateError: string | null;
   busy: boolean; // true while a service lifecycle op is in flight
   pinging: Set<string>; // profile ids currently being pinged
   updatingSubs: Set<string>; // subscription ids being fetched
@@ -807,6 +808,7 @@ export const useAppStore = create<Store>((set, get) => {
     settings: EMPTY_SETTINGS,
     activeId: null,
     hydrated: false,
+    hydrateError: null,
     busy: false,
     pinging: new Set<string>(),
     updatingSubs: new Set<string>(),
@@ -840,7 +842,14 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     async hydrate() {
-      const state = await bridge.readState();
+      set({ hydrateError: null });
+      let state: AppState;
+      try {
+        state = await bridge.readState();
+      } catch (e: unknown) {
+        set({ hydrateError: e instanceof Error ? e.message : String(e) });
+        return;
+      }
       const needsMigration = !state.version;
       // Base group, legacy subscription intervals, default assets and a dangling
       // active_id are normalized by the backend read path; the frontend just renders

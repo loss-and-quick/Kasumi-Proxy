@@ -8,6 +8,10 @@ import type { MessageRuntime, MessageValue, Vars } from "./runtime";
 const zh = {
   // app shell
   "app.loading": "加载中…",
+  "app.loadError.title": "无法加载状态",
+  "app.loadError.body":
+    "无法读取已保存的应用状态或配置文件。请修复损坏的文件后重试。未加载默认状态。",
+  "app.loadError.retry": "重试",
   "startup.helperOutdated.title": "后台助手来自其他版本",
   "startup.helperOutdated.body":
     "Kasumi Proxy 通过后台助手运行隧道，但找到的助手属于另一个版本的应用。请重新启动 Kasumi Proxy。如果此消息再次出现，请重新安装应用，使应用与助手的版本一致。",

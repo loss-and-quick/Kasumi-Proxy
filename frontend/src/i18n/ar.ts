@@ -8,6 +8,10 @@ import type { MessageRuntime, MessageValue, Vars } from "./runtime";
 const ar = {
   // app shell
   "app.loading": "جارٍ التحميل…",
+  "app.loadError.title": "تعذر تحميل الحالة",
+  "app.loadError.body":
+    "تعذر قراءة حالة التطبيق المحفوظة أو ملفات الملفات الشخصية. أصلح الملفات التالفة ثم أعد المحاولة. لم يتم تحميل أي قيم افتراضية.",
+  "app.loadError.retry": "إعادة المحاولة",
   "startup.helperOutdated.title": "المساعد من إصدار آخر",
   "startup.helperOutdated.body":
     "يشغّل Kasumi Proxy النفق عبر مساعد يعمل في الخلفية، لكن المساعد الذي وجده ينتمي إلى إصدار آخر من التطبيق. أعد تشغيل Kasumi Proxy. إذا ظهرت هذه الرسالة مرة أخرى، فأعد تثبيت التطبيق حتى يتطابق إصداره مع إصدار المساعد.",

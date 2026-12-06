@@ -8,6 +8,10 @@ import type { MessageRuntime, MessageValue, Vars } from "./runtime";
 const hi = {
   // app shell
   "app.loading": "लोड हो रहा है…",
+  "app.loadError.title": "स्थिति लोड नहीं हो सकी",
+  "app.loadError.body":
+    "सहेजे गए ऐप स्थिति या प्रोफ़ाइल फ़ाइलें पढ़ी नहीं जा सकीं। क्षतिग्रस्त फ़ाइलों को ठीक करें और पुनः प्रयास करें। कोई डिफ़ॉल्ट स्थिति लोड नहीं की गई।",
+  "app.loadError.retry": "पुनः प्रयास करें",
   "startup.helperOutdated.title": "हेल्पर किसी दूसरे संस्करण का है",
   "startup.helperOutdated.body":
     "Kasumi Proxy टनल को एक बैकग्राउंड हेल्पर के ज़रिए चलाता है, लेकिन जो हेल्पर मिला वह ऐप के किसी दूसरे संस्करण का है। Kasumi Proxy को फिर से शुरू करें। अगर यह संदेश फिर दिखे, तो ऐप को दोबारा इंस्टॉल करें ताकि ऐप और हेल्पर के संस्करण मेल खाएँ।",

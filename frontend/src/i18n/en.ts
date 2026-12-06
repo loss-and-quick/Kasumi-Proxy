@@ -10,6 +10,10 @@ import type { MessageRuntime, MessageValue, Vars } from "./runtime";
 const en = {
   // app shell
   "app.loading": "Loading…",
+  "app.loadError.title": "Could not load app state",
+  "app.loadError.body":
+    "The saved app state or profile files could not be read. Fix the corrupt files and try again. No default state was loaded.",
+  "app.loadError.retry": "Retry",
   "startup.helperOutdated.title": "The helper is from another version",
   "startup.helperOutdated.body":
     "Kasumi Proxy runs the tunnel through a background helper, and the one it found belongs to a different version of the app. Restart Kasumi Proxy. If this message comes back, reinstall the app so that the app and its helper match.",
