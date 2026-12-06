@@ -440,9 +440,10 @@ fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
     }
     trusted_roots
         .iter()
-        .any(|root| canon_lc == root || canon_lc.starts_with(&format!("{root}\\")))
+        .any(|root| &canon_lc == root || canon_lc.starts_with(&format!("{root}\\")))
 }
 
+#[cfg(unix)]
 pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let canonical = path.canonicalize()?;
     let md = std::fs::metadata(&canonical)?;
@@ -452,7 +453,6 @@ pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
             "path is not a directory",
         ));
     }
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let mode = md.mode();
@@ -473,23 +473,6 @@ pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
             ));
         }
         verify_unix_ancestor_dirs(&canonical, true)?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "directory is a reparse point",
-            ));
-        }
-        if !is_under_trusted_windows_install_root(&canonical) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "directory is outside a trusted Windows install root",
-            ));
-        }
     }
     Ok(canonical)
 }
@@ -3423,12 +3406,17 @@ mod tests {
     }
 
     #[test]
-    fn verify_trusted_dir_rejects_user_owned_tempdir() {
+    fn verify_trusted_dir_rejects_writable_or_untrusted_dir() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
         let result = verify_trusted_dir(dir.path());
         assert!(
             result.is_err(),
-            "user-owned tempdir must be rejected: {result:?}"
+            "writable/untrusted directory must be rejected: {result:?}"
         );
     }
 

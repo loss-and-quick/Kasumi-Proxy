@@ -155,6 +155,10 @@ fn apply_path_args(arguments: &[OsString]) {
 
 fn run_service(arguments: Vec<OsString>) -> anyhow::Result<()> {
     apply_path_args(&arguments);
+    // SCM start arguments are supplied by an unprivileged caller granted
+    // SERVICE_START. The privileged service must resolve its core directory from
+    // its own install location, never from those arguments.
+    std::env::remove_var(ENV_BIN_DIR);
     let owner = arg_value(&arguments, ARG_SESSION)
         .and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok()));
 

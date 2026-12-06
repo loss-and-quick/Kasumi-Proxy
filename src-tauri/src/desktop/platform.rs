@@ -136,7 +136,7 @@ impl DesktopPlatform {
 
     /// Construct over prebuilt paths, bypassing the env/exe reads in
     /// [`DesktopPaths::resolve`] (tests inject a tempdir layout).
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(test)]
     pub(crate) fn with_paths(p: DesktopPaths, gated_unprivileged: bool) -> anyhow::Result<Self> {
         Self::with_paths_mode(p, gated_unprivileged, false, false)
     }
