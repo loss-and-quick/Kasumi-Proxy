@@ -117,10 +117,12 @@ impl DesktopPlatform {
     /// Platform for an explicitly elevated portable/AppImage helper session. The
     /// process is privileged, but co-located core binaries may be user-owned; an
     /// untrusted `--bin-dir` override is still rejected by `DesktopPaths::resolve()`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn privileged_portable() -> anyhow::Result<Self> {
         Self::build(false, true, true)
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn build(
         gated_unprivileged: bool,
         privileged_service: bool,
