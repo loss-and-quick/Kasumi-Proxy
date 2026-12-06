@@ -8,7 +8,10 @@ use std::net::IpAddr;
 
 use kasumi_backend::lifecycle::orphaned_tun_rules;
 use kasumi_core::state::{AppCaptureMode, AppFilterMode, app_filter_uid};
-use kasumi_core::tun::{TUN_IPV4_CIDR, TUN_IPV6_CIDR, TUN2_IPV4_CIDR, TUN2_IPV6_CIDR};
+use kasumi_core::tun::{
+    PRIVATE_LAN_IPV4_CIDRS, PRIVATE_LAN_IPV6_CIDRS, TUN_IPV4_CIDR, TUN_IPV6_CIDR, TUN2_IPV4_CIDR,
+    TUN2_IPV6_CIDR,
+};
 
 use super::paths::{IP, IP6TABLES, IPTABLES};
 use super::tethering::clear_tethering;
@@ -221,7 +224,11 @@ fn ipv4_exclusion_cidrs(bypass_lan: bool) -> Vec<&'static str> {
         "255.255.255.255/32",
     ];
     if bypass_lan {
-        cidrs.extend(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+        for cidr in PRIVATE_LAN_IPV4_CIDRS {
+            if !cidrs.contains(&cidr) {
+                cidrs.push(cidr);
+            }
+        }
     }
     cidrs
 }
@@ -229,7 +236,11 @@ fn ipv4_exclusion_cidrs(bypass_lan: bool) -> Vec<&'static str> {
 fn ipv6_exclusion_cidrs(bypass_lan: bool) -> Vec<&'static str> {
     let mut cidrs = vec!["::1/128", "fe80::/10", "ff00::/8"];
     if bypass_lan {
-        cidrs.push("fc00::/7");
+        for cidr in PRIVATE_LAN_IPV6_CIDRS {
+            if !cidrs.contains(&cidr) {
+                cidrs.push(cidr);
+            }
+        }
     }
     cidrs
 }
@@ -958,6 +969,9 @@ mod tests {
 
     #[test]
     fn local_exclusions_gate_private_lan_while_keeping_link_local_and_multicast() {
+        use std::collections::BTreeSet;
+        use std::net::Ipv6Addr;
+
         let v4_on = ipv4_exclusion_cidrs(true);
         let v4_off = ipv4_exclusion_cidrs(false);
         for always in [
@@ -973,6 +987,11 @@ mod tests {
             assert!(v4_on.contains(&lan), "{lan}");
             assert!(!v4_off.contains(&lan), "{lan}");
         }
+        assert_eq!(
+            v4_on.iter().copied().collect::<BTreeSet<_>>().len(),
+            v4_on.len(),
+            "duplicate IPv4 exclusion CIDRs: {v4_on:?}"
+        );
 
         let v6_on = ipv6_exclusion_cidrs(true);
         let v6_off = ipv6_exclusion_cidrs(false);
@@ -980,7 +999,32 @@ mod tests {
             assert!(v6_on.contains(&always), "{always}");
             assert!(v6_off.contains(&always), "{always}");
         }
-        assert!(v6_on.contains(&"fc00::/7"));
+        assert!(v6_on.contains(&"fd00::/8"));
+        assert!(!v6_off.contains(&"fd00::/8"));
+        assert!(!v6_on.contains(&"fc00::/7"));
         assert!(!v6_off.contains(&"fc00::/7"));
+        assert_eq!(
+            v6_on.iter().copied().collect::<BTreeSet<_>>().len(),
+            v6_on.len(),
+            "duplicate IPv6 exclusion CIDRs: {v6_on:?}"
+        );
+
+        let v6_cidr_contains = |cidr: &str, ip: Ipv6Addr| -> bool {
+            let (net_str, len_str) = cidr.split_once('/').unwrap();
+            let net: Ipv6Addr = net_str.parse().unwrap();
+            let prefix: u32 = len_str.parse().unwrap();
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            (u128::from(net) & mask) == (u128::from(ip) & mask)
+        };
+        for fakeip in ["fc00::1", "fc00:3fff::1"] {
+            let ip: Ipv6Addr = fakeip.parse().unwrap();
+            assert!(
+                !v6_on.iter().any(|c| v6_cidr_contains(c, ip)),
+                "IPv6 FakeIP {fakeip} must not be excluded by {v6_on:?}"
+            );
+        }
+        let ula: Ipv6Addr = "fd00::1".parse().unwrap();
+        assert!(v6_on.iter().any(|c| v6_cidr_contains(c, ula)));
+        assert!(!v6_off.iter().any(|c| v6_cidr_contains(c, ula)));
     }
 }
