@@ -30,7 +30,7 @@ use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
 
-use self::lifecycle::{LifecycleCmd, RunningPath};
+use self::lifecycle::{LifecycleCmd, LiveProxyApply, RunningPath};
 use self::status::ProbeVerdict;
 
 const EVENT_CHANNEL_CAP: usize = 64;
@@ -83,6 +83,12 @@ pub struct Service {
     /// Serializes OS-proxy updates and blocks live `set_os_proxy` re-enables while
     /// a stop/teardown is in flight or failed after clearing the OS proxy.
     os_proxy_blocked: Mutex<bool>,
+    /// Generation bumped for each live OS-proxy action, so a stale action cannot
+    /// overwrite a newer one.
+    os_proxy_generation: AtomicU64,
+    /// A live OS-proxy action deferred from a `note_state_saved` call that ran under
+    /// the state-write guard.
+    pending_live_proxy: Mutex<Option<LiveProxyApply>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
 }
@@ -114,6 +120,8 @@ impl Service {
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),
+            os_proxy_generation: AtomicU64::new(0),
+            pending_live_proxy: Mutex::new(None),
             sub_cookies: Arc::default(),
         })
     }
@@ -140,7 +148,11 @@ impl Service {
                 // A mutation never restarts the data path; instead compare what
                 // runs against what the new state would start (still under the
                 // lock so a concurrent edit can't interleave its own recompute).
-                self.refresh_pending_restart(&state).await;
+                let action = self.refresh_pending_restart(&state).await;
+                drop(write);
+                if let Some(action) = action {
+                    self.apply_live_proxy_action(action).await;
+                }
                 Ok(Response::State(Box::new(state)))
             }
             Command::ImportBackup { backup, mode } => {
@@ -154,7 +166,11 @@ impl Service {
                     mode,
                 };
                 let state = commands::run_mutation(&*self.platform, &intent, &write).await?;
-                self.refresh_pending_restart(&state).await;
+                let action = self.refresh_pending_restart(&state).await;
+                drop(write);
+                if let Some(action) = action {
+                    self.apply_live_proxy_action(action).await;
+                }
                 Ok(Response::BackupRestored(Box::new(BackupRestored {
                     state,
                     skipped_profiles,
