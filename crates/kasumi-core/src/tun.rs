@@ -39,6 +39,21 @@ pub const TUN2_IPV6: &str = "fdfe:dcba:9877::1";
 /// Force-proxy second tun IPv6 with its interface prefix.
 pub const TUN2_IPV6_CIDR: &str = "fdfe:dcba:9877::1/64";
 
+/// Private and link-local IPv4 subnets kept off the TUN when `tun_bypass_lan` is
+/// enabled, so off-link LAN destinations reached via the default gateway stay direct.
+/// Excludes `198.18.0.0/15` (`FAKEIP_INET4_RANGE` / `TUN_IPV4_CIDR`).
+pub const PRIVATE_LAN_IPV4_CIDRS: [&str; 4] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+];
+
+/// Private (ULA `fd00::/8`) and link-local (`fe80::/10`) IPv6 subnets kept off the
+/// TUN when `tun_bypass_lan` is enabled. Uses `fd00::/8` rather than `fc00::/7`
+/// because sing-box allocates IPv6 FakeIPs from `fc00::/18`.
+pub const PRIVATE_LAN_IPV6_CIDRS: [&str; 2] = ["fd00::/8", "fe80::/10"];
+
 /// Resolved external-TUN tuning. Numbers are widened to `u32`/`u16` here so the
 /// config builders never re-validate the persisted `i64`s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,5 +251,60 @@ mod tests {
                 "172.17.0.0/16",
             ]
         );
+    }
+
+    #[test]
+    fn private_lan_cidrs_cover_lan_and_exclude_fakeip_and_tun_ranges() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let cidr_contains = |cidr: &str, ip: IpAddr| -> bool {
+            let (net_str, len_str) = cidr.split_once('/').unwrap();
+            let prefix: u32 = len_str.parse().unwrap();
+            match (net_str.parse::<IpAddr>().unwrap(), ip) {
+                (IpAddr::V4(net), IpAddr::V4(addr)) => {
+                    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+                    (u32::from(net) & mask) == (u32::from(addr) & mask)
+                }
+                (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                    let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+                    (u128::from(net) & mask) == (u128::from(addr) & mask)
+                }
+                _ => false,
+            }
+        };
+        let v4_covered = |s: &str| {
+            let ip = IpAddr::V4(s.parse::<Ipv4Addr>().unwrap());
+            PRIVATE_LAN_IPV4_CIDRS.iter().any(|c| cidr_contains(c, ip))
+        };
+        let v6_covered = |s: &str| {
+            let ip = IpAddr::V6(s.parse::<Ipv6Addr>().unwrap());
+            PRIVATE_LAN_IPV6_CIDRS.iter().any(|c| cidr_contains(c, ip))
+        };
+
+        // FakeIP / TUN ranges must never be bypassed as private LAN.
+        assert!(!v4_covered("198.18.0.1"));
+        assert!(!v4_covered("198.19.0.1"));
+        assert!(!v6_covered("fc00::1"));
+        assert!(!v6_covered("fc00::1234"));
+
+        // Public addresses are not covered.
+        assert!(!v4_covered("8.8.8.8"));
+        assert!(!v4_covered("172.15.255.254"));
+        assert!(!v4_covered("172.32.0.1"));
+        assert!(!v6_covered("2001:4860:4860::8888"));
+
+        // Private and link-local LAN addresses are covered.
+        for ip in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.4",
+            "169.254.1.1",
+        ] {
+            assert!(v4_covered(ip), "{ip} should be covered");
+        }
+        for ip in ["fd00::1", "fd12:3456::1", "fe80::1"] {
+            assert!(v6_covered(ip), "{ip} should be covered");
+        }
     }
 }

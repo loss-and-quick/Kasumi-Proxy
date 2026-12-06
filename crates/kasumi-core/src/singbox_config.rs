@@ -54,6 +54,19 @@ pub const SINGBOX_ESCAPE_BACKSTOP_RULE_PRIO: u32 = 8991;
 /// to the tun for hijacking.
 pub const SINGBOX_LAN_RULE_PRIO: u32 = 8992;
 
+/// ip-rule priorities for off-link private LAN bypass (`tun_bypass_lan`):
+/// - `8993`: `dport 53 goto 8995` skips `8994` so DNS queries to private IPs
+///   (e.g. router DNS `192.168.2.1:53`) still enter the TUN for hijacking. Never
+///   combine `not` with `to <cidr>` in one Linux `ip rule`, because `fib_rules`
+///   inverts the entire selector (`!(dst && dport 53)`), matching all internet
+///   traffic.
+/// - `8994`: `to <cidr> lookup main` for each private LAN CIDR.
+/// - `8995`: `nop` anchor installed before `8993` so `goto 8995` always resolves
+///   even when `8996` is empty or sing-box has not installed `9000` yet.
+pub const SINGBOX_LAN_DNS_SKIP_RULE_PRIO: u32 = 8993;
+pub const SINGBOX_LAN_PRIVATE_RULE_PRIO: u32 = 8994;
+pub const SINGBOX_LAN_DNS_ANCHOR_RULE_PRIO: u32 = 8995;
+
 fn wire<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
@@ -1387,29 +1400,33 @@ fn build_singbox_route(
     extra_rule_set_tags: &Tags,
     resolve: &dyn Fn(&str) -> String,
     srs_dir: &str,
+    no_private_bypass: bool,
 ) -> Value {
     let mut rules: Vec<Value> = Vec::new();
     let mut rule_set_tags: Tags = Tags::new();
     let ds = s.domain_strategy;
-    let private_rule = json!({ "ip_is_private": true, "outbound": "direct" });
-    let mut retry_ip_rules: Vec<Value> = vec![private_rule.clone()];
+    let private_rule =
+        (!no_private_bypass).then(|| json!({ "ip_is_private": true, "outbound": "direct" }));
+    let mut retry_ip_rules: Vec<Value> = private_rule.iter().cloned().collect();
 
     if s.routing_mode == RoutingMode::Rules {
         let structured = build_structured_singbox_rules(routing_rules, resolve);
         if ds == DomainStrategy::IpOnDemand {
             rules.push(build_singbox_resolve_rule(s));
         }
-        rules.push(private_rule.clone());
+        if let Some(pr) = &private_rule {
+            rules.push(pr.clone());
+        }
         rules.extend(structured.rules.iter().cloned());
-        retry_ip_rules = std::iter::once(private_rule.clone())
-            .chain(structured.ip_rules.iter().cloned())
-            .collect();
+        retry_ip_rules.extend(structured.ip_rules.iter().cloned());
         tag_extend(&mut rule_set_tags, &structured.rule_set_tags);
     } else {
         if ds == DomainStrategy::IpOnDemand {
             rules.push(build_singbox_resolve_rule(s));
         }
-        rules.push(private_rule);
+        if let Some(pr) = private_rule {
+            rules.push(pr);
+        }
     }
 
     if ds == DomainStrategy::IpIfNonMatch {
@@ -1590,6 +1607,9 @@ pub struct SingboxBuildOpts<'a> {
     pub force_tun: bool,
     /// Bind local inbounds to 127.0.0.1 without auth (for diagnostic probes).
     pub loopback_only: bool,
+    /// Omit the automatic `ip_is_private -> direct` rule (when `tun_bypass_lan`
+    /// is off in TUN mode so private addresses can be proxied).
+    pub no_private_bypass: bool,
     pub srs_dir: &'a str,
 }
 
@@ -1713,6 +1733,7 @@ pub fn build_singbox_config(
         &shared_rule_set_tags,
         &resolve,
         opts.srs_dir,
+        opts.no_private_bypass,
     );
 
     let log_level = s
@@ -3100,6 +3121,47 @@ mod tests {
         for inbound in inbounds {
             assert_eq!(inbound["listen"], "127.0.0.1", "{inbound}");
             assert!(inbound.get("users").is_none(), "{inbound}");
+        }
+    }
+
+    #[test]
+    fn no_private_bypass_omits_automatic_ip_is_private_rule() {
+        let p = crate::share::parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        let has_private_direct =
+            |cfg: &Value| {
+                cfg["route"]["rules"].as_array().unwrap().iter().any(|r| {
+                    r.get("ip_is_private") == Some(&json!(true)) && r["outbound"] == "direct"
+                })
+            };
+
+        for mode in [RoutingMode::Global, RoutingMode::Rules] {
+            let s = AdvancedSettings {
+                routing_mode: mode,
+                domain_strategy: DomainStrategy::IpIfNonMatch,
+                ..Default::default()
+            };
+            let with_bypass = build_singbox_config(
+                &p,
+                &s,
+                &[],
+                std::slice::from_ref(&p),
+                SingboxBuildOpts::default(),
+            )
+            .unwrap();
+            assert!(has_private_direct(&with_bypass), "{mode:?}");
+
+            let without_bypass = build_singbox_config(
+                &p,
+                &s,
+                &[],
+                std::slice::from_ref(&p),
+                SingboxBuildOpts {
+                    no_private_bypass: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!has_private_direct(&without_bypass), "{mode:?}");
         }
     }
 }

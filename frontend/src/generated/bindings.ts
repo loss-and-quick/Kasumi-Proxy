@@ -94,6 +94,11 @@ export type AdvancedSettings_Deserialize = {
 	domainStrategy4Singbox?: SingboxDomainStrategy,
 	strictRoute?: boolean,
 	/**
+	 *  Keep private LAN subnets off the TUN so local and cross-subnet LAN traffic
+	 *  stays direct. Turn off only if a private address must go through the proxy.
+	 */
+	tunBypassLan?: boolean,
+	/**
 	 *  Android only: also route the traffic of devices tethered to the phone (Wi-Fi
 	 *  hotspot, USB, Bluetooth) through the proxy. Off, tethered clients go out
 	 *  directly as they always did. Takes effect live, without a restart.
@@ -216,6 +221,11 @@ export type AdvancedSettings_Serialize = {
 	domainStrategy: DomainStrategy,
 	domainStrategy4Singbox: SingboxDomainStrategy,
 	strictRoute: boolean,
+	/**
+	 *  Keep private LAN subnets off the TUN so local and cross-subnet LAN traffic
+	 *  stays direct. Turn off only if a private address must go through the proxy.
+	 */
+	tunBypassLan: boolean,
 	/**
 	 *  Android only: also route the traffic of devices tethered to the phone (Wi-Fi
 	 *  hotspot, USB, Bluetooth) through the proxy. Off, tethered clients go out

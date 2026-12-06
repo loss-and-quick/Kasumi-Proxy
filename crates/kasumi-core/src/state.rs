@@ -479,6 +479,9 @@ pub struct AdvancedSettings {
     pub domain_strategy: DomainStrategy,
     pub domain_strategy4_singbox: SingboxDomainStrategy,
     pub strict_route: bool,
+    /// Keep private LAN subnets off the TUN so local and cross-subnet LAN traffic
+    /// stays direct. Turn off only if a private address must go through the proxy.
+    pub tun_bypass_lan: bool,
     /// Android only: also route the traffic of devices tethered to the phone (Wi-Fi
     /// hotspot, USB, Bluetooth) through the proxy. Off, tethered clients go out
     /// directly as they always did. Takes effect live, without a restart.
@@ -600,6 +603,7 @@ impl Default for AdvancedSettings {
             domain_strategy: DomainStrategy::IpIfNonMatch,
             domain_strategy4_singbox: SingboxDomainStrategy::PreferIpv4,
             strict_route: false,
+            tun_bypass_lan: true,
             proxy_tethering: false,
             dns_via_proxy: true,
             fake_dns: false,
@@ -1004,6 +1008,8 @@ mod tests {
         // TUN engine settings: per-core map empty by default, MTU present.
         assert!(v["tunByCore"].as_object().unwrap().is_empty());
         assert_eq!(v["tunMtu"], 9000);
+        assert_eq!(v["tunBypassLan"], true);
+        assert!(s.tun_bypass_lan);
         // Optional fields omitted, not null.
         assert!(v.get("localSocksPort").is_none());
         assert!(v.get("localPacPort").is_none());

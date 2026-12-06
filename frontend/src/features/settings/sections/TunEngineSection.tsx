@@ -132,6 +132,9 @@ export function TunEngineSection({
         <SettingRow title={t("settings.strictRoute")} hint={t("settings.strictRouteSub")}>
           <Switch on={settings.strictRoute} onChange={(value) => set("strictRoute", value)} />
         </SettingRow>
+        <SettingRow title={t("settings.tunBypassLan")} hint={t("settings.tunBypassLanSub")}>
+          <Switch on={settings.tunBypassLan} onChange={(value) => set("tunBypassLan", value)} />
+        </SettingRow>
         {!isDesktop && (
           <SettingRow title={t("settings.proxyTethering")} hint={t("settings.proxyTetheringSub")}>
             <Switch

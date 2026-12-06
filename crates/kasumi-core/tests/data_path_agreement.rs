@@ -63,6 +63,7 @@ struct Case {
     host: HostTraits,
     force_key: Option<&'static str>,
     http_port: Option<u16>,
+    bypass_lan: bool,
 }
 
 fn cases() -> Vec<Case> {
@@ -73,14 +74,17 @@ fn cases() -> Vec<Case> {
                 for host in HOSTS {
                     for force_key in [None, Some(UID_KEY), Some(EXE_KEY)] {
                         for http_port in [None, Some(10810)] {
-                            out.push(Case {
-                                engine,
-                                tun,
-                                mode,
-                                host,
-                                force_key,
-                                http_port,
-                            });
+                            for bypass_lan in [true, false] {
+                                out.push(Case {
+                                    engine,
+                                    tun,
+                                    mode,
+                                    host,
+                                    force_key,
+                                    http_port,
+                                    bypass_lan,
+                                });
+                            }
                         }
                     }
                 }
@@ -94,6 +98,7 @@ fn settings(c: &Case) -> AdvancedSettings {
     let mut s = AdvancedSettings {
         proxy_mode: c.mode,
         local_http_port: c.http_port,
+        tun_bypass_lan: c.bypass_lan,
         ..Default::default()
     };
     s.core_by_protocol.insert(Protocol::Vless, c.engine);
@@ -116,8 +121,8 @@ fn plan_config_and_state_agree() {
         let built = build(&c, &s);
         let plan = &built.plan;
         let at = format!(
-            "{:?} + {:?}, {:?}, {:?}, force {:?}, http {:?}",
-            c.engine, c.tun, c.mode, c.host, c.force_key, c.http_port
+            "{:?} + {:?}, {:?}, {:?}, force {:?}, http {:?}, bypass_lan {}",
+            c.engine, c.tun, c.mode, c.host, c.force_key, c.http_port, c.bypass_lan
         );
         assert_eq!(plan.engine, c.engine, "{at}");
 
@@ -142,13 +147,18 @@ fn plan_config_and_state_agree() {
 
         let force_tun = c.host.app_routing == AppRouting::PerUid && c.force_key == Some(UID_KEY);
         match &plan.tun {
-            TunPlan::Native { force_tun: f } => {
+            TunPlan::Native {
+                force_tun: f,
+                bypass_lan,
+            } => {
                 assert_eq!(*f, force_tun, "{at}");
+                assert_eq!(*bypass_lan, s.tun_bypass_lan, "{at}");
                 assert_eq!(inbound(&built.config, "tun-force").is_some(), *f, "{at}");
             }
             TunPlan::External(ext) => {
                 assert_eq!(ext.engine, c.tun, "{at}");
                 assert_eq!(ext.force_tun, force_tun, "{at}");
+                assert_eq!(ext.bypass_lan, s.tun_bypass_lan, "{at}");
                 assert_eq!(
                     ext.uid_filter.is_some(),
                     c.host.app_routing == AppRouting::PerUid,
@@ -156,6 +166,21 @@ fn plan_config_and_state_agree() {
                 );
             }
             TunPlan::None => {}
+        }
+        if c.engine == CoreEngine::SingBox {
+            let has_private_direct = built.config["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r.get("ip_is_private") == Some(&serde_json::json!(true))
+                        && r["outbound"] == "direct"
+                });
+            assert_eq!(
+                has_private_direct,
+                mode != ProxyMode::Tun || s.tun_bypass_lan,
+                "{at}"
+            );
         }
 
         let force_in = inbound(&built.config, "force-in").expect("force-in inbound");

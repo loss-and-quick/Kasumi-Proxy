@@ -54,6 +54,7 @@ pub struct RoutingState {
     pub filter: AppFilter,
     pub socks_port: u16,
     pub http_port: u16,
+    pub bypass_lan: bool,
 }
 
 fn uid_of(key: &str) -> Option<String> {
@@ -212,16 +213,29 @@ async fn app_uid_rules(ipt: &str, filter: &AppFilter) {
     }
 }
 
-async fn local_ipv4_exclusions() {
-    for cidr in [
+fn ipv4_exclusion_cidrs(bypass_lan: bool) -> Vec<&'static str> {
+    let mut cidrs = vec![
         "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
         "169.254.0.0/16",
         "224.0.0.0/4",
         "255.255.255.255/32",
-    ] {
+    ];
+    if bypass_lan {
+        cidrs.extend(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+    }
+    cidrs
+}
+
+fn ipv6_exclusion_cidrs(bypass_lan: bool) -> Vec<&'static str> {
+    let mut cidrs = vec!["::1/128", "fe80::/10", "ff00::/8"];
+    if bypass_lan {
+        cidrs.push("fc00::/7");
+    }
+    cidrs
+}
+
+async fn local_ipv4_exclusions(bypass_lan: bool) {
+    for cidr in ipv4_exclusion_cidrs(bypass_lan) {
         silent(&[
             IPTABLES, "-t", "mangle", "-A", MARK_CHAIN, "-d", cidr, "-j", "RETURN",
         ])
@@ -229,8 +243,8 @@ async fn local_ipv4_exclusions() {
     }
 }
 
-async fn local_ipv6_exclusions() {
-    for cidr in ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"] {
+async fn local_ipv6_exclusions(bypass_lan: bool) {
+    for cidr in ipv6_exclusion_cidrs(bypass_lan) {
         silent(&[
             IP6TABLES, "-t", "mangle", "-A", MARK_CHAIN, "-d", cidr, "-j", "RETURN",
         ])
@@ -688,7 +702,7 @@ pub async fn apply_external_tun_routing(st: &RoutingState) {
         "RETURN",
     ])
     .await;
-    local_ipv4_exclusions().await;
+    local_ipv4_exclusions(st.bypass_lan).await;
     app_uid_rules(IPTABLES, &st.filter).await;
     capture_mark_rules(IPTABLES, &st.filter).await;
     silent(&[IPTABLES, "-t", "mangle", "-A", "OUTPUT", "-j", MARK_CHAIN]).await;
@@ -800,7 +814,7 @@ pub async fn apply_external_tun_routing(st: &RoutingState) {
         "RETURN",
     ])
     .await;
-    local_ipv6_exclusions().await;
+    local_ipv6_exclusions(st.bypass_lan).await;
     app_uid_rules(IP6TABLES, &st.filter).await;
     capture_mark_rules(IP6TABLES, &st.filter).await;
     silent(&[IP6TABLES, "-t", "mangle", "-A", "OUTPUT", "-j", MARK_CHAIN]).await;
@@ -940,5 +954,33 @@ mod tests {
         assert!(
             listener_return_rules(TUN_TABLE, &["198.18.0.1", "x/15", "10.0.0.1/40"]).is_empty()
         );
+    }
+
+    #[test]
+    fn local_exclusions_gate_private_lan_while_keeping_link_local_and_multicast() {
+        let v4_on = ipv4_exclusion_cidrs(true);
+        let v4_off = ipv4_exclusion_cidrs(false);
+        for always in [
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+        ] {
+            assert!(v4_on.contains(&always), "{always}");
+            assert!(v4_off.contains(&always), "{always}");
+        }
+        for lan in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+            assert!(v4_on.contains(&lan), "{lan}");
+            assert!(!v4_off.contains(&lan), "{lan}");
+        }
+
+        let v6_on = ipv6_exclusion_cidrs(true);
+        let v6_off = ipv6_exclusion_cidrs(false);
+        for always in ["::1/128", "fe80::/10", "ff00::/8"] {
+            assert!(v6_on.contains(&always), "{always}");
+            assert!(v6_off.contains(&always), "{always}");
+        }
+        assert!(v6_on.contains(&"fc00::/7"));
+        assert!(!v6_off.contains(&"fc00::/7"));
     }
 }

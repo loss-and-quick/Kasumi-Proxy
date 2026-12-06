@@ -394,6 +394,7 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
         filter,
         socks_port: plan.ports.socks,
         http_port: plan.ports.http,
+        bypass_lan: ext.bypass_lan,
     };
     apply_external_tun_routing(&rs).await;
     Ok(())
@@ -461,7 +462,7 @@ async fn start_inner(
             return fail("missing rule_set assets").await;
         }
         // Only the native tun has tun inbounds to name; socks-only has none.
-        if let TunPlan::Native { force_tun } = plan.tun {
+        if let TunPlan::Native { force_tun, .. } = plan.tun {
             inject_singbox_ifaces(
                 Path::new(cfg),
                 Path::new(TUN_IFACE_FILE),
@@ -516,7 +517,7 @@ async fn start_inner(
     // A native tun on the system/mixed stack answers tethered clients from a kernel
     // listener as root, which its uid-0 exemption would send out the uplink (the
     // external path installs the same rules with its routing).
-    if let TunPlan::Native { force_tun } = plan.tun {
+    if let TunPlan::Native { force_tun, .. } = plan.tun {
         let main = SINGBOX_MAIN_TABLE.to_string();
         apply_listener_return(&main, &[TUN_IPV4_CIDR, TUN_IPV6_CIDR]).await;
         if force_tun {
@@ -694,6 +695,7 @@ impl Platform for AndroidPlatform {
                 .filter(|&p| p != 0)
                 .unwrap_or(DEFAULT_LOCAL_SOCKS_PORT),
             http_port: http_port().await,
+            bypass_lan: true,
         };
         // The tethering watcher would re-install rules behind the teardown below.
         stop_tether_watcher().await;
@@ -1031,6 +1033,7 @@ mod tests {
                 no_tun: true,
                 force_tun: false,
                 loopback_only: false,
+                no_private_bypass: false,
                 srs_dir: "",
             };
             let sing_box = build_singbox_config(&p, &s, &[], profiles, opts).unwrap();

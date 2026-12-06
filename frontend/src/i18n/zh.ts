@@ -463,6 +463,9 @@ const zh = {
   "settings.routeOnlySub": "仅将嗅探到的域名用于路由，不用于连接",
   "settings.strictRoute": "严格路由（断网保护）",
   "settings.strictRouteSub": "强制所有流量走隧道，无泄漏。",
+  "settings.tunBypassLan": "绕过私有局域网子网",
+  "settings.tunBypassLanSub":
+    "将私有局域网子网（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）保留在 TUN 之外，使本地及跨子网局域网流量保持直连。仅当私有地址必须走代理时才关闭。",
   "settings.proxyTethering": "代理热点与共享网络流量",
   "settings.proxyTetheringSub":
     "让通过热点、USB 或蓝牙共享上网的设备走代理。数秒内生效；仅限 IPv4。",

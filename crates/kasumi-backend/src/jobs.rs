@@ -336,6 +336,7 @@ fn build_test_config(
                     no_tun: true,
                     force_tun: false,
                     loopback_only: true,
+                    no_private_bypass: false,
                     srs_dir,
                 },
             )?;
