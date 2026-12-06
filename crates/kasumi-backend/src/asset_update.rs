@@ -305,7 +305,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::state::write_app_state;
+    use crate::state::seed_app_state;
     use crate::testutil::{TestPlatform, sample_vless};
 
     fn asset(id: &str, url: &str, last_updated: Option<i64>) -> AssetFile {
@@ -408,7 +408,7 @@ mod tests {
         state.active_id = Some(active.clone());
         state.settings.asset_auto_update = true;
         state.settings.asset_update_interval = MIN_ASSET_UPDATE_INTERVAL;
-        write_app_state(p, &state).await.unwrap();
+        seed_app_state(p, &state).await.unwrap();
         active
     }
 
@@ -433,7 +433,7 @@ mod tests {
         let mut state = default_app_state();
         state.asset_files = vec![asset("geoip", "http://127.0.0.1:1/", None)];
         state.settings.asset_auto_update = false;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();
@@ -602,7 +602,7 @@ mod tests {
         state.asset_files = vec![asset("geoip", &server.url, Some(now_ms()))];
         state.settings.asset_auto_update = true;
         state.settings.asset_update_interval = 1;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let lc = RecordingLifecycle::new();
         let mut last = HashMap::new();

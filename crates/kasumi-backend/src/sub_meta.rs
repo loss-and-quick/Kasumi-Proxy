@@ -17,11 +17,12 @@ pub async fn read_all(platform: &dyn Platform) -> BTreeMap<String, StoredSubMeta
 }
 
 /// Write one entry (`None` = remove) and drop entries whose sub id is no longer live.
-pub async fn write_entry(
+pub(crate) async fn write_entry(
     platform: &dyn Platform,
     sub_id: &str,
     entry: Option<StoredSubMeta>,
     live_ids: &[&str],
+    _write: &crate::state::StateWriteGuard<'_>,
 ) -> std::io::Result<()> {
     let mut all = read_all(platform).await;
     match entry {
@@ -30,4 +31,17 @@ pub async fn write_entry(
     };
     all.retain(|id, _| live_ids.contains(&id.as_str()));
     write_json_atomic(platform, platform.paths().sub_meta(), &all).await
+}
+
+/// Seeds a sub-meta entry for tests.
+#[cfg(test)]
+pub(crate) async fn seed_entry(
+    platform: &dyn Platform,
+    sub_id: &str,
+    entry: Option<StoredSubMeta>,
+    live_ids: &[&str],
+) -> std::io::Result<()> {
+    let lock = crate::state::StateWriteLock::new();
+    let write = lock.lock().await;
+    write_entry(platform, sub_id, entry, live_ids, &write).await
 }
