@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use kasumi_backend::fs::{exists, read_text, remove_file, write_text};
-use kasumi_backend::fsjson::{read_data_path_state, write_data_path_state};
+use kasumi_backend::fs::os::{exists, read_text, remove_file, write_text};
+use kasumi_backend::fsjson::os::{read_data_path_state, write_data_path_state};
 use kasumi_backend::lifecycle::{
     TunSpawn, inject_singbox_ifaces, missing_rule_sets, referenced_srs, spawn_core,
     spawn_tun_engine, sync_geo_asset, validate_geo_assets, verify_core_alive,
@@ -301,6 +301,7 @@ async fn core_version(engine: CoreEngine) -> Option<String> {
 /// of routing into a bridge that never came up and black-holing the device until
 /// the watchdog happens to notice.
 async fn bring_up_tun_helper(
+    platform: &dyn Platform,
     helper: HelperSlot,
     spec: &HelperSpec,
     iface: &str,
@@ -319,7 +320,7 @@ async fn bring_up_tun_helper(
         opts,
         trust: kasumi_backend::proc::ExecTrust::Privileged,
     };
-    let mut child = spawn_tun_engine(helper.engine, &spawn)
+    let mut child = spawn_tun_engine(platform, helper.engine, &spawn)
         .await
         .map_err(|e| anyhow::anyhow!("spawn tun helper: {e} — see {log}"))?;
     let pid = child.id().unwrap_or(0) as i32;
@@ -343,7 +344,11 @@ async fn bring_up_tun_helper(
 /// External-tun data-path bring-up: a userspace tun per helper the plan runs,
 /// bridged to the core, plus per-app routing. A native sing-box tun needs none of
 /// this — it auto_routes its own tun.
-async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow::Result<()> {
+async fn bring_up_external_tun(
+    platform: &dyn Platform,
+    plan: &DataPathPlan,
+    ext: &ExternalTun,
+) -> anyhow::Result<()> {
     let mut ifaces = Vec::new();
     for h in plan.helpers() {
         let spec = helper_spec(h);
@@ -357,7 +362,7 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
         };
         if !alive {
             let target = helper_target(h.slot, &plan.ports);
-            bring_up_tun_helper(h, &spec, &iface, target, &ext.opts).await?;
+            bring_up_tun_helper(platform, h, &spec, &iface, target, &ext.opts).await?;
         }
         ifaces.push((h.slot, iface));
     }
@@ -367,7 +372,7 @@ async fn bring_up_external_tun(plan: &DataPathPlan, ext: &ExternalTun) -> anyhow
             slot: TunSlot::Force,
         });
         kill_if_running(force.pidfile, &[force.bin.to_owned()], true).await?;
-        remove_file(force.iface_file).await;
+        let _ = remove_file(force.iface_file).await;
     }
     let iface_of = |slot: TunSlot| {
         ifaces
@@ -456,14 +461,15 @@ async fn start_inner(
         let needed = referenced_srs(&cfg_text);
         let geo = Path::new(GEODAT2SRS_BIN);
         let dat = Path::new(DATADIR);
-        sync_geo_asset("geoip", dat, dat, geo, &needed).await;
-        sync_geo_asset("geosite", dat, dat, geo, &needed).await;
-        if !missing_rule_sets(&cfg_text).await.is_empty() {
+        sync_geo_asset(platform, "geoip", dat, dat, geo, &needed).await;
+        sync_geo_asset(platform, "geosite", dat, dat, geo, &needed).await;
+        if !missing_rule_sets(platform, &cfg_text).await.is_empty() {
             return fail("missing rule_set assets").await;
         }
         // Only the native tun has tun inbounds to name; socks-only has none.
         if let TunPlan::Native { force_tun, .. } = plan.tun {
             inject_singbox_ifaces(
+                platform,
                 Path::new(cfg),
                 Path::new(TUN_IFACE_FILE),
                 Path::new(TUN2_IFACE_FILE),
@@ -496,7 +502,7 @@ async fn start_inner(
         // An external tun engine needs a userspace tun + helper + manual routing;
         // a native sing-box auto_routes its own tun.
         if let TunPlan::External(ext) = &plan.tun {
-            bring_up_external_tun(plan, ext).await?;
+            bring_up_external_tun(platform, plan, ext).await?;
         }
 
         if verify_core_alive(core_pid, bin, 6, Duration::from_millis(250)).await {
@@ -630,9 +636,9 @@ impl Platform for AndroidPlatform {
         // Fresh boot: seed a stopped document so a stale value can't make status lie
         // before the first command. Drop the pre-document `service-started` marker.
         write_state(&DataPathState::default()).await;
-        remove_file("/data/adb/kasumi-proxy/service-started").await;
+        let _ = remove_file("/data/adb/kasumi-proxy/service-started").await;
         // Older versions recorded the core engine in a marker file.
-        remove_file("/data/adb/kasumi-proxy/engine").await;
+        let _ = remove_file("/data/adb/kasumi-proxy/engine").await;
         Ok(())
     }
 
@@ -704,8 +710,8 @@ impl Platform for AndroidPlatform {
         // would delete the tun out from under it) lets that self-cleanup run.
         kill_if_running(PIDFILE, &core_bins(), true).await?;
         clear_routing_rules(&rs).await;
-        remove_file(TUN_IFACE_FILE).await;
-        remove_file(TUN2_IFACE_FILE).await;
+        let _ = remove_file(TUN_IFACE_FILE).await;
+        let _ = remove_file(TUN2_IFACE_FILE).await;
         // Match the helper binary the running data-path actually used (from the
         // recorded document) so an engine switch never orphans the old helper. Stop it
         // gracefully too: a sidecar sing-box removes the ip rule it added for its tun
@@ -721,7 +727,7 @@ impl Platform for AndroidPlatform {
         // And sweep what a helper that died before it could clean up left behind.
         clear_orphaned_tun_rules().await;
         // Drop the pre-document `tun-engine` marker if an old version left one.
-        remove_file("/data/adb/kasumi-proxy/run/tun-engine").await;
+        let _ = remove_file("/data/adb/kasumi-proxy/run/tun-engine").await;
         if !opts.keep_service_state {
             write_state(&DataPathState::default()).await;
         }

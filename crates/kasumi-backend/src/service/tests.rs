@@ -217,7 +217,9 @@ async fn start_stops_first_then_writes_config_and_starts() {
         assert_eq!(calls[1], "stop:keep=true");
         assert!(calls.iter().any(|c| c.starts_with("start:")));
     }
-    let cfg = read_text(&platform.paths.xray_config).await.unwrap();
+    let cfg = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
     assert!(cfg.contains("outbounds"));
 }
 

@@ -182,7 +182,7 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
             is_hex16(s)
         }
     };
-    if let Some(id) = read_text(&path)
+    if let Some(id) = read_text(platform, &path)
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| fits(s))
@@ -194,7 +194,7 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
     } else {
         hex(&Sha256::digest(uuid::Uuid::new_v4().as_bytes())[..8])
     };
-    if let Err(e) = write_text_atomic(&path, &id).await {
+    if let Err(e) = write_text_atomic(platform, &path, &id).await {
         ks_warn!(Area::State, "writing {}: {e}", path.display());
     }
     id
@@ -205,7 +205,7 @@ async fn incy_seed(platform: &dyn Platform) -> String {
     static CREATE: Mutex<()> = Mutex::const_new(());
     let _g = CREATE.lock().await;
     let path = platform.paths().incy_seed();
-    if let Some(seed) = read_text(&path)
+    if let Some(seed) = read_text(platform, &path)
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -213,7 +213,7 @@ async fn incy_seed(platform: &dyn Platform) -> String {
         return seed;
     }
     let seed = uuid::Uuid::new_v4().simple().to_string();
-    if let Err(e) = write_text_atomic(&path, &seed).await {
+    if let Err(e) = write_text_atomic(platform, &path, &seed).await {
         ks_warn!(Area::State, "writing {}: {e}", path.display());
     }
     seed

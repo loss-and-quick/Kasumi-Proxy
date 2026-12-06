@@ -11,7 +11,7 @@ use crate::platform::Platform;
 
 /// Every stored entry; a missing or corrupt file reads as empty.
 pub async fn read_all(platform: &dyn Platform) -> BTreeMap<String, StoredSubMeta> {
-    read_json(platform.paths().sub_meta())
+    read_json(platform, platform.paths().sub_meta())
         .await
         .unwrap_or_default()
 }
@@ -29,5 +29,5 @@ pub async fn write_entry(
         None => all.remove(sub_id),
     };
     all.retain(|id, _| live_ids.contains(&id.as_str()));
-    write_json_atomic(platform.paths().sub_meta(), &all).await
+    write_json_atomic(platform, platform.paths().sub_meta(), &all).await
 }

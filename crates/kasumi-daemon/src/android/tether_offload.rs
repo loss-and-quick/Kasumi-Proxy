@@ -36,8 +36,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kasumi_backend::fs::{read_text, remove_file};
-use kasumi_backend::fsjson::write_text_atomic;
+use kasumi_backend::fs::os::{read_text, remove_file};
+use kasumi_backend::fsjson::os::write_text_atomic;
 
 use super::paths::{CMD, DUMPSYS, TC, TETHER_OFFLOAD_SAVED};
 use super::{run_out, silent};
@@ -159,7 +159,7 @@ async fn suppress_hw_offload() -> bool {
         return true;
     }
     // Nothing changed: drop the record so the next poll tries again.
-    remove_file(TETHER_OFFLOAD_SAVED).await;
+    let _ = remove_file(TETHER_OFFLOAD_SAVED).await;
     false
 }
 
@@ -173,7 +173,7 @@ pub async fn restore_hw_offload() {
     let argv = restore_argv(&saved);
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     if settings(&argv).await.is_some_and(|(code, _)| code == 0) {
-        remove_file(TETHER_OFFLOAD_SAVED).await;
+        let _ = remove_file(TETHER_OFFLOAD_SAVED).await;
     }
 }
 

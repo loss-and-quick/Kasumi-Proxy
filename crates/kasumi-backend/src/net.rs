@@ -11,7 +11,7 @@ use reqwest::cookie::CookieStore;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::net::TcpStream;
 
-use crate::fs::read_text;
+use crate::fs::os::read_text;
 use crate::sub_cookies::SubCookies;
 
 /// Whether a core is up and the local ports to reach it on. The core exposes both

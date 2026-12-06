@@ -216,6 +216,13 @@ pub struct AppInfo {
     pub icon: Option<String>,
 }
 
+/// Basic filesystem metadata returned by [`Platform::file_metadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub len: u64,
+    pub modified_secs: u64,
+}
+
 /// Options for [`Platform::stop_data_path`].
 #[derive(Debug, Clone, Default)]
 pub struct StopDataPath {
@@ -459,9 +466,69 @@ pub trait Platform: Send + Sync {
         .await
     }
 
+    /// Read `path` as raw bytes, returning `Ok(None)` when missing (`NotFound`)
+    /// and `Err` on other I/O failures (e.g. `PermissionDenied`).
+    async fn read_file(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        crate::fs::os::read_file(path).await
+    }
+
+    /// Overwrite `path` with `bytes`.
+    async fn write_file(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::fs::os::write_file(path, bytes).await
+    }
+
+    /// Atomically write `bytes` to `path` via a temp sibling, flush + `sync_all`,
+    /// rename, and `sync_dir` on the parent directory, cleaning up the temp file
+    /// on failure.
+    async fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::fsjson::os::write_bytes_atomic_stage(path, bytes).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+
+    /// Rename or move `from` to `to`.
+    async fn rename_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        crate::fs::os::rename_file(from, to).await
+    }
+
+    /// Remove `path`, propagating errors including `NotFound`.
+    async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        crate::fs::os::remove_file(path).await
+    }
+
+    /// Flush directory entries for `dir` (no-op on Windows).
+    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        crate::fs::os::sync_dir(dir).await
+    }
+
+    /// List entry names directly under `dir`.
+    async fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        crate::fs::os::list_dir(dir).await
+    }
+
+    /// Recursively create `dir` and any missing parent directories.
+    async fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        crate::fs::os::create_dir_all(dir).await
+    }
+
+    /// Recursively remove `dir` and all of its contents.
+    async fn remove_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        crate::fs::os::remove_dir_all(dir).await
+    }
+
+    /// Query metadata for `path`, returning `Ok(None)` when missing (`NotFound`).
+    async fn file_metadata(&self, path: &Path) -> std::io::Result<Option<FileMeta>> {
+        crate::fs::os::file_metadata(path).await
+    }
+
     /// Whether the core binary for `engine` exists on the host.
     async fn core_exists(&self, engine: Engine) -> bool {
-        crate::fs::exists(self.core_path(engine)).await
+        matches!(
+            self.file_metadata(&self.core_path(engine)).await,
+            Ok(Some(_))
+        )
     }
 
     /// Write the temporary SOCKS-only config for a test core on `port`. Rejects
@@ -472,11 +539,11 @@ pub trait Platform: Send + Sync {
             // Validate existing ancestors before creation; reject_symlink_components
             // ignores missing components, so we also re-check after creation.
             crate::proc::reject_symlink_components(parent)?;
-            tokio::fs::create_dir_all(parent).await?;
+            self.create_dir_all(parent).await?;
             crate::proc::reject_symlink_components(parent)?;
         }
         crate::proc::reject_symlink_components(&path)?;
-        crate::fsjson::write_text_atomic(&path, cfg).await
+        self.write_file_atomic(&path, cfg.as_bytes()).await
     }
 
     /// Read the temporary log of a test core on `port`, if present.
@@ -485,7 +552,10 @@ pub trait Platform: Send + Sync {
         if crate::proc::reject_symlink_components(&path).is_err() {
             return None;
         }
-        crate::fs::read_text(&path).await
+        match self.read_file(&path).await {
+            Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+        }
     }
 
     /// Clean up the temporary config and log files of a test core on `port`.
@@ -502,7 +572,7 @@ pub trait Platform: Send + Sync {
             }
             // remove_file removes the directory entry itself; a symlink leaf is
             // unlinked, not followed to its target.
-            crate::fs::remove_file(p).await;
+            let _ = self.remove_file(&p).await;
         }
     }
 
@@ -510,13 +580,18 @@ pub trait Platform: Send + Sync {
     /// or empty if none (it passed, was never run, or has no log).
     async fn read_test_log(&self, profile_id: &str, kind: TestKind) -> String {
         let path = self.paths().retained_test_log(profile_id, kind);
-        crate::fs::read_text(&path).await.unwrap_or_default()
+        self.read_file(&path)
+            .await
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
     }
 
     /// Write the retained test-core log for a profile's failed probe.
     async fn write_test_log(&self, profile_id: &str, kind: TestKind, content: &str) {
         let path = self.paths().retained_test_log(profile_id, kind);
-        let _ = crate::fsjson::write_text_atomic(&path, content).await;
+        let _ = self.write_file_atomic(&path, content.as_bytes()).await;
     }
 
     /// Record why a test failed when it failed without a core log worth reading, so the
@@ -533,7 +608,7 @@ pub trait Platform: Send + Sync {
     /// Drop the retained test-core log for one test kind of a profile.
     async fn remove_test_log(&self, profile_id: &str, kind: TestKind) {
         let path = self.paths().retained_test_log(profile_id, kind);
-        crate::fs::remove_file(&path).await;
+        let _ = self.remove_file(&path).await;
     }
 
     /// Drop every retained test-core log for a profile across all test kinds.
@@ -546,7 +621,8 @@ pub trait Platform: Send + Sync {
     /// Delete every retained test log whose profile isn't in `live_ids`.
     async fn sweep_orphan_test_logs(&self, live_ids: &HashSet<String>) {
         let data_dir = &self.paths().data_dir;
-        for name in crate::fs::list_names(data_dir).await {
+        let names = self.list_dir(data_dir).await.unwrap_or_default();
+        for name in names {
             let Some(rest) = name
                 .strip_prefix("test-last-")
                 .and_then(|r| r.strip_suffix(".log"))
@@ -557,7 +633,7 @@ pub trait Platform: Send + Sync {
                 .iter()
                 .find_map(|k| rest.strip_prefix(test_kind_slug(*k))?.strip_prefix('-'));
             if id.is_some_and(|id| !live_ids.contains(id)) {
-                crate::fs::remove_file(data_dir.join(&name)).await;
+                let _ = self.remove_file(&data_dir.join(&name)).await;
             }
         }
     }

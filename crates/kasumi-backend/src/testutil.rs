@@ -20,6 +20,45 @@ use crate::platform::{
 };
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
 
+/// What the identity hooks of [`TestPlatform`] return, and the calls they saw.
+#[derive(Default)]
+pub struct IdentityFixture {
+    pub facts: DeviceFacts,
+    pub stored_ssaid: Option<String>,
+    pub user_key: Option<String>,
+    pub machine_id: Option<String>,
+    pub calls: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct IoFault {
+    kind: std::io::ErrorKind,
+    path_match: Option<String>,
+}
+
+#[derive(Default)]
+struct IoFaults {
+    read: Option<IoFault>,
+    write: Option<IoFault>,
+    remove: Option<IoFault>,
+    sync_dir: Option<IoFault>,
+}
+
+fn check_fault(slot: &Option<IoFault>, path: &std::path::Path, op: &str) -> std::io::Result<()> {
+    let Some(fault) = slot else {
+        return Ok(());
+    };
+    if let Some(needle) = &fault.path_match
+        && !path.to_string_lossy().contains(needle.as_str())
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        fault.kind,
+        format!("injected {op} failure on {}", path.display()),
+    ))
+}
+
 /// A `Platform` whose paths live in a tempdir. `core_path` points under a `bin/`
 /// dir that doesn't exist, so diagnostics that require a real core binary take
 /// their failure path deterministically.
@@ -35,16 +74,7 @@ pub struct TestPlatform {
     unavailable: Mutex<&'static [Protocol]>,
     /// Engines `tune_config` was called for, in order.
     tuned: Mutex<Vec<CoreEngine>>,
-}
-
-/// What the identity hooks of [`TestPlatform`] return, and the calls they saw.
-#[derive(Default)]
-pub struct IdentityFixture {
-    pub facts: DeviceFacts,
-    pub stored_ssaid: Option<String>,
-    pub user_key: Option<String>,
-    pub machine_id: Option<String>,
-    pub calls: Vec<String>,
+    io_faults: Mutex<IoFaults>,
 }
 
 impl TestPlatform {
@@ -79,6 +109,73 @@ impl TestPlatform {
         self.identity.lock().unwrap().calls.clone()
     }
 
+    /// Inject (or clear with `None`) an I/O error on every `read_file` call.
+    pub fn fail_read(&self, kind: Option<std::io::ErrorKind>) {
+        self.io_faults.lock().unwrap().read = kind.map(|kind| IoFault {
+            kind,
+            path_match: None,
+        });
+    }
+
+    /// Inject an I/O error on `read_file` calls whose path contains `path_match`.
+    pub fn fail_read_on(&self, path_match: impl Into<String>, kind: std::io::ErrorKind) {
+        self.io_faults.lock().unwrap().read = Some(IoFault {
+            kind,
+            path_match: Some(path_match.into()),
+        });
+    }
+
+    /// Inject (or clear with `None`) an I/O error on `write_file` / `write_file_atomic`.
+    pub fn fail_write(&self, kind: Option<std::io::ErrorKind>) {
+        self.io_faults.lock().unwrap().write = kind.map(|kind| IoFault {
+            kind,
+            path_match: None,
+        });
+    }
+
+    /// Inject an I/O error on `write_file` / `write_file_atomic` calls whose path
+    /// contains `path_match`.
+    pub fn fail_write_on(&self, path_match: impl Into<String>, kind: std::io::ErrorKind) {
+        self.io_faults.lock().unwrap().write = Some(IoFault {
+            kind,
+            path_match: Some(path_match.into()),
+        });
+    }
+
+    /// Inject (or clear with `None`) an I/O error on `remove_file`.
+    pub fn fail_remove(&self, kind: Option<std::io::ErrorKind>) {
+        self.io_faults.lock().unwrap().remove = kind.map(|kind| IoFault {
+            kind,
+            path_match: None,
+        });
+    }
+
+    /// Inject an I/O error on `remove_file` calls whose path contains `path_match`.
+    #[allow(dead_code)]
+    pub fn fail_remove_on(&self, path_match: impl Into<String>, kind: std::io::ErrorKind) {
+        self.io_faults.lock().unwrap().remove = Some(IoFault {
+            kind,
+            path_match: Some(path_match.into()),
+        });
+    }
+
+    /// Inject (or clear with `None`) an I/O error on `sync_dir`.
+    pub fn fail_sync_dir(&self, kind: Option<std::io::ErrorKind>) {
+        self.io_faults.lock().unwrap().sync_dir = kind.map(|kind| IoFault {
+            kind,
+            path_match: None,
+        });
+    }
+
+    /// Inject an I/O error on `sync_dir` calls whose path contains `path_match`.
+    #[allow(dead_code)]
+    pub fn fail_sync_dir_on(&self, path_match: impl Into<String>, kind: std::io::ErrorKind) {
+        self.io_faults.lock().unwrap().sync_dir = Some(IoFault {
+            kind,
+            path_match: Some(path_match.into()),
+        });
+    }
+
     pub fn new() -> (Self, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_path_buf();
@@ -107,6 +204,7 @@ impl TestPlatform {
                 identity: Mutex::new(IdentityFixture::default()),
                 unavailable: Mutex::new(&[]),
                 tuned: Mutex::new(Vec::new()),
+                io_faults: Mutex::new(IoFaults::default()),
             },
             dir,
         )
@@ -196,6 +294,33 @@ impl Platform for TestPlatform {
     }
     async fn machine_id(&self) -> Option<String> {
         self.identity.lock().unwrap().machine_id.clone()
+    }
+    async fn read_file(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+        check_fault(&self.io_faults.lock().unwrap().read, path, "read")?;
+        crate::fs::os::read_file(path).await
+    }
+    async fn write_file(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        check_fault(&self.io_faults.lock().unwrap().write, path, "write")?;
+        crate::fs::os::write_file(path, bytes).await
+    }
+    async fn write_file_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        let fault = self.io_faults.lock().unwrap().write.clone();
+        crate::fsjson::os::write_bytes_atomic_stage_with(path, bytes, || {
+            check_fault(&fault, path, "write")
+        })
+        .await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+    async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        check_fault(&self.io_faults.lock().unwrap().remove, path, "remove")?;
+        crate::fs::os::remove_file(path).await
+    }
+    async fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        check_fault(&self.io_faults.lock().unwrap().sync_dir, dir, "sync_dir")?;
+        crate::fs::os::sync_dir(dir).await
     }
 }
 

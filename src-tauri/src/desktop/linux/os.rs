@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use kasumi_backend::fs::{exists, read_text};
+use kasumi_backend::fs::os::{exists, read_text};
 use kasumi_core::request_identity::{DesktopHost, DeviceFacts};
 
 use crate::desktop::paths::DesktopPaths;

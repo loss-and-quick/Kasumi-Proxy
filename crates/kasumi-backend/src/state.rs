@@ -17,8 +17,8 @@ use crate::platform::Platform;
 /// cannot be read, is invalid JSON, or fails schema migration/deserialization.
 pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppState>, String> {
     let paths = platform.paths();
-    let doc = try_read_json::<Value>(&paths.app_state).await?;
-    let profiles = try_read_json::<Value>(&paths.profiles).await?;
+    let doc = try_read_json::<Value>(platform, &paths.app_state).await?;
+    let profiles = try_read_json::<Value>(platform, &paths.profiles).await?;
     let Some(mut doc) = doc else {
         if profiles.is_some() {
             return Err(format!(
@@ -67,8 +67,13 @@ pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
 /// `app-state.json` alone, upgraded the same way, for readers that want the
 /// settings or the active id without loading every profile. Not normalized: that
 /// needs the profiles (a dangling `active_id` is judged against them).
+pub async fn read_state_shell_on(platform: &dyn Platform) -> Option<AppState> {
+    migrated(read_json(platform, &platform.paths().app_state).await?)
+}
+
+/// [`read_state_shell_on`] over a raw path for callers without a [`Platform`].
 pub async fn read_state_shell(app_state: &Path) -> Option<AppState> {
-    migrated(read_json(app_state).await?)
+    migrated(crate::fsjson::os::read_json(app_state).await?)
 }
 
 /// Run the migration ladder over a stored document, then type it.
@@ -82,7 +87,7 @@ fn migrated(mut doc: Value) -> Option<AppState> {
 /// the state is unreadable or the user never chose one — the facade's own default
 /// then stands.
 pub async fn read_app_log_level(platform: &dyn Platform) -> Option<LevelFilter> {
-    read_state_shell(&platform.paths().app_state)
+    read_state_shell_on(platform)
         .await
         .and_then(|state| level_filter(state.settings.app_log_level))
 }
@@ -114,18 +119,20 @@ pub async fn apply_app_log_level(platform: &dyn Platform) {
 /// Persist an [`AppState`] back to the split files (both writes atomic).
 pub async fn write_app_state(platform: &dyn Platform, state: &AppState) -> std::io::Result<()> {
     let paths = platform.paths();
-    write_json_atomic(&paths.profiles, &state.profiles).await?;
+    write_json_atomic(platform, &paths.profiles, &state.profiles).await?;
     let mut shell = state.clone();
     shell.profiles = Vec::new();
     // A typed state has the current shape whatever version it was handed over
     // with (the UI's wholesale replace carries none), and a lower stamp would
     // run the migrations over it again on the next read.
     shell.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
-    write_json_atomic(&paths.app_state, &shell).await
+    write_json_atomic(platform, &paths.app_state, &shell).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
     use super::*;
     use crate::testutil::{TestPlatform, sample_vless};
     use kasumi_core::profile::Profile;
@@ -146,9 +153,9 @@ mod tests {
         write_app_state(&p, &state).await.unwrap();
 
         // app-state.json holds no profiles; profiles.json holds them.
-        let shell: AppState = read_json(&p.paths().app_state).await.unwrap();
+        let shell: AppState = read_json(&p, &p.paths().app_state).await.unwrap();
         assert!(shell.profiles.is_empty());
-        let profs: Vec<Profile> = read_json(&p.paths().profiles).await.unwrap();
+        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
         assert_eq!(profs.len(), 1);
 
         // Reading merges them back.
@@ -163,7 +170,7 @@ mod tests {
         let mut state = default_app_state();
         state.schema_version = 0;
         write_app_state(&p, &state).await.unwrap();
-        let doc: Value = read_json(&p.paths().app_state).await.unwrap();
+        let doc: Value = read_json(&p, &p.paths().app_state).await.unwrap();
         assert_eq!(
             doc["schemaVersion"],
             kasumi_core::migrate::SCHEMA_VERSION,
@@ -192,14 +199,28 @@ mod tests {
             }]),
         );
         obj.insert("activeId".into(), "t1".into());
-        write_json_atomic(&p.paths().app_state, &doc).await.unwrap();
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
 
         // Typed as it is on disk, the flat profile fails the whole document.
-        assert!(read_json::<AppState>(&p.paths().app_state).await.is_none());
-        let state = read_state_shell(&p.paths().app_state).await.unwrap();
+        assert!(
+            read_json::<AppState>(&p, &p.paths().app_state)
+                .await
+                .is_none()
+        );
+        let state = read_state_shell_on(&p).await.unwrap();
         assert_eq!(state.active_id.as_deref(), Some("t1"));
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.schema_version, kasumi_core::migrate::SCHEMA_VERSION);
+        assert_eq!(
+            read_state_shell(&p.paths().app_state)
+                .await
+                .unwrap()
+                .active_id
+                .as_deref(),
+            Some("t1")
+        );
     }
 
     #[tokio::test]
@@ -208,10 +229,89 @@ mod tests {
         let mut state = default_app_state();
         state.profiles = vec![sample_vless()];
         // Write app-state.json WITH inline profiles and no profiles.json.
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
         let merged = read_app_state(&p).await.unwrap();
         assert_eq!(merged.profiles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_propagates_eacces_on_app_state_and_profiles() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.profiles = vec![sample_vless()];
+        state.active_id = Some(state.profiles[0].meta().id.clone());
+        write_app_state(&p, &state).await.unwrap();
+
+        p.fail_read_on("app-state.json", ErrorKind::PermissionDenied);
+        let err = try_read_app_state(&p).await.unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        assert!(read_app_state(&p).await.is_none());
+
+        p.fail_read_on("profiles.json", ErrorKind::PermissionDenied);
+        let err = try_read_app_state(&p).await.unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_app_state_preserves_live_state_and_leaves_no_temp_files_on_failures() {
+        let (p, _d) = TestPlatform::new();
+        let mut initial = default_app_state();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "p1".into();
+        initial.profiles = vec![p1];
+        initial.active_id = Some("p1".into());
+        write_app_state(&p, &initial).await.unwrap();
+
+        let mut next = initial.clone();
+        let mut p2 = sample_vless();
+        p2.meta_mut().id = "p2".into();
+        next.profiles.push(p2);
+        next.active_id = Some("p2".into());
+
+        // ENOSPC on the first write (profiles.json) leaves both files intact.
+        p.fail_write(Some(ErrorKind::StorageFull));
+        let err = write_app_state(&p, &next).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        p.fail_write(None);
+        let loaded = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(loaded.active_id.as_deref(), Some("p1"));
+        assert_eq!(loaded.profiles.len(), 1);
+
+        // ENOSPC on the second write (app-state.json) leaves app-state.json intact.
+        p.fail_write_on("app-state.json", ErrorKind::StorageFull);
+        let err = write_app_state(&p, &next).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        p.fail_write(None);
+        let shell = read_state_shell_on(&p).await.unwrap();
+        assert_eq!(shell.active_id.as_deref(), Some("p1"));
+
+        // sync_dir failure on the first file (profiles.json) installs the new profiles
+        // list before app-state.json is touched.
+        p.fail_sync_dir(Some(ErrorKind::Other));
+        let err = write_app_state(&p, &next).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        p.fail_sync_dir(None);
+        let after_profiles = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(after_profiles.profiles.len(), 2);
+
+        // sync_dir failure after the first write (profiles.json) leaves app-state.json at "p1".
+        write_app_state(&p, &initial).await.unwrap();
+        p.fail_sync_dir(Some(ErrorKind::Other));
+        let err = write_app_state(&p, &next).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        p.fail_sync_dir(None);
+        let shell = read_state_shell_on(&p).await.unwrap();
+        assert_eq!(shell.active_id.as_deref(), Some("p1"));
+        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
+        assert_eq!(profs.len(), 2);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

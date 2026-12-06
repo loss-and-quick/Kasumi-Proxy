@@ -15,6 +15,7 @@ use kasumi_core::contract::{AssetsUpdatedEvent, FetchMode};
 use kasumi_core::state::{AssetFile, MIN_ASSET_UPDATE_INTERVAL};
 
 use crate::commands::safe_filename;
+use crate::fs::{read_bytes, try_remove_file};
 use crate::fsjson::write_bytes_atomic;
 use crate::net::{FetchUrlOptions, fetch_url};
 use crate::platform::Platform;
@@ -87,14 +88,22 @@ pub async fn apply_asset(
     let path = platform.paths().dat_dir.join(filename);
     // The previous bytes earn their memory twice: they decide whether the content
     // actually changed, and they are the rollback below.
-    let previous = tokio::fs::read(&path).await.ok();
+    let previous = read_bytes(platform, &path).await;
     let changed = previous.as_deref() != Some(body);
 
-    write_bytes_atomic(&path, body)
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = write_bytes_atomic(platform, &path, body).await {
+        let on_disk = read_bytes(platform, &path).await;
+        if on_disk.as_deref() == Some(body) {
+            // The rename installed the new bytes but the post-rename directory sync
+            // failed; continue so conversion runs and rollback on conversion failure
+            // restores `previous` rather than leaving a converted `.srs` beside an
+            // unconverted or rolled-back `.dat`.
+        } else {
+            return Err(e.to_string());
+        }
+    }
     if let Err(e) = platform.convert_asset(filename).await {
-        restore(&path, previous.as_deref()).await;
+        restore(platform, &path, previous.as_deref()).await;
         return Err(e.to_string());
     }
     Ok(changed)
@@ -102,10 +111,10 @@ pub async fn apply_asset(
 
 /// Put the asset back the way it was before a failed conversion: the previous
 /// bytes, or no file at all when the download was the first one.
-async fn restore(path: &Path, previous: Option<&[u8]>) {
+async fn restore(platform: &dyn Platform, path: &Path, previous: Option<&[u8]>) {
     let _ = match previous {
-        Some(bytes) => write_bytes_atomic(path, bytes).await,
-        None => tokio::fs::remove_file(path).await,
+        Some(bytes) => write_bytes_atomic(platform, path, bytes).await,
+        None => try_remove_file(platform, path).await,
     };
 }
 
@@ -529,5 +538,59 @@ mod tests {
         // The floor keeps a freshly-stamped asset out of this pass entirely.
         assert_eq!(server.hits(), 0);
         assert!(last.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_asset_preserves_existing_dat_and_leaves_no_temp_on_write_or_sync_dir_failure() {
+        use std::io::ErrorKind;
+
+        let (p, _d) = TestPlatform::new();
+        let dat_path = p.paths().dat_dir.join("geoip.dat");
+        tokio::fs::write(&dat_path, b"geo-v0").await.unwrap();
+
+        p.fail_write(Some(ErrorKind::StorageFull));
+        let err = apply_asset(&p, "geoip.dat", b"geo-v1").await.unwrap_err();
+        assert!(!err.is_empty());
+        p.fail_write(None);
+        assert_eq!(tokio::fs::read(&dat_path).await.unwrap(), b"geo-v0");
+        assert!(p.converted().is_empty());
+
+        // Injected sync_dir failure after rename: the new bytes are installed and
+        // conversion runs, so a same-body retry reports unchanged and the caller
+        // marks the running core stale.
+        p.fail_sync_dir(Some(ErrorKind::PermissionDenied));
+        let changed = apply_asset(&p, "geoip.dat", b"geo-v1").await.unwrap();
+        assert!(changed);
+        p.fail_sync_dir(None);
+        assert_eq!(tokio::fs::read(&dat_path).await.unwrap(), b"geo-v1");
+        assert_eq!(p.converted(), vec!["geoip.dat"]);
+
+        // If conversion fails after an installed rename, rollback restores the previous bytes.
+        tokio::fs::write(&dat_path, b"geo-v0").await.unwrap();
+        p.fail_sync_dir(Some(ErrorKind::PermissionDenied));
+        p.fail_conversions(true);
+        let err = apply_asset(&p, "geoip.dat", b"geo-v2").await.unwrap_err();
+        assert!(!err.is_empty());
+        p.fail_sync_dir(None);
+        p.fail_conversions(false);
+        assert_eq!(tokio::fs::read(&dat_path).await.unwrap(), b"geo-v0");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&p.paths().dat_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn apply_asset_rollback_handles_remove_failure_without_panicking() {
+        use std::io::ErrorKind;
+
+        let (p, _d) = TestPlatform::new();
+        p.fail_conversions(true);
+        p.fail_remove(Some(ErrorKind::PermissionDenied));
+        let err = apply_asset(&p, "geoip.dat", b"geo-v1").await.unwrap_err();
+        assert!(err.contains("convert_asset failed"), "{err}");
     }
 }

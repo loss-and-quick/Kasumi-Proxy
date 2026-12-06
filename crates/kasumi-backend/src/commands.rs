@@ -46,7 +46,7 @@ pub use crate::tls_probe::TlsCertInfo;
 use kasumi_core::sub_policy::safe_provider_link;
 use kasumi_log::{Area, ks_warn};
 
-use crate::fs::{read_text, write_text};
+use crate::fs::{list_names, read_text, write_text};
 use crate::fsjson::read_json;
 use crate::net::{FetchUrlOptions, fetch_url, used_ports};
 use crate::platform::{AppInfo, Platform};
@@ -377,16 +377,12 @@ pub use kasumi_core::contract::{
 pub(crate) use kasumi_core::asset::safe_filename;
 
 /// Names of files in `dir` ending in `suffix`, alphabetically. Missing dir → empty.
-async fn list_dir(dir: &Path, suffix: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(suffix) {
-                out.push(name);
-            }
-        }
-    }
+async fn list_dir(platform: &dyn Platform, dir: &Path, suffix: &str) -> Vec<String> {
+    let mut out: Vec<String> = list_names(platform, dir)
+        .await
+        .into_iter()
+        .filter(|name| name.ends_with(suffix))
+        .collect();
     out.sort();
     out
 }
@@ -536,7 +532,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             Ok(Response::Ports(ports))
         }
 
-        Command::ListAssets => Ok(Response::Assets(list_dir(&paths.dat_dir, ".dat").await)),
+        Command::ListAssets => Ok(Response::Assets(
+            list_dir(platform, &paths.dat_dir, ".dat").await,
+        )),
 
         Command::Capabilities => {
             let c = platform
@@ -564,7 +562,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             let target = target.unwrap_or(LogTarget::Daemon);
             let lines = lines.map(|n| n as usize).unwrap_or(LOG_TAIL_LINES);
             let path = paths.log(target);
-            let Some(txt) = read_text(&path).await else {
+            let Some(txt) = read_text(platform, &path).await else {
                 return Ok(Response::Text(unwritten_log(
                     target,
                     &path,
@@ -588,7 +586,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
 
         Command::ClearLogs => {
             for target in LOG_TARGETS {
-                let _ = write_text(paths.log(target), "").await;
+                let _ = write_text(platform, paths.log(target), "").await;
             }
             // The in-memory tail is part of what the viewer shows, so clearing the
             // files has to clear it too — or the user clears and still sees records.
@@ -597,7 +595,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::RotateLogs { max_kb } => {
-            let default_kb = crate::state::read_state_shell(&paths.app_state)
+            let default_kb = crate::state::read_state_shell_on(platform)
                 .await
                 .map(|s| s.settings.log_rotate_max_kb)
                 .unwrap_or(DEFAULT_LOG_ROTATE_KB);
@@ -627,7 +625,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 .service_state()
                 .await
                 .map_err(|e| err(e.to_string()))?;
-            let state = crate::state::read_state_shell(&paths.app_state).await;
+            let state = crate::state::read_state_shell_on(platform).await;
             let running_id = if service.engine.is_some() {
                 platform.running_profile_id().await
             } else {
@@ -647,7 +645,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             })))
         }
 
-        Command::WsInfo => Ok(Response::WsInfo(read_json(&paths.ws_info).await)),
+        Command::WsInfo => Ok(Response::WsInfo(read_json(platform, &paths.ws_info).await)),
 
         Command::DumpConfig { profile_id } => {
             let built = build_profile_config(platform, &profile_id).await?;
@@ -768,12 +766,16 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::ChainCandidates { profile } => {
-            let profiles: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
+            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+                .await
+                .unwrap_or_default();
             Ok(Response::ProfileIds(chain_candidates(&profile, &profiles)))
         }
 
         Command::ChainConflicts { profile } => {
-            let profiles: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
+            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+                .await
+                .unwrap_or_default();
             Ok(Response::HopConflicts(chain_conflicts(&profile, &profiles)))
         }
 
@@ -806,13 +808,15 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::ResolveCores { profiles } => {
-            let settings = crate::state::read_state_shell(&paths.app_state)
+            let settings = crate::state::read_state_shell_on(platform)
                 .await
                 .map(|s| s.settings)
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let stored: Vec<Profile> = read_json(&paths.profiles).await.unwrap_or_default();
+            let stored: Vec<Profile> = read_json(platform, &paths.profiles)
+                .await
+                .unwrap_or_default();
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
             )))
@@ -1005,7 +1009,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "kind": "replaceState", "state": sent }))
                 .unwrap();
         run_mutation(&p, &intent).await.unwrap();
-        let doc: serde_json::Value = crate::fsjson::read_json(&p.paths().app_state)
+        let doc: serde_json::Value = crate::fsjson::read_json(&p, &p.paths().app_state)
             .await
             .unwrap();
         assert_eq!(doc["schemaVersion"], kasumi_core::migrate::SCHEMA_VERSION);
@@ -1241,7 +1245,7 @@ mod tests {
         };
         assert!(t.starts_with("(no log:"));
 
-        write_text(p.paths().log(LogTarget::Xray), "a\nb\nc\nd\n")
+        write_text(&p, p.paths().log(LogTarget::Xray), "a\nb\nc\nd\n")
             .await
             .unwrap();
         let Response::Text(t) = dispatch(
@@ -1303,7 +1307,7 @@ mod tests {
     #[tokio::test]
     async fn clear_and_rotate_logs_ack() {
         let (p, _d) = TestPlatform::new();
-        write_text(p.paths().log(LogTarget::Daemon), "noise")
+        write_text(&p, p.paths().log(LogTarget::Daemon), "noise")
             .await
             .unwrap();
         assert!(matches!(
@@ -1311,7 +1315,9 @@ mod tests {
             Response::Ok
         ));
         assert_eq!(
-            read_text(p.paths().log(LogTarget::Daemon)).await.as_deref(),
+            read_text(&p, p.paths().log(LogTarget::Daemon))
+                .await
+                .as_deref(),
             Some("")
         );
         assert!(matches!(
@@ -1346,10 +1352,10 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let prof = vless();
         let id = prof.meta().id.clone();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
         let Response::Text(cfg) = dispatch(&p, Command::DumpConfig { profile_id: id })
@@ -1365,7 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn dump_config_unknown_profile_errors() {
         let (p, _d) = TestPlatform::new();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
         let e = dispatch(
@@ -1436,10 +1442,10 @@ mod tests {
         let naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
         let mut exit = vless();
         exit.meta_mut().via = Some(naive.meta().id.clone());
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![naive.clone(), exit.clone()])
+        write_json_atomic(&p, &p.paths().profiles, &vec![naive.clone(), exit.clone()])
             .await
             .unwrap();
         for id in [naive.meta().id.clone(), exit.meta().id.clone()] {
@@ -1635,7 +1641,7 @@ mod tests {
         let mut b = parse_share_link("trojan://pw@b.ex:443#B", None).unwrap();
         b.meta_mut().id = "b".into();
         b.meta_mut().via = Some("a".into());
-        write_json_atomic(&p.paths().profiles, &vec![a.clone(), b])
+        write_json_atomic(&p, &p.paths().profiles, &vec![a.clone(), b])
             .await
             .unwrap();
 
@@ -1676,7 +1682,7 @@ mod tests {
         tuic.meta_mut().id = "tuic".into();
         let mut plain = parse_share_link("trojan://pw@p.ex:443#P", None).unwrap();
         plain.meta_mut().id = "plain".into();
-        write_json_atomic(&p.paths().profiles, &vec![tuic, plain])
+        write_json_atomic(&p, &p.paths().profiles, &vec![tuic, plain])
             .await
             .unwrap();
         let mut draft =
@@ -1821,7 +1827,7 @@ mod tests {
         };
         let (p, _d) = TestPlatform::new();
         let stored = vec![named("tuic://u:pw@t.ex:443?sni=t.ex", "hop", None)];
-        write_json_atomic(&p.paths().profiles, &stored)
+        write_json_atomic(&p, &p.paths().profiles, &stored)
             .await
             .unwrap();
 
@@ -1872,7 +1878,7 @@ mod tests {
             .settings
             .core_by_protocol
             .insert(Protocol::Vless, CoreEngine::SingBox);
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
         let profiles =
@@ -1933,7 +1939,7 @@ mod tests {
     #[tokio::test]
     async fn check_readiness_no_active_profile() {
         let (p, _d) = TestPlatform::new();
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
         let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
@@ -1972,10 +1978,10 @@ mod tests {
         let mut state = default_app_state();
         state.active_id = Some(id);
         state.settings.local_http_port = Some(DEFAULT_LOCAL_SOCKS_PORT);
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 
@@ -2029,10 +2035,10 @@ mod tests {
             block_id: "b1".into(),
             enabled: true,
         }];
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 
@@ -2058,10 +2064,10 @@ mod tests {
         let id = prof.meta().id.clone();
         let mut state = default_app_state();
         state.active_id = Some(id.clone());
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
 
@@ -2087,10 +2093,10 @@ mod tests {
 
         let mut state = default_app_state();
         state.active_id = Some(naive.meta().id.clone());
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![naive.clone(), exit.clone()])
+        write_json_atomic(&p, &p.paths().profiles, &vec![naive.clone(), exit.clone()])
             .await
             .unwrap();
 
@@ -2371,10 +2377,10 @@ mod tests {
             groups: vec!["gs".into()],
             ..kasumi_core::route::default_route()
         });
-        write_json_atomic(&p.paths().app_state, &state)
+        write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        write_json_atomic(&p.paths().profiles, &vec![prof, custom])
+        write_json_atomic(&p, &p.paths().profiles, &vec![prof, custom])
             .await
             .unwrap();
 
@@ -2413,7 +2419,7 @@ mod tests {
         assert!(empty.is_empty());
 
         // Corrupt app-state.json fails both ResolveRoutes and SubOwnership.
-        crate::fs::write_text(&p.paths().app_state, "{ not json")
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not json")
             .await
             .unwrap();
         assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
@@ -2429,10 +2435,10 @@ mod tests {
         );
 
         // Valid app-state.json with corrupt profiles.json also fails both commands.
-        write_json_atomic(&p.paths().app_state, &default_app_state())
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        crate::fs::write_text(&p.paths().profiles, "{ not json")
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not json")
             .await
             .unwrap();
         assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
@@ -2448,7 +2454,7 @@ mod tests {
         );
 
         // Valid empty profiles.json succeeds with empty assignments.
-        write_json_atomic(&p.paths().profiles, &Vec::<Profile>::new())
+        write_json_atomic(&p, &p.paths().profiles, &Vec::<Profile>::new())
             .await
             .unwrap();
         let Response::RouteAssignments(verified_empty) =
@@ -2550,10 +2556,12 @@ mod tests {
 
         // Corrupt profiles.json: run_mutation must fail and leave both files untouched.
         let corrupt_profiles = "{ not valid json";
-        crate::fs::write_text(&p.paths().profiles, corrupt_profiles)
+        crate::fs::write_text(&p, &p.paths().profiles, corrupt_profiles)
             .await
             .unwrap();
-        let app_state_before = crate::fs::read_text(&p.paths().app_state).await.unwrap();
+        let app_state_before = crate::fs::read_text(&p, &p.paths().app_state)
+            .await
+            .unwrap();
 
         let err = run_mutation(
             &p,
@@ -2565,24 +2573,26 @@ mod tests {
         .unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
         assert_eq!(
-            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            crate::fs::read_text(&p, &p.paths().profiles).await.unwrap(),
             corrupt_profiles
         );
         assert_eq!(
-            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            crate::fs::read_text(&p, &p.paths().app_state)
+                .await
+                .unwrap(),
             app_state_before
         );
 
         // Restore valid profiles.json and corrupt app-state.json: run_mutation must fail
         // and leave both files untouched.
-        write_json_atomic(&p.paths().profiles, &initial.profiles)
+        write_json_atomic(&p, &p.paths().profiles, &initial.profiles)
             .await
             .unwrap();
         let corrupt_state = "{ not valid json";
-        crate::fs::write_text(&p.paths().app_state, corrupt_state)
+        crate::fs::write_text(&p, &p.paths().app_state, corrupt_state)
             .await
             .unwrap();
-        let profiles_before = crate::fs::read_text(&p.paths().profiles).await.unwrap();
+        let profiles_before = crate::fs::read_text(&p, &p.paths().profiles).await.unwrap();
 
         let err = run_mutation(
             &p,
@@ -2594,11 +2604,13 @@ mod tests {
         .unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
         assert_eq!(
-            crate::fs::read_text(&p.paths().app_state).await.unwrap(),
+            crate::fs::read_text(&p, &p.paths().app_state)
+                .await
+                .unwrap(),
             corrupt_state
         );
         assert_eq!(
-            crate::fs::read_text(&p.paths().profiles).await.unwrap(),
+            crate::fs::read_text(&p, &p.paths().profiles).await.unwrap(),
             profiles_before
         );
     }

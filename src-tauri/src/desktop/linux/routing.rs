@@ -14,8 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use kasumi_backend::fs::read_text;
-use kasumi_backend::fsjson::{read_json, write_text_atomic};
+use kasumi_backend::fs::os::read_text;
+use kasumi_backend::fsjson::os::{read_json, write_text_atomic};
 use kasumi_core::outbound_bind::UplinkSource;
 
 use crate::desktop::net::is_loopback;
@@ -189,7 +189,7 @@ pub async fn clear_external_tun_routing(route_state_file: &str) {
     for c in &state.bypass {
         silent(&[IP, "route", "del", c]).await;
     }
-    kasumi_backend::fs::remove_file(route_state_file).await;
+    let _ = kasumi_backend::fs::os::remove_file(route_state_file).await;
 }
 
 /// Remove the capture and exclusion rules (including legacy priorities from

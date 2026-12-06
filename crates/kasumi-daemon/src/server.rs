@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use kasumi_backend::Service;
 use kasumi_backend::commands::{Command, Response as CmdResponse};
-use kasumi_backend::fsjson::write_json_atomic;
+use kasumi_backend::fsjson::os::write_json_atomic;
 use kasumi_core::contract::{PushFrame, WS_HEARTBEAT_MS, WsInfo};
 use kasumi_log::{Area, ks_info, ks_warn};
 
