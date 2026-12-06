@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use happ_sub::MetaMap;
 use happ_sub::device::{HAPP_PACKAGE, HAPP_SIGNERS, decode_user_key, ssaid};
@@ -172,8 +171,6 @@ fn app_scoped(machine_id: &str) -> String {
 /// another device does not clone it. On the Linux desktop it is a UUID, as the fallback
 /// Happ desktop keeps when it has no machine id; elsewhere 16 hex digits, like an SSAID.
 async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
-    static CREATE: Mutex<()> = Mutex::const_new(());
-    let _g = CREATE.lock().await;
     let path = platform.paths().happ_device_id();
     let fits = |s: &str| {
         if desktop {
@@ -182,18 +179,43 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
             is_hex16(s)
         }
     };
-    if let Some(id) = read_text(platform, &path)
+    let existing = read_text(platform, &path)
         .await
-        .map(|s| s.trim().to_owned())
-        .filter(|s| fits(s))
-    {
-        return id;
+        .map(|s| s.trim().to_owned());
+    if let Some(id) = existing.as_deref().filter(|s| fits(s)) {
+        return id.to_owned();
     }
     let id = if desktop {
         uuid::Uuid::new_v4().hyphenated().to_string()
     } else {
         hex(&Sha256::digest(uuid::Uuid::new_v4().as_bytes())[..8])
     };
+    if existing.is_none() {
+        match platform.write_file_if_absent(&path, id.as_bytes()).await {
+            Ok(true) => return id,
+            Ok(false) => {
+                let mut current = read_text(platform, &path).await;
+                for _ in 0..3 {
+                    if current.as_deref().is_some_and(|s| !s.is_empty()) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    current = read_text(platform, &path).await;
+                }
+                if let Some(s) = current.map(|s| s.trim().to_owned()).filter(|s| fits(s)) {
+                    return s;
+                }
+                if let Err(e) = write_text_atomic(platform, &path, &id).await {
+                    ks_warn!(Area::State, "writing {}: {e}", path.display());
+                }
+                return id;
+            }
+            Err(e) => {
+                ks_warn!(Area::State, "writing {}: {e}", path.display());
+                return id;
+            }
+        }
+    }
     if let Err(e) = write_text_atomic(platform, &path, &id).await {
         ks_warn!(Area::State, "writing {}: {e}", path.display());
     }
@@ -202,17 +224,41 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
 
 /// Incy's random seed, a UUID without dashes, kept in `incy-seed` like `happ-device-id`.
 async fn incy_seed(platform: &dyn Platform) -> String {
-    static CREATE: Mutex<()> = Mutex::const_new(());
-    let _g = CREATE.lock().await;
     let path = platform.paths().incy_seed();
-    if let Some(seed) = read_text(platform, &path)
+    let fits = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let existing = read_text(platform, &path)
         .await
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return seed;
+        .map(|s| s.trim().to_owned());
+    if let Some(seed) = existing.as_deref().filter(|s| fits(s)) {
+        return seed.to_owned();
     }
     let seed = uuid::Uuid::new_v4().simple().to_string();
+    if existing.is_none() {
+        match platform.write_file_if_absent(&path, seed.as_bytes()).await {
+            Ok(true) => return seed,
+            Ok(false) => {
+                let mut current = read_text(platform, &path).await;
+                for _ in 0..3 {
+                    if current.as_deref().is_some_and(|s| !s.is_empty()) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    current = read_text(platform, &path).await;
+                }
+                if let Some(s) = current.map(|s| s.trim().to_owned()).filter(|s| fits(s)) {
+                    return s;
+                }
+                if let Err(e) = write_text_atomic(platform, &path, &seed).await {
+                    ks_warn!(Area::State, "writing {}: {e}", path.display());
+                }
+                return seed;
+            }
+            Err(e) => {
+                ks_warn!(Area::State, "writing {}: {e}", path.display());
+                return seed;
+            }
+        }
+    }
     if let Err(e) = write_text_atomic(platform, &path, &seed).await {
         ks_warn!(Area::State, "writing {}: {e}", path.display());
     }
@@ -424,5 +470,92 @@ mod tests {
             first.value,
             derive_hwid(Some(&seed), &Default::default(), "")
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_happ_device_id_converges() {
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let p = p.clone();
+            tasks.push(tokio::spawn(async move {
+                happ_device_id(p.as_ref(), false).await
+            }));
+        }
+        let mut ids = Vec::new();
+        for task in tasks {
+            ids.push(task.await.unwrap());
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            1,
+            "all callers should observe the same id: {ids:?}"
+        );
+        assert!(is_hex16(&ids[0]), "{}", ids[0]);
+
+        let stored = std::fs::read_to_string(p.paths().happ_device_id()).unwrap();
+        assert_eq!(stored, ids[0]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_incy_seed_converges() {
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let p = p.clone();
+            tasks.push(tokio::spawn(async move { incy_seed(p.as_ref()).await }));
+        }
+        let mut ids = Vec::new();
+        for task in tasks {
+            ids.push(task.await.unwrap());
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            1,
+            "all callers should observe the same id: {ids:?}"
+        );
+        assert_eq!(ids[0].len(), 32);
+        assert!(ids[0].bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let stored = std::fs::read_to_string(p.paths().incy_seed()).unwrap();
+        assert_eq!(stored, ids[0]);
+    }
+
+    #[tokio::test]
+    async fn happ_device_id_preserves_valid_and_replaces_corrupt() {
+        let (p, _d) = TestPlatform::new();
+        std::fs::write(p.paths().happ_device_id(), "00112233aabbccdd").unwrap();
+        let kept = happ_device_id(&p, false).await;
+        assert_eq!(kept, "00112233aabbccdd");
+
+        std::fs::write(p.paths().happ_device_id(), "broken").unwrap();
+        let replaced = happ_device_id(&p, false).await;
+        assert!(is_hex16(&replaced));
+        assert_ne!(replaced, "broken");
+        let stored = std::fs::read_to_string(p.paths().happ_device_id()).unwrap();
+        assert_eq!(stored, replaced);
+    }
+
+    #[tokio::test]
+    async fn incy_seed_preserves_valid_and_replaces_corrupt() {
+        let (p, _d) = TestPlatform::new();
+        let valid = "00112233445566778899aabbccddeeff";
+        std::fs::write(p.paths().incy_seed(), valid).unwrap();
+        let kept = incy_seed(&p).await;
+        assert_eq!(kept, valid);
+
+        std::fs::write(p.paths().incy_seed(), "not-a-seed").unwrap();
+        let replaced = incy_seed(&p).await;
+        assert_eq!(replaced.len(), 32);
+        assert!(replaced.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(replaced, "not-a-seed");
+        let stored = std::fs::read_to_string(p.paths().incy_seed()).unwrap();
+        assert_eq!(stored, replaced);
     }
 }

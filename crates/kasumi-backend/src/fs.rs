@@ -20,12 +20,30 @@ use crate::platform::{FileMeta, Platform};
 /// OS-level helpers outside the backend orchestration seam.
 pub mod os {
     use std::io::ErrorKind;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use kasumi_log::{Area, ks_debug};
     use tokio::fs;
+    use tokio::io::AsyncWriteExt;
 
     use crate::platform::FileMeta;
+
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_sibling(path: &Path) -> PathBuf {
+        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let tmp_name = format!(".{name}.tmp.{pid}.{seq}");
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        }
+    }
 
     /// Read `path` as raw bytes, returning `Ok(None)` on `NotFound` and `Err` on
     /// other I/O errors.
@@ -141,6 +159,137 @@ pub mod os {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Create `path` with `bytes` only if it does not already exist.
+    ///
+    /// Returns `Ok(true)` when this call created the file, `Ok(false)` when another
+    /// writer won the race. The write is staged in a temp sibling, flushed and
+    /// synced before it is linked into place so a reader never observes a partial file.
+    pub async fn write_file_if_absent(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+        if path.file_name().is_none() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid create-if-absent target: {}", path.display()),
+            ));
+        }
+        let tmp = temp_sibling(path);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        let write_res: std::io::Result<()> = async {
+            file.write_all(bytes).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = write_res {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+
+        match tokio::fs::hard_link(&tmp, path).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_dir(parent).await?;
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Ok(false)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .await
+                {
+                    Ok(mut f) => {
+                        let res: std::io::Result<()> = async {
+                            f.write_all(bytes).await?;
+                            f.flush().await?;
+                            f.sync_all().await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(err) = res {
+                            let _ = tokio::fs::remove_file(path).await;
+                            return Err(err);
+                        }
+                        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            sync_dir(parent).await?;
+                        }
+                        Ok(true)
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Lock `path` for shared (read) cross-process access.
+    ///
+    /// Returns `Ok(None)` when the lock file does not exist, so reads never create
+    /// files or directories.
+    pub async fn lock_file_shared(
+        path: &Path,
+    ) -> std::io::Result<Option<crate::platform::StateFileLock>> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            file.lock_shared()?;
+            Ok(Some(crate::platform::StateFileLock(file)))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Lock `path` for exclusive (write) cross-process access.
+    ///
+    /// Returns `Ok(None)` when the parent directory does not exist, so callers can
+    /// proceed and let the real write surface the missing-directory error.
+    pub async fn lock_file_exclusive(
+        path: &Path,
+    ) -> std::io::Result<Option<crate::platform::StateFileLock>> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            file.lock()?;
+            Ok(Some(crate::platform::StateFileLock(file)))
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 
@@ -327,5 +476,48 @@ mod tests {
             .await
             .unwrap();
         assert!(!exists(&platform, &nested).await);
+    }
+
+    #[tokio::test]
+    async fn write_file_if_absent_creates_once() {
+        let (platform, dir) = TestPlatform::new();
+        let p = dir.path().join("id.txt");
+        assert!(platform.write_file_if_absent(&p, b"first").await.unwrap());
+        assert_eq!(read_text(&platform, &p).await.as_deref(), Some("first"));
+
+        assert!(!platform.write_file_if_absent(&p, b"second").await.unwrap());
+        assert_eq!(read_text(&platform, &p).await.as_deref(), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn state_lock_shared_is_absent_until_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("app-state.lock");
+        assert!(
+            super::os::lock_file_shared(&lock_path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let exclusive = super::os::lock_file_exclusive(&lock_path).await.unwrap();
+        assert!(exclusive.is_some());
+        assert!(lock_path.exists());
+        drop(exclusive);
+
+        let shared = super::os::lock_file_shared(&lock_path).await.unwrap();
+        assert!(shared.is_some());
+    }
+
+    #[tokio::test]
+    async fn state_lock_exclusive_returns_none_without_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("missing").join("app-state.lock");
+        assert!(
+            super::os::lock_file_exclusive(&lock_path)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

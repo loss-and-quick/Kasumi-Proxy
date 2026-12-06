@@ -314,6 +314,14 @@ impl Platform for TestPlatform {
         }
         Ok(())
     }
+    async fn write_file_if_absent(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> std::io::Result<bool> {
+        check_fault(&self.io_faults.lock().unwrap().write, path, "write")?;
+        crate::fs::os::write_file_if_absent(path, bytes).await
+    }
     async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
         check_fault(&self.io_faults.lock().unwrap().remove, path, "remove")?;
         crate::fs::os::remove_file(path).await
