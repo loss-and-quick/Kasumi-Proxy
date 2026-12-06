@@ -62,7 +62,7 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
 async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Result<Loaded, String> {
     let state = crate::state::try_read_app_state(platform)
         .await?
-        .ok_or_else(|| "app-state not found".to_string())?;
+        .unwrap_or_else(kasumi_core::state::default_app_state);
     let profiles = state.profiles.clone();
     let profile = profiles
         .iter()
