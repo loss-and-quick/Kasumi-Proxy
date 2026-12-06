@@ -376,10 +376,31 @@ impl Service {
 }
 
 /// One trim pass: apply the configured cap to every log file. Best-effort like the
-/// loop that calls it — a missing or unreadable state just means "no cap known".
+/// loop that calls it — a missing state just means "no cap known"; a corrupt one
+/// is still logged so it doesn't fail silently.
 pub(super) async fn trim_logs_once(platform: &dyn Platform) {
-    let Some(state) = crate::state::read_state_shell_on(platform).await else {
+    let doc = match crate::fsjson::try_read_json::<serde_json::Value>(
+        platform,
+        &platform.paths().app_state,
+    )
+    .await
+    {
+        Ok(doc) => doc,
+        Err(e) => {
+            ks_warn!(Area::State, "{e}");
+            return;
+        }
+    };
+    let Some(mut doc) = doc else {
         return;
+    };
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let state: kasumi_core::state::AppState = match serde_json::from_value(doc) {
+        Ok(state) => state,
+        Err(e) => {
+            ks_warn!(Area::State, "invalid app-state for log trimming: {e}");
+            return;
+        }
     };
     let limit = u64::try_from(state.settings.log_rotate_max_kb).unwrap_or(0) * 1024;
     for target in crate::commands::LOG_TARGETS {
