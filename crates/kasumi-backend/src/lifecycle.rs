@@ -723,6 +723,7 @@ mod tests {
         assert!(text.contains(&format!(r#""interface_name": "{tun}""#)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn verify_core_alive_against_self_and_wrong_bin() {
         let me = std::process::id() as i32;

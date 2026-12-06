@@ -1095,6 +1095,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn is_nonempty_executable(path: &Path) -> bool {
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -1113,6 +1114,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn find_staged_core(engine: CoreEngine) -> Option<PathBuf> {
         let (env_key, prefix) = match engine {
             CoreEngine::Xray => ("KASUMI_XRAY_BIN", "xray-"),
@@ -1164,6 +1166,7 @@ mod tests {
             .or_else(|| candidates.into_iter().next())
     }
 
+    #[cfg(unix)]
     fn stage_core_binary(src: &Path, dst: &Path) {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -1175,6 +1178,7 @@ mod tests {
         std::fs::copy(src, dst).unwrap();
     }
 
+    #[cfg(unix)]
     async fn spawn_socks5_upstream(target: std::net::SocketAddr) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1277,6 +1281,7 @@ mod tests {
         assert!(found, "expected listening socket on port {port}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn real_core_diagnostic_completes_through_loopback_when_lan_enabled() {
         let (http_base, requests) =

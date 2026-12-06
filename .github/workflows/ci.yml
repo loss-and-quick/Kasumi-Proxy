@@ -373,9 +373,12 @@ jobs:
         run: cargo build -p kasumi-desktop
 
       # The job-object reaping in proc.rs is Windows-only code with Windows-only
-      # tests; the Linux `rust` job never compiles them.
-      - name: Windows process tests
-        run: 'cargo test -p kasumi-backend --lib -- proc::'
+      # tests; the Linux `rust` job never compiles them. The state/fs/fsjson/asset_update
+      # tests exercise the split-file commit protocol, Platform file primitives, and
+      # Windows directory-flush (`sync_dir` via `CreateFileW` + `FlushFileBuffers`)
+      # which the Linux job never executes.
+      - name: Windows backend state and process tests
+        run: 'cargo test -p kasumi-backend --lib -- proc:: state:: fs:: fsjson:: asset_update::'
 
       # cfg(windows) desktop code has tests the Linux `rust` job never compiles.
       - name: Windows desktop tests

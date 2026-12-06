@@ -1491,7 +1491,7 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
     let (platform, _d) = RecordingPlatform::new();
     let mut state = default_app_state();
     let asset = AssetFile {
-        id: "geoip".into(),
+        id: "geoip-lock-test".into(),
         remarks: "geoip.dat".into(),
         url: "http://example.com/geoip.dat".into(),
         last_updated: None,
@@ -1509,7 +1509,7 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
     let (release, release_rx) = tokio::sync::oneshot::channel();
     *crate::asset_update::MARK_UPDATED_PAUSE.lock().unwrap() =
         Some(crate::asset_update::MarkUpdatedPause {
-            asset_id: "geoip".into(),
+            asset_id: "geoip-lock-test".into(),
             reached,
             release: release_rx,
         });
@@ -1517,7 +1517,10 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
     let marking = tokio::spawn({
         let p = platform.clone() as Arc<dyn Platform>;
         let svc = Arc::clone(&svc);
-        async move { crate::asset_update::mark_updated(&*p, &svc.state_write, "geoip", 123456789).await }
+        async move {
+            crate::asset_update::mark_updated(&*p, &svc.state_write, "geoip-lock-test", 123456789)
+                .await
+        }
     });
     reached_rx.await.unwrap();
 
@@ -1541,6 +1544,11 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
             .is_err(),
         "mutation must wait for state_write lock held by mark_updated"
     );
+    // Poll the competing mutation while mark_updated still holds state_write,
+    // so we prove it reached lock acquisition rather than a scheduling delay.
+    assert!(!mutating.is_finished());
+    tokio::task::yield_now().await;
+    assert!(!mutating.is_finished());
 
     drop(release);
     marking.await.unwrap();
