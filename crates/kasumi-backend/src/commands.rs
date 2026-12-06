@@ -897,10 +897,10 @@ pub(crate) async fn persist_with_chain(
     platform: &dyn Platform,
     prev: &AppState,
     next: &mut AppState,
-    _write: &crate::state::StateWriteGuard<'_>,
+    write: &crate::state::StateWriteGuard<'_>,
 ) -> std::io::Result<()> {
     crate::state_mw::default_chain().run(prev, next);
-    crate::state::write_app_state(platform, next).await?;
+    crate::state::write_app_state(platform, next, write).await?;
     // Every write carries the settings, so this is where a changed log level
     // reaches the running process — the UI's setting must not need a restart.
     crate::state::apply_app_log_level(platform).await;
@@ -1067,7 +1067,7 @@ mod tests {
             url: "https://sub.example.org/s".into(),
             ..Default::default()
         }];
-        crate::state::write_app_state(&p, &state).await.unwrap();
+        crate::state::seed_app_state(&p, &state).await.unwrap();
         let mut meta = happ_sub::MetaMap::new();
         meta.insert("subscription-send-hwid-enabled", "false");
         let stored = StoredSubMeta {
@@ -1075,7 +1075,7 @@ mod tests {
             meta,
             ..Default::default()
         };
-        crate::sub_meta::write_entry(&p, "s1", Some(stored), &["s1"])
+        crate::sub_meta::seed_entry(&p, "s1", Some(stored), &["s1"])
             .await
             .unwrap();
         let resolve = |sub_id: Option<&str>, input: Option<Box<IdentityInput>>| {
@@ -2611,7 +2611,9 @@ mod tests {
         let mut prof = vless();
         prof.meta_mut().id = "keep-me".into();
         initial.profiles = vec![prof];
-        crate::state::write_app_state(&p, &initial).await.unwrap();
+        crate::state::write_app_state(&p, &initial, &write)
+            .await
+            .unwrap();
 
         // Corrupt profiles.json: run_mutation must fail and leave both files untouched.
         let corrupt_profiles = "{ not valid json";
@@ -2992,7 +2994,7 @@ mod tests {
             }
             let initial = build_state(&case.state);
             let (p, _d) = TestPlatform::new();
-            crate::state::write_app_state(&p, &initial).await.unwrap();
+            crate::state::seed_app_state(&p, &initial).await.unwrap();
 
             if let Some(check) = &case.expected_sub_ownership {
                 let actual = crate::state::read_app_state(&p).await.unwrap();

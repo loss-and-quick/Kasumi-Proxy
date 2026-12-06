@@ -672,7 +672,8 @@ async fn apply(
     }
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
-        if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
+        if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live, &write).await
+        {
             ks_warn!(
                 Area::Sub,
                 "subscription {}: writing sub-meta failed: {e}",
@@ -795,7 +796,7 @@ async fn record_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::write_app_state;
+    use crate::state::seed_app_state;
     use crate::testutil::{TestPlatform, http_response, sample_vless, serve, serve_tls};
     use kasumi_core::state::default_app_state;
     use std::sync::Mutex as StdMutex;
@@ -907,7 +908,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut profile = sample_vless();
         profile.meta_mut().id = "fresh".into();
@@ -962,7 +963,7 @@ mod tests {
         let mut state = default_app_state();
         // Port 1 refuses instantly → fetch fails → error recorded.
         state.subscriptions = vec![sub("s1", "http://127.0.0.1:1/")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
@@ -1008,7 +1009,7 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![hop, manual, running];
         state.active_id = Some("manual".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut hop_changed = crate::testutil::vless_at(9555);
         hop_changed.meta_mut().id = "hop".into();
@@ -1064,7 +1065,7 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![hop, exit, saved];
         state.active_id = Some("saved".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut hop_changed = crate::testutil::vless_at(9555);
         hop_changed.meta_mut().id = "hop".into();
@@ -1104,7 +1105,7 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![hop];
         state.active_id = Some("hop".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut hop_changed = crate::testutil::vless_at(9555);
         hop_changed.meta_mut().id = "hop-next".into();
@@ -1145,7 +1146,7 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![old, selected];
         state.active_id = Some("selected".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut fresh = sample_vless();
         fresh.meta_mut().id = "fresh".into();
@@ -1183,7 +1184,7 @@ mod tests {
         state.subscriptions = vec![sub("s1", "u")];
         state.profiles = vec![old];
         state.active_id = Some("old".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // Same remarks (so the active selection follows it) but a different
         // endpoint (so the rebuilt config differs → a restart is warranted).
@@ -1226,7 +1227,7 @@ mod tests {
         state.subscriptions = vec![sub("s1", "u")];
         state.profiles = vec![old.clone()];
         state.active_id = Some("old".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // The same server under a new id: no restart, but the service must hear
         // that the running core is now the profile with the new id.
@@ -1258,7 +1259,7 @@ mod tests {
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u")];
         state.profiles = vec![old];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let dir = p.paths().data_dir.clone();
         let stale = dir.join("test-last-realping-old.log");
         std::fs::write(&stale, "boom").unwrap();
@@ -1296,7 +1297,7 @@ mod tests {
             profiles: vec!["old".into()],
             ..kasumi_core::route::default_route()
         });
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut fresh = old;
         fresh.meta_mut().id = "fresh".into();
@@ -1321,7 +1322,7 @@ mod tests {
     #[tokio::test]
     async fn update_subscription_unknown_id_errors() {
         let (p, _d) = TestPlatform::new();
-        write_app_state(&p, &default_app_state()).await.unwrap();
+        seed_app_state(&p, &default_app_state()).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
         let err = update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "nope")
@@ -1336,7 +1337,7 @@ mod tests {
         let mut state = default_app_state();
         // Port 1 refuses instantly → fetch fails → error recorded, state returned.
         state.subscriptions = vec![sub("s1", "http://127.0.0.1:1/")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
         let returned =
@@ -1352,7 +1353,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "   ")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
         let returned =
@@ -1462,7 +1463,7 @@ mod tests {
         let mut state = read_app_state(&p).await.unwrap();
         // The test server's certificate is self-signed.
         state.subscriptions[0].allow_insecure = true;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let state = update(&p).await;
 
         let seen = requests.lock().unwrap()[0].clone();
@@ -1521,7 +1522,7 @@ mod tests {
         with_old_profile(&p, &format!("{base}/s")).await;
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].client = kasumi_core::request_identity::RequestClient::Incy;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let after = update(&p).await;
         assert_eq!(after.subscriptions[0].last_error, None);
 
@@ -1568,7 +1569,7 @@ mod tests {
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].user_agent = "v2rayNG/1.10.16".into();
         state.subscriptions[0].request.send_hwid = Some(false);
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         update(&p).await;
         assert_eq!(
             sent_header(&requests, 0, "user-agent").as_deref(),
@@ -1631,7 +1632,7 @@ mod tests {
                 sub("s1", &format!("{base}/a")),
                 sub("s2", &format!("{base}/b")),
             ];
-            write_app_state(&p, &state).await.unwrap();
+            seed_app_state(&p, &state).await.unwrap();
             let cookies = jar();
             for id in ["s1", "s2"] {
                 update_subscription(
@@ -1662,7 +1663,7 @@ mod tests {
         .await;
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", &format!("{base}/a"))];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let cookies = jar();
         for _ in 0..2 {
             update_subscription(
@@ -1702,7 +1703,7 @@ mod tests {
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", url)];
         state.profiles = vec![old];
-        write_app_state(p, &state).await.unwrap();
+        seed_app_state(p, &state).await.unwrap();
     }
 
     async fn update(p: &TestPlatform) -> AppState {
@@ -1859,7 +1860,7 @@ mod tests {
         update(&p).await;
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].last_updated.clear(); // due again
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         tick(
             &p,
             &lifecycle(),
@@ -1883,7 +1884,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let (base, _) = serve(vec![http_response(200, &[("profile-title", "T")], LINK)]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        sub_meta::write_entry(&p, "gone", Some(StoredSubMeta::default()), &["gone"])
+        sub_meta::seed_entry(&p, "gone", Some(StoredSubMeta::default()), &["gone"])
             .await
             .unwrap();
         update(&p).await;
@@ -1903,7 +1904,7 @@ mod tests {
         let mut s = sub("s1", &format!("{base}/s"));
         s.auto_update = false;
         state.subscriptions = vec![s];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         update(&p).await;
 
         let s = sub_after(&p).await;
@@ -1931,7 +1932,7 @@ mod tests {
                 name: "sub-s1".into(),
                 sub_id: Some("s1".into()),
             });
-            write_app_state(&p, &state).await.unwrap();
+            seed_app_state(&p, &state).await.unwrap();
             let next = update(&p).await;
 
             let expect = if manual { "sub-s1" } else { "Provider" };
@@ -1956,7 +1957,7 @@ mod tests {
         s.last_updated = "2026-01-01T00:00:00.000Z".into();
         s.auto_update = false;
         state.subscriptions = vec![s];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         update(&p).await;
         assert!(!sub_after(&p).await.auto_update);
         update(&p).await;
@@ -2028,7 +2029,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "   ")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let returned = update(&p).await;
         assert_eq!(returned.subscriptions[0].last_error_kind, None);
     }
@@ -2071,11 +2072,11 @@ mod tests {
             allow_provider_configs,
             ..sub("s1", &format!("{base}/s"))
         }];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let mut state = update(&p).await;
         let running = state.profiles[0].meta().id.clone();
         state.active_id = Some(running.clone());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // The core dials the first fetched profile, as a started service would.
         let lc = RecordingLifecycle::running(&running);
@@ -2168,7 +2169,7 @@ mod tests {
         let (fb, fb_requests) = serve(vec![http_response(200, &[], LINK)]).await;
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let s = update(&p).await.subscriptions.remove(0);
         assert_eq!(s.last_error, None);
         assert_eq!(request_paths(&fb_requests), ["/backup"]);
@@ -2195,7 +2196,7 @@ mod tests {
         with_old_profile(&p, &format!("{base}/s")).await;
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         update(&p).await;
         assert_kept(&p, "HTTP 503").await;
@@ -2208,7 +2209,7 @@ mod tests {
         let (base, _) = serve(vec![crate::testutil::fixture_response("01-happ-full")]).await;
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", &format!("{base}/s"))];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let next = update(&p).await;
 
         let s = &next.subscriptions[0];
@@ -2231,7 +2232,7 @@ mod tests {
             source_sub_id: Some("s1".into()),
             ..kasumi_core::route::default_route()
         });
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let next = update(&p).await;
         let route = next.routes.iter().find(|r| r.id == "sub-route-s1").unwrap();
         assert!(!route.enabled);
@@ -2287,7 +2288,7 @@ mod tests {
         let mut state = read_app_state(&p).await.unwrap();
         let digest = s.pending_changes[0].digest.clone();
         kasumi_core::sub_changes::resolve_changes(&mut state, "s1", &[digest], true, None, "t");
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let next = update(&p).await;
         let s = &next.subscriptions[0];
         assert!(s.allow_provider_configs && s.last_error.is_none());
@@ -2308,7 +2309,7 @@ mod tests {
         let mut state = next.clone();
         let picked = state.profiles[1].meta().id.clone();
         state.active_id = Some(picked);
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let next = update(&p).await;
         let active = next
             .profiles
@@ -2327,7 +2328,7 @@ mod tests {
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].request_timeout_secs = Some(50);
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let start = tokio::time::Instant::now();
         let s = update(&p).await.subscriptions.remove(0);
@@ -2365,7 +2366,7 @@ mod tests {
 
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].allow_provider_configs = true;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let meta_entry = StoredSubMeta {
             source_url: url.clone(),
@@ -2373,7 +2374,7 @@ mod tests {
             meta: MetaMap::default(),
             content_disposition: Some("prev.yaml".into()),
         };
-        sub_meta::write_entry(&p, "s1", Some(meta_entry), &["s1"])
+        sub_meta::seed_entry(&p, "s1", Some(meta_entry), &["s1"])
             .await
             .unwrap();
 
@@ -2423,7 +2424,7 @@ mod tests {
 
         let mut state = read_app_state(&p).await.unwrap();
         state.subscriptions[0].allow_provider_configs = true;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let after = update(&p).await;
         let s = &after.subscriptions[0];
@@ -2462,7 +2463,7 @@ mod tests {
         let mut sub_after = sub_before.clone();
         sub_after.group_id = Some("g-new".into());
         state.subscriptions = vec![sub_after.clone()];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut first = sample_vless();
         first.meta_mut().id = "first".into();
@@ -2518,7 +2519,7 @@ mod tests {
         stored.allow_provider_configs = false;
         let stored_sub = stored.clone();
         state.subscriptions = vec![stored];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let provider: Profile = serde_json::from_value(serde_json::json!({
             "protocol": "custom",
@@ -2569,7 +2570,7 @@ mod tests {
         let armed_id = "pause-seam-sub";
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u"), sub(armed_id, "u")];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
@@ -2664,7 +2665,7 @@ mod tests {
             hop("sub-hop", "A sub", Some("s1")),
             chained,
         ];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // The fetch re-creates the hop under a new id; dedup keeps the manual copy.
         let fresh = kasumi_core::share::parse_share_link("trojan://pw@hop.example:443#A sub", None)
@@ -2709,7 +2710,7 @@ mod tests {
         other.meta_mut().id = "other".into();
         other.meta_mut().group_id = "g2".into();
         state.profiles = vec![other];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let fresh = sample_vless();
         let mapped = map_fetched_subscription_profiles(
@@ -2801,7 +2802,7 @@ mod tests {
         let mut state = default_app_state();
         let stored = sub("s1", "u");
         state.subscriptions = vec![stored.clone()];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let naive = kasumi_core::share::parse_share_link(
             "naive+https://user:pass@n.example:443#Naive",
             None,
@@ -2851,7 +2852,7 @@ mod tests {
         moved.meta_mut().sub_id = Some("s1".into());
         moved.meta_mut().group_id = "g2".into();
         state.profiles = vec![moved];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut fresh = sample_vless();
         fresh.meta_mut().id = "fresh".into();
@@ -2899,7 +2900,7 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![hop.clone(), manual];
         state.active_id = Some("manual".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // 1. The hop unchanged under the same id: the chain is untouched, no restart.
         let lc0 = RecordingLifecycle::running("manual");
@@ -3011,13 +3012,13 @@ mod tests {
         state.subscriptions = vec![stored.clone()];
         state.profiles = vec![old.clone()];
         state.active_id = Some("old".into());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         let mut fresh = crate::testutil::vless_at(8443);
         fresh.meta_mut().id = "fresh".into();
         fresh.meta_mut().remarks = "Fresh".into();
 
-        // The first file write_app_state persists is profiles.json.
+        // The first file seed_app_state persists is profiles.json.
         p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
         let lc = RecordingLifecycle::running("old");
         let err = apply(
@@ -3056,7 +3057,7 @@ mod tests {
         let (base, _requests) = serve(vec![http_response(200, &[], LINK)]).await;
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", &base)];
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
         let err = update_subscription(

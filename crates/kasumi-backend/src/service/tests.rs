@@ -189,7 +189,7 @@ async fn seed_active(platform: &RecordingPlatform) {
     let prof = sample_vless();
     let mut state = default_app_state();
     state.active_id = Some(prof.meta().id.clone());
-    crate::state::write_app_state(platform, &{
+    crate::state::seed_app_state(platform, &{
         let mut s = state.clone();
         s.profiles = vec![prof];
         s
@@ -336,7 +336,7 @@ async fn status_event_carries_core_label_after_start() {
 async fn concurrent_mutations_serialize_without_lost_update() {
     use kasumi_core::mutate::MutationIntent;
     let (platform, _d) = RecordingPlatform::new();
-    crate::state::write_app_state(&*platform, &default_app_state())
+    crate::state::seed_app_state(&*platform, &default_app_state())
         .await
         .unwrap();
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
@@ -374,7 +374,7 @@ async fn concurrent_mutations_serialize_without_lost_update() {
 #[tokio::test]
 async fn importing_a_backup_reports_the_profiles_left_out() {
     let (platform, _d) = RecordingPlatform::new();
-    crate::state::write_app_state(&*platform, &default_app_state())
+    crate::state::seed_app_state(&*platform, &default_app_state())
         .await
         .unwrap();
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
@@ -872,7 +872,7 @@ async fn seed_two(platform: &RecordingPlatform) {
     let mut state = default_app_state();
     state.active_id = Some("a".into());
     state.profiles = vec![a, b];
-    crate::state::write_app_state(platform, &state)
+    crate::state::seed_app_state(platform, &state)
         .await
         .unwrap();
 }
@@ -1206,7 +1206,7 @@ async fn a_running_profile_recreated_under_a_new_id_keeps_its_verdict() {
     let mut state = crate::state::read_app_state(svc.platform()).await.unwrap();
     state.profiles[0].meta_mut().id = "a2".into();
     state.active_id = Some("a2".into());
-    crate::state::write_app_state(svc.platform(), &state)
+    crate::state::seed_app_state(svc.platform(), &state)
         .await
         .unwrap();
     svc.note_state_saved(&state).await;
@@ -1498,7 +1498,7 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
         locked: false,
     };
     state.asset_files = vec![asset];
-    crate::state::write_app_state(&*platform, &state)
+    crate::state::seed_app_state(&*platform, &state)
         .await
         .unwrap();
 
@@ -1621,7 +1621,7 @@ async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
     state.subscriptions.push(sub.clone());
     state.profiles = vec![provider, manual];
     state.active_id = Some("manual".into());
-    crate::state::write_app_state(&*platform, &state)
+    crate::state::seed_app_state(&*platform, &state)
         .await
         .unwrap();
 
@@ -1759,7 +1759,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     state.subscriptions.push(make_sub());
     state.profiles.push(make_provider(&valid_provider_raw));
     state.active_id = Some("c1".into());
-    crate::state::write_app_state(&*platform, &state)
+    crate::state::seed_app_state(&*platform, &state)
         .await
         .unwrap();
 
@@ -1807,7 +1807,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     .unwrap();
     state2.profiles = vec![make_provider(&valid_provider_raw), unbuildable_fallback];
     state2.active_id = Some("c1".into());
-    crate::state::write_app_state(&*platform2, &state2)
+    crate::state::seed_app_state(&*platform2, &state2)
         .await
         .unwrap();
 

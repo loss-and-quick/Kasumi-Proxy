@@ -141,7 +141,11 @@ pub async fn apply_app_log_level(platform: &dyn Platform) {
 }
 
 /// Persist an [`AppState`] back to the split files (both writes atomic).
-pub async fn write_app_state(platform: &dyn Platform, state: &AppState) -> std::io::Result<()> {
+pub(crate) async fn write_app_state(
+    platform: &dyn Platform,
+    state: &AppState,
+    _write: &StateWriteGuard<'_>,
+) -> std::io::Result<()> {
     let paths = platform.paths();
     write_json_atomic(platform, &paths.profiles, &state.profiles).await?;
     let mut shell = state.clone();
@@ -151,6 +155,17 @@ pub async fn write_app_state(platform: &dyn Platform, state: &AppState) -> std::
     // run the migrations over it again on the next read.
     shell.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
     write_json_atomic(platform, &paths.app_state, &shell).await
+}
+
+/// Seeds persisted app state for tests.
+#[cfg(test)]
+pub(crate) async fn seed_app_state(
+    platform: &dyn Platform,
+    state: &AppState,
+) -> std::io::Result<()> {
+    let lock = StateWriteLock::new();
+    let write = lock.lock().await;
+    write_app_state(platform, state, &write).await
 }
 
 #[cfg(test)]
@@ -174,7 +189,7 @@ mod tests {
         let mut state = default_app_state();
         state.profiles = vec![sample_vless()];
         state.active_id = Some(state.profiles[0].meta().id.clone());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         // app-state.json holds no profiles; profiles.json holds them.
         let shell: AppState = read_json(&p, &p.paths().app_state).await.unwrap();
@@ -193,7 +208,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.schema_version = 0;
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
         let doc: Value = read_json(&p, &p.paths().app_state).await.unwrap();
         assert_eq!(
             doc["schemaVersion"],
@@ -266,7 +281,7 @@ mod tests {
         let mut state = default_app_state();
         state.profiles = vec![sample_vless()];
         state.active_id = Some(state.profiles[0].meta().id.clone());
-        write_app_state(&p, &state).await.unwrap();
+        seed_app_state(&p, &state).await.unwrap();
 
         p.fail_read_on("app-state.json", ErrorKind::PermissionDenied);
         let err = try_read_app_state(&p).await.unwrap_err();
@@ -286,7 +301,10 @@ mod tests {
         p1.meta_mut().id = "p1".into();
         initial.profiles = vec![p1];
         initial.active_id = Some("p1".into());
-        write_app_state(&p, &initial).await.unwrap();
+        let lock = StateWriteLock::new();
+        write_app_state(&p, &initial, &lock.lock().await)
+            .await
+            .unwrap();
 
         let mut next = initial.clone();
         let mut p2 = sample_vless();
@@ -296,7 +314,9 @@ mod tests {
 
         // ENOSPC on the first write (profiles.json) leaves both files intact.
         p.fail_write(Some(ErrorKind::StorageFull));
-        let err = write_app_state(&p, &next).await.unwrap_err();
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::StorageFull);
         p.fail_write(None);
         let loaded = try_read_app_state(&p).await.unwrap().unwrap();
@@ -305,7 +325,9 @@ mod tests {
 
         // ENOSPC on the second write (app-state.json) leaves app-state.json intact.
         p.fail_write_on("app-state.json", ErrorKind::StorageFull);
-        let err = write_app_state(&p, &next).await.unwrap_err();
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::StorageFull);
         p.fail_write(None);
         let shell = read_state_shell_on(&p).await.unwrap();
@@ -314,16 +336,22 @@ mod tests {
         // sync_dir failure on the first file (profiles.json) installs the new profiles
         // list before app-state.json is touched.
         p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next).await.unwrap_err();
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         p.fail_sync_dir(None);
         let after_profiles = try_read_app_state(&p).await.unwrap().unwrap();
         assert_eq!(after_profiles.profiles.len(), 2);
 
         // sync_dir failure after the first write (profiles.json) leaves app-state.json at "p1".
-        write_app_state(&p, &initial).await.unwrap();
+        write_app_state(&p, &initial, &lock.lock().await)
+            .await
+            .unwrap();
         p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next).await.unwrap_err();
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         p.fail_sync_dir(None);
         let shell = read_state_shell_on(&p).await.unwrap();
