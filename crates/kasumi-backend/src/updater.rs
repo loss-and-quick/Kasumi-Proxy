@@ -16,6 +16,13 @@ pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Due when a full interval has elapsed since the last success **and** at least
 /// `min(interval, RETRY_MS)` since the last attempt — so failures back off without
 /// hammering, yet a long interval never delays a retry past `RETRY_MS`. All values

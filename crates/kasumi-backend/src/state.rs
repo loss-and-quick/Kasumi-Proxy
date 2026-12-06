@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use kasumi_core::state::{AppState, LogLevel};
+use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel};
 use kasumi_log::{Area, ks_warn};
 use log::LevelFilter;
 use serde_json::Value;
@@ -98,6 +98,20 @@ pub async fn read_state_shell_on(platform: &dyn Platform) -> Option<AppState> {
 /// [`read_state_shell_on`] over a raw path for callers without a [`Platform`].
 pub async fn read_state_shell(app_state: &Path) -> Option<AppState> {
     migrated(crate::fsjson::os::read_json(app_state).await?)
+}
+
+/// The local HTTP proxy port `settings` asks for, falling back to the default.
+pub fn http_port_or_default(settings: Option<&kasumi_core::state::AdvancedSettings>) -> u16 {
+    settings
+        .and_then(|s| s.local_http_port)
+        .unwrap_or(DEFAULT_LOCAL_HTTP_PORT)
+}
+
+/// The local HTTP proxy port the current app-state asks for, falling back to the
+/// default when the state is missing or has no explicit port.
+pub async fn read_http_port(platform: &dyn Platform) -> u16 {
+    let shell = read_state_shell_on(platform).await;
+    http_port_or_default(shell.as_ref().map(|s| &s.settings))
 }
 
 /// Run the migration ladder over a stored document, then type it.

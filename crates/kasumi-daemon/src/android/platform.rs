@@ -12,7 +12,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use kasumi_backend::fs::os::{exists, file_metadata, read_text, remove_file, write_text};
-use kasumi_backend::fsjson::os::{read_data_path_state, write_data_path_state};
+use kasumi_backend::fsjson::os::{
+    fail_data_path, mark_data_path_failed, read_data_path_state, write_data_path_state,
+    write_data_path_state_logged,
+};
 use kasumi_backend::lifecycle::{
     TunSpawn, inject_singbox_ifaces, missing_rule_sets, referenced_srs, spawn_core,
     spawn_tun_engine, sync_geo_asset, validate_geo_assets, verify_core_alive,
@@ -25,6 +28,7 @@ use kasumi_backend::platform::{
 use kasumi_backend::proc::{
     kill_if_running, pid_record_matches_any, pid_record_matches_bin, read_pid_record, write_pidfile,
 };
+use kasumi_backend::updater::now_secs;
 use kasumi_core::contract::{RunState, ServiceState};
 use kasumi_core::data_path_plan::{
     AppRouting, DataPathPlan, ExternalTun, HostTraits, LocalPorts, TunPlan,
@@ -34,7 +38,7 @@ use kasumi_core::enums::{CoreEngine, TunEngine};
 use kasumi_core::profile::Protocol;
 use kasumi_core::request_identity::{AndroidBuild, DeviceFacts};
 use kasumi_core::singbox_config::{SINGBOX_FORCE_TABLE, SINGBOX_MAIN_TABLE};
-use kasumi_core::state::{AdvancedSettings, DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_SOCKS_PORT};
+use kasumi_core::state::{AdvancedSettings, DEFAULT_LOCAL_SOCKS_PORT};
 use kasumi_core::tun::{TUN_IPV4_CIDR, TUN_IPV6_CIDR, TUN2_IPV4_CIDR, TUN2_IPV6_CIDR, TunOptions};
 use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
@@ -87,6 +91,14 @@ fn core_bin(engine: CoreEngine) -> &'static str {
 
 fn core_bins() -> Vec<String> {
     CORE_BINS.iter().map(|s| s.to_string()).collect()
+}
+
+fn helper_bins() -> Vec<String> {
+    vec![
+        HEV_BIN.to_owned(),
+        SINGBOX_BIN.to_owned(),
+        TUN2SOCKS_BIN.to_owned(),
+    ]
 }
 
 /// External-TUN helper binary for `tun`. `SingboxTun` here is a *sidecar* sing-box
@@ -156,14 +168,25 @@ fn watched_helpers(state: &DataPathState) -> Vec<HelperSpec> {
     state.helpers().into_iter().map(helper_spec).collect()
 }
 
-/// Helper binary a teardown matches for the running data-path — tun2socks by
-/// default, a harmless guard for a native tun with no helper pid.
-async fn running_helper_bin() -> &'static str {
-    read_state()
-        .await
-        .and_then(|s| s.external_tun())
-        .map(tun_helper_bin)
-        .unwrap_or(TUN2SOCKS_BIN)
+/// When the data-path record is missing/corrupt/stale and no helper pidfile
+/// exists, only an xray core proves an external helper was required: Android has
+/// no no-tun mode and xray never owns a tun natively. A sing-box core may be
+/// running its own native tun with no helper, and there is no on-disk marker
+/// that distinguishes that from an external-tun sing-box whose pidfile was lost.
+fn unknown_record_without_pidfile_needs_helper(core_is_xray: bool) -> bool {
+    core_is_xray
+}
+
+/// Helper binaries teardown matches for the running data-path: the exact
+/// recorded engine when known, or every known helper binary when the record is
+/// missing/corrupt/stale (or carries no external-tun selection) so a live HEV or
+/// sidecar sing-box helper is still reaped. `kill_if_running` verifies the
+/// pidfile's launch identity before signalling.
+fn running_helper_bins(state: Option<&DataPathState>) -> Vec<String> {
+    match state.and_then(|s| s.external_tun()) {
+        Some(tun) => vec![tun_helper_bin(tun).to_owned()],
+        None => helper_bins(),
+    }
 }
 
 /// One system property, trimmed; empty when unset.
@@ -171,29 +194,14 @@ async fn getprop(name: &str) -> String {
     run_out(&["getprop", name]).await.1.trim().to_owned()
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 async fn read_state() -> Option<DataPathState> {
     read_data_path_state(DATA_PATH_STATE_FILE).await
-}
-
-async fn write_state(state: &DataPathState) {
-    let _ = write_data_path_state(DATA_PATH_STATE_FILE, state).await;
 }
 
 /// Mark the running data-path failed, keeping the recorded engine/tun so teardown
 /// still reaps the right helper.
 async fn set_failed(reason: &str) {
-    let mut state = read_state().await.unwrap_or_default();
-    state.run = RunState::Failed;
-    state.failure_reason = Some(reason.to_owned());
-    state.started_at = None;
-    write_state(&state).await;
+    mark_data_path_failed(DATA_PATH_STATE_FILE, reason).await;
 }
 
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
@@ -235,13 +243,6 @@ async fn read_app_filter() -> AppFilter {
             strict: false,
         },
     }
-}
-
-async fn http_port() -> u16 {
-    read_settings()
-        .await
-        .and_then(|s| s.local_http_port)
-        .unwrap_or(DEFAULT_LOCAL_HTTP_PORT)
 }
 
 pub(super) async fn read_iface(file: &str) -> Option<String> {
@@ -445,8 +446,7 @@ fn start_retry_delay(native_singbox: bool, attempt: u32, log: &str) -> Option<Du
 }
 
 async fn fail(reason: &str) -> anyhow::Result<()> {
-    set_failed(reason).await;
-    anyhow::bail!("{reason}")
+    fail_data_path(DATA_PATH_STATE_FILE, reason).await
 }
 
 async fn start_inner(
@@ -569,7 +569,9 @@ async fn start_inner(
     // refines it to Connected / NoInternet.
     let mut state = read_state().await.unwrap_or_default();
     state.started_at = Some(now_secs());
-    write_state(&state).await;
+    // The core is already running; tearing it down because the bookkeeping
+    // write failed would be worse than running with a missing started_at.
+    write_data_path_state_logged(DATA_PATH_STATE_FILE, &state).await;
     Ok(())
 }
 
@@ -652,7 +654,9 @@ impl Platform for AndroidPlatform {
         restore_hw_offload().await;
         // Fresh boot: seed a stopped document so a stale value can't make status lie
         // before the first command. Drop the pre-document `service-started` marker.
-        write_state(&DataPathState::default()).await;
+        // Nothing is running yet, so a write failure is propagated rather than leaving
+        // a stale record behind.
+        write_data_path_state(DATA_PATH_STATE_FILE, &DataPathState::default()).await?;
         let _ = remove_file("/data/adb/kasumi-proxy/service-started").await;
         // Older versions recorded the core engine in a marker file.
         let _ = remove_file("/data/adb/kasumi-proxy/engine").await;
@@ -661,7 +665,8 @@ impl Platform for AndroidPlatform {
 
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         // Record the bring-up (no started_at yet) so teardown and the watchdog know
-        // what runs before the core is even up.
+        // what runs before the core is even up. Propagate the write: starting an
+        // untracked core would leave the watchdog and teardown blind to it.
         ks_info!(
             Area::Platform,
             "bringing the data path up: engine={:?} mode={:?} tun={:?}",
@@ -669,7 +674,9 @@ impl Platform for AndroidPlatform {
             plan.mode,
             plan.tun
         );
-        write_state(&plan.state(RunState::Connecting)).await;
+        write_data_path_state(DATA_PATH_STATE_FILE, &plan.state(RunState::Connecting))
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to record data-path state: {e}"))?;
         ensure_tun_node().await;
 
         let (bin, cfg, log) = core_files(plan.engine);
@@ -717,7 +724,7 @@ impl Platform for AndroidPlatform {
                 .map(|d| d.socks_port)
                 .filter(|&p| p != 0)
                 .unwrap_or(DEFAULT_LOCAL_SOCKS_PORT),
-            http_port: http_port().await,
+            http_port: kasumi_backend::state::http_port_or_default(read_settings().await.as_ref()),
             bypass_lan: true,
         };
         // The tethering watcher would re-install rules behind the teardown below.
@@ -730,12 +737,13 @@ impl Platform for AndroidPlatform {
         let _ = remove_file(TUN_IFACE_FILE).await;
         let _ = remove_file(TUN2_IFACE_FILE).await;
         // Match the helper binary the running data-path actually used (from the
-        // recorded document) so an engine switch never orphans the old helper. Stop it
+        // recorded document), or any known helper when the record is absent/stale,
+        // so an engine switch or corrupt record never orphans a live helper. Stop it
         // gracefully too: a sidecar sing-box removes the ip rule it added for its tun
         // only on a clean exit. Attempt both helpers even if the first fails.
-        let helper_bin = running_helper_bin().await;
-        let main_res = kill_if_running(TUN2SOCKS_PIDFILE, &[helper_bin.to_owned()], true).await;
-        let force_res = kill_if_running(TUN2SOCKS2_PIDFILE, &[helper_bin.to_owned()], true).await;
+        let helper_bins = running_helper_bins(read_state().await.as_ref());
+        let main_res = kill_if_running(TUN2SOCKS_PIDFILE, &helper_bins, true).await;
+        let force_res = kill_if_running(TUN2SOCKS2_PIDFILE, &helper_bins, true).await;
         match (main_res, force_res) {
             (Ok(()), Ok(())) => {}
             (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
@@ -746,7 +754,9 @@ impl Platform for AndroidPlatform {
         // Drop the pre-document `tun-engine` marker if an old version left one.
         let _ = remove_file("/data/adb/kasumi-proxy/run/tun-engine").await;
         if !opts.keep_service_state {
-            write_state(&DataPathState::default()).await;
+            // Teardown must not abort because the state record couldn't be cleared;
+            // the processes are already gone, which is the important part.
+            write_data_path_state_logged(DATA_PATH_STATE_FILE, &DataPathState::default()).await;
         }
         ks_info!(Area::Platform, "data path down");
         Ok(())
@@ -798,7 +808,9 @@ impl Platform for AndroidPlatform {
 
     async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
         let doc = read_state().await.unwrap_or_default();
-        let (socks_port, http_port, force_port) = doc.listening_ports(http_port().await);
+        let (socks_port, http_port, force_port) = doc.listening_ports(
+            kasumi_backend::state::http_port_or_default(read_settings().await.as_ref()),
+        );
         let running = match read_pid_record(PIDFILE).await {
             Some(record) => pid_record_matches_any(record, &core_bins()).await,
             None => false,
@@ -946,18 +958,39 @@ impl Platform for AndroidPlatform {
         if !pid_record_matches_any(core_record, &core_bins()).await {
             return Some(false);
         }
-        // An external-tun data-path also relies on its tun helpers; a native sing-box
-        // runs the tun itself. A helper the record expects must have a pid AND be
-        // alive — a missing pidfile (helper never spawned, e.g. its binary absent) is
-        // unhealthy, so the watchdog rebuilds it instead of leaving traffic
-        // black-holed in an unbridged tun.
-        let state = read_state().await.unwrap_or_default();
-        for spec in watched_helpers(&state) {
-            let Some(record) = read_pid_record(spec.pidfile).await else {
-                return Some(false);
-            };
-            if !pid_record_matches_bin(record, spec.bin).await {
-                return Some(false);
+        // The core is up; an external-tun data path also needs its helpers. A known
+        // record names the exact helpers. A missing/corrupt/stale record (e.g. a
+        // version bump across an upgrade) must not disable the check: a live helper
+        // pidfile proves one was started, and an xray core without any helper pidfile
+        // proves an external helper is missing (Android has no no-tun mode and xray
+        // never owns a tun natively).
+        let state = read_state().await;
+        match state {
+            Some(state) => {
+                for spec in watched_helpers(&state) {
+                    let Some(record) = read_pid_record(spec.pidfile).await else {
+                        return Some(false);
+                    };
+                    if !pid_record_matches_bin(record, spec.bin).await {
+                        return Some(false);
+                    }
+                }
+            }
+            None => {
+                let main = read_pid_record(TUN2SOCKS_PIDFILE).await;
+                let force = read_pid_record(TUN2SOCKS2_PIDFILE).await;
+                if main.is_some() || force.is_some() {
+                    for record in [main, force].into_iter().flatten() {
+                        if !pid_record_matches_any(record, &helper_bins()).await {
+                            return Some(false);
+                        }
+                    }
+                } else {
+                    let core_is_xray = pid_record_matches_bin(core_record, XRAY_BIN).await;
+                    if unknown_record_without_pidfile_needs_helper(core_is_xray) {
+                        return Some(false);
+                    }
+                }
             }
         }
         Some(true)
@@ -1221,5 +1254,26 @@ mod tests {
         let mut cfg = serde_json::json!({ "inbounds": [{ "type": "tun" }] });
         platform.tune_config(CoreEngine::Xray, &mut cfg);
         assert!(cfg["inbounds"][0].get("exclude_uid").is_none());
+    }
+
+    #[test]
+    fn unknown_record_without_pidfile_only_requires_helper_for_xray() {
+        // Android has no no-tun mode and xray never owns a tun natively, so a live
+        // xray core with no helper pidfile means the external helper is gone.
+        assert!(unknown_record_without_pidfile_needs_helper(true));
+        // A sing-box core may be running its own native tun with no helper. There
+        // is no on-disk marker that distinguishes that from a broken external-tun
+        // sing-box whose pidfile was lost, so this stays non-fatal.
+        assert!(!unknown_record_without_pidfile_needs_helper(false));
+    }
+
+    #[test]
+    fn running_helper_bins_falls_back_to_all_helpers_when_record_unknown() {
+        assert_eq!(running_helper_bins(None), helper_bins());
+        let hev = DataPathState {
+            tun: kasumi_core::data_path_state::TunSelection::Engine(TunEngine::Hev),
+            ..Default::default()
+        };
+        assert_eq!(running_helper_bins(Some(&hev)), vec![HEV_BIN.to_owned()]);
     }
 }
