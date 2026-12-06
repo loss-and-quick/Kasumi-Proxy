@@ -54,9 +54,17 @@ jobs:
             echo "Validating PR-pinned cores: xray $xray, sing-box $sb"
           else
             # Early warning: validate what the next release would bump TO.
+            # `gh release view` returns the newest STABLE release (pre-releases
+            # are excluded), which can sit on another line than the pin; the
+            # release itself resolves that through pick-singbox-bump.sh and
+            # keeps the pin, so validate through the same guard — testing the
+            # generators against a core line they are not written for is noise.
+            # shellcheck source=scripts/binary-versions.sh
+            . scripts/binary-versions.sh
             xray=$(gh release view --repo XTLS/Xray-core --json tagName -q .tagName)
-            sb=$(gh release view --repo SagerNet/sing-box --json tagName -q .tagName)
-            echo "Validating latest upstream cores: xray $xray, sing-box $sb"
+            sb_latest=$(gh release view --repo SagerNet/sing-box --json tagName -q .tagName)
+            sb=$(scripts/pick-singbox-bump.sh "$SINGBOX_VERSION" "$sb_latest")
+            echo "Validating next-release cores: xray $xray, sing-box $sb"
           fi
           echo "xray=$xray" >> "$GITHUB_OUTPUT"
           echo "singbox=$sb" >> "$GITHUB_OUTPUT"
