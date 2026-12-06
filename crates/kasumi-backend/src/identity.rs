@@ -167,45 +167,36 @@ fn app_scoped(machine_id: &str) -> String {
     hex(&mac.finalize().into_bytes()[..8])
 }
 
-/// A random id kept in `happ-device-id`, outside `app-state.json`, so restoring a backup on
-/// another device does not clone it. On the Linux desktop it is a UUID, as the fallback
-/// Happ desktop keeps when it has no machine id; elsewhere 16 hex digits, like an SSAID.
-async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
-    let path = platform.paths().happ_device_id();
-    let fits = |s: &str| {
-        if desktop {
-            s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()
-        } else {
-            is_hex16(s)
-        }
-    };
-    let existing = read_text(platform, &path)
-        .await
-        .map(|s| s.trim().to_owned());
+async fn get_or_create_id(
+    platform: &dyn Platform,
+    path: &std::path::Path,
+    fits: impl Fn(&str) -> bool,
+    generate: impl FnOnce() -> String,
+) -> String {
+    let existing = read_text(platform, path).await.map(|s| s.trim().to_owned());
     if let Some(id) = existing.as_deref().filter(|s| fits(s)) {
         return id.to_owned();
     }
-    let id = if desktop {
-        uuid::Uuid::new_v4().hyphenated().to_string()
-    } else {
-        hex(&Sha256::digest(uuid::Uuid::new_v4().as_bytes())[..8])
-    };
+    let id = generate();
     if existing.is_none() {
-        match platform.write_file_if_absent(&path, id.as_bytes()).await {
+        match platform.write_file_if_absent(path, id.as_bytes()).await {
             Ok(true) => return id,
             Ok(false) => {
-                let mut current = read_text(platform, &path).await;
-                for _ in 0..3 {
-                    if current.as_deref().is_some_and(|s| !s.is_empty()) {
-                        break;
+                // On the create_new fallback path another process may still be
+                // flushing the bytes; wait briefly until the content validates.
+                for attempt in 0..10 {
+                    if let Some(s) = read_text(platform, path)
+                        .await
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| fits(s))
+                    {
+                        return s;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    current = read_text(platform, &path).await;
+                    if attempt < 9 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
                 }
-                if let Some(s) = current.map(|s| s.trim().to_owned()).filter(|s| fits(s)) {
-                    return s;
-                }
-                if let Err(e) = write_text_atomic(platform, &path, &id).await {
+                if let Err(e) = write_text_atomic(platform, path, &id).await {
                     ks_warn!(Area::State, "writing {}: {e}", path.display());
                 }
                 return id;
@@ -216,53 +207,48 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
             }
         }
     }
-    if let Err(e) = write_text_atomic(platform, &path, &id).await {
+    if let Err(e) = write_text_atomic(platform, path, &id).await {
         ks_warn!(Area::State, "writing {}: {e}", path.display());
     }
     id
 }
 
+/// A random id kept in `happ-device-id`, outside `app-state.json`, so restoring a backup on
+/// another device does not clone it. On the Linux desktop it is a UUID, as the fallback
+/// Happ desktop keeps when it has no machine id; elsewhere 16 hex digits, like an SSAID.
+async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
+    let path = platform.paths().happ_device_id();
+    get_or_create_id(
+        platform,
+        &path,
+        |s| {
+            if desktop {
+                s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()
+            } else {
+                is_hex16(s)
+            }
+        },
+        || {
+            if desktop {
+                uuid::Uuid::new_v4().hyphenated().to_string()
+            } else {
+                hex(&Sha256::digest(uuid::Uuid::new_v4().as_bytes())[..8])
+            }
+        },
+    )
+    .await
+}
+
 /// Incy's random seed, a UUID without dashes, kept in `incy-seed` like `happ-device-id`.
 async fn incy_seed(platform: &dyn Platform) -> String {
     let path = platform.paths().incy_seed();
-    let fits = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let existing = read_text(platform, &path)
-        .await
-        .map(|s| s.trim().to_owned());
-    if let Some(seed) = existing.as_deref().filter(|s| fits(s)) {
-        return seed.to_owned();
-    }
-    let seed = uuid::Uuid::new_v4().simple().to_string();
-    if existing.is_none() {
-        match platform.write_file_if_absent(&path, seed.as_bytes()).await {
-            Ok(true) => return seed,
-            Ok(false) => {
-                let mut current = read_text(platform, &path).await;
-                for _ in 0..3 {
-                    if current.as_deref().is_some_and(|s| !s.is_empty()) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    current = read_text(platform, &path).await;
-                }
-                if let Some(s) = current.map(|s| s.trim().to_owned()).filter(|s| fits(s)) {
-                    return s;
-                }
-                if let Err(e) = write_text_atomic(platform, &path, &seed).await {
-                    ks_warn!(Area::State, "writing {}: {e}", path.display());
-                }
-                return seed;
-            }
-            Err(e) => {
-                ks_warn!(Area::State, "writing {}: {e}", path.display());
-                return seed;
-            }
-        }
-    }
-    if let Err(e) = write_text_atomic(platform, &path, &seed).await {
-        ks_warn!(Area::State, "writing {}: {e}", path.display());
-    }
-    seed
+    get_or_create_id(
+        platform,
+        &path,
+        |s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        || uuid::Uuid::new_v4().simple().to_string(),
+    )
+    .await
 }
 
 #[cfg(test)]
