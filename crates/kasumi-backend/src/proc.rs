@@ -3390,12 +3390,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_trusted_dir_rejects_nonexistent_path() {
         let err = verify_trusted_dir(Path::new("/no/such/kasumi-test-dir")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_trusted_dir_rejects_regular_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -3405,6 +3407,7 @@ mod tests {
         assert!(result.is_err(), "regular file must be rejected: {result:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_trusted_dir_rejects_writable_or_untrusted_dir() {
         let dir = tempfile::tempdir().unwrap();

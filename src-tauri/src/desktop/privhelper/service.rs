@@ -158,7 +158,11 @@ fn run_service(arguments: Vec<OsString>) -> anyhow::Result<()> {
     // SCM start arguments are supplied by an unprivileged caller granted
     // SERVICE_START. The privileged service must resolve its core directory from
     // its own install location, never from those arguments.
-    std::env::remove_var(ENV_BIN_DIR);
+    // SAFETY: apply_path_args runs once on the SCM ServiceMain thread during
+    // service startup, before the data-path runtime and worker threads exist.
+    unsafe {
+        std::env::remove_var(ENV_BIN_DIR);
+    }
     let owner = arg_value(&arguments, ARG_SESSION)
         .and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok()));
 
