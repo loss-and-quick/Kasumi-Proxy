@@ -47,7 +47,7 @@ use crate::net::{
     out_of_time,
 };
 use crate::platform::Platform;
-use crate::state::read_app_state;
+use crate::state::{StateWriteLock, read_app_state};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::updater::{self, LifecycleControl, now_ms};
@@ -86,11 +86,11 @@ fn fetch_timeout(sub: &Subscription) -> Duration {
 /// persistent map so a failed fetch backs off; `serialize` is the lifecycle lock
 /// shared with the command path so applies never interleave with a start/stop.
 /// `cookies` is the jar every subscription fetch shares.
-pub async fn tick(
+pub(crate) async fn tick(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
-    state_write: &Mutex<()>,
+    state_write: &StateWriteLock,
     cookies: &Arc<SubCookies>,
     last_attempt: &mut HashMap<String, i64>,
     on_applied: &(dyn Fn(SubAppliedEvent) + Send + Sync),
@@ -183,11 +183,11 @@ pub async fn tick(
 /// thrown, so the UI surfaces them by reloading; a missing subscription is a hard
 /// error. The fetch runs outside the serializer (it takes seconds); only the apply
 /// holds the lock, exactly like the headless tick.
-pub async fn update_subscription(
+pub(crate) async fn update_subscription(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
-    state_write: &Mutex<()>,
+    state_write: &StateWriteLock,
     cookies: &Arc<SubCookies>,
     sub_id: &str,
 ) -> Result<AppState, String> {
@@ -228,28 +228,31 @@ pub async fn update_subscription(
             drop(_g);
             match applied {
                 Some(next) => Ok(next),
-                None => read_app_state(platform)
-                    .await
-                    .ok_or_else(|| "state unavailable after apply".into()),
+                None => {
+                    let _write = state_write.lock().await;
+                    read_app_state(platform)
+                        .await
+                        .ok_or_else(|| "state unavailable after apply".into())
+                }
             }
         }
         Err(e) => record_and_reload(platform, serialize, state_write, sub_id, e).await,
     }
 }
 
-/// Record a soft failure on the subscription and return the reloaded state.
+/// Record a soft failure on the subscription and return the persisted state.
 async fn record_and_reload(
     platform: &dyn Platform,
     serialize: &Mutex<()>,
-    state_write: &Mutex<()>,
+    state_write: &StateWriteLock,
     sub_id: &str,
     e: SubFetchError,
 ) -> Result<AppState, String> {
-    {
+    let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &e).await;
-    }
-    read_app_state(platform).await.ok_or(e.message)
+        record_error(platform, state_write, sub_id, &e).await
+    };
+    state.ok_or(e.message)
 }
 
 /// A failed update: the message for the log, the kind for the UI to translate.
@@ -563,7 +566,7 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
 async fn apply(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
-    state_write: &Mutex<()>,
+    state_write: &StateWriteLock,
     sub: &Subscription,
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
@@ -643,7 +646,7 @@ async fn apply(
     let refreshed = out.refreshed_ids;
     // Same write tail as the intent path: run the write-side chain (invariants) then
     // persist. Keeps the chain the single enforcement point across save and fetch.
-    let _ = crate::commands::persist_with_chain(platform, &current, &mut next).await;
+    let _ = crate::commands::persist_with_chain(platform, &current, &mut next, &write).await;
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
         if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live).await {
@@ -725,17 +728,15 @@ fn config_changed(
 
 async fn record_error(
     platform: &dyn Platform,
-    state_write: &Mutex<()>,
+    state_write: &StateWriteLock,
     sub_id: &str,
     e: &SubFetchError,
-) {
+) -> Option<AppState> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
-    let _write = state_write.lock().await;
-    let Some(prev) = read_app_state(platform).await else {
-        return;
-    };
+    let write = state_write.lock().await;
+    let prev = read_app_state(platform).await?;
     if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return;
+        return Some(prev);
     }
     let mut next = prev.clone();
     for x in next.subscriptions.iter_mut() {
@@ -751,7 +752,10 @@ async fn record_error(
             }
         }
     }
-    let _ = crate::commands::persist_with_chain(platform, &prev, &mut next).await;
+    match crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
+        Ok(()) => Some(next),
+        Err(_) => read_app_state(platform).await,
+    }
 }
 
 #[cfg(test)]
@@ -870,7 +874,7 @@ mod tests {
             &p,
             &lc,
             &serialize,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &jar(),
             &mut last,
             &|_| {},
@@ -916,7 +920,7 @@ mod tests {
         let next = apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop_changed],
             None,
@@ -971,7 +975,7 @@ mod tests {
         let next = apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop_changed],
             None,
@@ -1010,7 +1014,7 @@ mod tests {
         apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop_changed],
             None,
@@ -1046,9 +1050,17 @@ mod tests {
         let mut fresh = sample_vless();
         fresh.meta_mut().id = "fresh".into();
         let lc = RecordingLifecycle::running("old");
-        let next = apply(&p, &lc, &Mutex::new(()), &stored, vec![fresh], None, false)
-            .await
-            .expect("apply succeeds");
+        let next = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fresh],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
 
         // The running profile's replacement is started, not stopped.
         assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"fresh\")"]);
@@ -1081,7 +1093,7 @@ mod tests {
         let next = apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &state.subscriptions[0],
             vec![fresh],
             None,
@@ -1122,7 +1134,7 @@ mod tests {
         apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &state.subscriptions[0],
             vec![fresh],
             None,
@@ -1154,7 +1166,7 @@ mod tests {
         apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &state.subscriptions[0],
             vec![fresh],
             None,
@@ -1188,7 +1200,7 @@ mod tests {
         apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &state.subscriptions[0],
             vec![fresh],
             None,
@@ -1207,7 +1219,7 @@ mod tests {
         write_app_state(&p, &default_app_state()).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
-        let err = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "nope")
+        let err = update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "nope")
             .await
             .unwrap_err();
         assert!(err.contains("subscription not found"));
@@ -1222,9 +1234,10 @@ mod tests {
         write_app_state(&p, &state).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
-        let returned = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "s1")
-            .await
-            .unwrap();
+        let returned =
+            update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
+                .await
+                .unwrap();
         assert!(returned.subscriptions[0].last_error.is_some());
         assert!(lc.calls.lock().unwrap().is_empty());
     }
@@ -1237,9 +1250,10 @@ mod tests {
         write_app_state(&p, &state).await.unwrap();
         let lc = RecordingLifecycle::new();
         let serialize = Mutex::new(());
-        let returned = update_subscription(&p, &lc, &serialize, &Mutex::new(()), &jar(), "s1")
-            .await
-            .unwrap();
+        let returned =
+            update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
+                .await
+                .unwrap();
         assert_eq!(
             returned.subscriptions[0].last_error.as_deref(),
             Some("subscription URL is required")
@@ -1519,7 +1533,7 @@ mod tests {
                     &p,
                     &lifecycle(),
                     &Mutex::new(()),
-                    &Mutex::new(()),
+                    &StateWriteLock::new(),
                     &cookies,
                     id,
                 )
@@ -1550,7 +1564,7 @@ mod tests {
                 &p,
                 &lifecycle(),
                 &Mutex::new(()),
-                &Mutex::new(()),
+                &StateWriteLock::new(),
                 &cookies,
                 "s1",
             )
@@ -1591,7 +1605,7 @@ mod tests {
             p,
             &lifecycle(),
             &Mutex::new(()),
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &jar(),
             "s1",
         )
@@ -1745,7 +1759,7 @@ mod tests {
             &p,
             &lifecycle(),
             &Mutex::new(()),
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &jar(),
             &mut HashMap::new(),
             &|_| {},
@@ -1960,9 +1974,16 @@ mod tests {
 
         // The core dials the first fetched profile, as a started service would.
         let lc = RecordingLifecycle::running(&running);
-        update_subscription(&p, &lc, &Mutex::new(()), &Mutex::new(()), &jar(), "s1")
-            .await
-            .unwrap();
+        update_subscription(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &jar(),
+            "s1",
+        )
+        .await
+        .unwrap();
         let mut calls = lc.calls.lock().unwrap().clone();
         calls.retain(|c| !c.starts_with("saved"));
         calls
@@ -2349,7 +2370,7 @@ mod tests {
         let after_first = apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &sub_before,
             mapped_first,
             None,
@@ -2369,7 +2390,7 @@ mod tests {
         let after_second = apply(
             &p,
             &lc,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &sub_after,
             mapped_second,
             None,
@@ -2409,9 +2430,17 @@ mod tests {
         );
 
         let lc = RecordingLifecycle::new();
-        let after = apply(&p, &lc, &Mutex::new(()), &stored_sub, mapped, None, false)
-            .await
-            .expect("apply succeeds");
+        let after = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored_sub,
+            mapped,
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
         assert_eq!(
             after
                 .profiles
@@ -2449,9 +2478,17 @@ mod tests {
         let other = sub("s1", "u");
         let mapped = map_fetched_subscription_profiles(&[node], &other, &profile_filter_regex(""));
         assert!(
-            apply(&p, &lc(), &Mutex::new(()), &other, mapped, None, false)
-                .await
-                .is_some()
+            apply(
+                &p,
+                &lc(),
+                &StateWriteLock::new(),
+                &other,
+                mapped,
+                None,
+                false,
+            )
+            .await
+            .is_some()
         );
         assert!(
             APPLY_PAUSE.lock().unwrap().is_some(),
@@ -2466,7 +2503,16 @@ mod tests {
             map_fetched_subscription_profiles(&[node2], &armed, &profile_filter_regex(""));
         let applying = async {
             let lc = lc();
-            apply(&p, &lc, &Mutex::new(()), &armed, mapped2, None, false).await
+            apply(
+                &p,
+                &lc,
+                &StateWriteLock::new(),
+                &armed,
+                mapped2,
+                None,
+                false,
+            )
+            .await
         };
         let releasing = async {
             tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
@@ -2517,9 +2563,17 @@ mod tests {
         let mapped =
             map_fetched_subscription_profiles(&[fresh], &stored, &profile_filter_regex(""));
         let lc = RecordingLifecycle::new();
-        let after = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
-            .await
-            .expect("apply succeeds");
+        let after = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            mapped,
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
         let chained = after
             .profiles
             .iter()
@@ -2554,9 +2608,17 @@ mod tests {
             &profile_filter_regex(""),
         );
         let lc = RecordingLifecycle::new();
-        let mut backend = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
-            .await
-            .expect("apply succeeds");
+        let mut backend = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            mapped,
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
 
         let wasm = kasumi_wasm::dispatch_json_str(
             &serde_json::json!({
@@ -2641,9 +2703,17 @@ mod tests {
         );
 
         let lc = RecordingLifecycle::new();
-        let next = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
-            .await
-            .expect("apply succeeds");
+        let next = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            mapped,
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
     }
@@ -2677,9 +2747,17 @@ mod tests {
         let mapped =
             map_fetched_subscription_profiles(&[fresh], &stored, &profile_filter_regex(""));
         let lc = RecordingLifecycle::new();
-        let after = apply(&p, &lc, &Mutex::new(()), &stored, mapped, None, false)
-            .await
-            .expect("apply succeeds");
+        let after = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            mapped,
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
         let ids: Vec<&str> = after
             .profiles
             .iter()
@@ -2715,7 +2793,7 @@ mod tests {
         let next0 = apply(
             &p,
             &lc0,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop.clone()],
             None,
@@ -2738,7 +2816,7 @@ mod tests {
         let next1 = apply(
             &p,
             &lc1,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop_same],
             None,
@@ -2762,7 +2840,7 @@ mod tests {
         let next2 = apply(
             &p,
             &lc2,
-            &Mutex::new(()),
+            &StateWriteLock::new(),
             &stored,
             vec![hop_changed],
             None,
@@ -2783,9 +2861,17 @@ mod tests {
         other.meta_mut().id = "other".into();
         other.meta_mut().remarks = "Other".into();
         let lc3 = RecordingLifecycle::running("manual");
-        let next3 = apply(&p, &lc3, &Mutex::new(()), &stored, vec![other], None, false)
-            .await
-            .expect("apply succeeds");
+        let next3 = apply(
+            &p,
+            &lc3,
+            &StateWriteLock::new(),
+            &stored,
+            vec![other],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
         let manual3 = next3
             .profiles
             .iter()

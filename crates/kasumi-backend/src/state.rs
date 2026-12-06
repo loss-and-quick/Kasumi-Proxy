@@ -12,6 +12,23 @@ use serde_json::Value;
 use crate::fsjson::{read_json, try_read_json, write_json_atomic};
 use crate::platform::Platform;
 
+/// Serializes every persisted-state writer (and split-file reader) so concurrent
+/// read-modify-write cycles cannot overwrite each other or observe torn files.
+pub(crate) struct StateWriteLock(tokio::sync::Mutex<()>);
+
+/// Proof that the caller holds [`StateWriteLock`] across its read-modify-write.
+pub(crate) struct StateWriteGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+
+impl StateWriteLock {
+    pub(crate) fn new() -> Self {
+        Self(tokio::sync::Mutex::new(()))
+    }
+
+    pub(crate) async fn lock(&self) -> StateWriteGuard<'_> {
+        StateWriteGuard(self.0.lock().await)
+    }
+}
+
 /// Read the split app-state + profiles pair as one [`AppState`], returning
 /// `Ok(None)` only when neither file exists on disk, and `Err` when either file
 /// cannot be read, is invalid JSON, or fails schema migration/deserialization.

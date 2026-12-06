@@ -335,6 +335,7 @@ impl Service {
                     &*this.platform,
                     this.as_ref(),
                     &this.serialize,
+                    &this.state_write,
                     &mut attempts,
                     &on_updated,
                 )

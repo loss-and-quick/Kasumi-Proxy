@@ -25,6 +25,7 @@ use kasumi_core::mutate::{Backup, MutationIntent};
 
 use crate::commands::{self, BackupRestored, Command, CommandError, Response};
 use crate::platform::Platform;
+use crate::state::StateWriteLock;
 use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
@@ -38,9 +39,10 @@ pub struct Service {
     platform: Arc<dyn Platform>,
     /// The single in-flight lifecycle chain; held across a start/stop/restart.
     serialize: Mutex<()>,
-    /// Serializes `Mutate` writes so two concurrent edits (both transports dispatch
-    /// each command on its own task) can't read-modify-write over each other.
-    state_write: Mutex<()>,
+    /// Serializes every persisted-state writer (and split-file reader) so
+    /// concurrent edits and background updaters cannot read-modify-write over each
+    /// other or observe torn files.
+    state_write: StateWriteLock,
     events: broadcast::Sender<PushFrame>,
     /// Installed core version labels, probed once at construction.
     cores: crate::platform::InstalledCores,
@@ -97,7 +99,7 @@ impl Service {
         Arc::new(Self {
             platform,
             serialize: Mutex::new(()),
-            state_write: Mutex::new(()),
+            state_write: StateWriteLock::new(),
             events,
             cores,
             sub_attempts: Mutex::new(HashMap::new()),
@@ -133,8 +135,8 @@ impl Service {
             Command::Mutate { intent } => {
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
-                let _g = self.state_write.lock().await;
-                let state = commands::run_mutation(&*self.platform, &intent).await?;
+                let write = self.state_write.lock().await;
+                let state = commands::run_mutation(&*self.platform, &intent, &write).await?;
                 // A mutation never restarts the data path; instead compare what
                 // runs against what the new state would start (still under the
                 // lock so a concurrent edit can't interleave its own recompute).
@@ -142,7 +144,7 @@ impl Service {
                 Ok(Response::State(Box::new(state)))
             }
             Command::ImportBackup { backup, mode } => {
-                let _g = self.state_write.lock().await;
+                let write = self.state_write.lock().await;
                 let Backup {
                     state: incoming,
                     skipped_profiles,
@@ -151,7 +153,7 @@ impl Service {
                     incoming: Box::new(incoming),
                     mode,
                 };
-                let state = commands::run_mutation(&*self.platform, &intent).await?;
+                let state = commands::run_mutation(&*self.platform, &intent, &write).await?;
                 self.refresh_pending_restart(&state).await;
                 Ok(Response::BackupRestored(Box::new(BackupRestored {
                     state,
@@ -205,7 +207,15 @@ impl Service {
                 }
                 Ok(Response::Probe(verdict.into()))
             }
-            cmd @ (Command::ReadState | Command::ResolveRoutes | Command::SubOwnership { .. }) => {
+            cmd @ (Command::ReadState
+            | Command::ResolveRoutes
+            | Command::SubOwnership { .. }
+            | Command::CheckReadiness { .. }
+            | Command::DumpConfig { .. }
+            | Command::ResolveRequestIdentity { .. }
+            | Command::ResolveCores { .. }
+            | Command::ChainCandidates { .. }
+            | Command::ChainConflicts { .. }) => {
                 let _g = self.state_write.lock().await;
                 commands::dispatch(&*self.platform, cmd).await
             }
