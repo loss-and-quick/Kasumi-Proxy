@@ -101,22 +101,27 @@ pub fn orphaned_tun_rules(listing: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Build the config for `profile_id` (else the active profile), write it, and return
-/// the exact [`CoreConfig`] that was written, whose plan the platform starts — the
-/// in-memory baseline a running data path is later diffed against (the on-disk file
-/// may be tuned further after start) — and the id of the profile it was built from.
+/// Build the config for `profile_id` (else the active profile) from one state
+/// snapshot, write it, and return the exact [`CoreConfig`] that was written, whose
+/// plan the platform starts — the in-memory baseline a running data path is later
+/// diffed against (the on-disk file may be tuned further after start) — and the id
+/// of the profile it was built from. The active id and the built config come from
+/// the same snapshot so a concurrent mutation cannot invalidate the selection
+/// between them.
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::read_state_shell_on(platform).await;
+    let state = crate::state::read_app_state(platform)
+        .await
+        .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| state.as_ref().and_then(|s| s.active_id.clone()))
+        .or_else(|| state.active_id.clone())
         .unwrap_or_default();
-    let built = build_profile_config(platform, &id).await?;
+    let built = build_profile_config(platform, &state, &id)?;
     // The plan names the profile it runs, so the shell records it with the data path
     // and a later process can tell what the core dials.
     let built = CoreConfig {

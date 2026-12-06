@@ -657,47 +657,58 @@ async fn apply(
             );
         }
     }
-    // The state is written: the lifecycle tail takes its own locks and must not be
-    // entered holding this one.
-    drop(write);
-
-    // The restart is about the core, not about the selection: a switch the user saved
-    // but has not started stays theirs, and a refresh that leaves the running profile
-    // as it was must not interrupt it.
-    let mut restarted = false;
-    if let Some(running_id) = lifecycle.running_profile_id().await {
-        // Where the profile the core dials points after the refresh: the same map that
-        // renames this subscription's re-created profiles, so an equivalent fetch moves
-        // the core to the replacement instead of leaving it on an id that is gone.
-        let next_id = refreshed
-            .get(&running_id)
-            .cloned()
-            .unwrap_or_else(|| Some(running_id.clone()))
-            .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
-        // A replacement under a new id is a restart even when the build is identical —
-        // the core has to be started from the profile that now stands for it — unless
-        // that profile is the selection, which the status hands the running core to
-        // without a reconnect.
-        let moved = next_id.as_deref() != Some(running_id.as_str())
-            && current.active_id.as_deref() != Some(running_id.as_str());
-        if moved
-            || config_changed(
-                &current,
-                &running_id,
-                &next,
-                next_id.as_deref(),
-                platform.host_traits(),
-            )
-        {
-            restarted = true;
-            let _ = match &next_id {
-                Some(id) => lifecycle.restart(Some(id.clone())).await,
-                None => lifecycle.stop().await,
-            };
+    // The refresh is judged while the write guard still proves `next` is the
+    // persisted state: judged after its release, a stale `next` could clear a
+    // pending restart a save in the gap had just set. Acting on the verdict
+    // (restart/stop) waits for the release — the lifecycle path takes its own
+    // locks and must not be entered holding this one.
+    //
+    // The restart is about the core, not about the selection: a switch the user
+    // saved but has not started stays theirs, and a refresh that leaves the
+    // running profile as it was must not interrupt it.
+    let restart_to = match lifecycle.running_profile_id().await {
+        Some(running_id) => {
+            // Where the profile the core dials points after the refresh: the same map
+            // that renames this subscription's re-created profiles, so an equivalent
+            // fetch moves the core to the replacement instead of leaving it on an id
+            // that is gone.
+            let next_id = refreshed
+                .get(&running_id)
+                .cloned()
+                .unwrap_or_else(|| Some(running_id.clone()))
+                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+            // A replacement under a new id is a restart even when the build is
+            // identical — the core has to be started from the profile that now stands
+            // for it — unless that profile is the selection, which the status hands
+            // the running core to without a reconnect.
+            let moved = next_id.as_deref() != Some(running_id.as_str())
+                && current.active_id.as_deref() != Some(running_id.as_str());
+            if moved
+                || config_changed(
+                    &current,
+                    &running_id,
+                    &next,
+                    next_id.as_deref(),
+                    platform.host_traits(),
+                )
+            {
+                Some(next_id)
+            } else {
+                lifecycle.note_state_saved(&next).await;
+                None
+            }
         }
-    }
-    if !restarted {
-        lifecycle.note_state_saved(&next).await;
+        None => {
+            lifecycle.note_state_saved(&next).await;
+            None
+        }
+    };
+    drop(write);
+    if let Some(next_id) = restart_to {
+        let _ = match &next_id {
+            Some(id) => lifecycle.restart(Some(id.clone())).await,
+            None => lifecycle.stop().await,
+        };
     }
     Some(next)
 }
@@ -836,6 +847,68 @@ mod tests {
             let active = state.active_id.as_deref().unwrap_or("-");
             self.calls.lock().unwrap().push(format!("saved:{active}"));
         }
+    }
+
+    /// Records whether `note_state_saved` ran while the caller still held the
+    /// state-write guard: judged after the release, a stale snapshot could clear
+    /// a pending restart a save in the gap had just set.
+    struct GuardAssertingLifecycle {
+        state_write: Arc<StateWriteLock>,
+        saved_under_guard: StdMutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LifecycleControl for GuardAssertingLifecycle {
+        async fn start(&self, _id: Option<String>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn restart(&self, _id: Option<String>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn reload_app_filter(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn note_state_saved(&self, _state: &AppState) {
+            self.saved_under_guard
+                .lock()
+                .unwrap()
+                .push(self.state_write.is_locked());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_saved_refresh_is_judged_under_the_write_guard() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        write_app_state(&p, &state).await.unwrap();
+
+        let mut profile = sample_vless();
+        profile.meta_mut().id = "fresh".into();
+        profile.meta_mut().sub_id = Some("s1".into());
+
+        let state_write = Arc::new(StateWriteLock::new());
+        let lc = GuardAssertingLifecycle {
+            state_write: Arc::clone(&state_write),
+            saved_under_guard: StdMutex::new(vec![]),
+        };
+        // Nothing runs, so the refresh takes the note_state_saved path.
+        apply(
+            &p,
+            &lc,
+            &state_write,
+            &sub("s1", "u"),
+            vec![profile],
+            None,
+            false,
+        )
+        .await
+        .expect("apply succeeds");
+
+        assert_eq!(*lc.saved_under_guard.lock().unwrap(), vec![true]);
     }
 
     #[test]

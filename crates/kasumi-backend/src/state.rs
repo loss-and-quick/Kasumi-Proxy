@@ -27,6 +27,13 @@ impl StateWriteLock {
     pub(crate) async fn lock(&self) -> StateWriteGuard<'_> {
         StateWriteGuard(self.0.lock().await)
     }
+
+    /// Whether a guard is currently held, for tests asserting a caller runs
+    /// under the lock.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.0.try_lock().is_err()
+    }
 }
 
 /// Read the split app-state + profiles pair as one [`AppState`], returning

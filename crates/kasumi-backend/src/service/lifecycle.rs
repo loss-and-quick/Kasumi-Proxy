@@ -196,7 +196,7 @@ impl Service {
         // A state that can't build (e.g. the active profile was just removed or
         // switched to an unbuildable fallback) still leaves the running core stale
         // when the running profile is gone or no longer active.
-        let Ok(next_cfg) = commands::build_profile_config(&*self.platform, active_id).await else {
+        let Ok(next_cfg) = commands::build_profile_config(&*self.platform, state, active_id) else {
             if (running_missing || active_id != running.profile_id)
                 && self.set_pending_restart(true)
             {
