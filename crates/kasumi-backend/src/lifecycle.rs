@@ -111,12 +111,15 @@ pub fn orphaned_tun_rules(listing: &str) -> Vec<Vec<String>> {
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::try_read_app_state(platform)
-        .await
-        .map_err(CommandError)?
-        .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
+    let state = match state_write {
+        Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
+        None => crate::state::try_read_app_state(platform).await,
+    }
+    .map_err(CommandError)?
+    .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -633,7 +636,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
         assert!(!err.0.contains("app-state not found"), "{err}");
     }
@@ -677,7 +680,7 @@ mod tests {
             .unwrap();
 
         // No explicit id → uses active_id.
-        let (built, built_id) = resolve_and_write_config(&p, None).await.unwrap();
+        let (built, built_id) = resolve_and_write_config(&p, None, None).await.unwrap();
         assert_eq!(built_id, id);
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
@@ -853,13 +856,13 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
         assert!(err.0.contains("geosite.dat"));
 
         // If the geo file exists, it succeeds.
         tokio::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo")
             .await
             .unwrap();
-        assert!(resolve_and_write_config(&p, None).await.is_ok());
+        assert!(resolve_and_write_config(&p, None, None).await.is_ok());
     }
 }

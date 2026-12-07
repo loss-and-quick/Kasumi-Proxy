@@ -239,9 +239,9 @@ impl Service {
             | Command::ChainCandidates { .. }
             | Command::ChainConflicts { .. }) => {
                 let _g = self.state_write.lock().await;
-                commands::dispatch(&*self.platform, cmd).await
+                commands::dispatch(&*self.platform, &self.state_write, cmd).await
             }
-            other => commands::dispatch(&*self.platform, other).await,
+            other => commands::dispatch(&*self.platform, &self.state_write, other).await,
         }
     }
 

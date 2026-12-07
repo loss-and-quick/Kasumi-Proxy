@@ -23,7 +23,10 @@ const REQUEST_ID: i64 = 1;
 pub async fn status(platform: &dyn Platform, timeout: Duration) -> Result<Response, CommandError> {
     match ask_daemon_status(&platform.paths().ws_info, timeout).await {
         Some(resp) => Ok(resp),
-        None => dispatch(platform, Command::Status).await,
+        None => {
+            let lock = kasumi_backend::state::StateWriteLock::new();
+            dispatch(platform, &lock, Command::Status).await
+        }
     }
 }
 
