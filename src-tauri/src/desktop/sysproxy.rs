@@ -290,10 +290,14 @@ mod linux {
         if !ensure_backup().await {
             return Err("OS proxy snapshot failed; proxy not applied".to_string());
         }
-        gsettings_manual(socks_port, http_port).await;
-        kde_manual(socks_port, http_port).await;
-        env_apply(socks_port, http_port).await;
-        Ok(())
+        let mut ok = gsettings_manual(socks_port, http_port).await;
+        ok &= kde_manual(socks_port, http_port).await;
+        ok &= env_apply(socks_port, http_port).await;
+        if ok {
+            Ok(())
+        } else {
+            Err("one or more OS proxy writes failed".to_string())
+        }
     }
 
     /// Point the OS at a PAC auto-config URL (`pac` mode). Env vars can't express a
@@ -302,10 +306,14 @@ mod linux {
         if !ensure_backup().await {
             return Err("OS proxy snapshot failed; proxy not applied".to_string());
         }
-        gsettings_auto(pac_url).await;
-        kde_pac(pac_url).await;
-        env_clear().await;
-        Ok(())
+        let mut ok = gsettings_auto(pac_url).await;
+        ok &= kde_pac(pac_url).await;
+        ok &= env_clear().await;
+        if ok {
+            Ok(())
+        } else {
+            Err("one or more OS proxy writes failed".to_string())
+        }
     }
 
     /// Restore the pre-app OS proxy from the ownership record and drop it; with no
@@ -435,44 +443,48 @@ mod linux {
         code == 0 && out.lines().any(|l| l.trim() == "org.gnome.system.proxy")
     }
 
-    async fn gsettings(args: &[&str]) {
+    async fn gsettings(args: &[&str]) -> bool {
         let mut argv = vec!["gsettings", "set"];
         argv.extend_from_slice(args);
-        silent(&argv).await;
+        silent(&argv).await == 0
     }
 
-    async fn gsettings_manual(socks_port: u16, http_port: u16) {
+    async fn gsettings_manual(socks_port: u16, http_port: u16) -> bool {
         if !gnome_schema_present().await {
-            return;
+            return true;
         }
         let http = http_port.to_string();
         let socks = socks_port.to_string();
-        gsettings(&["org.gnome.system.proxy", "mode", "manual"]).await;
+        let mut ok = true;
+        ok &= gsettings(&["org.gnome.system.proxy", "mode", "manual"]).await;
         for schema in [
             "org.gnome.system.proxy.http",
             "org.gnome.system.proxy.https",
         ] {
-            gsettings(&[schema, "host", HOST]).await;
-            gsettings(&[schema, "port", &http]).await;
+            ok &= gsettings(&[schema, "host", HOST]).await;
+            ok &= gsettings(&[schema, "port", &http]).await;
         }
-        gsettings(&["org.gnome.system.proxy.socks", "host", HOST]).await;
-        gsettings(&["org.gnome.system.proxy.socks", "port", &socks]).await;
-        gsettings(&["org.gnome.system.proxy", "ignore-hosts", IGNORE_GNOME]).await;
+        ok &= gsettings(&["org.gnome.system.proxy.socks", "host", HOST]).await;
+        ok &= gsettings(&["org.gnome.system.proxy.socks", "port", &socks]).await;
+        ok &= gsettings(&["org.gnome.system.proxy", "ignore-hosts", IGNORE_GNOME]).await;
+        ok
     }
 
-    async fn gsettings_auto(pac_url: &str) {
+    async fn gsettings_auto(pac_url: &str) -> bool {
         if !gnome_schema_present().await {
-            return;
+            return true;
         }
-        gsettings(&["org.gnome.system.proxy", "mode", "auto"]).await;
-        gsettings(&["org.gnome.system.proxy", "autoconfig-url", pac_url]).await;
+        let mut ok = true;
+        ok &= gsettings(&["org.gnome.system.proxy", "mode", "auto"]).await;
+        ok &= gsettings(&["org.gnome.system.proxy", "autoconfig-url", pac_url]).await;
+        ok
     }
 
-    async fn gsettings_none() {
+    async fn gsettings_none() -> bool {
         if !gnome_schema_present().await {
-            return;
+            return true;
         }
-        gsettings(&["org.gnome.system.proxy", "mode", "none"]).await;
+        gsettings(&["org.gnome.system.proxy", "mode", "none"]).await
     }
 
     /// Capture the gsettings proxy keys, or `None` when the schema is absent.
@@ -564,33 +576,38 @@ mod linux {
             .any(|dir| std::path::Path::new(dir).join(bin).exists())
     }
 
-    async fn kde_manual(socks_port: u16, http_port: u16) {
+    async fn kde_manual(socks_port: u16, http_port: u16) -> bool {
         let Some(w) = (is_kde().then(kde_writer)).flatten() else {
-            return;
+            return true;
         };
-        kde(w, "ProxyType", "1").await;
-        kde(w, "httpProxy", &format!("http://{HOST} {http_port}")).await;
-        kde(w, "httpsProxy", &format!("http://{HOST} {http_port}")).await;
-        kde(w, "socksProxy", &format!("socks://{HOST} {socks_port}")).await;
-        kde(w, "NoProxyFor", IGNORE_KDE).await;
+        let mut ok = true;
+        ok &= kde(w, "ProxyType", "1").await == 0;
+        ok &= kde(w, "httpProxy", &format!("http://{HOST} {http_port}")).await == 0;
+        ok &= kde(w, "httpsProxy", &format!("http://{HOST} {http_port}")).await == 0;
+        ok &= kde(w, "socksProxy", &format!("socks://{HOST} {socks_port}")).await == 0;
+        ok &= kde(w, "NoProxyFor", IGNORE_KDE).await == 0;
         kde_reparse().await;
+        ok
     }
 
-    async fn kde_pac(pac_url: &str) {
+    async fn kde_pac(pac_url: &str) -> bool {
         let Some(w) = (is_kde().then(kde_writer)).flatten() else {
-            return;
+            return true;
         };
-        kde(w, "ProxyType", "2").await;
-        kde(w, "Proxy Config Script", pac_url).await;
+        let mut ok = true;
+        ok &= kde(w, "ProxyType", "2").await == 0;
+        ok &= kde(w, "Proxy Config Script", pac_url).await == 0;
         kde_reparse().await;
+        ok
     }
 
-    async fn kde_none() {
+    async fn kde_none() -> bool {
         let Some(w) = (is_kde().then(kde_writer)).flatten() else {
-            return;
+            return true;
         };
-        kde(w, "ProxyType", "0").await;
+        let ok = kde(w, "ProxyType", "0").await == 0;
         kde_reparse().await;
+        ok
     }
 
     async fn kde(writer: &str, key: &str, value: &str) -> i32 {
@@ -685,7 +702,10 @@ mod linux {
 
     /// Persist the proxy env vars (`environment.d`, survives re-login) and push them
     /// live into the running session (systemd user manager + D-Bus activation env).
-    async fn env_apply(socks_port: u16, http_port: u16) {
+    async fn env_apply(socks_port: u16, http_port: u16) -> bool {
+        if !which("systemctl") {
+            return true;
+        }
         let http_url = format!("http://{HOST}:{http_port}");
         let socks_url = format!("socks5://{HOST}:{socks_port}");
         let assigns = [
@@ -707,20 +727,27 @@ mod linux {
         }
 
         let refs: Vec<&str> = assigns.iter().map(String::as_str).collect();
-        run_with(&["systemctl", "--user", "set-environment"], &refs).await;
-        run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        let mut ok = true;
+        ok &= run_with(&["systemctl", "--user", "set-environment"], &refs).await;
+        ok &= run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        ok
     }
 
     /// Remove the persistent file and unset the vars in the live session. D-Bus can't
     /// truly unset, so it gets the vars emptied; systemd does the real unset.
-    async fn env_clear() {
+    async fn env_clear() -> bool {
         if let Some(path) = env_file() {
             let _ = std::fs::remove_file(path);
         }
-        run_with(&["systemctl", "--user", "unset-environment"], ENV_KEYS).await;
+        if !which("systemctl") {
+            return true;
+        }
+        let mut ok = true;
+        ok &= run_with(&["systemctl", "--user", "unset-environment"], ENV_KEYS).await;
         let empties: Vec<String> = ENV_KEYS.iter().map(|k| format!("{k}=")).collect();
         let refs: Vec<&str> = empties.iter().map(String::as_str).collect();
-        run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        ok &= run_with(&["dbus-update-activation-environment", "--systemd"], &refs).await;
+        ok
     }
 
     /// Capture the live-session values of the proxy env vars we clobber. The
@@ -752,6 +779,12 @@ mod linux {
     /// environment (which can only empty, not unset).
     async fn restore_env(snap: Option<&[Kv]>) -> bool {
         let Some(snap) = snap else {
+            // The env layer was not snapshotted (e.g. no systemd user manager), but a
+            // stale env file may still exist from a previous apply. Remove it so Stop
+            // does not leave proxy vars behind for a future login.
+            if let Some(path) = env_file() {
+                let _ = std::fs::remove_file(path);
+            }
             return true;
         };
         if let Some(path) = env_file() {

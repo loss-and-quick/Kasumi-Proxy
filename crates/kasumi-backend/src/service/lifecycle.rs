@@ -129,11 +129,24 @@ impl Service {
                         }
                     }
                 };
+                let applied_mode = built.plan.mode;
                 self.note_data_path_started(built, profile_id);
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
                 } else {
-                    self.pending_restart.store(true, Ordering::SeqCst);
+                    // The OS proxy was already cleared at the start of this command and the
+                    // new apply failed, so the live OS state is not `applied_mode`. Record the
+                    // cleared state to keep the baseline honest; pending_restart stays set so a
+                    // later selection retries instead of being treated as a no-op.
+                    if let Some(running) = self.running_config.lock().unwrap().as_mut() {
+                        running.config.plan.mode = ProxyMode::ProxyOnly;
+                    }
+                    if applied_mode != ProxyMode::ProxyOnly {
+                        self.pending_restart.store(true, Ordering::SeqCst);
+                    } else {
+                        // ProxyOnly means "no OS proxy" which matches the cleared state.
+                        self.pending_restart.store(false, Ordering::SeqCst);
+                    }
                 }
                 ks_info!(Area::Lifecycle, "{verb} complete");
                 Ok(())

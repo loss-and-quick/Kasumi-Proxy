@@ -79,13 +79,13 @@ pub async fn apply_os_proxy(
             if let Some(url) = pac::start(pac_port, http_port, socks_port).await {
                 sysproxy::set_pac(&url).await
             } else {
-                // The PAC port is taken — leave the OS un-proxied rather than
-                // pointed at someone else's server.
+                // The PAC port is taken — keep the previous OS proxy state so a
+                // failed live switch does not strand the running core behind a
+                // cleared OS proxy.
                 ks_error!(
                     Area::Platform,
-                    "pac server failed to bind; OS proxy left cleared"
+                    "pac server failed to bind; OS proxy left unchanged"
                 );
-                sysproxy::clear_system_proxy().await;
                 Err("pac server failed to bind".to_string())
             }
         }
