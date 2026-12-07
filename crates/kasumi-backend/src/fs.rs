@@ -12,6 +12,8 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
+use kasumi_log::ks_debug;
+
 use crate::platform::{FileMeta, Platform};
 
 use crate::targets::STATE as AREA;
