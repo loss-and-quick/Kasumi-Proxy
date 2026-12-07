@@ -12,7 +12,7 @@ use crate::lifecycle::resolve_and_write_config;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
-use kasumi_log::{Area, ks_error, ks_info};
+use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
 use super::Service;
 
@@ -114,15 +114,27 @@ impl Service {
                 }
                 // With the data-path up, align the OS proxy with the mode (set for
                 // system/pac, cleared otherwise — covers mode switches).
-                {
+                let os_proxy_applied = {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = false;
-                    self.platform
+                    match self
+                        .platform
                         .set_os_proxy(built.plan.mode, &built.plan)
-                        .await;
-                }
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(e) => {
+                            ks_warn!(Area::Service, "OS proxy apply after start failed: {e}");
+                            false
+                        }
+                    }
+                };
                 self.note_data_path_started(built, profile_id);
-                self.settle_pending_restart().await;
+                if os_proxy_applied {
+                    self.settle_pending_restart().await;
+                } else {
+                    self.pending_restart.store(true, Ordering::SeqCst);
+                }
                 ks_info!(Area::Lifecycle, "{verb} complete");
                 Ok(())
             }
@@ -274,7 +286,14 @@ impl Service {
         if stale || self.os_proxy_generation.load(Ordering::SeqCst) != action.generation {
             return;
         }
-        self.platform.set_os_proxy(action.mode, &action.plan).await;
+        if let Err(e) = self.platform.set_os_proxy(action.mode, &action.plan).await {
+            ks_warn!(Area::Service, "live OS proxy apply failed: {e}");
+            if self.set_pending_restart(true) {
+                self.emit_status().await;
+            }
+            drop(blocked);
+            return;
+        }
 
         // Commit the completed OS-proxy change under the state-write guard so a
         // concurrent mutation cannot read or write the baseline/pending flag between

@@ -289,7 +289,9 @@ pub trait Platform: Send + Sync {
     /// The first apply records the pre-existing OS proxy so [`Platform::clear_os_proxy`]
     /// can restore it rather than blank a proxy the user configured by hand.
     /// Default: no-op for platforms without an OS-proxy integration.
-    async fn set_os_proxy(&self, _mode: ProxyMode, _plan: &DataPathPlan) {}
+    async fn set_os_proxy(&self, _mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Undo [`Platform::set_os_proxy`]: restore the OS proxy from the record it wrote,
     /// or leave the OS proxy untouched when there is no record (it isn't ours).

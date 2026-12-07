@@ -513,10 +513,10 @@ impl Platform for DesktopPlatform {
         }
     }
 
-    async fn set_os_proxy(&self, mode: ProxyMode, plan: &DataPathPlan) {
+    async fn set_os_proxy(&self, mode: ProxyMode, plan: &DataPathPlan) -> Result<(), String> {
         let ports = &plan.ports;
         crate::desktop::apply_os_proxy(mode, ports.socks, plan.os_proxy_http_port(), ports.pac)
-            .await;
+            .await
     }
 
     async fn clear_os_proxy(&self) {

@@ -64,15 +64,20 @@ pub(crate) const APP_ENUM_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// The first apply snapshots the pre-existing OS proxy into an ownership record so a
 /// later clear restores it rather than blanking a proxy the user set by hand.
-pub async fn apply_os_proxy(mode: ProxyMode, socks_port: u16, http_port: u16, pac_port: u16) {
+pub async fn apply_os_proxy(
+    mode: ProxyMode,
+    socks_port: u16,
+    http_port: u16,
+    pac_port: u16,
+) -> Result<(), String> {
     match mode {
         ProxyMode::System => {
             pac::stop().await;
-            sysproxy::set_system_proxy(socks_port, http_port).await;
+            sysproxy::set_system_proxy(socks_port, http_port).await
         }
         ProxyMode::Pac => {
             if let Some(url) = pac::start(pac_port, http_port, socks_port).await {
-                sysproxy::set_pac(&url).await;
+                sysproxy::set_pac(&url).await
             } else {
                 // The PAC port is taken — leave the OS un-proxied rather than
                 // pointed at someone else's server.
@@ -81,9 +86,13 @@ pub async fn apply_os_proxy(mode: ProxyMode, socks_port: u16, http_port: u16, pa
                     "pac server failed to bind; OS proxy left cleared"
                 );
                 sysproxy::clear_system_proxy().await;
+                Err("pac server failed to bind".to_string())
             }
         }
-        ProxyMode::Tun | ProxyMode::ProxyOnly => clear_os_proxy().await,
+        ProxyMode::Tun | ProxyMode::ProxyOnly => {
+            clear_os_proxy().await;
+            Ok(())
+        }
     }
 }
 

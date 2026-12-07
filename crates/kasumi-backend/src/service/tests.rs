@@ -106,12 +106,13 @@ impl Platform for RecordingPlatform {
             app_routing: AppRouting::PerProcess,
         }
     }
-    async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {
+    async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
         if self.hold_os_proxy.load(Ordering::SeqCst) {
             self.os_proxy_entered.notify_one();
             self.os_proxy_release.notified().await;
         }
+        Ok(())
     }
     async fn clear_os_proxy(&self) {
         self.log("clear_os_proxy");

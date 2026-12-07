@@ -268,31 +268,44 @@ mod linux {
     struct Snapshot {
         gsettings: Option<Vec<GEntry>>,
         kde: Option<Vec<Kv>>,
-        env: Vec<Kv>,
+        #[serde(default)]
+        env: Option<Vec<Kv>>,
+    }
+
+    impl Snapshot {
+        fn is_empty(&self) -> bool {
+            self.gsettings.is_none() && self.kde.is_none() && self.env.is_none()
+        }
+
+        fn has_released_layers(&self) -> bool {
+            self.gsettings.is_none() || self.kde.is_none() || self.env.is_none()
+        }
     }
 
     // ── apply / clear: run EVERY applicable layer, not just the first match ──
 
     /// Point the OS at the local socks/http inbound. `http_port` carries http + https,
     /// `socks_port` the socks proxy (a sing-box mixed inbound passes the same for both).
-    pub async fn set_system_proxy(socks_port: u16, http_port: u16) {
+    pub async fn set_system_proxy(socks_port: u16, http_port: u16) -> Result<(), String> {
         if !ensure_backup().await {
-            return;
+            return Err("OS proxy snapshot failed; proxy not applied".to_string());
         }
         gsettings_manual(socks_port, http_port).await;
         kde_manual(socks_port, http_port).await;
         env_apply(socks_port, http_port).await;
+        Ok(())
     }
 
     /// Point the OS at a PAC auto-config URL (`pac` mode). Env vars can't express a
     /// PAC, so the env layer is cleared rather than set.
-    pub async fn set_pac(pac_url: &str) {
+    pub async fn set_pac(pac_url: &str) -> Result<(), String> {
         if !ensure_backup().await {
-            return;
+            return Err("OS proxy snapshot failed; proxy not applied".to_string());
         }
         gsettings_auto(pac_url).await;
         kde_pac(pac_url).await;
         env_clear().await;
+        Ok(())
     }
 
     /// Restore the pre-app OS proxy from the ownership record and drop it; with no
@@ -305,12 +318,14 @@ mod linux {
         };
         match backup::decide_clear::<Snapshot>(backup::read_raw(&path).as_deref()) {
             ClearDecision::Restore(snap) => {
-                if restore(&snap).await {
+                let remaining = restore(&snap).await;
+                if remaining.is_empty() {
                     backup::delete(&path);
                 } else {
+                    backup::write(&path, &remaining);
                     ks_warn!(
                         Area::Platform,
-                        "OS proxy restore failed; keeping backup record for retry"
+                        "OS proxy restore partially failed; keeping backup record for retry"
                     );
                 }
             }
@@ -324,21 +339,64 @@ mod linux {
 
     /// Snapshot the current OS proxy on the first apply (no record yet). A later apply
     /// (restart / profile switch) finds the record present and skips this, so the
-    /// snapshot always captures the user's state rather than ours.
+    /// snapshot always captures the user's state rather than ours. A partial record
+    /// left by a failed restore is completed with fresh snapshots for the released
+    /// layers before applying.
     async fn ensure_backup() -> bool {
         let Some(path) = backup::record_path() else {
             return true;
         };
-        if let ApplyDecision::Snapshot = backup::decide_apply(path.exists()) {
-            match snapshot().await {
+        match backup::decide_apply(path.exists()) {
+            ApplyDecision::Snapshot => match snapshot().await {
                 Ok(snap) => {
                     backup::write(&path, &snap);
                     true
                 }
                 Err(()) => false,
+            },
+            ApplyDecision::ApplyOnly => {
+                // If a previous restore partially failed, the record keeps only the
+                // layers that still need restoration. Capture fresh snapshots for the
+                // layers that were already restored so a later clear cannot overwrite
+                // newer user settings with stale values.
+                let raw = backup::read_raw(&path);
+                match backup::decide_clear::<Snapshot>(raw.as_deref()) {
+                    ClearDecision::Restore(existing) => {
+                        if !existing.has_released_layers() {
+                            return true;
+                        }
+                        let mut merged = existing;
+                        if merged.gsettings.is_none() {
+                            match gsettings_snapshot().await {
+                                Ok(v) => merged.gsettings = v,
+                                Err(()) => return false,
+                            }
+                        }
+                        if merged.kde.is_none() {
+                            match kde_snapshot().await {
+                                Ok(v) => merged.kde = v,
+                                Err(()) => return false,
+                            }
+                        }
+                        if merged.env.is_none() {
+                            match env_snapshot().await {
+                                Ok(v) => merged.env = v,
+                                Err(()) => return false,
+                            }
+                        }
+                        backup::write(&path, &merged);
+                        true
+                    }
+                    ClearDecision::BlankClear => match snapshot().await {
+                        Ok(snap) => {
+                            backup::write(&path, &snap);
+                            true
+                        }
+                        Err(()) => false,
+                    },
+                    ClearDecision::Noop => true,
+                }
             }
-        } else {
-            true
         }
     }
 
@@ -350,11 +408,15 @@ mod linux {
         })
     }
 
-    async fn restore(snap: &Snapshot) -> bool {
+    async fn restore(snap: &Snapshot) -> Snapshot {
         let g = restore_gsettings(snap.gsettings.as_deref()).await;
         let k = restore_kde(snap.kde.as_deref()).await;
-        let e = restore_env(&snap.env).await;
-        g && k && e
+        let e = restore_env(snap.env.as_deref()).await;
+        Snapshot {
+            gsettings: if g { None } else { snap.gsettings.clone() },
+            kde: if k { None } else { snap.kde.clone() },
+            env: if e { None } else { snap.env.clone() },
+        }
     }
 
     /// Disable every layer. Idempotent — safe whatever was (or wasn't) set.
@@ -664,29 +726,34 @@ mod linux {
     /// Capture the live-session values of the proxy env vars we clobber. The
     /// persistent `environment.d` file is ours by name and never snapshotted (it is
     /// simply removed on restore).
-    async fn env_snapshot() -> Result<Vec<Kv>, ()> {
+    async fn env_snapshot() -> Result<Option<Vec<Kv>>, ()> {
         let (code, out) = run_out(&["systemctl", "--user", "show-environment"]).await;
         if code != 0 {
-            // -1 is a timeout or spawn failure (the command never produced a
-            // reliable answer). Treating that as "no proxy vars" would let an
-            // apply overwrite the user's real environment and then "restore" it
-            // to empty.
+            // -1 is a timeout or spawn failure. A missing systemctl means the env
+            // layer is not applicable on this host; a timeout means the snapshot is
+            // unreliable and applying could overwrite real values.
             if code == -1 {
+                if !which("systemctl") {
+                    return Ok(None);
+                }
                 ks_warn!(
                     Area::Platform,
                     "systemctl --user show-environment failed/timed out; skipping OS proxy snapshot"
                 );
                 return Err(());
             }
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        Ok(filter_env(&out))
+        Ok(Some(filter_env(&out)))
     }
 
     /// Restore the live-session proxy env vars: set the ones that existed, unset the
     /// rest, drop our persistent file, then push the result to the D-Bus activation
     /// environment (which can only empty, not unset).
-    async fn restore_env(snap: &[Kv]) -> bool {
+    async fn restore_env(snap: Option<&[Kv]>) -> bool {
+        let Some(snap) = snap else {
+            return true;
+        };
         if let Some(path) = env_file() {
             let _ = std::fs::remove_file(path);
         }
@@ -963,7 +1030,7 @@ mod windows {
         }
     }
 
-    pub async fn set_system_proxy(socks_port: u16, http_port: u16) {
+    pub async fn set_system_proxy(socks_port: u16, http_port: u16) -> Result<(), String> {
         ensure_backup();
         let server =
             format!("http={HOST}:{http_port};https={HOST}:{http_port};socks={HOST}:{socks_port}");
@@ -972,13 +1039,15 @@ mod windows {
         set_sz("ProxyOverride", OVERRIDE);
         set_dword("ProxyEnable", 1);
         refresh();
+        Ok(())
     }
 
-    pub async fn set_pac(pac_url: &str) {
+    pub async fn set_pac(pac_url: &str) -> Result<(), String> {
         ensure_backup();
         set_dword("ProxyEnable", 0);
         set_sz("AutoConfigURL", pac_url);
         refresh();
+        Ok(())
     }
 
     /// Restore the pre-app WinINET proxy from the ownership record and drop it; with
@@ -1052,7 +1121,11 @@ mod windows {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod other {
-    pub async fn set_system_proxy(_socks_port: u16, _http_port: u16) {}
-    pub async fn set_pac(_pac_url: &str) {}
+    pub async fn set_system_proxy(_socks_port: u16, _http_port: u16) -> Result<(), String> {
+        Ok(())
+    }
+    pub async fn set_pac(_pac_url: &str) -> Result<(), String> {
+        Ok(())
+    }
     pub async fn clear_system_proxy() {}
 }
