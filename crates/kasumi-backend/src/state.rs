@@ -270,17 +270,27 @@ pub(crate) async fn write_app_state(
         let _ = platform.remove_file(&shell_tmp).await;
         return Err(e);
     }
-    // profiles.json was already renamed; the window is limited to this
-    // second rename.
-    platform
+    // Profiles.json was already renamed. If this second rename fails, the temp
+    // shell is removed (its data never landed) — the window is limited to the
+    // rename pair itself.
+    if let Err(e) = platform
         .commit_staged_file(&shell_tmp, &paths.app_state)
-        .await?;
+        .await
+    {
+        let _ = platform.remove_file(&shell_tmp).await;
+        return Err(e);
+    }
+    // Both renames landed; a directory-sync failure now means durability is
+    // uncertain, not that the save failed — report it, but keep the mutation's
+    // in-memory follow-through (pending restart, log level) consistent with the
+    // persisted state.
     if let Some(parent) = paths
         .profiles
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = platform.sync_dir(parent).await
     {
-        platform.sync_dir(parent).await?;
+        ks_warn!(Area::State, "app-state saved but dir sync failed: {e}");
     }
     Ok(())
 }
@@ -464,17 +474,59 @@ mod tests {
         assert_eq!(loaded.active_id.as_deref(), Some("p1"));
         assert_eq!(loaded.profiles.len(), 1);
 
-        // A directory-sync failure happens after both renames, so the on-disk pair
-        // stays consistent (both files reflect the new state).
+        // A directory-sync failure happens after both renames: the save succeeds
+        // (durability is uncertain, the state is not), so the on-disk pair stays
+        // consistent and reflects the new state.
         p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next, &lock.lock().await)
+        write_app_state(&p, &next, &lock.lock().await)
             .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
+            .unwrap();
         p.fail_sync_dir(None);
         let loaded = try_read_app_state(&p).await.unwrap().unwrap();
         assert_eq!(loaded.active_id.as_deref(), Some("p2"));
         assert_eq!(loaded.profiles.len(), 2);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn write_app_state_shell_rename_failure_leaves_profiles_committed() {
+        // The residual window: profiles.json can be renamed before app-state.json's
+        // rename fails. The pair then stays mixed (new profiles, old shell) until the
+        // next successful save — the documented trade-off of the two-rename commit.
+        let (p, _d) = TestPlatform::new();
+        let mut initial = default_app_state();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "p1".into();
+        initial.profiles = vec![p1];
+        initial.active_id = Some("p1".into());
+        let lock = StateWriteLock::new();
+        write_app_state(&p, &initial, &lock.lock().await)
+            .await
+            .unwrap();
+
+        let mut next = initial.clone();
+        let mut p2 = sample_vless();
+        p2.meta_mut().id = "p2".into();
+        next.profiles.push(p2);
+        next.active_id = Some("p2".into());
+
+        p.fail_rename_on("app-state.json", ErrorKind::Other);
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+
+        // Profiles are committed; the shell is not.
+        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
+        assert_eq!(profs.len(), 2);
+        let shell = read_state_shell_on(&p).await.unwrap();
+        assert_eq!(shell.active_id.as_deref(), Some("p1"));
 
         let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
             .unwrap()

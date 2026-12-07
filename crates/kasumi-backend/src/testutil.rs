@@ -42,6 +42,7 @@ struct IoFaults {
     write: Option<IoFault>,
     remove: Option<IoFault>,
     sync_dir: Option<IoFault>,
+    rename: Option<IoFault>,
 }
 
 fn check_fault(slot: &Option<IoFault>, path: &std::path::Path, op: &str) -> std::io::Result<()> {
@@ -164,6 +165,18 @@ impl TestPlatform {
         self.io_faults.lock().unwrap().sync_dir = kind.map(|kind| IoFault {
             kind,
             path_match: None,
+        });
+    }
+
+    /// Inject an I/O error on `sync_dir` calls whose path contains `path_match`.
+    #[allow(dead_code)]
+    /// Inject an I/O error on `commit_staged_file` / rename calls whose path contains
+    /// `path_match`.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn fail_rename_on(&self, path_match: impl Into<String>, kind: std::io::ErrorKind) {
+        self.io_faults.lock().unwrap().rename = Some(IoFault {
+            kind,
+            path_match: Some(path_match.into()),
         });
     }
 
@@ -325,6 +338,15 @@ impl Platform for TestPlatform {
             check_fault(&fault, path, "write")
         })
         .await
+    }
+
+    async fn commit_staged_file(
+        &self,
+        tmp: &std::path::Path,
+        path: &std::path::Path,
+    ) -> std::io::Result<()> {
+        check_fault(&self.io_faults.lock().unwrap().rename, path, "rename")?;
+        crate::fsjson::os::commit_staged_file(tmp, path).await
     }
 
     async fn write_file_if_absent(
