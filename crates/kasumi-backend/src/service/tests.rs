@@ -1833,3 +1833,31 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     assert_eq!(after2.active_id.as_deref(), Some("fallback"));
     assert!(pending_restart(&svc2).await);
 }
+
+#[tokio::test]
+async fn trim_logs_once_uses_shell_state_when_profiles_json_is_corrupt() {
+    use crate::platform::Platform;
+
+    let (p, _d) = crate::testutil::TestPlatform::new();
+    let mut state = kasumi_core::state::default_app_state();
+    state.settings.log_rotate_max_kb = 1;
+    let lock = crate::state::StateWriteLock::new();
+    let write = lock.lock().await;
+    crate::state::write_app_state(&p, &state, &write)
+        .await
+        .unwrap();
+    drop(write);
+    crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+        .await
+        .unwrap();
+
+    let target = kasumi_core::contract::LogTarget::Daemon;
+    let path = p.paths().log(target);
+    let big = "x".repeat(4096);
+    crate::fs::write_text(&p, &path, &big).await.unwrap();
+
+    super::watchers::trim_logs_once(&p).await;
+
+    let after = crate::fs::read_text(&p, &path).await.unwrap();
+    assert!(after.len() < big.len(), "log should be trimmed");
+}

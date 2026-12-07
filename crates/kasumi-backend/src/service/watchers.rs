@@ -11,7 +11,7 @@ use kasumi_core::contract::{
 
 use kasumi_log::{Area, ks_warn};
 
-use crate::platform::StopDataPath;
+use crate::platform::{Platform, StopDataPath};
 use crate::{asset_update, sub_update, updater};
 
 use super::Service;
@@ -369,17 +369,44 @@ impl Service {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(TRIM_INTERVAL).await;
-                let Some(state) = crate::state::read_app_state(&*this.platform).await else {
-                    continue;
-                };
-                let limit = u64::try_from(state.settings.log_rotate_max_kb).unwrap_or(0) * 1024;
-                for target in crate::commands::LOG_TARGETS {
-                    let path = this.platform.paths().log(target);
-                    if let Err(e) = kasumi_log::rotate::trim_in_place(&path, limit) {
-                        ks_warn!(Area::Sys, "could not trim {}: {e}", path.display());
-                    }
-                }
+                trim_logs_once(&*this.platform).await;
             }
         });
+    }
+}
+
+/// One trim pass: apply the configured cap to every log file. Best-effort like the
+/// loop that calls it — a missing state just means "no cap known"; a corrupt one
+/// is still logged so it doesn't fail silently.
+pub(super) async fn trim_logs_once(platform: &dyn Platform) {
+    let doc = match crate::fsjson::try_read_json::<serde_json::Value>(
+        platform,
+        &platform.paths().app_state,
+    )
+    .await
+    {
+        Ok(doc) => doc,
+        Err(e) => {
+            ks_warn!(Area::State, "{e}");
+            return;
+        }
+    };
+    let Some(mut doc) = doc else {
+        return;
+    };
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let state: kasumi_core::state::AppState = match serde_json::from_value(doc) {
+        Ok(state) => state,
+        Err(e) => {
+            ks_warn!(Area::State, "invalid app-state for log trimming: {e}");
+            return;
+        }
+    };
+    let limit = u64::try_from(state.settings.log_rotate_max_kb).unwrap_or(0) * 1024;
+    for target in crate::commands::LOG_TARGETS {
+        let path = platform.paths().log(target);
+        if let Err(e) = kasumi_log::rotate::trim_in_place(&path, limit) {
+            ks_warn!(Area::Sys, "could not trim {}: {e}", path.display());
+        }
     }
 }
