@@ -139,7 +139,7 @@ pub async fn resolve_and_write_config(
     };
     let cfg_text =
         serde_json::to_string_pretty(&built.config).map_err(|e| CommandError(e.to_string()))?;
-    validate_geo_assets(platform, engine, &cfg_text)?;
+    validate_geo_assets(platform, engine, &cfg_text).await?;
     write_text_atomic(platform, cfg_path, &cfg_text)
         .await
         .map_err(|e| CommandError(e.to_string()))?;
@@ -155,22 +155,45 @@ fn srs_path_re() -> Regex {
     Regex::new(r#""path":\s*"([^"]*\.srs)""#).unwrap()
 }
 
+/// Basenames of files present in the platform dat dir, for sync asset checks.
+pub async fn asset_names(platform: &dyn Platform) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut rd = match tokio::fs::read_dir(&platform.paths().dat_dir).await {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let is_file = e.file_type().await.map(|t| t.is_file()).unwrap_or(false);
+        if is_file && let Some(name) = e.file_name().to_str() {
+            out.insert(name.to_owned());
+        }
+    }
+    out
+}
+
 /// Find which geo asset files required by the config are missing on the platform.
-pub fn missing_geo_assets(
+pub async fn missing_geo_assets(
     platform: &dyn Platform,
     engine: CoreEngine,
     cfg_text: &str,
 ) -> Vec<String> {
-    kasumi_core::readiness::missing_geo_assets(engine, cfg_text, |f| platform.has_asset(f))
+    let mut missing = Vec::new();
+    for name in kasumi_core::readiness::required_geo_assets(engine, cfg_text) {
+        if !platform.has_asset(name).await {
+            missing.push(name.to_owned());
+        }
+    }
+    missing.sort();
+    missing
 }
 
 /// Verify that every geo asset file required by the config is present on the platform.
-pub fn validate_geo_assets(
+pub async fn validate_geo_assets(
     platform: &dyn Platform,
     engine: CoreEngine,
     cfg_text: &str,
 ) -> Result<(), CommandError> {
-    let missing = missing_geo_assets(platform, engine, cfg_text);
+    let missing = missing_geo_assets(platform, engine, cfg_text).await;
     if missing.is_empty() {
         return Ok(());
     }
@@ -805,16 +828,18 @@ mod tests {
         assert!(required_geo_assets(CoreEngine::Xray, xray_domain_db).is_empty());
     }
 
-    #[test]
-    fn validate_geo_assets_rejects_missing() {
+    #[tokio::test]
+    async fn validate_geo_assets_rejects_missing() {
         let (p, _d) = TestPlatform::new();
         let cfg = r#"{"routing":{"rules":[{"domain":["geosite:ru"]}]}}"#;
-        let err = validate_geo_assets(&p, CoreEngine::Xray, cfg).unwrap_err();
+        let err = validate_geo_assets(&p, CoreEngine::Xray, cfg)
+            .await
+            .unwrap_err();
         assert!(err.0.contains("geosite.dat"));
 
         // When present, succeeds.
         std::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo").unwrap();
-        assert!(validate_geo_assets(&p, CoreEngine::Xray, cfg).is_ok());
+        assert!(validate_geo_assets(&p, CoreEngine::Xray, cfg).await.is_ok());
     }
 
     #[tokio::test]

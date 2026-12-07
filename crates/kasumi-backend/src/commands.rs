@@ -446,7 +446,8 @@ pub(crate) async fn check_readiness(
         .map_err(err)?
         .unwrap_or_else(default_app_state);
     let srs_dir = platform.paths().srs_dir.to_str().unwrap_or("");
-    let mut has_asset = |f: &str| platform.has_asset(f);
+    let assets = crate::lifecycle::asset_names(platform).await;
+    let mut has_asset = |f: &str| assets.contains(f);
     kasumi_core::readiness::check_readiness_with(
         &state,
         profile_id,
@@ -757,7 +758,10 @@ pub async fn dispatch(
                 .as_deref()
                 .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
             let stored = match sub {
-                Some(s) => crate::sub_meta::read_all(platform).await.remove(&s.id),
+                Some(s) => crate::sub_meta::read_all(platform)
+                    .await
+                    .map_err(err)?
+                    .remove(&s.id),
                 None => None,
             };
             let plan = kasumi_core::request_identity::plan_request_identity(
