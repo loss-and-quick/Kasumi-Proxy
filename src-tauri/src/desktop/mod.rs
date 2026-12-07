@@ -161,11 +161,7 @@ pub(crate) async fn silent(args: &[&str]) -> i32 {
     {
         Ok(r) => r.code,
         Err(e) => {
-            ks_debug!(
-                PROC_AREA,
-                "command failed to run ({e}): {}",
-                argv.join(" ")
-            );
+            ks_debug!(PROC_AREA, "command failed to run ({e}): {}", argv.join(" "));
             -1
         }
     };

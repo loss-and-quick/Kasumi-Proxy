@@ -12,11 +12,11 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use crate::targets::PLATFORM as AREA;
 use kasumi_backend::BackendPaths;
 #[cfg(target_os = "linux")]
 use kasumi_log::ks_warn;
-#[cfg(target_os = "linux")]
-use crate::targets::PLATFORM as AREA;
 
 /// Env-var contract between the GUI and the privilege helper across the privilege
 /// boundary (pkexec args on Linux, the service launch arguments on Windows): the
@@ -197,10 +197,7 @@ fn resolve_bin_dir(exe_dir: &str, override_dir: Option<String>, release_mode: bo
         Some(dir) => match kasumi_backend::proc::verify_trusted_dir(std::path::Path::new(&dir)) {
             Ok(canonical) => canonical.to_string_lossy().into_owned(),
             Err(e) => {
-                ks_warn!(
-                    AREA,
-                    "ignoring untrusted {ENV_BIN_DIR} ({dir}): {e}"
-                );
+                ks_warn!(AREA, "ignoring untrusted {ENV_BIN_DIR} ({dir}): {e}");
                 exe_dir.to_owned()
             }
         },
