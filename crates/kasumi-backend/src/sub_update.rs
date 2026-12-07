@@ -47,7 +47,7 @@ use crate::net::{
     out_of_time,
 };
 use crate::platform::Platform;
-use crate::state::{StateWriteLock, read_app_state};
+use crate::state::{StateWriteLock, try_read_app_state};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::updater::{self, LifecycleControl, now_ms};
@@ -97,8 +97,13 @@ pub(crate) async fn tick(
     last_attempt: &mut HashMap<String, i64>,
     on_applied: &(dyn Fn(SubAppliedEvent) + Send + Sync),
 ) {
-    let Some(state) = read_app_state(platform).await else {
-        return;
+    let state = match try_read_app_state(platform).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(e) => {
+            ks_warn!(AREA, "sub-update: could not read state: {e}");
+            return;
+        }
     };
     let now = now_ms();
     let due: Vec<Subscription> = state
@@ -190,9 +195,9 @@ pub(crate) async fn update_subscription(
     cookies: &Arc<SubCookies>,
     sub_id: &str,
 ) -> Result<AppState, String> {
-    let Some(state) = read_app_state(platform).await else {
-        return Err("no app state".into());
-    };
+    let state = try_read_app_state(platform)
+        .await?
+        .ok_or_else(|| "no app state".to_string())?;
     let Some(sub) = state.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
         return Err(format!("subscription not found: {sub_id}"));
     };
@@ -229,9 +234,9 @@ pub(crate) async fn update_subscription(
                 Ok(Some(next)) => Ok(next),
                 Ok(None) => {
                     let _write = state_write.lock().await;
-                    read_app_state(platform)
-                        .await
-                        .ok_or_else(|| "state unavailable after apply".into())
+                    try_read_app_state(platform)
+                        .await?
+                        .ok_or_else(|| "state unavailable after apply".to_string())
                 }
                 Err(e) => Err(e),
             }
@@ -548,8 +553,8 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
 /// Apply a fetched-and-mapped body to the current state, persisting it and — when the
 /// active profile is affected and its rebuilt config changed — restarting the
 /// data-path. Returns the new persisted state (`Ok(None)` if the subscription vanished, or
-/// was disabled mid-fetch while `require_enabled`; `Err` if the state write failed, in
-/// which case nothing else is committed). Runs inside the serializer: the fetch took
+/// was disabled mid-fetch while `require_enabled`; `Err` if reading or writing the state
+/// failed, in which case nothing else is committed). Runs inside the serializer: the fetch took
 /// seconds, so re-read the state the UI may have rewritten meanwhile.
 /// `outcome` carries the provider meta to apply and the sub-meta entry to store.
 async fn apply(
@@ -566,8 +571,10 @@ async fn apply(
     // write and be silently overwritten. `serialize` is already held: the same
     // lifecycle-first order `run_lifecycle` takes them in.
     let write = state_write.lock().await;
-    let Some(current) = read_app_state(platform).await else {
-        return Ok(None);
+    let current = match try_read_app_state(platform).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e),
     };
     #[cfg(test)]
     pause_after_state_read(&sub.id).await;
@@ -750,7 +757,17 @@ async fn record_error(
 ) -> Option<AppState> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
     let write = state_write.lock().await;
-    let prev = read_app_state(platform).await?;
+    let prev = match try_read_app_state(platform).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return None,
+        Err(read_err) => {
+            ks_warn!(
+                AREA,
+                "sub-update: could not read state to record error: {read_err}"
+            );
+            return None;
+        }
+    };
     if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
         return Some(prev);
     }
@@ -770,14 +787,23 @@ async fn record_error(
     }
     match crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
         Ok(()) => Some(next),
-        Err(_) => read_app_state(platform).await,
+        Err(_) => match try_read_app_state(platform).await {
+            Ok(state) => state,
+            Err(read_err) => {
+                ks_warn!(
+                    AREA,
+                    "sub-update: could not reload state after record error: {read_err}"
+                );
+                None
+            }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::seed_app_state;
+    use crate::state::{read_app_state, seed_app_state};
     use crate::testutil::{TestPlatform, http_response, sample_vless, serve, serve_tls};
     use kasumi_core::state::default_app_state;
     use std::sync::Mutex as StdMutex;
@@ -1310,6 +1336,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("subscription not found"));
+    }
+
+    #[tokio::test]
+    async fn update_subscription_surfaces_corrupt_state() {
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
+            .await
+            .unwrap();
+        let lc = RecordingLifecycle::new();
+        let serialize = Mutex::new(());
+        let err = update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not valid JSON"), "{err}");
+        assert!(!err.contains("no app state"), "{err}");
     }
 
     #[tokio::test]

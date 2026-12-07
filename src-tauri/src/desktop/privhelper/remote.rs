@@ -31,6 +31,7 @@ use crate::desktop::DesktopPlatform;
 #[cfg(unix)]
 use kasumi_log::ks_warn;
 
+#[cfg(unix)]
 use crate::targets::HELPER as AREA;
 
 /// How long the GUI waits for the helper's answer to a TLS probe. The helper's own

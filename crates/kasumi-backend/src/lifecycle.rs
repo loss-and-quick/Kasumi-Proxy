@@ -115,8 +115,9 @@ pub async fn resolve_and_write_config(
     profile_id: Option<&str>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::read_app_state(platform)
+    let state = crate::state::try_read_app_state(platform)
         .await
+        .map_err(CommandError)?
         .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
     let id = profile_id
         .filter(|s| !s.is_empty())
@@ -617,6 +618,18 @@ mod tests {
             ]
         );
         assert!(orphaned_tun_rules("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_write_config_surfaces_corrupt_app_state() {
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
+            .await
+            .unwrap();
+
+        let err = resolve_and_write_config(&p, None).await.unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(!err.0.contains("app-state not found"), "{err}");
     }
 
     #[test]

@@ -61,11 +61,17 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
     limiter(&C, limit)
 }
 
-async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Option<Loaded> {
-    let state = crate::state::read_app_state(platform).await?;
+async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Result<Loaded, String> {
+    let state = crate::state::try_read_app_state(platform)
+        .await?
+        .ok_or_else(|| "app-state not found".to_string())?;
     let profiles = state.profiles.clone();
-    let profile = profiles.iter().find(|p| p.meta().id == profile_id)?.clone();
-    Some(Loaded {
+    let profile = profiles
+        .iter()
+        .find(|p| p.meta().id == profile_id)
+        .cloned()
+        .ok_or_else(|| "profile not found".to_string())?;
+    Ok(Loaded {
         profile,
         state,
         profiles,
@@ -76,19 +82,23 @@ async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Option<Loade
 /// needed): its own endpoint, or for a proxy chain the last hop, the only one
 /// reached directly. `None` if that endpoint is unknown, unreachable, or the
 /// chain is broken.
-pub async fn run_ping(platform: &dyn Platform, profile_id: &str) -> Option<i64> {
+pub async fn run_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
     let loaded = load_profile(platform, profile_id).await?;
-    let hops = chain_hops(&loaded.profile, &loaded.profiles).ok()?;
+    let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
+        return Ok(None);
+    };
     let target = hops.last().copied().unwrap_or(&loaded.profile);
     let addr = target.address();
-    let port = target.port()?;
+    let Some(port) = target.port() else {
+        return Ok(None);
+    };
     if addr.is_empty() {
-        return None;
+        return Ok(None);
     }
-    platform
+    Ok(platform
         .tcp_ping(addr, port, Duration::from_secs(3))
         .await
-        .map(|ms| ms as i64)
+        .map(|ms| ms as i64))
 }
 
 /// How long to wait for a freshly-spawned test core to start listening. Generous
@@ -409,9 +419,7 @@ pub async fn run_real_ping(
 }
 
 async fn real_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id)
-        .await
-        .ok_or_else(|| "profile not found".to_string())?;
+    let loaded = load_profile(platform, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
     // Hold a concurrency permit for the whole test (released on drop).
@@ -503,9 +511,7 @@ pub async fn run_speed_test(
 }
 
 async fn speed_test(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id)
-        .await
-        .ok_or_else(|| "profile not found".to_string())?;
+    let loaded = load_profile(platform, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
     let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
@@ -585,9 +591,16 @@ mod tests {
     use kasumi_core::state::{RoutingMode, RoutingRule, default_app_state};
 
     #[tokio::test]
-    async fn ping_none_when_profile_absent() {
+    async fn ping_errors_when_profile_absent() {
         let (p, _d) = TestPlatform::new();
-        assert_eq!(run_ping(&p, "missing").await, None);
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        write_json_atomic(&p, &p.paths().profiles, &Vec::<Profile>::new())
+            .await
+            .unwrap();
+        let err = run_ping(&p, "missing").await.unwrap_err();
+        assert!(err.contains("profile not found"), "{err}");
     }
 
     #[tokio::test]
@@ -603,7 +616,7 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
-        assert!(run_ping(&p, &id).await.is_some_and(|ms| ms >= 0));
+        assert!(run_ping(&p, &id).await.unwrap().is_some_and(|ms| ms >= 0));
     }
 
     #[tokio::test]
@@ -631,10 +644,10 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &profiles)
             .await
             .unwrap();
-        assert!(run_ping(&p, "exit").await.is_some());
-        assert!(run_ping(&p, "mid").await.is_some());
+        assert!(run_ping(&p, "exit").await.unwrap().is_some());
+        assert!(run_ping(&p, "mid").await.unwrap().is_some());
         // A looped chain can't connect at all.
-        assert_eq!(run_ping(&p, "broken").await, None);
+        assert_eq!(run_ping(&p, "broken").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -656,6 +669,21 @@ mod tests {
         assert_eq!(p.tuned(), [CoreEngine::Xray, CoreEngine::Xray]);
         // Unknown profile is also an error.
         assert!(run_real_ping(&p, "nope").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn real_ping_surfaces_corrupt_profiles_state() {
+        let (p, _d) = TestPlatform::new();
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+
+        let err = run_real_ping(&p, "any").await.unwrap_err();
+        assert!(err.contains("not valid JSON"), "{err}");
+        assert!(!err.contains("profile not found"), "{err}");
     }
 
     /// A state whose routing rules reference geosite/geoip, the way a fresh user

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use crate::platform::{FileMeta, Platform};
 
-const AREA: kasumi_log::Area = crate::targets::STATE;
+use crate::targets::STATE as AREA;
 
 /// Raw OS filesystem primitives backing [`Platform`]'s default methods and
 /// OS-level helpers outside the backend orchestration seam.

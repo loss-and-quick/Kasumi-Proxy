@@ -443,8 +443,9 @@ pub(crate) async fn check_readiness(
     platform: &dyn Platform,
     profile_id: Option<&str>,
 ) -> Result<ReadinessReport, CommandError> {
-    let state = crate::state::read_app_state(platform)
+    let state = crate::state::try_read_app_state(platform)
         .await
+        .map_err(err)?
         .unwrap_or_else(default_app_state);
     let srs_dir = platform.paths().srs_dir.to_str().unwrap_or("");
     let mut has_asset = |f: &str| platform.has_asset(f);
@@ -468,8 +469,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             // The single read path: the full canonical state — profiles merged in,
             // schema-migrated and normalized — so the UI renders it as-is (no
             // client-side merge/normalize, mirroring the single Mutate write path).
-            let state = crate::state::read_app_state(platform)
+            let state = crate::state::try_read_app_state(platform)
                 .await
+                .map_err(err)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::State(Box::new(state)))
         }
@@ -647,8 +649,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         Command::WsInfo => Ok(Response::WsInfo(read_json(platform, &paths.ws_info).await)),
 
         Command::DumpConfig { profile_id } => {
-            let state = crate::state::read_app_state(platform)
+            let state = crate::state::try_read_app_state(platform)
                 .await
+                .map_err(err)?
                 .ok_or_else(|| err("app-state not found"))?;
             let built = build_profile_config(platform, &state, &profile_id)?;
             let text =
@@ -744,8 +747,9 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::ResolveRequestIdentity { sub_id, input } => {
-            let state = crate::state::read_app_state(platform)
+            let state = crate::state::try_read_app_state(platform)
                 .await
+                .map_err(err)?
                 .unwrap_or_else(default_app_state);
             let sub = sub_id
                 .as_deref()
@@ -824,9 +828,10 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
             )))
         }
 
-        Command::Ping { profile_id } => Ok(Response::Ping(
-            crate::jobs::run_ping(platform, &profile_id).await,
-        )),
+        Command::Ping { profile_id } => crate::jobs::run_ping(platform, &profile_id)
+            .await
+            .map(Response::Ping)
+            .map_err(err),
         // A test-core start failure surfaces as a WS error (ok:false); `Ok(None)`
         // still means "core ran, server unreachable" — a normal no-result.
         Command::RealPing { profile_id } => crate::jobs::run_real_ping(platform, &profile_id)
@@ -960,6 +965,66 @@ mod tests {
         };
         assert!(state.active_id.is_none());
         assert!(state.groups.iter().any(|g| g.id == "g-main"));
+    }
+
+    #[tokio::test]
+    async fn read_state_surfaces_corrupt_state_instead_of_defaulting() {
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, Command::ReadState).await.unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{}")
+            .await
+            .unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, Command::ReadState).await.unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn check_readiness_and_dump_config_surface_corrupt_state() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        let mut prof = vless();
+        prof.meta_mut().id = "p1".into();
+        state.profiles = vec![prof];
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        drop(write);
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+
+        let err = dispatch(
+            &p,
+            Command::CheckReadiness {
+                profile_id: Some("p1".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(!err.0.contains("app-state not found"), "{err}");
+
+        let err = dispatch(
+            &p,
+            Command::DumpConfig {
+                profile_id: "p1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(!err.0.contains("app-state not found"), "{err}");
     }
 
     #[tokio::test]

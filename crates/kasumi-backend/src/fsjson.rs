@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::platform::Platform;
 
-const AREA: kasumi_log::Area = crate::targets::STATE;
+use crate::targets::STATE as AREA;
 
 /// Raw OS atomic JSON/byte helpers backing [`Platform::write_file_atomic`] and
 /// OS-level helpers outside the backend orchestration seam.
