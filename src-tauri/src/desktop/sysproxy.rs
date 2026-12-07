@@ -434,9 +434,9 @@ mod linux {
                                 }
                                 // Update fallback before retirement so a failed delete cannot
                                 // leave an older remaining record in control.
-                                let _ = backup::write(&remaining_path, &existing);
+                                let fallback_updated = backup::write(&remaining_path, &existing);
                                 backup::delete(&remaining_path);
-                                if remaining_path.exists() {
+                                if remaining_path.exists() && !fallback_updated {
                                     return false;
                                 }
                             }
@@ -468,9 +468,9 @@ mod linux {
                         if remaining_path.exists() {
                             // Update fallback before retirement so it never controls with
                             // a stale partial snapshot.
-                            let _ = backup::write(&remaining_path, &merged);
+                            let fallback_updated = backup::write(&remaining_path, &merged);
                             backup::delete(&remaining_path);
-                            if remaining_path.exists() {
+                            if remaining_path.exists() && !fallback_updated {
                                 return false;
                             }
                         }
