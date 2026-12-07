@@ -117,9 +117,24 @@ mod backup {
             version: VERSION,
             layers,
         };
-        match serde_json::to_string_pretty(&record) {
-            Ok(json) => std::fs::write(path, json).is_ok(),
-            Err(_) => false,
+        let Ok(json) = serde_json::to_string_pretty(&record) else {
+            return false;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = path.with_extension(format!("tmp.{unique}"));
+        if std::fs::write(&tmp, json.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                false
+            }
         }
     }
 
@@ -320,33 +335,47 @@ mod linux {
     /// Restore the pre-app OS proxy from the ownership record and drop it; with no
     /// record the current proxy isn't ours, so leave it be. A record that can't be
     /// read falls back to a blanket disable.
-    pub async fn clear_system_proxy() {
+    pub async fn clear_system_proxy() -> bool {
         let Some(path) = backup::record_path() else {
             blank_clear().await;
-            return;
+            return true;
         };
         match backup::decide_clear::<Snapshot>(backup::read_raw(&path).as_deref()) {
             ClearDecision::Restore(snap) => {
                 let remaining = restore(&snap).await;
                 if remaining.is_empty() {
                     backup::delete(&path);
-                } else if !backup::write(&path, &remaining) {
-                    ks_warn!(
-                        Area::Platform,
-                        "OS proxy restore partially failed and backup record could not be persisted"
-                    );
+                    return true;
+                }
+                // Persist only still-failed layers. If rewrite fails, drop the stale
+                // full record so released layers are not replayed over newer user settings.
+                if !backup::write(&path, &remaining) {
+                    backup::delete(&path);
+                    if !backup::write(&path, &remaining) {
+                        ks_warn!(
+                            Area::Platform,
+                            "OS proxy restore partially failed and backup record could not be persisted"
+                        );
+                    } else {
+                        ks_warn!(
+                            Area::Platform,
+                            "OS proxy restore partially failed; keeping backup record for retry"
+                        );
+                    }
                 } else {
                     ks_warn!(
                         Area::Platform,
                         "OS proxy restore partially failed; keeping backup record for retry"
                     );
                 }
+                false
             }
             ClearDecision::BlankClear => {
                 blank_clear().await;
                 backup::delete(&path);
+                true
             }
-            ClearDecision::Noop => {}
+            ClearDecision::Noop => true,
         }
     }
 
@@ -1106,21 +1135,23 @@ mod windows {
     /// Restore the pre-app WinINET proxy from the ownership record and drop it; with
     /// no record the current proxy isn't ours, so leave it be. A record that can't be
     /// read falls back to a blanket disable.
-    pub async fn clear_system_proxy() {
+    pub async fn clear_system_proxy() -> bool {
         let Some(path) = backup::record_path() else {
             blank_clear();
-            return;
+            return true;
         };
         match backup::decide_clear::<Snapshot>(backup::read_raw(&path).as_deref()) {
             ClearDecision::Restore(snap) => {
                 restore(&snap);
                 backup::delete(&path);
+                true
             }
             ClearDecision::BlankClear => {
                 blank_clear();
                 backup::delete(&path);
+                true
             }
-            ClearDecision::Noop => {}
+            ClearDecision::Noop => true,
         }
     }
 
@@ -1180,5 +1211,7 @@ mod other {
     pub async fn set_pac(_pac_url: &str) -> Result<(), String> {
         Ok(())
     }
-    pub async fn clear_system_proxy() {}
+    pub async fn clear_system_proxy() -> bool {
+        true
+    }
 }

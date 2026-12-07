@@ -89,10 +89,7 @@ pub async fn apply_os_proxy(
                 Err("pac server failed to bind".to_string())
             }
         }
-        ProxyMode::Tun | ProxyMode::ProxyOnly => {
-            clear_os_proxy().await;
-            Ok(())
-        }
+        ProxyMode::Tun | ProxyMode::ProxyOnly => clear_os_proxy().await,
     }
 }
 
@@ -131,9 +128,13 @@ fn proxy_mode_from_state(text: &str) -> ProxyMode {
 /// Undo [`apply_os_proxy`]: stop the PAC server, then restore the OS proxy from the
 /// ownership record and drop it. With no record the current OS proxy isn't ours and
 /// is left untouched. Idempotent — safe whatever mode was (or wasn't) active.
-pub async fn clear_os_proxy() {
+pub async fn clear_os_proxy() -> Result<(), String> {
     pac::stop().await;
-    sysproxy::clear_system_proxy().await;
+    if sysproxy::clear_system_proxy().await {
+        Ok(())
+    } else {
+        Err("OS proxy clear/restore failed".to_string())
+    }
 }
 
 /// Run a command, discarding output and returning its exit code. The desktop path

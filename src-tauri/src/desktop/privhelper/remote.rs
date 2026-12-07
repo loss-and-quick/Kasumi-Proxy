@@ -194,8 +194,8 @@ impl Platform for RemotePlatform {
         self.local.set_os_proxy(mode, plan).await
     }
 
-    async fn clear_os_proxy(&self) {
-        self.local.clear_os_proxy().await;
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        self.local.clear_os_proxy().await
     }
 
     async fn boot_init(&self) -> anyhow::Result<()> {

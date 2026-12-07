@@ -114,8 +114,9 @@ impl Platform for RecordingPlatform {
         }
         Ok(())
     }
-    async fn clear_os_proxy(&self) {
+    async fn clear_os_proxy(&self) -> Result<(), String> {
         self.log("clear_os_proxy");
+        Ok(())
     }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));

@@ -296,7 +296,9 @@ pub trait Platform: Send + Sync {
     /// Undo [`Platform::set_os_proxy`]: restore the OS proxy from the record it wrote,
     /// or leave the OS proxy untouched when there is no record (it isn't ours).
     /// Idempotent; called on every data-path stop whatever the mode. Default: no-op.
-    async fn clear_os_proxy(&self) {}
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Current data-path status (liveness + traffic counters).
     async fn service_state(&self) -> anyhow::Result<ServiceState>;

@@ -74,8 +74,12 @@ impl Service {
                     // Clear any previously-set OS proxy before tearing down the old
                     // data path so a failed stop or config build never leaves the OS
                     // pointed at a dead port.
-                    self.platform.clear_os_proxy().await;
-                    self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    if let Err(e) = self.platform.clear_os_proxy().await {
+                        ks_warn!(Area::Service, "OS proxy clear before start failed: {e}");
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                 }
                 self.platform
                     .stop_data_path(StopDataPath {
@@ -108,8 +112,15 @@ impl Service {
                     // pointing at a dead port.
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
-                    self.platform.clear_os_proxy().await;
-                    self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                        ks_warn!(
+                            Area::Service,
+                            "OS proxy clear after failed start failed: {clear_err}"
+                        );
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                     drop(blocked);
                     self.note_data_path_stopped();
                     return Err(e.to_string());
@@ -159,8 +170,12 @@ impl Service {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
                     // A stopped core must never leave the OS pointed at a dead port.
-                    self.platform.clear_os_proxy().await;
-                    self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    if let Err(e) = self.platform.clear_os_proxy().await {
+                        ks_warn!(Area::Service, "OS proxy clear on stop failed: {e}");
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                 }
                 self.platform
                     .stop_data_path(StopDataPath::default())
@@ -239,10 +254,6 @@ impl Service {
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.
         let generation = self.os_proxy_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let running_missing = !state
-            .profiles
-            .iter()
-            .any(|p| p.meta().id == running.profile_id);
         let Some(active_id) = state.active_id.as_deref() else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
@@ -251,11 +262,11 @@ impl Service {
         };
         // A state that can't build (e.g. the active profile was just removed or
         // switched to an unbuildable fallback) still leaves the running core stale
-        // when the running profile is gone or no longer active.
+        // when the running profile is gone or no longer active. A failed build can
+        // also invalidate an already-deferred live proxy action (generation bumped,
+        // action skipped), so keep restart pending rather than silently discarding it.
         let Ok(next_cfg) = commands::build_profile_config(&*self.platform, state, active_id) else {
-            if (running_missing || active_id != running.profile_id)
-                && self.set_pending_restart(true)
-            {
+            if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return None;
@@ -306,8 +317,11 @@ impl Service {
         }
         if let Err(e) = self.platform.set_os_proxy(action.mode, &action.plan).await {
             ks_warn!(Area::Service, "live OS proxy apply failed: {e}");
+            let write = self.state_write.lock().await;
             self.os_proxy_valid.store(false, Ordering::SeqCst);
-            if self.set_pending_restart(true) {
+            let changed = self.set_pending_restart(true);
+            drop(write);
+            if changed {
                 self.emit_status().await;
             }
             drop(blocked);

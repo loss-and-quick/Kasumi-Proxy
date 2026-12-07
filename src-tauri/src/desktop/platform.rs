@@ -519,8 +519,8 @@ impl Platform for DesktopPlatform {
             .await
     }
 
-    async fn clear_os_proxy(&self) {
-        crate::desktop::clear_os_proxy().await;
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        crate::desktop::clear_os_proxy().await
     }
 
     async fn boot_init(&self) -> anyhow::Result<()> {
