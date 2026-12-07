@@ -3457,12 +3457,13 @@ mod tests {
             return;
         };
         let mut store_dirs = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir());
-        let Some(store_bin) = (0..512).find_map(|_| store_dirs.next()) else {
+        let Some(store_bin) = (0..512).find_map(|_| {
+            store_dirs.next().filter(|p| {
+                std::fs::metadata(p).is_ok_and(|md| md.uid() == 0 && (md.mode() & 0o022) == 0)
+            })
+        }) else {
             return;
         };
-        let md = std::fs::metadata(&store_bin).unwrap();
-        assert_eq!(md.uid(), 0);
-        assert_eq!(md.mode() & 0o022, 0);
         let result = verify_trusted_dir(&store_bin);
         assert!(
             result.is_ok(),
