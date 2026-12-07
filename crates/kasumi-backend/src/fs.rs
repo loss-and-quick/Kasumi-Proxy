@@ -210,31 +210,49 @@ pub mod os {
                 ) =>
             {
                 let _ = tokio::fs::remove_file(&tmp).await;
-                match tokio::fs::OpenOptions::new()
+                if path.exists() {
+                    return Ok(false);
+                }
+                let unique = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let tmp2 = path.with_extension(format!("tmp.{unique}"));
+                let mut file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(path)
-                    .await
-                {
-                    Ok(mut f) => {
-                        let res: std::io::Result<()> = async {
-                            f.write_all(bytes).await?;
-                            f.flush().await?;
-                            f.sync_all().await?;
-                            Ok(())
-                        }
-                        .await;
-                        if let Err(err) = res {
-                            let _ = tokio::fs::remove_file(path).await;
-                            return Err(err);
-                        }
+                    .mode(0o600)
+                    .open(&tmp2)
+                    .await?;
+                let write_res: std::io::Result<()> = async {
+                    file.write_all(bytes).await?;
+                    file.flush().await?;
+                    file.sync_all().await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = write_res {
+                    let _ = tokio::fs::remove_file(&tmp2).await;
+                    return Err(err);
+                }
+                if path.exists() {
+                    let _ = tokio::fs::remove_file(&tmp2).await;
+                    return Ok(false);
+                }
+                match tokio::fs::rename(&tmp2, path).await {
+                    Ok(()) => {
                         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                             sync_dir(parent).await?;
                         }
                         Ok(true)
                     }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-                    Err(e) => Err(e),
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&tmp2).await;
+                        if path.exists() {
+                            return Ok(false);
+                        }
+                        Err(err)
+                    }
                 }
             }
             Err(e) => {

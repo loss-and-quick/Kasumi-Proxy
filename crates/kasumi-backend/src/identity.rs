@@ -1,5 +1,7 @@
 //! The automatic HWID and the request a subscription fetch sends.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
@@ -167,6 +169,18 @@ fn app_scoped(machine_id: &str) -> String {
     hex(&mac.finalize().into_bytes()[..8])
 }
 
+fn identity_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 async fn get_or_create_id(
     platform: &dyn Platform,
     path: &std::path::Path,
@@ -177,13 +191,21 @@ async fn get_or_create_id(
     if let Some(id) = existing.as_deref().filter(|s| fits(s)) {
         return id.to_owned();
     }
+
+    let lock = identity_lock(path);
+    let _guard = lock.lock().await;
+    let existing = read_text(platform, path).await.map(|s| s.trim().to_owned());
+    if let Some(id) = existing.as_deref().filter(|s| fits(s)) {
+        return id.to_owned();
+    }
+
     let id = generate();
     if existing.is_none() {
         match platform.write_file_if_absent(path, id.as_bytes()).await {
             Ok(true) => return id,
             Ok(false) => {
-                // On the create_new fallback path another process may still be
-                // flushing the bytes; wait briefly until the content validates.
+                // Another process created the file first; on the create_new
+                // fallback path it may still be flushing the bytes.
                 for attempt in 0..10 {
                     if let Some(s) = read_text(platform, path)
                         .await
@@ -205,6 +227,22 @@ async fn get_or_create_id(
                 ks_warn!(Area::State, "writing {}: {e}", path.display());
                 return id;
             }
+        }
+    }
+
+    // Corrupt/empty file: another process may be repairing it, or the create_new
+    // fallback may have published an empty file before flushing. Reuse a valid value
+    // if one appears; otherwise replace atomically.
+    for attempt in 0..10 {
+        if let Some(s) = read_text(platform, path)
+            .await
+            .map(|s| s.trim().to_owned())
+            .filter(|s| fits(s))
+        {
+            return s;
+        }
+        if attempt < 9 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
     if let Err(e) = write_text_atomic(platform, path, &id).await {

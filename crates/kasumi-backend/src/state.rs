@@ -9,7 +9,7 @@ use kasumi_log::{Area, ks_debug, ks_warn};
 use log::LevelFilter;
 use serde_json::Value;
 
-use crate::fsjson::{read_json, try_read_json, write_json_atomic};
+use crate::fsjson::{read_json, write_json_atomic};
 use crate::platform::Platform;
 
 /// Serializes every persisted-state writer (and split-file reader) so concurrent
@@ -59,16 +59,28 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
     };
     let paths = platform.paths();
     let mut attempt = 0usize;
-    let (app_state_bytes, profiles) = loop {
-        let before = read_raw(platform, &paths.app_state).await?;
-        let profiles = try_read_json::<Value>(platform, &paths.profiles).await?;
-        let after = read_raw(platform, &paths.app_state).await?;
-        if after == before || attempt >= 5 {
-            break (after, profiles);
+    let (app_state_bytes, profiles_bytes) = loop {
+        let app_state_before = read_raw(platform, &paths.app_state).await?;
+        let profiles_before = read_raw(platform, &paths.profiles).await?;
+        let app_state_after = read_raw(platform, &paths.app_state).await?;
+        let profiles_after = read_raw(platform, &paths.profiles).await?;
+        if app_state_before == app_state_after && profiles_before == profiles_after {
+            break (app_state_after, profiles_after);
+        }
+        if attempt >= 5 {
+            return Err("app-state changed during read; please retry".to_owned());
         }
         attempt += 1;
         ks_debug!(Area::State, "app-state changed during read; retrying");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+
+    let profiles = match profiles_bytes {
+        Some(bytes) => Some(
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|e| format!("{} is not valid JSON: {e}", paths.profiles.display()))?,
+        ),
+        None => None,
     };
 
     let Some(app_state_bytes) = app_state_bytes else {
