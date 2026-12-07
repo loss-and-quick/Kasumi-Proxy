@@ -337,43 +337,54 @@ mod linux {
     /// read falls back to a blanket disable.
     pub async fn clear_system_proxy() -> bool {
         let Some(path) = backup::record_path() else {
-            blank_clear().await;
-            return true;
+            return blank_clear().await;
         };
-        match backup::decide_clear::<Snapshot>(backup::read_raw(&path).as_deref()) {
+        let remaining_path = path.with_extension("remaining.json");
+        let (read_path, from_remaining) = if remaining_path.exists() {
+            (remaining_path.clone(), true)
+        } else {
+            (path.clone(), false)
+        };
+        match backup::decide_clear::<Snapshot>(backup::read_raw(&read_path).as_deref()) {
             ClearDecision::Restore(snap) => {
                 let remaining = restore(&snap).await;
                 if remaining.is_empty() {
                     backup::delete(&path);
+                    backup::delete(&remaining_path);
                     return true;
                 }
-                // Persist only still-failed layers. If rewrite fails, drop the stale
-                // full record so released layers are not replayed over newer user settings.
-                if !backup::write(&path, &remaining) {
-                    backup::delete(&path);
-                    if !backup::write(&path, &remaining) {
-                        ks_warn!(
-                            Area::Platform,
-                            "OS proxy restore partially failed and backup record could not be persisted"
-                        );
-                    } else {
-                        ks_warn!(
-                            Area::Platform,
-                            "OS proxy restore partially failed; keeping backup record for retry"
-                        );
-                    }
-                } else {
+                // Persist only still-failed layers. Never delete the only recovery record
+                // before a replacement is durably in place.
+                if backup::write(&path, &remaining) {
+                    backup::delete(&remaining_path);
                     ks_warn!(
                         Area::Platform,
                         "OS proxy restore partially failed; keeping backup record for retry"
                     );
+                    return false;
                 }
+                if backup::write(&remaining_path, &remaining) {
+                    // Keep original untouched until remaining_path is authoritative, then
+                    // remove stale original so released layers are not replayed.
+                    backup::delete(&path);
+                    ks_warn!(
+                        Area::Platform,
+                        "OS proxy restore partially failed; keeping backup record for retry"
+                    );
+                    return false;
+                }
+                let _ = from_remaining;
+                ks_warn!(
+                    Area::Platform,
+                    "OS proxy restore partially failed and backup record could not be persisted"
+                );
                 false
             }
             ClearDecision::BlankClear => {
-                blank_clear().await;
+                let ok = blank_clear().await;
                 backup::delete(&path);
-                true
+                backup::delete(&remaining_path);
+                ok
             }
             ClearDecision::Noop => true,
         }
@@ -388,9 +399,17 @@ mod linux {
         let Some(path) = backup::record_path() else {
             return true;
         };
-        match backup::decide_apply(path.exists()) {
+        let remaining_path = path.with_extension("remaining.json");
+        let has_any = path.exists() || remaining_path.exists();
+        match backup::decide_apply(has_any) {
             ApplyDecision::Snapshot => match snapshot().await {
-                Ok(snap) => backup::write(&path, &snap),
+                Ok(snap) => {
+                    let ok = backup::write(&path, &snap);
+                    if ok {
+                        backup::delete(&remaining_path);
+                    }
+                    ok
+                }
                 Err(()) => false,
             },
             ApplyDecision::ApplyOnly => {
@@ -398,10 +417,19 @@ mod linux {
                 // layers that still need restoration. Capture fresh snapshots for the
                 // layers that were already restored so a later clear cannot overwrite
                 // newer user settings with stale values.
-                let raw = backup::read_raw(&path);
+                let read_path = if remaining_path.exists() {
+                    &remaining_path
+                } else {
+                    &path
+                };
+                let raw = backup::read_raw(read_path);
                 match backup::decide_clear::<Snapshot>(raw.as_deref()) {
                     ClearDecision::Restore(existing) => {
                         if !existing.has_released_layers() {
+                            if read_path == &remaining_path {
+                                let _ = backup::write(&path, &existing);
+                                backup::delete(&remaining_path);
+                            }
                             return true;
                         }
                         let mut merged = existing;
@@ -423,7 +451,11 @@ mod linux {
                                 Err(()) => return false,
                             }
                         }
-                        backup::write(&path, &merged)
+                        let ok = backup::write(&path, &merged);
+                        if ok {
+                            backup::delete(&remaining_path);
+                        }
+                        ok
                     }
                     ClearDecision::BlankClear => {
                         ks_warn!(
@@ -458,10 +490,18 @@ mod linux {
     }
 
     /// Disable every layer. Idempotent — safe whatever was (or wasn't) set.
-    async fn blank_clear() {
-        gsettings_none().await;
-        kde_none().await;
-        env_clear().await;
+    async fn blank_clear() -> bool {
+        let g = gsettings_none().await;
+        let k = kde_none().await;
+        let e = env_clear().await;
+        let ok = g && k && e;
+        if !ok {
+            ks_warn!(
+                Area::Platform,
+                "OS proxy clear incomplete (some layers could not be reset)"
+            );
+        }
+        ok
     }
 
     // ── layer 1: gsettings (GNOME schema), guarded by schema presence ──

@@ -132,7 +132,7 @@ impl Service {
                     *blocked = false;
                     // Supersede live actions captured for the replaced data path.
                     self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
-                    match self
+                    let os_proxy_applied = match self
                         .platform
                         .set_os_proxy(built.plan.mode, &built.plan)
                         .await
@@ -142,25 +142,32 @@ impl Service {
                             ks_warn!(Area::Service, "OS proxy apply after start failed: {e}");
                             false
                         }
-                    }
-                };
-                let applied_mode = built.plan.mode;
-                self.note_data_path_started(built, profile_id);
-                if os_proxy_applied {
-                    self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    self.settle_pending_restart().await;
-                } else {
-                    // The new apply failed. It may have written some OS settings before
-                    // failing, so the live OS state is unknown. Keep `applied_mode` as the
-                    // baseline so a later selection of another mode re-applies (including a
-                    // clear for ProxyOnly).
-                    self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    if applied_mode != ProxyMode::ProxyOnly {
-                        self.pending_restart.store(true, Ordering::SeqCst);
+                    };
+                    let applied_mode = built.plan.mode;
+                    // Publish baseline and validity while still holding `os_proxy_blocked`
+                    // so a concurrent live action cannot observe/publish a newer invalid
+                    // state that this earlier start result would overwrite.
+                    self.note_data_path_started(built, profile_id);
+                    if os_proxy_applied {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
                     } else {
-                        // ProxyOnly means "no OS proxy", which matches the cleared state.
-                        self.pending_restart.store(false, Ordering::SeqCst);
+                        // The new apply failed. It may have written some OS settings before
+                        // failing, so the live OS state is unknown. Keep `applied_mode` as the
+                        // baseline so a later selection of another mode re-applies (including a
+                        // clear for ProxyOnly).
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                        if applied_mode != ProxyMode::ProxyOnly {
+                            self.pending_restart.store(true, Ordering::SeqCst);
+                        } else {
+                            // ProxyOnly means "no OS proxy", which matches the cleared state.
+                            self.pending_restart.store(false, Ordering::SeqCst);
+                        }
                     }
+                    drop(blocked);
+                    os_proxy_applied
+                };
+                if os_proxy_applied {
+                    self.settle_pending_restart().await;
                 }
                 ks_info!(Area::Lifecycle, "{verb} complete");
                 Ok(())
