@@ -77,6 +77,14 @@ fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+pub(crate) fn transient_exec_trust(portable: bool) -> kasumi_backend::proc::ExecTrust {
+    if portable {
+        kasumi_backend::proc::ExecTrust::UserOwned
+    } else {
+        kasumi_backend::proc::ExecTrust::Privileged
+    }
+}
+
 /// Portable mode: serve one GUI session over the per-GUI pipe given by `--pipe`,
 /// then exit. Spawned elevated by the GUI (no SCM), so it parses the same path args
 /// off its own command line. Never returns on success.
@@ -99,7 +107,14 @@ fn run_transient_inner() -> anyhow::Result<()> {
         .to_owned();
 
     tokio::runtime::Runtime::new()?.block_on(async {
-        let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
+        let paths = crate::desktop::paths::DesktopPaths::resolve()?;
+        let platform: Arc<dyn Platform> = Arc::new(
+            if transient_exec_trust(paths.portable) == kasumi_backend::proc::ExecTrust::UserOwned {
+                DesktopPlatform::with_paths_mode(paths, false, true, true)?
+            } else {
+                DesktopPlatform::with_paths_mode(paths, false, true, false)?
+            },
+        );
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
         ks_info!(Area::Helper, "transient helper starting: pipe={pipe}");
@@ -140,6 +155,14 @@ fn apply_path_args(arguments: &[OsString]) {
 
 fn run_service(arguments: Vec<OsString>) -> anyhow::Result<()> {
     apply_path_args(&arguments);
+    // SCM start arguments are supplied by an unprivileged caller granted
+    // SERVICE_START. The privileged service must resolve its core directory from
+    // its own install location, never from those arguments.
+    // SAFETY: apply_path_args runs once on the SCM ServiceMain thread during
+    // service startup, before the data-path runtime and worker threads exist.
+    unsafe {
+        std::env::remove_var(ENV_BIN_DIR);
+    }
     let owner = arg_value(&arguments, ARG_SESSION)
         .and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok()));
 
@@ -538,9 +561,11 @@ fn grant_user_control() -> anyhow::Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::transient_exec_trust;
     use async_trait::async_trait;
     use kasumi_backend::net::ProxyStatus;
     use kasumi_backend::platform::{BackendPaths, Engine, PlatformCapabilities, StopDataPath};
+    use kasumi_backend::proc::ExecTrust;
     use kasumi_core::contract::ServiceState as DataPathState;
     use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
     use kasumi_core::enums::CoreEngine;
@@ -549,6 +574,12 @@ mod tests {
     use super::super::client::Client;
     use super::super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest};
     use super::*;
+
+    #[test]
+    fn transient_exec_trust_allows_only_portable() {
+        assert_eq!(transient_exec_trust(true), ExecTrust::UserOwned);
+        assert_eq!(transient_exec_trust(false), ExecTrust::Privileged);
+    }
 
     /// Counts teardowns and optionally pauses `start_data_path` to test overlap races.
     #[derive(Default)]

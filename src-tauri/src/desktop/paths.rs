@@ -13,6 +13,8 @@
 use std::path::PathBuf;
 
 use kasumi_backend::BackendPaths;
+#[cfg(target_os = "linux")]
+use kasumi_log::{Area, ks_warn};
 
 /// Env-var contract between the GUI and the privilege helper across the privilege
 /// boundary (pkexec args on Linux, the service launch arguments on Windows): the
@@ -185,18 +187,35 @@ pub(crate) fn dir_of(path: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_bin_dir(exe_dir: &str, override_dir: Option<String>, release_mode: bool) -> String {
+    if !release_mode {
+        return override_dir.unwrap_or_else(|| exe_dir.to_owned());
+    }
+    match override_dir {
+        Some(dir) => match kasumi_backend::proc::verify_trusted_dir(std::path::Path::new(&dir)) {
+            Ok(canonical) => canonical.to_string_lossy().into_owned(),
+            Err(e) => {
+                ks_warn!(
+                    Area::Platform,
+                    "ignoring untrusted {ENV_BIN_DIR} ({dir}): {e}"
+                );
+                exe_dir.to_owned()
+            }
+        },
+        None => exe_dir.to_owned(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl DesktopPaths {
     pub fn resolve() -> anyhow::Result<Self> {
         // Cores/tun2socks ship next to the app binary. KASUMI_BIN_DIR is a dev
-        // override; release builds ignore it so a privileged helper cannot be
-        // pointed at user-writable executables.
+        // override. Release builds accept it only when it resolves to a trusted
+        // root-owned / protected install directory, so a privileged helper cannot
+        // be pointed at user-writable executables.
         let exe = std::env::current_exe()?.to_string_lossy().into_owned();
         let exe_dir = dir_of(&exe);
-        let bin = if cfg!(debug_assertions) {
-            env(ENV_BIN_DIR).unwrap_or_else(|| exe_dir.clone())
-        } else {
-            exe_dir.clone()
-        };
+        let bin = resolve_bin_dir(&exe_dir, env(ENV_BIN_DIR), !cfg!(debug_assertions));
         let webroot = env("KASUMI_WEBROOT");
 
         // Portable build: a marker next to the exe pins all state beside the app
@@ -403,6 +422,7 @@ impl DesktopPaths {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn dir_of_strips_last_segment() {
@@ -517,6 +537,50 @@ mod tests {
             if let Some(h) = home {
                 std::env::set_var("HOME", h);
             }
+        }
+    }
+
+    #[test]
+    fn resolve_bin_dir_release_mode_rejects_untrusted_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let exe_dir = "/usr/lib/kasumi";
+        let resolved = resolve_bin_dir(
+            exe_dir,
+            Some(dir.path().to_string_lossy().into_owned()),
+            true,
+        );
+        assert_eq!(resolved, exe_dir);
+    }
+
+    #[test]
+    fn resolve_bin_dir_debug_mode_accepts_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().to_string_lossy().into_owned();
+        let resolved = resolve_bin_dir("/usr/lib/kasumi", Some(override_dir.clone()), false);
+        assert_eq!(resolved, override_dir);
+    }
+
+    #[test]
+    fn resolve_bin_dir_release_mode_accepts_trusted_system_dir() {
+        use std::os::unix::fs::MetadataExt;
+
+        let exe_dir = "/usr/lib/kasumi";
+        for candidate in ["/usr/bin", "/bin"] {
+            let path = std::path::Path::new(candidate);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(md) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !md.is_dir() || md.uid() != 0 || (md.mode() & 0o022) != 0 {
+                continue;
+            }
+            let resolved = resolve_bin_dir(exe_dir, Some(candidate.to_owned()), true);
+            let canonical = path.canonicalize().unwrap().to_string_lossy().into_owned();
+            assert_eq!(resolved, canonical);
+            return;
         }
     }
 }
