@@ -8,11 +8,12 @@
 use std::path::Path;
 
 use kasumi_core::data_path_state::DataPathState;
-use kasumi_log::{Area, ks_debug, ks_warn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::platform::Platform;
+
+const AREA: kasumi_log::Area = crate::targets::STATE;
 
 /// Raw OS atomic JSON/byte helpers backing [`Platform::write_file_atomic`] and
 /// OS-level helpers outside the backend orchestration seam.
@@ -21,10 +22,11 @@ pub mod os {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use kasumi_core::data_path_state::DataPathState;
-    use kasumi_log::{Area, ks_debug, ks_warn};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use tokio::io::AsyncWriteExt;
+
+    use super::AREA;
 
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -127,14 +129,14 @@ pub mod os {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
             Err(e) => {
-                ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+                kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
                 return None;
             }
         };
         match serde_json::from_slice(&bytes) {
             Ok(value) => Some(value),
             Err(e) => {
-                ks_warn!(Area::State, "{} is not valid JSON: {e}", path.display());
+                kasumi_log::ks_warn!(AREA, "{} is not valid JSON: {e}", path.display());
                 None
             }
         }
@@ -147,15 +149,15 @@ pub mod os {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
             Err(e) => {
-                ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+                kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
                 return None;
             }
         };
         match DataPathState::from_json(&bytes) {
             Some(state) => Some(state),
             None => {
-                ks_warn!(
-                    Area::State,
+                kasumi_log::ks_warn!(
+                    AREA,
                     "{} is not a data-path state this build recognises",
                     path.display()
                 );
@@ -178,8 +180,8 @@ pub mod os {
     pub async fn write_data_path_state_logged(path: impl AsRef<Path>, state: &DataPathState) {
         let path = path.as_ref();
         if let Err(e) = write_data_path_state(path, state).await {
-            ks_warn!(
-                Area::State,
+            kasumi_log::ks_warn!(
+                AREA,
                 "failed to write data-path state {}: {e}",
                 path.display()
             );
@@ -217,15 +219,15 @@ pub async fn read_data_path_state(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return None,
         Err(e) => {
-            ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+            kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
             return None;
         }
     };
     match DataPathState::from_json(&bytes) {
         Some(state) => Some(state),
         None => {
-            ks_warn!(
-                Area::State,
+            kasumi_log::ks_warn!(
+                AREA,
                 "{} is not a data-path state this build recognises",
                 path.display()
             );
@@ -255,8 +257,8 @@ pub async fn write_data_path_state_logged(
 ) {
     let path = path.as_ref();
     if let Err(e) = write_data_path_state(platform, path, state).await {
-        ks_warn!(
-            Area::State,
+        kasumi_log::ks_warn!(
+            AREA,
             "failed to write data-path state {}: {e}",
             path.display()
         );
@@ -317,14 +319,14 @@ pub async fn read_json<T: DeserializeOwned>(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return None,
         Err(e) => {
-            ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+            kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
             return None;
         }
     };
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(e) => {
-            ks_warn!(Area::State, "{} is not valid JSON: {e}", path.display());
+            kasumi_log::ks_warn!(AREA, "{} is not valid JSON: {e}", path.display());
             None
         }
     }

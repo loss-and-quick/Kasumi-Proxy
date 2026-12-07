@@ -3,7 +3,7 @@ name = "kasumi-log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared logging facade for every Kasumi process: one record format, one area taxonomy, redaction, an in-memory tail and in-place rotation."
+description = "Shared logging facade for every Kasumi process: one record format, module-owned targets, redaction, an in-memory tail and in-place rotation."
 
 [dependencies]
 log = "0.4"

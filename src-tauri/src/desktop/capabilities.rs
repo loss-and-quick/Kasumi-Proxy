@@ -13,7 +13,9 @@
 
 use caps::{CapSet, Capability, CapsHashSet};
 
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::PLATFORM as AREA;
 
 /// The caps the data-path needs; the helper keeps these and drops the rest.
 ///
@@ -93,7 +95,7 @@ pub fn is_privileged_data_path() -> bool {
         Ok(false) => false,
         Err(e) => {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "could not query effective CAP_NET_ADMIN ({e}); data-path caps not applied"
             );
             false
@@ -111,7 +113,7 @@ pub fn has_effective_net_raw() -> bool {
         Ok(false) => false,
         Err(e) => {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "could not query effective CAP_NET_RAW ({e}); test cores won't bind the uplink"
             );
             false

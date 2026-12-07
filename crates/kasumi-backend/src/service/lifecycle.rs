@@ -11,7 +11,9 @@ use crate::lifecycle::resolve_and_write_config;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
-use kasumi_log::{Area, ks_error, ks_info};
+use kasumi_log::{ks_error, ks_info};
+
+use crate::targets::LIFECYCLE as AREA;
 
 use super::Service;
 
@@ -54,7 +56,7 @@ impl Service {
             LifecycleCmd::Restart(_) => "restart",
             LifecycleCmd::ReloadAppFilter => "reload-app-filter",
         };
-        ks_info!(Area::Lifecycle, "{verb} requested");
+        ks_info!(AREA, "{verb} requested");
         match cmd {
             LifecycleCmd::Start(id) | LifecycleCmd::Restart(id) => {
                 {
@@ -79,13 +81,13 @@ impl Service {
                     .await
                     .map_err(|e| e.0)?;
                 ks_info!(
-                    Area::Lifecycle,
+                    AREA,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",
                     built.plan.mode,
                     built.plan.engine,
                 );
                 if let Err(e) = self.platform.start_data_path(&built.plan).await {
-                    ks_error!(Area::Lifecycle, "{verb} failed: {e}");
+                    ks_error!(AREA, "{verb} failed: {e}");
                     // A failed bring-up must not leave a previously-set OS proxy
                     // pointing at a dead port.
                     let mut blocked = self.os_proxy_blocked.lock().await;
@@ -106,7 +108,7 @@ impl Service {
                 }
                 self.note_data_path_started(built, profile_id);
                 self.settle_pending_restart().await;
-                ks_info!(Area::Lifecycle, "{verb} complete");
+                ks_info!(AREA, "{verb} complete");
                 Ok(())
             }
             LifecycleCmd::Stop => {

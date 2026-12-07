@@ -9,19 +9,29 @@ redaction — so a line means the same thing wherever it was written.
 ```rust
 use kasumi_log::{Area, ks_error, ks_info, ks_warn};
 
-ks_info!(Area::Lifecycle, "data-path started on {engine:?} (mode={mode})");
-ks_warn!(Area::Proc, "core exited {code}; log tail:\n{tail}");
-ks_error!(Area::Platform, "could not install the routing rules: {e}");
+const AREA: Area = Area::new("kasumi::lifecycle");
+
+ks_info!(AREA, "data-path started on {engine:?} (mode={mode})");
+ks_warn!(AREA, "core exited {code}; log tail:\n{tail}");
+ks_error!(AREA, "could not install the routing rules: {e}");
 ```
 
-The area becomes the log target (`kasumi::lifecycle`, `kasumi::proc`, …), which is
-what a level directive matches. Pick the area by subsystem, not by file: everything
-that touches the OS is `Platform`, everything that runs a command is `Proc`,
-everything about the data path's bring-up is `Lifecycle`, the `Service` itself is
-`Service`.
+The area becomes the `log` target (`kasumi::lifecycle`, `kasumi::proc`, …), which is
+what a level directive matches. Declare it next to the code that owns that log stream
+instead of depending on a central enum.
 
-Areas: `Lifecycle`, `Service`, `Platform`, `State`, `Jobs`, `Net`, `Sub`, `Asset`,
-`Proc`, `Ws`, `Ui`, `Helper`, `Sys`.
+Targets are explicit, stable strings. They stay readable in `RUST_LOG` directives and
+do not move when code is refactored or renamed, which is why they are not derived from
+`module_path!()`. Pick the target by subsystem, not by file: everything that touches
+the OS uses `kasumi::platform`, everything that runs a command uses `kasumi::proc`,
+everything about the data path's bring-up uses `kasumi::lifecycle`, the `Service`
+itself uses `kasumi::service`.
+
+Ownership is crate/domain-module level. If several modules in one crate log to the same
+target, declare it once as a `pub(crate)` constant in a crate-owned targets module (or
+another domain owner module) and reuse it. A module-local `const` is only for a target
+owned and used by that module. The same stable target string may appear in independent
+crates when it names the same diagnostic contract.
 
 ## Levels
 
@@ -36,7 +46,7 @@ Default: `info,kasumi=debug` — our own areas loud, dependencies quiet. `RUST_L
 overrides it (`RUST_LOG=info,kasumi::lifecycle=debug`), and the **App log level**
 setting overrides both, applied to the running process without a restart.
 
-Inside a loop, ask first: `if kasumi_log::ks_enabled!(Area::Net, log::Level::Debug)`.
+Inside a loop, ask first: `if kasumi_log::ks_enabled!(AREA, log::Level::Debug)`.
 
 ## Coverage you get for free
 

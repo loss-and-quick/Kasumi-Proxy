@@ -40,7 +40,9 @@ use kasumi_core::request_identity::{AndroidBuild, DeviceFacts};
 use kasumi_core::singbox_config::{SINGBOX_FORCE_TABLE, SINGBOX_MAIN_TABLE};
 use kasumi_core::state::{AdvancedSettings, DEFAULT_LOCAL_SOCKS_PORT};
 use kasumi_core::tun::{TUN_IPV4_CIDR, TUN_IPV6_CIDR, TUN2_IPV4_CIDR, TUN2_IPV6_CIDR, TunOptions};
-use kasumi_log::{Area, ks_error, ks_info, ks_warn};
+use kasumi_log::{ks_error, ks_info, ks_warn};
+
+use crate::targets::PLATFORM as AREA;
 
 use super::network::run_watcher;
 use super::paths::{
@@ -221,7 +223,7 @@ pub(super) async fn read_settings() -> Option<AdvancedSettings> {
         let missing = matches!(file_metadata(&path).await, Ok(None));
         if !missing && !WARNED_UNREADABLE.swap(true, Ordering::Relaxed) {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "app-state is unreadable, defaults are in effect: {}",
                 path.display()
             );
@@ -530,7 +532,7 @@ async fn start_inner(
             return fail(&format!("core exited on startup — see {log}")).await;
         };
         ks_warn!(
-            Area::Platform,
+            AREA,
             "sing-box lost the xtables.lock race on startup; retrying in {delay:?}"
         );
         tokio::time::sleep(delay).await;
@@ -668,7 +670,7 @@ impl Platform for AndroidPlatform {
         // what runs before the core is even up. Propagate the write: starting an
         // untracked core would leave the watchdog and teardown blind to it.
         ks_info!(
-            Area::Platform,
+            AREA,
             "bringing the data path up: engine={:?} mode={:?} tun={:?}",
             plan.engine,
             plan.mode,
@@ -681,7 +683,7 @@ impl Platform for AndroidPlatform {
 
         let (bin, cfg, log) = core_files(plan.engine);
         if let Err(e) = start_inner(self, plan, bin, &cfg, &log).await {
-            ks_error!(Area::Platform, "data-path start failed: {e}");
+            ks_error!(AREA, "data-path start failed: {e}");
             // Roll back the half-built data-path so a failed start leaves no orphans.
             let already_failed = read_state()
                 .await
@@ -698,20 +700,17 @@ impl Platform for AndroidPlatform {
                 })
                 .await
             {
-                ks_error!(
-                    Area::Platform,
-                    "rolling the failed start back failed too: {cleanup}"
-                );
+                ks_error!(AREA, "rolling the failed start back failed too: {cleanup}");
             }
             return Err(e);
         }
-        ks_info!(Area::Platform, "data path up (engine={:?})", plan.engine);
+        ks_info!(AREA, "data path up (engine={:?})", plan.engine);
         Ok(())
     }
 
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
         ks_info!(
-            Area::Platform,
+            AREA,
             "tearing the data path down (keep_state={})",
             opts.keep_service_state
         );
@@ -758,7 +757,7 @@ impl Platform for AndroidPlatform {
             // the processes are already gone, which is the important part.
             write_data_path_state_logged(DATA_PATH_STATE_FILE, &DataPathState::default()).await;
         }
-        ks_info!(Area::Platform, "data path down");
+        ks_info!(AREA, "data path down");
         Ok(())
     }
 

@@ -12,9 +12,9 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use kasumi_log::{Area, ks_debug};
-
 use crate::platform::{FileMeta, Platform};
+
+const AREA: kasumi_log::Area = crate::targets::STATE;
 
 /// Raw OS filesystem primitives backing [`Platform`]'s default methods and
 /// OS-level helpers outside the backend orchestration seam.
@@ -22,10 +22,11 @@ pub mod os {
     use std::io::ErrorKind;
     use std::path::Path;
 
-    use kasumi_log::{Area, ks_debug};
     use tokio::fs;
 
     use crate::platform::FileMeta;
+
+    use super::AREA;
 
     /// Read `path` as raw bytes, returning `Ok(None)` on `NotFound` and `Err` on
     /// other I/O errors.
@@ -118,7 +119,7 @@ pub mod os {
             Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
             Ok(None) => None,
             Err(e) => {
-                ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+                kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
                 None
             }
         }
@@ -152,7 +153,7 @@ pub async fn read_bytes(platform: &dyn Platform, path: impl AsRef<Path>) -> Opti
     match platform.read_file(path).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            ks_debug!(Area::State, "cannot read {}: {e}", path.display());
+            kasumi_log::ks_debug!(AREA, "cannot read {}: {e}", path.display());
             None
         }
     }
@@ -191,7 +192,7 @@ pub async fn exists(platform: &dyn Platform, path: impl AsRef<Path>) -> bool {
         Ok(Some(_)) => true,
         Ok(None) => false,
         Err(e) => {
-            ks_debug!(Area::State, "cannot stat {}: {e}", path.display());
+            kasumi_log::ks_debug!(AREA, "cannot stat {}: {e}", path.display());
             false
         }
     }
@@ -246,7 +247,7 @@ pub async fn list_names(platform: &dyn Platform, dir: impl AsRef<Path>) -> Vec<S
         Ok(names) => names,
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            ks_debug!(Area::State, "cannot list {}: {e}", dir.display());
+            kasumi_log::ks_debug!(AREA, "cannot list {}: {e}", dir.display());
             Vec::new()
         }
     }

@@ -20,7 +20,9 @@ use windows_service::service::{ServiceAccess, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::desktop::paths::{DesktopPaths, path_args};
-use kasumi_log::{Area, ks_debug, ks_info, ks_warn};
+use kasumi_log::{ks_debug, ks_info, ks_warn};
+
+use crate::targets::HELPER as AREA;
 
 use super::client::Client;
 use super::proto::{HelperOutdated, PrivReply, PrivRequest, check_handshake};
@@ -60,24 +62,21 @@ async fn connect_service_inner(
         if !allow_elevation {
             anyhow::bail!("portable helper exited; elevation is required to relaunch it");
         }
-        ks_info!(
-            Area::Helper,
-            "portable build: starting transient elevated helper"
-        );
+        ks_info!(AREA, "portable build: starting transient elevated helper");
         return connect_transient(paths).await;
     }
 
     // Fast path: a previous session left the service up — just connect.
     match connect_and_ping(PIPE_NAME).await {
         Ok(client) => {
-            ks_info!(Area::Helper, "reusing already-running data-path service");
+            ks_info!(AREA, "reusing already-running data-path service");
             return Ok(client);
         }
         // A service still running the build from before an update. The user holds
         // stop/start rights, so restart it once; a second mismatch means the
         // installed binary itself is another build.
         Err(e) if e.is::<HelperOutdated>() => {
-            ks_warn!(Area::Helper, "{e:#}; restarting the data-path service");
+            ks_warn!(AREA, "{e:#}; restarting the data-path service");
             stop_service().context("stop the outdated data-path service")?;
             start_if_stopped(paths).context("restart the data-path service")?;
             return connect_with_retry(PIPE_NAME).await;
@@ -91,7 +90,7 @@ async fn connect_service_inner(
         }
         // One-time elevated install (UAC). Registers + grants the user start rights.
         ks_info!(
-            Area::Helper,
+            AREA,
             "data-path service not installed; requesting elevated install"
         );
         let helper = helper_bin()?;
@@ -137,7 +136,7 @@ async fn connect_transient(paths: &DesktopPaths) -> anyhow::Result<Client> {
     let pipe = format!(r"\\.\pipe\kasumi-proxy-helper-{}-{seq}", std::process::id());
     let helper = helper_bin()?;
     ks_info!(
-        Area::Helper,
+        AREA,
         "transient helper {} over pipe {pipe}",
         helper.display()
     );
@@ -153,16 +152,13 @@ async fn connect_transient(paths: &DesktopPaths) -> anyhow::Result<Client> {
     }
     if !run_elevated(&helper, &args) {
         ks_warn!(
-            Area::Helper,
+            AREA,
             "ShellExecuteW runas failed or was declined for {}",
             helper.display()
         );
         anyhow::bail!("elevation declined — the data-path needs admin");
     }
-    ks_info!(
-        Area::Helper,
-        "elevated helper launched; connecting to its pipe"
-    );
+    ks_info!(AREA, "elevated helper launched; connecting to its pipe");
     connect_with_retry(&pipe).await
 }
 
@@ -191,7 +187,7 @@ fn start_if_stopped(paths: &DesktopPaths) -> anyhow::Result<()> {
     if state != ServiceState::Stopped {
         return Ok(());
     }
-    ks_info!(Area::Helper, "demand-starting the data-path service");
+    ks_info!(AREA, "demand-starting the data-path service");
     let mut args: Vec<OsString> = path_args(paths)
         .into_iter()
         .flat_map(|(flag, value)| [OsString::from(flag), OsString::from(value)])
@@ -266,7 +262,7 @@ async fn connect_with_retry(pipe: &str) -> anyhow::Result<Client> {
             Err(e) => {
                 let s = format!("{e:#}");
                 if s != last_err {
-                    ks_debug!(Area::Helper, "pipe {pipe} not ready: {s}");
+                    ks_debug!(AREA, "pipe {pipe} not ready: {s}");
                 }
                 last_err = s;
             }

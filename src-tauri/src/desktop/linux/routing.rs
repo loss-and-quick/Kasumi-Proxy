@@ -20,7 +20,9 @@ use kasumi_core::outbound_bind::UplinkSource;
 
 use crate::desktop::net::is_loopback;
 use crate::desktop::{run_out, silent};
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::PLATFORM as AREA;
 
 use super::os::{IP, TUN_ADDR};
 
@@ -363,7 +365,7 @@ pub async fn apply_escape_rules(bypass_lan: bool) {
                 }
             } else {
                 ks_warn!(
-                    Area::Platform,
+                    AREA,
                     "ip {} rule nop unsupported; skipping off-link private LAN bypass",
                     if v6 { "-6" } else { "-4" }
                 );

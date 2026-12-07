@@ -713,7 +713,9 @@ pub async fn spawn_logged(
 mod job {
     use std::sync::OnceLock;
 
-    use kasumi_log::{Area, ks_warn};
+    use kasumi_log::ks_warn;
+
+    use crate::targets::PROC as AREA;
 
     use tokio::process::{Child, Command};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -742,10 +744,7 @@ mod job {
             .get_or_init(|| match kill_on_close_job() {
                 Ok(h) => Some(Job(h)),
                 Err(e) => {
-                    ks_warn!(
-                        Area::Proc,
-                        "no job object, children can outlive a crash: {e}"
-                    );
+                    ks_warn!(AREA, "no job object, children can outlive a crash: {e}");
                     None
                 }
             })
@@ -797,7 +796,7 @@ mod job {
             // SAFETY: both handles are open; `child` owns `process`.
             if unsafe { AssignProcessToJobObject(job, process as HANDLE) } == 0 {
                 ks_warn!(
-                    Area::Proc,
+                    AREA,
                     "pid {pid} is not in the parent job: {}",
                     std::io::Error::last_os_error()
                 );
@@ -853,6 +852,8 @@ mod job {
 /// `graceful`) then `SIGKILL`, waiting for confirmed exit before removing the pidfile.
 #[cfg(unix)]
 mod imp {
+    use crate::targets::PROC as AREA;
+
     use std::io::ErrorKind;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
@@ -1662,7 +1663,7 @@ mod imp {
             }
             ProcStat::ZombieLeader { .. } => {
                 kasumi_log::ks_warn!(
-                    kasumi_log::Area::Proc,
+                    AREA,
                     "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; refusing to signal or remove pidfile",
                     pidfile.display()
                 );
@@ -1676,7 +1677,7 @@ mod imp {
         match exe_check(pid, bins, opts).await? {
             ExeCheck::Matches => {
                 kasumi_log::ks_warn!(
-                    kasumi_log::Area::Proc,
+                    AREA,
                     "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; refusing to signal",
                     pidfile.display()
                 );
@@ -1696,7 +1697,7 @@ mod imp {
                 }
                 ProcStat::ZombieLeader { .. } => {
                     kasumi_log::ks_warn!(
-                        kasumi_log::Area::Proc,
+                        AREA,
                         "legacy PID-only record for pid {pid} at {} refers to a zombie leader without launch identity; refusing to signal or remove pidfile",
                         pidfile.display()
                     );
@@ -1707,7 +1708,7 @@ mod imp {
                 }
                 ProcStat::Alive { .. } => {
                     kasumi_log::ks_warn!(
-                        kasumi_log::Area::Proc,
+                        AREA,
                         "legacy PID-only record for pid {pid} at {} refers to a live process whose executable cannot be verified; refusing to signal or remove pidfile",
                         pidfile.display()
                     );
@@ -1754,6 +1755,8 @@ mod imp {
 /// so the hard kill is still clean).
 #[cfg(windows)]
 mod imp {
+    use crate::targets::PROC as AREA;
+
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
@@ -2058,7 +2061,7 @@ mod imp {
         .map_err(|e| anyhow::anyhow!("legacy pid inspection task failed: {e}"))??;
         if live_match {
             kasumi_log::ks_warn!(
-                kasumi_log::Area::Proc,
+                AREA,
                 "legacy PID-only record for pid {pid} at {} matches a live process without launch identity; refusing to signal",
                 pidfile.display()
             );

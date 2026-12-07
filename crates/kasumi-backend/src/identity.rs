@@ -18,7 +18,9 @@ use kasumi_core::request_identity::{
 use crate::fs::read_text;
 use crate::fsjson::write_text_atomic;
 use crate::platform::Platform;
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::STATE as AREA;
 
 /// The HWID sent when none is typed, most Happ-like first: the SSAID Android gave an
 /// installed Happ, the one it would give Happ, the machine id (as it is on Linux, as
@@ -195,7 +197,7 @@ async fn happ_device_id(platform: &dyn Platform, desktop: bool) -> String {
         hex(&Sha256::digest(uuid::Uuid::new_v4().as_bytes())[..8])
     };
     if let Err(e) = write_text_atomic(platform, &path, &id).await {
-        ks_warn!(Area::State, "writing {}: {e}", path.display());
+        ks_warn!(AREA, "writing {}: {e}", path.display());
     }
     id
 }
@@ -214,7 +216,7 @@ async fn incy_seed(platform: &dyn Platform) -> String {
     }
     let seed = uuid::Uuid::new_v4().simple().to_string();
     if let Err(e) = write_text_atomic(platform, &path, &seed).await {
-        ks_warn!(Area::State, "writing {}: {e}", path.display());
+        ks_warn!(AREA, "writing {}: {e}", path.display());
     }
     seed
 }

@@ -20,7 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 
 use kasumi_backend::platform::{Platform, StopDataPath, TestCore};
-use kasumi_log::{Area, ks_debug, ks_warn};
+use kasumi_log::{ks_debug, ks_warn};
+
+use crate::targets::HELPER as AREA;
 
 use super::proto::{
     PROTOCOL_VERSION, PrivReply, PrivRequest, WireReply, WireRequest, extract_request_id,
@@ -99,7 +101,7 @@ impl Server {
                     && rid <= prev
                 {
                     ks_warn!(
-                        Area::Helper,
+                        AREA,
                         "rejecting stale lifecycle request {rid} for client {cid} (superseded by {prev})"
                     );
                     return PrivReply::Err {
@@ -162,10 +164,7 @@ impl Server {
                     tokio::spawn(async move {
                         tokio::time::sleep(TEST_CORE_MAX_LIFETIME).await;
                         if let Some(mut c) = server.test_cores.lock().await.remove(&handle) {
-                            ks_warn!(
-                                Area::Helper,
-                                "orphan test core {handle} swept after timeout"
-                            );
+                            ks_warn!(AREA, "orphan test core {handle} swept after timeout");
                             c.kill().await;
                         }
                     });
@@ -306,10 +305,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
             Ok(f) => f,
             Err(e) => {
                 if e.raw_os_error() == Some(libc::ELOOP) {
-                    ks_warn!(
-                        Area::Helper,
-                        "refusing to chown symlinked helper runtime dir"
-                    );
+                    ks_warn!(AREA, "refusing to chown symlinked helper runtime dir");
                 }
                 return;
             }
@@ -337,7 +333,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
                     cur = f;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                    ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                    ks_warn!(AREA, "refusing to chown symlinked helper file");
                     return;
                 }
                 Err(_) if last => {
@@ -347,7 +343,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
                             let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
                         }
                         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                            ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+                            ks_warn!(AREA, "refusing to chown symlinked helper file");
                         }
                         Err(_) => {}
                     }
@@ -368,7 +364,7 @@ fn chown_nofollow(path: &Path, trusted_root: Option<&Path>, uid: u32) {
             let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, u32::MAX) };
         }
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            ks_warn!(Area::Helper, "refusing to chown symlinked helper file");
+            ks_warn!(AREA, "refusing to chown symlinked helper file");
         }
         Err(_) => {
             if let Ok(f) = open_nofollow_path(&c_path, true) {
@@ -407,7 +403,7 @@ impl Server {
                 }
                 Err(e) => {
                     ks_warn!(
-                        Area::Helper,
+                        AREA,
                         "could not resolve paths to hand test files to the owner: {e}"
                     );
                     return;
@@ -423,7 +419,7 @@ impl Server {
                 }
                 Err(e) => {
                     ks_warn!(
-                        Area::Helper,
+                        AREA,
                         "could not resolve paths to hand files to the owner: {e}"
                     );
                     return;
@@ -487,7 +483,7 @@ pub async fn serve(
         let server = server.clone();
         tokio::spawn(async move {
             if let Err(e) = serve_conn(server, Box::new(read), Box::new(write)).await {
-                ks_warn!(Area::Helper, "connection ended: {e}");
+                ks_warn!(AREA, "connection ended: {e}");
             }
         });
     }
@@ -529,7 +525,7 @@ pub(crate) async fn serve_conn(
 async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> anyhow::Result<()> {
     let wire_reply = match serde_json::from_str::<WireRequest>(line) {
         Ok(wire) => {
-            ks_debug!(Area::Helper, "request {}: {:?}", wire.id, wire.req);
+            ks_debug!(AREA, "request {}: {:?}", wire.id, wire.req);
             let reply = server
                 .dispatch_request(wire.client_id, Some(wire.id), wire.req)
                 .await;
@@ -539,7 +535,7 @@ async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> 
             }
         }
         Err(_) if is_legacy_ping(line) => {
-            ks_debug!(Area::Helper, "legacy ping without id");
+            ks_debug!(AREA, "legacy ping without id");
             WireReply {
                 id: None,
                 reply: PrivReply::Pong {
@@ -548,7 +544,7 @@ async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> 
             }
         }
         Err(e) => {
-            ks_warn!(Area::Helper, "malformed request: {e}");
+            ks_warn!(AREA, "malformed request: {e}");
             WireReply {
                 id: extract_request_id(line),
                 reply: PrivReply::Err {
@@ -558,7 +554,7 @@ async fn handle_line(server: &Arc<Server>, line: &str, write: &mut BoxWrite) -> 
         }
     };
     if let PrivReply::Err { message } = &wire_reply.reply {
-        ks_warn!(Area::Helper, "reply error: {message}");
+        ks_warn!(AREA, "reply error: {message}");
     }
     let mut buf = serde_json::to_vec(&wire_reply)?;
     buf.push(b'\n');
@@ -683,7 +679,7 @@ pub(crate) fn spawn_active_conn(
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                         ks_warn!(
-                            Area::Helper,
+                            AREA,
                             "client exceeded queued request limit; closing connection"
                         );
                         break;
@@ -731,12 +727,12 @@ pub(crate) fn spawn_active_conn(
                         continue;
                     }
                     if let Err(e) = handle_line(&server, &line, &mut write).await {
-                        ks_warn!(Area::Helper, "connection ended: {e}");
+                        ks_warn!(AREA, "connection ended: {e}");
                         break;
                     }
                 }
                 Err(e) => {
-                    ks_warn!(Area::Helper, "connection ended: {e}");
+                    ks_warn!(AREA, "connection ended: {e}");
                     break;
                 }
             }

@@ -28,7 +28,9 @@ use crate::fsjson::write_text_atomic;
 use crate::platform::Platform;
 use crate::proc::{RunOpts, pid_matches_bin, run, spawn_logged};
 
-use kasumi_log::{Area, ks_debug, ks_info, ks_warn};
+use kasumi_log::{ks_debug, ks_info, ks_warn};
+
+use crate::targets::{ASSET as ASSET_AREA, PROC as PROC_AREA};
 
 /// Map a hex digit to a consonant so the interface name starts with a letter
 /// (kernel rejects names beginning with a digit).
@@ -190,7 +192,7 @@ async fn dat_fingerprint(platform: &dyn Platform, path: &Path) -> String {
         Ok(Some(m)) => format!("{}-{}", m.len, m.modified_secs),
         Ok(None) => String::new(),
         Err(e) => {
-            ks_debug!(Area::Asset, "cannot stat {}: {e}", path.display());
+            ks_debug!(ASSET_AREA, "cannot stat {}: {e}", path.display());
             String::new()
         }
     }
@@ -252,7 +254,7 @@ pub async fn sync_geo_asset(
     let _ = remove_dir_all(platform, &tmp).await;
     if let Err(e) = create_dir_all(platform, &tmp).await {
         ks_warn!(
-            Area::Asset,
+            ASSET_AREA,
             "geo {kind}: could not stage the conversion in {}: {e}",
             tmp.display()
         );
@@ -274,7 +276,7 @@ pub async fn sync_geo_asset(
         Ok(r) if r.code == 0 => true,
         Ok(r) => {
             ks_warn!(
-                Area::Asset,
+                ASSET_AREA,
                 "geo {kind}: geodat2srs exited {}{}",
                 r.code,
                 tail_of(&r.stderr)
@@ -284,7 +286,7 @@ pub async fn sync_geo_asset(
             false
         }
         Err(e) => {
-            ks_warn!(Area::Asset, "geo {kind}: geodat2srs could not run: {e}");
+            ks_warn!(ASSET_AREA, "geo {kind}: geodat2srs could not run: {e}");
             false
         }
     };
@@ -302,7 +304,7 @@ pub async fn sync_geo_asset(
         if let Err(e) = write_text(platform, &stamp, &stamp_want).await {
             // Without the stamp the next boot reconverts; the log says why.
             ks_warn!(
-                Area::Asset,
+                ASSET_AREA,
                 "geo {kind}: could not stamp the conversion: {e}"
             );
         }
@@ -418,7 +420,7 @@ pub async fn spawn_core(
     // previous run's output — worth a record, or a core that keeps dying looks
     // like one that says nothing.
     ks_info!(
-        Area::Proc,
+        PROC_AREA,
         "starting {bin} (log truncated at {})",
         log_path.display()
     );
@@ -528,7 +530,7 @@ pub async fn verify_core_alive(pid: i32, bin: &str, attempts: u32, delay: Durati
     for attempt in 0..attempts {
         if !pid_matches_bin(pid, bin).await {
             ks_warn!(
-                Area::Proc,
+                PROC_AREA,
                 "{bin} (pid {pid}) exited within {} ms of the start",
                 delay.as_millis() * u128::from(attempt + 1)
             );
@@ -536,7 +538,7 @@ pub async fn verify_core_alive(pid: i32, bin: &str, attempts: u32, delay: Durati
         }
         tokio::time::sleep(delay).await;
     }
-    ks_debug!(Area::Proc, "{bin} (pid {pid}) is up");
+    ks_debug!(PROC_AREA, "{bin} (pid {pid}) is up");
     true
 }
 

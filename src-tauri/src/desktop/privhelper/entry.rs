@@ -17,7 +17,9 @@ use crate::desktop::DesktopPlatform;
 use crate::desktop::paths::{
     ARG_BIN_DIR, ARG_DATADIR, ARG_RUNDIR, ENV_BIN_DIR, ENV_DATADIR, ENV_RUNDIR,
 };
-use kasumi_log::{Area, ks_error, ks_info, ks_warn};
+use kasumi_log::{ks_error, ks_info, ks_warn};
+
+use crate::targets::HELPER as AREA;
 
 struct Args {
     socket: String,
@@ -85,7 +87,7 @@ pub fn run_helper() -> ! {
     if let Err(e) = run() {
         // The logger may not be up yet (arg parse failed before init), so use stderr.
         eprintln!("kasumi-helper: {e}");
-        ks_error!(Area::Helper, "helper exited with error: {e}");
+        ks_error!(AREA, "helper exited with error: {e}");
         std::process::exit(1);
     }
     std::process::exit(0);
@@ -95,7 +97,7 @@ fn run() -> anyhow::Result<()> {
     let args = parse_args()?;
     super::hlog::init(Path::new(&args.rundir));
     ks_info!(
-        Area::Helper,
+        AREA,
         "helper starting: datadir={} rundir={} bin_dir={} gui_pid={}",
         args.datadir,
         args.rundir,
@@ -104,7 +106,7 @@ fn run() -> anyhow::Result<()> {
     );
     if !crate::desktop::capabilities::is_privileged_data_path() {
         ks_warn!(
-            Area::Helper,
+            AREA,
             "not holding the data-path caps (CAP_NET_ADMIN) — tun/routing will fail"
         );
     }
@@ -120,12 +122,12 @@ fn run() -> anyhow::Result<()> {
     if crate::desktop::capabilities::is_privileged_data_path() {
         match crate::desktop::capabilities::drop_unneeded_bounding() {
             Ok(dropped) => ks_info!(
-                Area::Helper,
+                AREA,
                 "dropped {} caps from the bounding set (kept the data-path set)",
                 dropped.len()
             ),
             Err(e) => ks_warn!(
-                Area::Helper,
+                AREA,
                 "could not drop the bounding set ({e}); running with full caps"
             ),
         }
@@ -136,7 +138,7 @@ fn run() -> anyhow::Result<()> {
         // raises below then fail too.
         if let Err(e) = crate::desktop::capabilities::seed_child_inheritable() {
             ks_warn!(
-                Area::Helper,
+                AREA,
                 "could not seed child caps into the inheritable set ({e})"
             );
         }
@@ -149,7 +151,7 @@ fn run() -> anyhow::Result<()> {
         // Non-fatal: a failure just leaves the data path broken, as before.
         if let Err(e) = crate::desktop::capabilities::raise_data_path_caps_ambient() {
             ks_warn!(
-                Area::Helper,
+                AREA,
                 "could not raise the data-path caps into the ambient set ({e})"
             );
         }

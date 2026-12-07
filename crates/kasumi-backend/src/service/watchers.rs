@@ -11,6 +11,10 @@ use kasumi_core::contract::{
 
 use kasumi_log::{Area, ks_warn};
 
+use crate::targets::{LIFECYCLE as LIFECYCLE_AREA, SYS as SYS_AREA};
+
+const SERVICE_AREA: Area = Area::new("kasumi::service");
+
 use crate::platform::StopDataPath;
 use crate::{asset_update, sub_update, updater};
 
@@ -92,7 +96,7 @@ impl Service {
         // A boot-time start that fails is invisible otherwise: nothing else runs at
         // this point, and the UI only ever sees "stopped".
         if let Err(e) = self.run_lifecycle(LifecycleCmd::Start(None)).await {
-            ks_warn!(Area::Service, "auto-start failed: {e}");
+            ks_warn!(SERVICE_AREA, "auto-start failed: {e}");
         }
     }
 
@@ -108,7 +112,7 @@ impl Service {
     async fn restart_if_up_locked(&self) -> bool {
         let coming_up = self.data_path_up_or_coming().await;
         if coming_up && let Err(e) = self.run_lifecycle(LifecycleCmd::Restart(None)).await {
-            ks_warn!(Area::Service, "restart after a change failed: {e}");
+            ks_warn!(SERVICE_AREA, "restart after a change failed: {e}");
         }
         coming_up
     }
@@ -219,7 +223,7 @@ impl Service {
         // nothing else would say so.
         if let Err(e) = self.platform.stop_data_path(StopDataPath::default()).await {
             ks_warn!(
-                Area::Lifecycle,
+                LIFECYCLE_AREA,
                 "could not tear the dead data path down: {e}"
             );
         }
@@ -376,7 +380,7 @@ impl Service {
                 for target in crate::commands::LOG_TARGETS {
                     let path = this.platform.paths().log(target);
                     if let Err(e) = kasumi_log::rotate::trim_in_place(&path, limit) {
-                        ks_warn!(Area::Sys, "could not trim {}: {e}", path.display());
+                        ks_warn!(SYS_AREA, "could not trim {}: {e}", path.display());
                     }
                 }
             }

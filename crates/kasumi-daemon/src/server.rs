@@ -23,7 +23,9 @@ use kasumi_backend::Service;
 use kasumi_backend::commands::{Command, Response as CmdResponse};
 use kasumi_backend::fsjson::os::write_json_atomic;
 use kasumi_core::contract::{PushFrame, WS_HEARTBEAT_MS, WsInfo};
-use kasumi_log::{Area, ks_info, ks_warn};
+use kasumi_log::{ks_info, ks_warn};
+
+use crate::targets::WS as AREA;
 
 /// One WS request: an `id` for correlation plus the flattened [`Command`].
 #[derive(Deserialize)]
@@ -119,10 +121,10 @@ async fn ws_handler(
     if params.get("token").map(String::as_str) != Some(state.token.as_str()) {
         // A rejected upgrade is the one thing a loopback port cannot hide, and the
         // only reason it happens is another app on the device guessing the URL.
-        kasumi_log::ks_warn!(Area::Ws, "rejected a socket with the wrong token");
+        kasumi_log::ks_warn!(AREA, "rejected a socket with the wrong token");
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    ks_info!(Area::Ws, "a client connected");
+    ks_info!(AREA, "a client connected");
     ws.on_upgrade(move |socket| handle_socket(socket, state.service))
 }
 
@@ -183,7 +185,7 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
                 // A slow client that lagged behind just resyncs on the next push,
                 // unless it never takes another one.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    ks_warn!(Area::Ws, "a client fell behind by {missed} push(es)");
+                    ks_warn!(AREA, "a client fell behind by {missed} push(es)");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -199,7 +201,7 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
                         // A protocol mismatch (a stale page against a newer daemon)
                         // must not become a mystery, nor a request that waits forever.
                         ks_warn!(
-                            Area::Ws,
+                            AREA,
                             "could not read a request ({bytes} bytes)",
                             bytes = text.len()
                         );
@@ -230,7 +232,7 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
                             // The reply carries the message the UI shows, but the log
                             // is where "which command" survives: the client that sent
                             // it may be gone by the time anyone reads this.
-                            ks_warn!(Area::Ws, "{name} failed: {}", e.0);
+                            ks_warn!(AREA, "{name} failed: {}", e.0);
                             WsReply {
                                 id: req.id,
                                 ok: false,

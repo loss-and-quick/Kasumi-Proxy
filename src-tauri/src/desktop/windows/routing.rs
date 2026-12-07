@@ -26,7 +26,9 @@ use kasumi_backend::fsjson::os::{read_json, write_text_atomic};
 
 use crate::desktop::net::is_loopback;
 use crate::desktop::{run_out, silent};
-use kasumi_log::{Area, ks_info, ks_warn};
+use kasumi_log::{ks_info, ks_warn};
+
+use crate::targets::PLATFORM as AREA;
 
 use super::dns_guard;
 
@@ -170,13 +172,13 @@ fn set_adapter_dns(tun_ifindex: u32) -> std::io::Result<()> {
 async fn point_dns_at_tun(tun: &str, tun_ifindex: u32) {
     if let Err(e) = set_adapter_dns(tun_ifindex) {
         ks_info!(
-            Area::Platform,
+            AREA,
             "SetInterfaceDnsSettings unavailable ({e}); using netsh"
         );
         run_argv(&netsh_dns_argv(tun)).await;
     }
     if let Err(e) = set_interface_metric(tun_ifindex, TUN_METRIC) {
-        ks_warn!(Area::Platform, "tun metric not set ({e})");
+        ks_warn!(AREA, "tun metric not set ({e})");
     }
 }
 
@@ -193,7 +195,7 @@ fn guard_dns(tun_ifindex: u32, core_bin: &str) {
     match installed {
         Ok(guard) => *DNS_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard),
         Err(e) => ks_warn!(
-            Area::Platform,
+            AREA,
             "DNS guard not installed ({e}); other resolvers stay reachable"
         ),
     }
@@ -814,7 +816,7 @@ pub async fn clear_external_tun_routing(route_state_file: &str) {
     // can take a route this process never installed.
     for row in state.routes.iter().rev() {
         if let Err(e) = delete_route(row) {
-            ks_warn!(Area::Platform, "route {} still installed ({e})", row.dest);
+            ks_warn!(AREA, "route {} still installed ({e})", row.dest);
         }
     }
     // Delete legacy pre-refactor bypass entries if present (file left by an older version).

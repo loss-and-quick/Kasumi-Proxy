@@ -12,6 +12,9 @@ use kasumi_core::state::{DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS, DEFAULT_DELAY_TE
 use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
 use kasumi_log::{Area, ks_debug, ks_warn};
 
+const PLATFORM_AREA: Area = Area::new("kasumi::platform");
+const NET_AREA: Area = Area::new("kasumi::net");
+
 use super::Service;
 
 /// Result of the latest end-to-end connectivity probe (a fetch through the active
@@ -64,7 +67,7 @@ impl Service {
             // The caller gets no frame at all, so a probe that keeps failing looks
             // like a quiet daemon rather than a broken one.
             Err(e) => {
-                ks_warn!(Area::Platform, "service state unavailable: {e}");
+                ks_warn!(PLATFORM_AREA, "service state unavailable: {e}");
                 return None;
             }
         };
@@ -183,7 +186,7 @@ impl Service {
             Err(e) => {
                 // The UI shows only the capped reason; the chain says why the probe
                 // itself could not run, which is the part that needs the log.
-                ks_debug!(Area::Net, "connectivity probe failed: {e:#}");
+                ks_debug!(NET_AREA, "connectivity probe failed: {e:#}");
                 // Root cause, capped — e.g. "connection timed out", "connection refused".
                 let reason = e.to_string();
                 let reason = reason.chars().take(120).collect::<String>();

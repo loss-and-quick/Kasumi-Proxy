@@ -37,7 +37,9 @@ use crate::desktop::DesktopPlatform;
 use crate::desktop::paths::{
     ARG_BIN_DIR, ARG_DATADIR, ARG_RUNDIR, ENV_BIN_DIR, ENV_DATADIR, ENV_RUNDIR,
 };
-use kasumi_log::{Area, ks_error, ks_info, ks_warn};
+use kasumi_log::{ks_error, ks_info, ks_warn};
+
+use crate::targets::HELPER as AREA;
 
 /// SCM identifier; shared with the GUI client ([`super::connect`]).
 pub(crate) const SERVICE_NAME: &str = "KasumiProxyHelper";
@@ -73,7 +75,7 @@ pub fn run_dispatcher() -> ! {
 
 fn service_main(arguments: Vec<OsString>) {
     if let Err(e) = run_service(arguments) {
-        ks_error!(Area::Helper, "service error: {e}");
+        ks_error!(AREA, "service error: {e}");
     }
 }
 
@@ -83,7 +85,7 @@ fn service_main(arguments: Vec<OsString>) {
 pub fn run_transient() -> ! {
     if let Err(e) = run_transient_inner() {
         eprintln!("kasumi-helper: {e}");
-        ks_error!(Area::Helper, "transient helper exited with error: {e}");
+        ks_error!(AREA, "transient helper exited with error: {e}");
         std::process::exit(1);
     }
     std::process::exit(0);
@@ -102,7 +104,7 @@ fn run_transient_inner() -> anyhow::Result<()> {
         let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
-        ks_info!(Area::Helper, "transient helper starting: pipe={pipe}");
+        ks_info!(AREA, "transient helper starting: pipe={pipe}");
         tokio::fs::create_dir_all(&platform.paths().run_dir).await?;
         serve_transient(platform, &pipe).await
     })
@@ -175,7 +177,7 @@ fn run_service(arguments: Vec<OsString>) -> anyhow::Result<()> {
         let platform: Arc<dyn Platform> = Arc::new(DesktopPlatform::privileged()?);
         super::hlog::init(&platform.paths().run_dir);
         kasumi_backend::state::apply_app_log_level(&*platform).await;
-        ks_info!(Area::Helper, "service starting");
+        ks_info!(AREA, "service starting");
         // The run dir holds the helper-owned data-path state; create it as SYSTEM.
         tokio::fs::create_dir_all(&platform.paths().run_dir).await?;
         serve_pipe(platform, shutdown, owner, PIPE_NAME).await
@@ -393,16 +395,16 @@ async fn serve_transient(platform: Arc<dyn Platform>, pipe_name: &str) -> anyhow
     tokio::select! {
         res = server.connect() => res.context("await pipe client")?,
         _ = tokio::time::sleep(Duration::from_secs(60)) => {
-            ks_warn!(Area::Helper, "no GUI connected within 60s; exiting");
+            ks_warn!(AREA, "no GUI connected within 60s; exiting");
             return Ok(());
         }
     }
-    ks_info!(Area::Helper, "GUI connected; serving data-path");
+    ks_info!(AREA, "GUI connected; serving data-path");
 
     let srv = Server::new(platform.clone(), None);
     let (read, write) = tokio::io::split(server);
     if let Err(e) = serve_conn(srv, Box::new(read), Box::new(write)).await {
-        ks_warn!(Area::Helper, "connection ended: {e}");
+        ks_warn!(AREA, "connection ended: {e}");
     }
     super::teardown(&platform).await;
     drop(runtime_lock);

@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel};
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::STATE as AREA;
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -82,7 +84,7 @@ pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
     match try_read_app_state(platform).await {
         Ok(state) => state,
         Err(e) => {
-            ks_warn!(Area::State, "{e}");
+            ks_warn!(AREA, "{e}");
             None
         }
     }

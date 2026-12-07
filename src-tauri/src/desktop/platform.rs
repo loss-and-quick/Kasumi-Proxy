@@ -42,7 +42,9 @@ use kasumi_core::state::ProxyMode;
 use crate::desktop::paths::DesktopPaths;
 use crate::desktop::singbox::prepare_singbox_config;
 use crate::desktop::{OsSeam, network, resume, routing, tun_engine};
-use kasumi_log::{Area, ks_error, ks_info};
+use kasumi_log::{ks_error, ks_info};
+
+use crate::targets::PLATFORM as AREA;
 
 /// The per-OS seam: only the parts of the data-path that genuinely differ between
 /// Linux and Windows. Everything else lives in the shared [`DesktopPlatform`].
@@ -162,7 +164,7 @@ impl DesktopPlatform {
     }
 
     async fn fail(&self, reason: &str) -> anyhow::Result<()> {
-        ks_error!(Area::Platform, "data-path start failed: {reason}");
+        ks_error!(AREA, "data-path start failed: {reason}");
         fail_data_path(self, &self.p.data_path_state_file, reason).await
     }
 
@@ -536,7 +538,7 @@ impl Platform for DesktopPlatform {
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         let engine = plan.engine;
         ks_info!(
-            Area::Platform,
+            AREA,
             "starting data-path: engine={engine:?} tun={:?} ports={:?} mode={:?}",
             plan.tun,
             plan.ports,
@@ -574,7 +576,7 @@ impl Platform for DesktopPlatform {
                 // The core is already running; tearing it down because the bookkeeping
                 // write failed would be worse than running with a missing started_at.
                 write_data_path_state_logged(self, &self.p.data_path_state_file, &state).await;
-                ks_info!(Area::Platform, "data-path running ({engine:?})");
+                ks_info!(AREA, "data-path running ({engine:?})");
                 Ok(())
             }
             Err(e) => {
@@ -598,7 +600,7 @@ impl Platform for DesktopPlatform {
 
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
         ks_info!(
-            Area::Platform,
+            AREA,
             "stopping data-path (keep_state={})",
             opts.keep_service_state
         );

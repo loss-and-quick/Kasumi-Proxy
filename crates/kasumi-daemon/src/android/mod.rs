@@ -16,7 +16,9 @@ pub mod tethering;
 pub use platform::AndroidPlatform;
 
 use kasumi_backend::proc::{RunOpts, run};
-use kasumi_log::{Area, ks_debug, ks_warn};
+use kasumi_log::{ks_debug, ks_warn};
+
+use crate::targets::PLATFORM as AREA;
 
 /// Run a shell command, discarding output and returning its exit code. The Android
 /// platform shells out to `ip`/`iptables`/`pm`/etc., so a tiny `&str`-slice wrapper
@@ -30,7 +32,7 @@ pub(crate) async fn silent(args: &[&str]) -> i32 {
         // added and wasn't looks exactly like one that was, so a failed invocation
         // gets a record — visible whenever debugging is on.
         ks_debug!(
-            Area::Platform,
+            AREA,
             "{} exited {code}",
             kasumi_log::redact::in_text(&args.join(" "))
         );
@@ -46,7 +48,7 @@ pub(crate) async fn run_out(args: &[&str]) -> (i32, String) {
         // -1 is read as "no output", which is how a missing binary hides.
         Err(e) => {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "{} could not run: {e}",
                 kasumi_log::redact::in_text(&args.join(" "))
             );

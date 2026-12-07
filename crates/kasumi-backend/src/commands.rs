@@ -44,7 +44,9 @@ use kasumi_core::state::{
 
 pub use crate::tls_probe::TlsCertInfo;
 use kasumi_core::sub_policy::safe_provider_link;
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::SYS as AREA;
 
 use crate::fs::{list_names, read_text, write_text};
 use crate::fsjson::read_json;
@@ -610,7 +612,7 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
                 match kasumi_log::rotate::trim_in_place(&path, limit as u64) {
                     Ok(()) => {}
                     Err(e) => {
-                        ks_warn!(Area::Sys, "could not trim {}: {e}", path.display());
+                        ks_warn!(AREA, "could not trim {}: {e}", path.display());
                     }
                 }
             }

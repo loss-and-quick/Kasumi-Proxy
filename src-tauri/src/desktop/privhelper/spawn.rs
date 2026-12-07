@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::Context;
 
 use crate::desktop::paths::{DesktopPaths, path_args};
-use kasumi_log::{Area, ks_info};
+use kasumi_log::ks_info;
+
+use crate::targets::HELPER as AREA;
 
 use super::client::Client;
 use super::proto::HelperOutdated;
@@ -312,7 +314,7 @@ pub async fn spawn_and_connect(paths: &DesktopPaths) -> anyhow::Result<Client> {
 
     let mut cmd = if let Some(bin) = capped_helper() {
         ks_info!(
-            Area::Helper,
+            AREA,
             "launching capped helper directly (no elevation): {}",
             bin.display()
         );
@@ -334,7 +336,7 @@ pub async fn spawn_and_connect(paths: &DesktopPaths) -> anyhow::Result<Client> {
         match (granted, target) {
             (true, Some(t)) => {
                 ks_info!(
-                    Area::Helper,
+                    AREA,
                     "granted file caps to {}; launching directly",
                     t.display()
                 );
@@ -345,7 +347,7 @@ pub async fn spawn_and_connect(paths: &DesktopPaths) -> anyhow::Result<Client> {
             _ => {
                 let helper = helper_bin()?;
                 ks_info!(
-                    Area::Helper,
+                    AREA,
                     "elevating helper {} via {} (socket {socket})",
                     helper.display(),
                     elevator.display()
