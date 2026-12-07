@@ -142,7 +142,7 @@ pub(crate) async fn tick(
     last_attempt: &mut HashMap<String, i64>,
     on_updated: &(dyn Fn(AssetsUpdatedEvent) + Send + Sync),
 ) {
-    let Some(state) = read_app_state(platform).await else {
+    let Some(state) = crate::state::read_app_state_locked(platform, state_write).await else {
         return;
     };
     if !state.settings.asset_auto_update {

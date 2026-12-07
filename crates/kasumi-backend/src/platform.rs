@@ -495,6 +495,21 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
+    /// Write `bytes` into a temp sibling and flush + `sync_all`, returning the temp
+    /// path without renaming it into place.
+    async fn stage_file_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> std::io::Result<std::path::PathBuf> {
+        crate::fsjson::os::stage_bytes_atomic(path, bytes).await
+    }
+
+    /// Rename a staged temp file into place, removing the temp on failure.
+    async fn commit_staged_file(&self, tmp: &Path, path: &Path) -> std::io::Result<()> {
+        crate::fsjson::os::commit_staged_file(tmp, path).await
+    }
+
     /// Create `path` with `bytes` only if it does not already exist.
     async fn write_file_if_absent(&self, path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
         crate::fs::os::write_file_if_absent(path, bytes).await

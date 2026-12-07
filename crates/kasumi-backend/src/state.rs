@@ -9,22 +9,28 @@ use kasumi_log::{Area, ks_debug, ks_warn};
 use log::LevelFilter;
 use serde_json::Value;
 
-use crate::fsjson::{read_json, write_json_atomic};
+use crate::fsjson::read_json;
 use crate::platform::Platform;
 
 /// Serializes every persisted-state writer (and split-file reader) so concurrent
 /// read-modify-write cycles cannot overwrite each other or observe torn files.
-pub(crate) struct StateWriteLock(tokio::sync::Mutex<()>);
+pub struct StateWriteLock(tokio::sync::Mutex<()>);
 
 /// Proof that the caller holds [`StateWriteLock`] across its read-modify-write.
-pub(crate) struct StateWriteGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+pub struct StateWriteGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+
+impl Default for StateWriteLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl StateWriteLock {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(tokio::sync::Mutex::new(()))
     }
 
-    pub(crate) async fn lock(&self) -> StateWriteGuard<'_> {
+    pub async fn lock(&self) -> StateWriteGuard<'_> {
         StateWriteGuard(self.0.lock().await)
     }
 
@@ -130,6 +136,24 @@ pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
     }
 }
 
+/// Like [`try_read_app_state`], but serialized in-process with state writers.
+pub(crate) async fn try_read_app_state_locked(
+    platform: &dyn Platform,
+    state_write: &StateWriteLock,
+) -> Result<Option<AppState>, String> {
+    let _guard = state_write.lock().await;
+    try_read_app_state(platform).await
+}
+
+/// Like [`read_app_state`], but serialized in-process with state writers.
+pub(crate) async fn read_app_state_locked(
+    platform: &dyn Platform,
+    state_write: &StateWriteLock,
+) -> Option<AppState> {
+    let _guard = state_write.lock().await;
+    read_app_state(platform).await
+}
+
 /// `app-state.json` alone, upgraded the same way, for readers that want the
 /// settings or the active id without loading every profile. Not normalized: that
 /// needs the profiles (a dangling `active_id` is judged against them).
@@ -210,14 +234,55 @@ pub(crate) async fn write_app_state(
         }
     };
     let paths = platform.paths();
-    write_json_atomic(platform, &paths.profiles, &state.profiles).await?;
     let mut shell = state.clone();
     shell.profiles = Vec::new();
     // A typed state has the current shape whatever version it was handed over
     // with (the UI's wholesale replace carries none), and a lower stamp would
     // run the migrations over it again on the next read.
     shell.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
-    write_json_atomic(platform, &paths.app_state, &shell).await
+
+    let profiles_json = serde_json::to_vec(&state.profiles)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let shell_json = serde_json::to_vec(&shell)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    // Stage both files before committing either rename, so a failure preparing
+    // the second file cannot leave profiles.json already switched to the new
+    // save while app-state.json stays old.
+    let profiles_tmp = platform
+        .stage_file_atomic(&paths.profiles, &profiles_json)
+        .await?;
+    let shell_tmp = match platform
+        .stage_file_atomic(&paths.app_state, &shell_json)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = platform.remove_file(&profiles_tmp).await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = platform
+        .commit_staged_file(&profiles_tmp, &paths.profiles)
+        .await
+    {
+        let _ = platform.remove_file(&shell_tmp).await;
+        return Err(e);
+    }
+    // profiles.json was already renamed; the window is limited to this
+    // second rename.
+    platform
+        .commit_staged_file(&shell_tmp, &paths.app_state)
+        .await?;
+    if let Some(parent) = paths
+        .profiles
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        platform.sync_dir(parent).await?;
+    }
+    Ok(())
 }
 
 /// Seeds persisted app state for tests.
@@ -236,6 +301,7 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
+    use crate::fsjson::write_json_atomic;
     use crate::testutil::{TestPlatform, sample_vless};
     use kasumi_core::profile::Profile;
     use kasumi_core::state::default_app_state;
@@ -375,7 +441,7 @@ mod tests {
         next.profiles.push(p2);
         next.active_id = Some("p2".into());
 
-        // ENOSPC on the first write (profiles.json) leaves both files intact.
+        // ENOSPC while staging profiles.json leaves both files intact.
         p.fail_write(Some(ErrorKind::StorageFull));
         let err = write_app_state(&p, &next, &lock.lock().await)
             .await
@@ -386,41 +452,29 @@ mod tests {
         assert_eq!(loaded.active_id.as_deref(), Some("p1"));
         assert_eq!(loaded.profiles.len(), 1);
 
-        // ENOSPC on the second write (app-state.json) leaves app-state.json intact.
+        // ENOSPC while staging app-state.json leaves both files intact (profiles.json
+        // must not be committed before the second stage succeeds).
         p.fail_write_on("app-state.json", ErrorKind::StorageFull);
         let err = write_app_state(&p, &next, &lock.lock().await)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::StorageFull);
         p.fail_write(None);
-        let shell = read_state_shell_on(&p).await.unwrap();
-        assert_eq!(shell.active_id.as_deref(), Some("p1"));
+        let loaded = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(loaded.active_id.as_deref(), Some("p1"));
+        assert_eq!(loaded.profiles.len(), 1);
 
-        // sync_dir failure on the first file (profiles.json) installs the new profiles
-        // list before app-state.json is touched.
+        // A directory-sync failure happens after both renames, so the on-disk pair
+        // stays consistent (both files reflect the new state).
         p.fail_sync_dir(Some(ErrorKind::Other));
         let err = write_app_state(&p, &next, &lock.lock().await)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         p.fail_sync_dir(None);
-        let after_profiles = try_read_app_state(&p).await.unwrap().unwrap();
-        assert_eq!(after_profiles.profiles.len(), 2);
-
-        // sync_dir failure after the first write (profiles.json) leaves app-state.json at "p1".
-        write_app_state(&p, &initial, &lock.lock().await)
-            .await
-            .unwrap();
-        p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next, &lock.lock().await)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
-        p.fail_sync_dir(None);
-        let shell = read_state_shell_on(&p).await.unwrap();
-        assert_eq!(shell.active_id.as_deref(), Some("p1"));
-        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
-        assert_eq!(profs.len(), 2);
+        let loaded = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(loaded.active_id.as_deref(), Some("p2"));
+        assert_eq!(loaded.profiles.len(), 2);
 
         let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
             .unwrap()

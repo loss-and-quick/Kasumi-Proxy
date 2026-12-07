@@ -91,15 +91,20 @@ impl Service {
                 // an edit made just before (a profile switch) or during this start
                 // must not raise "restart to apply" over the restart itself.
                 self.note_data_path_stopped();
-                let (built, profile_id) =
-                    match resolve_and_write_config(&*self.platform, id.as_deref()).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            // blocked stays true: the OS proxy is already cleared and no
-                            // data path is running.
-                            return Err(e.0);
-                        }
-                    };
+                let (built, profile_id) = match resolve_and_write_config(
+                    &*self.platform,
+                    id.as_deref(),
+                    Some(&self.state_write),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // blocked stays true: the OS proxy is already cleared and no
+                        // data path is running.
+                        return Err(e.0);
+                    }
+                };
                 ks_info!(
                     Area::Lifecycle,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",

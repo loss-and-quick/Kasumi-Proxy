@@ -314,6 +314,19 @@ impl Platform for TestPlatform {
         }
         Ok(())
     }
+
+    async fn stage_file_atomic(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> std::io::Result<std::path::PathBuf> {
+        let fault = self.io_faults.lock().unwrap().write.clone();
+        crate::fsjson::os::stage_bytes_atomic_with(path, bytes, || {
+            check_fault(&fault, path, "write")
+        })
+        .await
+    }
+
     async fn write_file_if_absent(
         &self,
         path: &std::path::Path,
