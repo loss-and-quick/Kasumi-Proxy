@@ -155,17 +155,16 @@ fn srs_path_re() -> Regex {
     Regex::new(r#""path":\s*"([^"]*\.srs)""#).unwrap()
 }
 
-/// Basenames of files present in the platform dat dir, for sync asset checks.
+/// Basenames of available files in the platform dat dir, for sync asset checks.
 pub async fn asset_names(platform: &dyn Platform) -> std::collections::HashSet<String> {
+    let names = platform
+        .list_dir(&platform.paths().dat_dir)
+        .await
+        .unwrap_or_default();
     let mut out = std::collections::HashSet::new();
-    let mut rd = match tokio::fs::read_dir(&platform.paths().dat_dir).await {
-        Ok(r) => r,
-        Err(_) => return out,
-    };
-    while let Ok(Some(e)) = rd.next_entry().await {
-        let is_file = e.file_type().await.map(|t| t.is_file()).unwrap_or(false);
-        if is_file && let Some(name) = e.file_name().to_str() {
-            out.insert(name.to_owned());
+    for name in names {
+        if platform.has_asset(&name).await {
+            out.insert(name);
         }
     }
     out
@@ -840,6 +839,17 @@ mod tests {
         // When present, succeeds.
         std::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo").unwrap();
         assert!(validate_geo_assets(&p, CoreEngine::Xray, cfg).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asset_names_accepts_symlinks_to_regular_assets() {
+        let (p, _d) = TestPlatform::new();
+        let target = p.paths().data_dir.join("geosite-target.dat");
+        std::fs::write(&target, b"geo").unwrap();
+        std::os::unix::fs::symlink(&target, p.paths().dat_dir.join("geosite.dat")).unwrap();
+
+        assert!(asset_names(&p).await.contains("geosite.dat"));
     }
 
     #[tokio::test]

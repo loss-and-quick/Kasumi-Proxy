@@ -758,10 +758,16 @@ pub async fn dispatch(
                 .as_deref()
                 .and_then(|id| state.subscriptions.iter().find(|s| s.id == id));
             let stored = match sub {
-                Some(s) => crate::sub_meta::read_all(platform)
-                    .await
-                    .map_err(err)?
-                    .remove(&s.id),
+                Some(s) => match crate::sub_meta::read_all(platform).await {
+                    Ok(mut all) => all.remove(&s.id),
+                    Err(e) => {
+                        ks_warn!(
+                            Area::Sub,
+                            "request identity: cannot read sub-meta.json: {e}"
+                        );
+                        None
+                    }
+                },
                 None => None,
             };
             let plan = kasumi_core::request_identity::plan_request_identity(
@@ -1206,6 +1212,36 @@ mod tests {
         let v = view(resolve(None, None).await.unwrap());
         assert!(!v.provider_hides_device);
         assert_eq!(v.headers.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn resolve_request_identity_ignores_corrupt_sub_meta() {
+        use kasumi_core::state::Subscription;
+
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.subscriptions = vec![Subscription {
+            id: "s1".into(),
+            url: "https://sub.example.org/s".into(),
+            ..Default::default()
+        }];
+        crate::state::seed_app_state(&p, &state).await.unwrap();
+        tokio::fs::write(p.paths().sub_meta(), b"{not json")
+            .await
+            .unwrap();
+
+        let lock = crate::state::StateWriteLock::new();
+        let response = dispatch(
+            &p,
+            &lock,
+            Command::ResolveRequestIdentity {
+                sub_id: Some("s1".into()),
+                input: None,
+            },
+        )
+        .await
+        .expect("corrupt stored metadata must not block identity preview");
+        assert!(matches!(response, Response::RequestIdentity(_)));
     }
 
     #[tokio::test]
