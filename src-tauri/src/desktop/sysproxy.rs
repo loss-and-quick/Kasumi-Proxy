@@ -382,8 +382,10 @@ mod linux {
             }
             ClearDecision::BlankClear => {
                 let ok = blank_clear().await;
-                backup::delete(&path);
-                backup::delete(&remaining_path);
+                if ok {
+                    backup::delete(&path);
+                    backup::delete(&remaining_path);
+                }
                 ok
             }
             ClearDecision::Noop => true,
@@ -427,8 +429,16 @@ mod linux {
                     ClearDecision::Restore(existing) => {
                         if !existing.has_released_layers() {
                             if read_path == &remaining_path {
-                                let _ = backup::write(&path, &existing);
+                                if !backup::write(&path, &existing) {
+                                    return false;
+                                }
+                                // Update fallback before retirement so a failed delete cannot
+                                // leave an older remaining record in control.
+                                let _ = backup::write(&remaining_path, &existing);
                                 backup::delete(&remaining_path);
+                                if remaining_path.exists() {
+                                    return false;
+                                }
                             }
                             return true;
                         }
@@ -452,10 +462,19 @@ mod linux {
                             }
                         }
                         let ok = backup::write(&path, &merged);
-                        if ok {
-                            backup::delete(&remaining_path);
+                        if !ok {
+                            return false;
                         }
-                        ok
+                        if remaining_path.exists() {
+                            // Update fallback before retirement so it never controls with
+                            // a stale partial snapshot.
+                            let _ = backup::write(&remaining_path, &merged);
+                            backup::delete(&remaining_path);
+                            if remaining_path.exists() {
+                                return false;
+                            }
+                        }
+                        true
                     }
                     ClearDecision::BlankClear => {
                         ks_warn!(
