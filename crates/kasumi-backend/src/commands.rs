@@ -446,9 +446,8 @@ pub(crate) async fn check_readiness(
         .map_err(err)?
         .unwrap_or_else(default_app_state);
     let srs_dir = platform.paths().srs_dir.to_str().unwrap_or("");
-    let assets = crate::lifecycle::asset_names(platform).await;
-    let mut has_asset = |f: &str| assets.contains(f);
-    kasumi_core::readiness::check_readiness_with(
+    let mut has_asset = |f| platform.has_asset(f);
+    kasumi_core::readiness::check_readiness_with_async(
         &state,
         profile_id,
         platform.host_traits(),
@@ -457,6 +456,7 @@ pub(crate) async fn check_readiness(
         |engine, config| tune_built_config(platform, &state.settings, engine, config),
         Some(&mut has_asset),
     )
+    .await
     .map_err(err)
 }
 
