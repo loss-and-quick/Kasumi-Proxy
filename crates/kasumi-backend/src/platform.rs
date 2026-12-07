@@ -223,6 +223,9 @@ pub struct FileMeta {
     pub modified_secs: u64,
 }
 
+/// An advisory cross-process file lock held for the lifetime of the value.
+pub struct StateFileLock(#[allow(dead_code)] pub(crate) std::fs::File);
+
 /// Options for [`Platform::stop_data_path`].
 #[derive(Debug, Clone, Default)]
 pub struct StopDataPath {
@@ -486,6 +489,21 @@ pub trait Platform: Send + Sync {
             self.sync_dir(parent).await?;
         }
         Ok(())
+    }
+
+    /// Create `path` with `bytes` only if it does not already exist.
+    async fn write_file_if_absent(&self, path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+        crate::fs::os::write_file_if_absent(path, bytes).await
+    }
+
+    /// Acquire a shared cross-process lock for reading the split app-state pair.
+    async fn lock_state_shared(&self) -> std::io::Result<Option<StateFileLock>> {
+        crate::fs::os::lock_file_shared(&self.paths().data_dir.join("app-state.lock")).await
+    }
+
+    /// Acquire an exclusive cross-process lock for writing the split app-state pair.
+    async fn lock_state_exclusive(&self) -> std::io::Result<Option<StateFileLock>> {
+        crate::fs::os::lock_file_exclusive(&self.paths().data_dir.join("app-state.lock")).await
     }
 
     /// Rename or move `from` to `to`.
