@@ -75,6 +75,7 @@ impl Service {
                     // data path so a failed stop or config build never leaves the OS
                     // pointed at a dead port.
                     self.platform.clear_os_proxy().await;
+                    self.os_proxy_valid.store(true, Ordering::SeqCst);
                 }
                 self.platform
                     .stop_data_path(StopDataPath {
@@ -108,6 +109,7 @@ impl Service {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
                     self.platform.clear_os_proxy().await;
+                    self.os_proxy_valid.store(true, Ordering::SeqCst);
                     drop(blocked);
                     self.note_data_path_stopped();
                     return Err(e.to_string());
@@ -134,12 +136,14 @@ impl Service {
                 let applied_mode = built.plan.mode;
                 self.note_data_path_started(built, profile_id);
                 if os_proxy_applied {
+                    self.os_proxy_valid.store(true, Ordering::SeqCst);
                     self.settle_pending_restart().await;
                 } else {
                     // The new apply failed. It may have written some OS settings before
                     // failing, so the live OS state is unknown. Keep `applied_mode` as the
                     // baseline so a later selection of another mode re-applies (including a
                     // clear for ProxyOnly).
+                    self.os_proxy_valid.store(false, Ordering::SeqCst);
                     if applied_mode != ProxyMode::ProxyOnly {
                         self.pending_restart.store(true, Ordering::SeqCst);
                     } else {
@@ -156,6 +160,7 @@ impl Service {
                     *blocked = true;
                     // A stopped core must never leave the OS pointed at a dead port.
                     self.platform.clear_os_proxy().await;
+                    self.os_proxy_valid.store(true, Ordering::SeqCst);
                 }
                 self.platform
                     .stop_data_path(StopDataPath::default())
@@ -269,6 +274,7 @@ impl Service {
                 })
             }
             MutationEffect::SetPending(pending) => {
+                let pending = pending || !self.os_proxy_valid.load(Ordering::SeqCst);
                 if self.set_pending_restart(pending) {
                     self.emit_status().await;
                 }
@@ -300,6 +306,7 @@ impl Service {
         }
         if let Err(e) = self.platform.set_os_proxy(action.mode, &action.plan).await {
             ks_warn!(Area::Service, "live OS proxy apply failed: {e}");
+            self.os_proxy_valid.store(false, Ordering::SeqCst);
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
@@ -319,6 +326,7 @@ impl Service {
             // next decision compares against the actual OS state and can produce a
             // corrective action.
             running.config.plan.mode = action.mode;
+            self.os_proxy_valid.store(true, Ordering::SeqCst);
             if current == action.generation {
                 changed = self.pending_restart.swap(false, Ordering::SeqCst);
             } else {

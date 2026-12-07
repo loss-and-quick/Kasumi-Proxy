@@ -86,6 +86,11 @@ pub struct Service {
     /// Generation bumped for each live OS-proxy action, so a stale action cannot
     /// overwrite a newer one.
     os_proxy_generation: AtomicU64,
+    /// Whether the OS proxy currently reflects the running baseline's mode. Set
+    /// false on any failed apply (the real OS state may be partial or unchanged)
+    /// and true only after a successful apply, so a config save cannot clear
+    /// `pending_restart` while the OS proxy is still un-applied.
+    os_proxy_valid: AtomicBool,
     /// A live OS-proxy action deferred from a `note_state_saved` call that ran under
     /// the state-write guard.
     pending_live_proxy: Mutex<Option<LiveProxyApply>>,
@@ -121,6 +126,7 @@ impl Service {
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),
             os_proxy_generation: AtomicU64::new(0),
+            os_proxy_valid: AtomicBool::new(true),
             pending_live_proxy: Mutex::new(None),
             sub_cookies: Arc::default(),
         })

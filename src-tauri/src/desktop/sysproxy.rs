@@ -112,13 +112,14 @@ mod backup {
         std::fs::read_to_string(path).ok()
     }
 
-    pub fn write<S: Serialize>(path: &Path, layers: &S) {
+    pub fn write<S: Serialize>(path: &Path, layers: &S) -> bool {
         let record = ProxyBackup {
             version: VERSION,
             layers,
         };
-        if let Ok(json) = serde_json::to_string_pretty(&record) {
-            let _ = std::fs::write(path, json);
+        match serde_json::to_string_pretty(&record) {
+            Ok(json) => std::fs::write(path, json).is_ok(),
+            Err(_) => false,
         }
     }
 
@@ -329,8 +330,12 @@ mod linux {
                 let remaining = restore(&snap).await;
                 if remaining.is_empty() {
                     backup::delete(&path);
+                } else if !backup::write(&path, &remaining) {
+                    ks_warn!(
+                        Area::Platform,
+                        "OS proxy restore partially failed and backup record could not be persisted"
+                    );
                 } else {
-                    backup::write(&path, &remaining);
                     ks_warn!(
                         Area::Platform,
                         "OS proxy restore partially failed; keeping backup record for retry"
@@ -356,10 +361,7 @@ mod linux {
         };
         match backup::decide_apply(path.exists()) {
             ApplyDecision::Snapshot => match snapshot().await {
-                Ok(snap) => {
-                    backup::write(&path, &snap);
-                    true
-                }
+                Ok(snap) => backup::write(&path, &snap),
                 Err(()) => false,
             },
             ApplyDecision::ApplyOnly => {
@@ -392,16 +394,15 @@ mod linux {
                                 Err(()) => return false,
                             }
                         }
-                        backup::write(&path, &merged);
-                        true
+                        backup::write(&path, &merged)
                     }
-                    ClearDecision::BlankClear => match snapshot().await {
-                        Ok(snap) => {
-                            backup::write(&path, &snap);
-                            true
-                        }
-                        Err(()) => false,
-                    },
+                    ClearDecision::BlankClear => {
+                        ks_warn!(
+                            Area::Platform,
+                            "invalid OS proxy backup record exists; refusing to apply over unknown proxy ownership"
+                        );
+                        false
+                    }
                     ClearDecision::Noop => true,
                 }
             }
