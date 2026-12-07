@@ -8,9 +8,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::time::timeout;
 
 use crate::fs::os::{read_text, try_remove_file, write_text};
 
@@ -21,11 +23,23 @@ pub struct RunResult {
     pub stderr: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
 pub struct RunOpts {
     pub env: Option<HashMap<String, String>>,
     pub cwd: Option<String>,
     pub stdin: Option<String>,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            env: None,
+            cwd: None,
+            stdin: None,
+            timeout: Some(Duration::from_secs(30)),
+        }
+    }
 }
 
 /// Keep a spawned child from popping a console window. On Windows a GUI process
@@ -72,17 +86,74 @@ pub async fn run(argv: &[String], opts: RunOpts) -> std::io::Result<RunResult> {
     });
 
     let mut child = cmd.spawn()?;
-    if let Some(input) = &opts.stdin
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin.write_all(input.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    let out = child.wait_with_output().await?;
+    let mut stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let stdin_data = opts.stdin.as_deref();
+
+    let io_and_wait = async {
+        let (in_res, out_res, err_res, st) = tokio::join!(
+            async {
+                if let (Some(input), Some(mut stdin)) = (stdin_data, stdin_pipe.take()) {
+                    // Ignore BrokenPipe if the child exits before reading all of stdin,
+                    // matching wait_with_output's tolerance when the child closes early.
+                    if let Err(e) = stdin.write_all(input.as_bytes()).await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                    if let Err(e) = stdin.shutdown().await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            },
+            async {
+                if let Some(s) = stdout_pipe.as_mut() {
+                    s.read_to_end(&mut stdout_buf).await
+                } else {
+                    Ok(0)
+                }
+            },
+            async {
+                if let Some(s) = stderr_pipe.as_mut() {
+                    s.read_to_end(&mut stderr_buf).await
+                } else {
+                    Ok(0)
+                }
+            },
+            child.wait(),
+        );
+        in_res?;
+        out_res?;
+        err_res?;
+        st
+    };
+
+    let status = match opts.timeout {
+        Some(dur) => match timeout(dur, io_and_wait).await {
+            Ok(res) => res?,
+            Err(_elapsed) => {
+                // Timed out: kill the child and reap it to avoid zombies.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "command timed out",
+                ));
+            }
+        },
+        None => io_and_wait.await?,
+    };
+
     Ok(RunResult {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
     })
 }
 
@@ -364,6 +435,119 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
     path.canonicalize()
 }
 
+#[cfg(unix)]
+fn verify_unix_ancestor_dirs(canonical: &Path, strict_root: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let euid = unsafe { libc::geteuid() };
+    for ancestor in canonical.ancestors().skip(1) {
+        let dmd = std::fs::metadata(ancestor)?;
+        if !dmd.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is not a directory",
+            ));
+        }
+        let duid = dmd.uid();
+        let dmode = dmd.mode();
+        let trusted_dir_uid = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
+        if !trusted_dir_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is not owned by a trusted user",
+            ));
+        }
+        let group_writable = dmode & 0o020 != 0;
+        let other_writable = dmode & 0o002 != 0;
+        let sticky = dmode & 0o1000 != 0;
+        let sticky_owner_ok = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
+        let sticky_ok = sticky && sticky_owner_ok;
+        if (group_writable || other_writable) && !sticky_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor is group/other-writable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_path_for_compare(path: &str) -> String {
+    let mut p = path.replace('/', "\\");
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        p = format!(r"\\{rest}");
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest.to_owned();
+    }
+    if p.len() > 1 && p.ends_with('\\') {
+        p.pop();
+    }
+    p.to_ascii_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn is_under_trusted_windows_install_root(canonical: &Path) -> bool {
+    let canon_lc = normalize_windows_path_for_compare(&canonical.to_string_lossy());
+    let mut trusted_roots: Vec<String> = [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+        "WINDIR",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .map(|v| normalize_windows_path_for_compare(&v))
+    .collect();
+    for d in [
+        r"c:\program files".to_string(),
+        r"c:\program files (x86)".to_string(),
+        r"c:\windows".to_string(),
+    ] {
+        if !trusted_roots.iter().any(|r| r == &d) {
+            trusted_roots.push(d);
+        }
+    }
+    trusted_roots
+        .iter()
+        .any(|root| &canon_lc == root || canon_lc.starts_with(&format!("{root}\\")))
+}
+
+#[cfg(unix)]
+pub fn verify_trusted_dir(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let canonical = path.canonicalize()?;
+    let md = std::fs::metadata(&canonical)?;
+    if !md.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not a directory",
+        ));
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = md.mode();
+        if mode & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory is group/other-writable (mode {:o})",
+                    mode & 0o7777
+                ),
+            ));
+        }
+        let uid = md.uid();
+        if uid != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory is not owned by root",
+            ));
+        }
+        verify_unix_ancestor_dirs(&canonical, true)?;
+    }
+    Ok(canonical)
+}
+
 fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<std::path::PathBuf> {
     let canonical = resolve_executable(path)?;
     let md = std::fs::metadata(&canonical)?;
@@ -393,9 +577,9 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
             ));
         }
         let uid = md.uid();
-        let euid = unsafe { libc::geteuid() };
         match trust {
             ExecTrust::Privileged => {
+                let euid = unsafe { libc::geteuid() };
                 let trusted_uid = uid == 0 || (cfg!(debug_assertions) && uid == euid);
                 if !trusted_uid {
                     return Err(std::io::Error::new(
@@ -403,40 +587,12 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
                         "executable is not owned by a trusted user",
                     ));
                 }
-                for ancestor in canonical.ancestors().skip(1) {
-                    let dmd = std::fs::metadata(ancestor)?;
-                    if !dmd.is_dir() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is not a directory",
-                        ));
-                    }
-                    let duid = dmd.uid();
-                    let dmode = dmd.mode();
-                    let trusted_dir_uid = duid == 0 || (cfg!(debug_assertions) && duid == euid);
-                    if !trusted_dir_uid {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is not owned by a trusted user",
-                        ));
-                    }
-                    let group_writable = dmode & 0o020 != 0;
-                    let other_writable = dmode & 0o002 != 0;
-                    let sticky = dmode & 0o1000 != 0;
-                    let sticky_ok =
-                        sticky && (duid == 0 || (cfg!(debug_assertions) && duid == euid));
-                    if (group_writable || other_writable) && !sticky_ok {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "executable path ancestor is group/other-writable",
-                        ));
-                    }
-                }
+                verify_unix_ancestor_dirs(&canonical, false)?;
             }
             ExecTrust::UserOwned => {
                 // Unprivileged GUI launch: the user owns the core. Do not require
                 // root-owned dirs/files, but keep the basic file sanity checks above.
-                let _ = (uid, euid);
+                let _ = uid;
             }
         }
     }
@@ -450,46 +606,13 @@ fn verify_trusted_executable(path: &Path, trust: ExecTrust) -> std::io::Result<s
                 "executable is a reparse point",
             ));
         }
-        if matches!(trust, ExecTrust::Privileged) {
-            // A regular-file + no-reparse check is not enough: a user-writable
-            // install dir lets an unprivileged user replace the binary. Require the
-            // executable to resolve under a protected Windows install root.
-            // Full ACL walk is not implemented here (would need more windows-sys
-            // security APIs and careful DACL evaluation); this is the narrow sound
-            // alternative accepted by the review.
-            let canon_lc = canonical.to_string_lossy().to_ascii_lowercase();
-            let mut trusted_roots: Vec<String> = [
-                "ProgramFiles",
-                "ProgramFiles(x86)",
-                "ProgramW6432",
-                "SystemRoot",
-                "WINDIR",
-            ]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .map(|v| v.to_ascii_lowercase())
-            .collect();
-            for d in [
-                r"c:\program files".to_string(),
-                r"c:\program files (x86)".to_string(),
-                r"c:\windows".to_string(),
-            ] {
-                if !trusted_roots.iter().any(|r| r == &d) {
-                    trusted_roots.push(d);
-                }
-            }
-            let under_trusted_root = trusted_roots.iter().any(|root| {
-                let root = root.trim_end_matches('\\').trim_end_matches('/');
-                canon_lc == root
-                    || canon_lc.starts_with(&format!("{root}\\"))
-                    || canon_lc.starts_with(&format!("{root}/"))
-            });
-            if !under_trusted_root {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "executable is outside a trusted Windows install root",
-                ));
-            }
+        if matches!(trust, ExecTrust::Privileged)
+            && !is_under_trusted_windows_install_root(&canonical)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable is outside a trusted Windows install root",
+            ));
         }
     }
     Ok(canonical)
@@ -2143,6 +2266,48 @@ mod tests {
         assert_eq!(silent(&["false".into()]).await, 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_times_out_and_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("child.pid");
+        // The shell records its own pid then replaces itself with sleep, so the
+        // spawned child PID is the long-running process we expect run() to kill.
+        let script = "echo $$ > \"$1\" && exec sleep 60";
+        let started = std::time::Instant::now();
+        let err = run(
+            &[
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                pid_path.display().to_string(),
+            ],
+            RunOpts {
+                timeout: Some(Duration::from_millis(200)),
+                ..RunOpts::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run() should return promptly after timeout"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // run() must have killed and reaped the child before returning.
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert!(rc != 0, "timed out child should be dead, pid={pid}");
+        let err = std::io::Error::last_os_error();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
     #[tokio::test]
     async fn read_pidfile_and_record_handle_missing_legacy_and_garbage() {
         let dir = tempfile::tempdir().unwrap();
@@ -3338,6 +3503,115 @@ mod tests {
         assert!(
             result.is_err(),
             "a user-writable executable must be refused, got: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trusted_dir_rejects_nonexistent_path() {
+        let err = verify_trusted_dir(Path::new("/no/such/kasumi-test-dir")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trusted_dir_rejects_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let result = verify_trusted_dir(&file);
+        assert!(result.is_err(), "regular file must be rejected: {result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trusted_dir_rejects_writable_or_untrusted_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let result = verify_trusted_dir(dir.path());
+        assert!(
+            result.is_err(),
+            "writable/untrusted directory must be rejected: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trusted_dir_accepts_root_owned_system_dir() {
+        use std::os::unix::fs::MetadataExt;
+
+        for candidate in ["/usr/bin", "/bin"] {
+            let path = Path::new(candidate);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(md) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !md.is_dir() || md.uid() != 0 || (md.mode() & 0o022) != 0 {
+                continue;
+            }
+            let result = verify_trusted_dir(path);
+            assert!(
+                result.is_ok(),
+                "trusted root-owned system dir {candidate} should be accepted: {result:?}"
+            );
+            return;
+        }
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn verify_trusted_dir_accepts_nix_store_bin_when_present() {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(entries) = std::fs::read_dir("/nix/store") else {
+            return;
+        };
+        let mut store_dirs = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+        let Some(store_bin) = (0..512).find_map(|_| {
+            store_dirs.next().filter(|p| {
+                std::fs::metadata(p).is_ok_and(|md| md.uid() == 0 && (md.mode() & 0o022) == 0)
+            })
+        }) else {
+            return;
+        };
+        let result = verify_trusted_dir(&store_bin);
+        assert!(
+            result.is_ok(),
+            "root-owned Nix store dir {} must be accepted through its sticky ancestor: {result:?}",
+            store_bin.display()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn trusted_windows_root_comparison_handles_verbatim_paths() {
+        assert_eq!(
+            normalize_windows_path_for_compare(r"\\?\C:\Program Files\Kasumi\bin"),
+            r"c:\program files\kasumi\bin"
+        );
+        assert_eq!(
+            normalize_windows_path_for_compare(r"C:\Windows\System32\"),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize_windows_path_for_compare(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        let path = std::path::PathBuf::from(r"\\?\C:\Program Files\Kasumi\bin");
+        assert!(
+            is_under_trusted_windows_install_root(&path),
+            "canonicalized verbatim install path must be accepted"
+        );
+        let outside = std::path::PathBuf::from(r"\\?\D:\Kasumi\bin");
+        assert!(
+            !is_under_trusted_windows_install_root(&outside),
+            "a user-chosen portable path outside protected roots must not be trusted"
         );
     }
 }

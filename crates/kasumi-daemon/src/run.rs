@@ -144,7 +144,8 @@ async fn run_cli(platform: Arc<dyn Platform>, args: &[String]) {
         // The connectivity verdict lives in the daemon, so ask it first.
         crate::cli::status(&*platform, crate::cli::DAEMON_TIMEOUT).await
     } else {
-        dispatch(&*platform, cmd).await
+        let lock = kasumi_backend::state::StateWriteLock::new();
+        dispatch(&*platform, &lock, cmd).await
     };
     match result {
         Ok(resp) => print_response(resp),

@@ -92,31 +92,49 @@ pub struct DesktopPlatform {
     /// the Linux helper process). This drives executable trust independently of the
     /// target OS so a service-launched core is still verified as privileged.
     privileged_service: bool,
+    /// Portable/AppImage helper: the process is elevated, but co-located core
+    /// binaries may be user-owned. `resolve_bin_dir` still confines any
+    /// `--bin-dir` override to a verified trusted directory in release builds.
+    portable_exec_trust: bool,
 }
 
 impl DesktopPlatform {
     pub fn new() -> anyhow::Result<Self> {
-        Self::build(false, false)
+        Self::build(false, false, false)
     }
 
     /// An in-process platform for a session that came up with no privileged helper
     /// (the saved proxy mode needs none). It serves the non-tun modes fully but
     /// refuses a live switch to tun, which the helper-less process can't bring up.
     pub fn new_gated() -> anyhow::Result<Self> {
-        Self::build(true, false)
+        Self::build(true, false, false)
     }
 
     /// Platform for the privileged helper/service process (Windows LocalSystem
     /// service, Linux helper). Executable launches use the Privileged trust policy.
     pub fn privileged() -> anyhow::Result<Self> {
-        Self::build(false, true)
+        Self::build(false, true, false)
     }
 
-    fn build(gated_unprivileged: bool, privileged_service: bool) -> anyhow::Result<Self> {
+    /// Platform for an explicitly elevated portable/AppImage helper session. The
+    /// process is privileged, but co-located core binaries may be user-owned; an
+    /// untrusted `--bin-dir` override is still rejected by `DesktopPaths::resolve()`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn privileged_portable() -> anyhow::Result<Self> {
+        Self::build(false, true, true)
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn build(
+        gated_unprivileged: bool,
+        privileged_service: bool,
+        portable_exec_trust: bool,
+    ) -> anyhow::Result<Self> {
         Self::with_paths_mode(
             DesktopPaths::resolve()?,
             gated_unprivileged,
             privileged_service,
+            portable_exec_trust,
         )
     }
 
@@ -124,7 +142,7 @@ impl DesktopPlatform {
     /// [`DesktopPaths::resolve`] (tests inject a tempdir layout).
     #[cfg(test)]
     pub(crate) fn with_paths(p: DesktopPaths, gated_unprivileged: bool) -> anyhow::Result<Self> {
-        Self::with_paths_mode(p, gated_unprivileged, false)
+        Self::with_paths_mode(p, gated_unprivileged, false, false)
     }
 
     /// Construct over prebuilt paths with an explicit privileged-service flag.
@@ -132,12 +150,14 @@ impl DesktopPlatform {
         p: DesktopPaths,
         gated_unprivileged: bool,
         privileged_service: bool,
+        portable_exec_trust: bool,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             p,
             os: OsSeam::new()?,
             gated_unprivileged,
             privileged_service,
+            portable_exec_trust,
         })
     }
 
@@ -486,6 +506,9 @@ impl Platform for DesktopPlatform {
     }
 
     fn exec_trust(&self) -> kasumi_backend::proc::ExecTrust {
+        if self.portable_exec_trust {
+            return kasumi_backend::proc::ExecTrust::UserOwned;
+        }
         exec_trust_for(self.privileged_service)
     }
 
@@ -496,14 +519,14 @@ impl Platform for DesktopPlatform {
         }
     }
 
-    async fn set_os_proxy(&self, mode: ProxyMode, plan: &DataPathPlan) {
+    async fn set_os_proxy(&self, mode: ProxyMode, plan: &DataPathPlan) -> Result<(), String> {
         let ports = &plan.ports;
         crate::desktop::apply_os_proxy(mode, ports.socks, plan.os_proxy_http_port(), ports.pac)
-            .await;
+            .await
     }
 
-    async fn clear_os_proxy(&self) {
-        crate::desktop::clear_os_proxy().await;
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        crate::desktop::clear_os_proxy().await
     }
 
     async fn boot_init(&self) -> anyhow::Result<()> {

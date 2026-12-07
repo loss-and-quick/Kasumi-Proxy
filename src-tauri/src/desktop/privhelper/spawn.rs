@@ -250,17 +250,42 @@ fn has_file_caps(path: &Path) -> bool {
     ret > 0
 }
 
+pub(crate) fn is_eligible_for_self_setcap(bin: &Path, appimage: bool, release_mode: bool) -> bool {
+    if appimage {
+        return false;
+    }
+    if bin.starts_with("/nix/store") {
+        return false;
+    }
+    if bin
+        .parent()
+        .is_some_and(|d| d.join("portable.dat").exists())
+    {
+        return false;
+    }
+    if release_mode
+        && bin
+            .parent()
+            .is_none_or(|d| kasumi_backend::proc::verify_trusted_dir(d).is_err())
+    {
+        return false;
+    }
+    true
+}
+
 /// The on-disk helper a one-time `pkexec setcap` can grant file caps to, or `None`
 /// when self-`setcap` can't or shouldn't run: a read-only `/nix/store` path (NixOS
 /// uses the wrapper), inside an AppImage mount (FUSE + nosuid — caps wouldn't
-/// persist), or a dev `KASUMI_HELPER_BIN` override.
+/// persist), a portable build (`portable.dat` beside the binary), a user-writable
+/// directory in release builds, or a dev `KASUMI_HELPER_BIN` override.
 fn self_setcap_target() -> Option<PathBuf> {
     let dev_override = cfg!(debug_assertions) && std::env::var_os("KASUMI_HELPER_BIN").is_some();
-    if dev_override || std::env::var_os("APPIMAGE").is_some() {
+    if dev_override {
         return None;
     }
     let bin = helper_bin().ok()?;
-    (!bin.starts_with("/nix/store")).then_some(bin)
+    let appimage = std::env::var_os("APPIMAGE").is_some();
+    is_eligible_for_self_setcap(&bin, appimage, !cfg!(debug_assertions)).then_some(bin)
 }
 
 /// Absolute `setcap` (libcap), searched where it actually ships — it's in `sbin`,
@@ -414,6 +439,34 @@ fn socket_inode(socket: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn is_eligible_for_self_setcap_rejects_unsafe_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let bin = dir.path().join("kasumi-helper");
+        std::fs::write(&bin, "").unwrap();
+
+        assert!(!is_eligible_for_self_setcap(&bin, true, false));
+        assert!(!is_eligible_for_self_setcap(&bin, false, true));
+        assert!(is_eligible_for_self_setcap(&bin, false, false));
+
+        let portable = tempfile::tempdir().unwrap();
+        std::fs::write(portable.path().join("portable.dat"), "").unwrap();
+        let portable_bin = portable.path().join("kasumi-helper");
+        std::fs::write(&portable_bin, "").unwrap();
+        assert!(!is_eligible_for_self_setcap(&portable_bin, false, false));
+
+        assert!(!is_eligible_for_self_setcap(
+            Path::new("/nix/store/abcd-kasumi-helper/bin/kasumi-helper"),
+            false,
+            false,
+        ));
+    }
 
     struct MockEnv {
         override_bin: Option<PathBuf>,

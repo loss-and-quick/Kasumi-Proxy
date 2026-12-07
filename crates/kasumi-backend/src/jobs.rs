@@ -61,8 +61,12 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
     limiter(&C, limit)
 }
 
-async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Result<Loaded, String> {
-    let state = crate::state::try_read_app_state(platform)
+async fn load_profile(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+) -> Result<Loaded, String> {
+    let state = crate::state::try_read_app_state_locked(platform, state_write)
         .await?
         .ok_or_else(|| "app-state not found".to_string())?;
     let profiles = state.profiles.clone();
@@ -82,8 +86,12 @@ async fn load_profile(platform: &dyn Platform, profile_id: &str) -> Result<Loade
 /// needed): its own endpoint, or for a proxy chain the last hop, the only one
 /// reached directly. `None` if that endpoint is unknown, unreachable, or the
 /// chain is broken.
-pub async fn run_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id).await?;
+pub async fn run_ping(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+) -> Result<Option<i64>, String> {
+    let loaded = load_profile(platform, state_write, profile_id).await?;
     let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
         return Ok(None);
     };
@@ -394,6 +402,7 @@ fn test_proxy(port: u16) -> ProxyStatus {
 /// ([`ping_limiter`]), so the caller just names a profile.
 pub async fn run_real_ping(
     platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, String> {
     let slot = attempt_lock(
@@ -409,7 +418,7 @@ pub async fn run_real_ping(
     platform
         .remove_test_log(profile_id, TestKind::RealPing)
         .await;
-    let result = real_ping(platform, profile_id).await;
+    let result = real_ping(platform, state_write, profile_id).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::RealPing, e)
@@ -418,8 +427,12 @@ pub async fn run_real_ping(
     result
 }
 
-async fn real_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id).await?;
+async fn real_ping(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+) -> Result<Option<i64>, String> {
+    let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
     // Hold a concurrency permit for the whole test (released on drop).
@@ -490,6 +503,7 @@ async fn real_ping(platform: &dyn Platform, profile_id: &str) -> Result<Option<i
 /// [`run_real_ping`].
 pub async fn run_speed_test(
     platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, String> {
     let slot = attempt_lock(
@@ -501,7 +515,7 @@ pub async fn run_speed_test(
     // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
     // failure that raised before a core could write its own.
     platform.remove_test_log(profile_id, TestKind::Speed).await;
-    let result = speed_test(platform, profile_id).await;
+    let result = speed_test(platform, state_write, profile_id).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::Speed, e)
@@ -510,8 +524,12 @@ pub async fn run_speed_test(
     result
 }
 
-async fn speed_test(platform: &dyn Platform, profile_id: &str) -> Result<Option<i64>, String> {
-    let loaded = load_profile(platform, profile_id).await?;
+async fn speed_test(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+) -> Result<Option<i64>, String> {
+    let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| e.to_string())?;
     let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
@@ -599,7 +617,9 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &Vec::<Profile>::new())
             .await
             .unwrap();
-        let err = run_ping(&p, "missing").await.unwrap_err();
+        let err = run_ping(&p, &crate::state::StateWriteLock::new(), "missing")
+            .await
+            .unwrap_err();
         assert!(err.contains("profile not found"), "{err}");
     }
 
@@ -616,7 +636,12 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
-        assert!(run_ping(&p, &id).await.unwrap().is_some_and(|ms| ms >= 0));
+        assert!(
+            run_ping(&p, &crate::state::StateWriteLock::new(), &id)
+                .await
+                .unwrap()
+                .is_some_and(|ms| ms >= 0)
+        );
     }
 
     #[tokio::test]
@@ -644,10 +669,25 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &profiles)
             .await
             .unwrap();
-        assert!(run_ping(&p, "exit").await.unwrap().is_some());
-        assert!(run_ping(&p, "mid").await.unwrap().is_some());
+        assert!(
+            run_ping(&p, &crate::state::StateWriteLock::new(), "exit")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            run_ping(&p, &crate::state::StateWriteLock::new(), "mid")
+                .await
+                .unwrap()
+                .is_some()
+        );
         // A looped chain can't connect at all.
-        assert_eq!(run_ping(&p, "broken").await.unwrap(), None);
+        assert_eq!(
+            run_ping(&p, &crate::state::StateWriteLock::new(), "broken")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -663,12 +703,24 @@ mod tests {
             .unwrap();
         // TestPlatform's core_path points at a nonexistent binary → core can't
         // start → a surfaced error, not a silent no-result.
-        assert!(run_real_ping(&p, &id).await.is_err());
-        assert!(run_speed_test(&p, &id).await.is_err());
+        assert!(
+            run_real_ping(&p, &crate::state::StateWriteLock::new(), &id)
+                .await
+                .is_err()
+        );
+        assert!(
+            run_speed_test(&p, &crate::state::StateWriteLock::new(), &id)
+                .await
+                .is_err()
+        );
         // Each test config got the platform's tuning, as the main core's does.
         assert_eq!(p.tuned(), [CoreEngine::Xray, CoreEngine::Xray]);
         // Unknown profile is also an error.
-        assert!(run_real_ping(&p, "nope").await.is_err());
+        assert!(
+            run_real_ping(&p, &crate::state::StateWriteLock::new(), "nope")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -681,7 +733,9 @@ mod tests {
             .await
             .unwrap();
 
-        let err = run_real_ping(&p, "any").await.unwrap_err();
+        let err = run_real_ping(&p, &crate::state::StateWriteLock::new(), "any")
+            .await
+            .unwrap_err();
         assert!(err.contains("not valid JSON"), "{err}");
         assert!(!err.contains("profile not found"), "{err}");
     }
@@ -972,14 +1026,22 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(run_real_ping(&p, &id).await.is_err());
+        assert!(
+            run_real_ping(&p, &crate::state::StateWriteLock::new(), &id)
+                .await
+                .is_err()
+        );
         let log = read_test_log(&p, &id, TestKind::RealPing).await;
         assert!(log.contains("test core binary missing"), "{log}");
 
         // A log from an earlier failure must not outlive this one's reason.
         p.write_test_log(&id, TestKind::RealPing, "boom: an older failure\n")
             .await;
-        assert!(run_real_ping(&p, &id).await.is_err());
+        assert!(
+            run_real_ping(&p, &crate::state::StateWriteLock::new(), &id)
+                .await
+                .is_err()
+        );
         let log = read_test_log(&p, &id, TestKind::RealPing).await;
         assert!(log.contains("test core binary missing"), "{log}");
         assert!(!log.contains("older failure"), "{log}");
@@ -1351,14 +1413,14 @@ mod tests {
                 .unwrap();
 
             let before = requests.lock().unwrap().len();
-            let ping = run_real_ping(&p, &id).await;
+            let ping = run_real_ping(&p, &crate::state::StateWriteLock::new(), &id).await;
             assert!(
                 matches!(ping, Ok(Some(_))),
                 "{engine:?} run_real_ping failed: {ping:?}"
             );
             assert_eq!(requests.lock().unwrap().len(), before + 1, "{engine:?}");
 
-            let speed = run_speed_test(&p, &id).await;
+            let speed = run_speed_test(&p, &crate::state::StateWriteLock::new(), &id).await;
             assert!(
                 matches!(speed, Ok(Some(bps)) if bps > 0),
                 "{engine:?} run_speed_test failed: {speed:?}"

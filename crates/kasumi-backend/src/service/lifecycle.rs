@@ -4,14 +4,15 @@
 use std::sync::atomic::Ordering;
 
 use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
-use kasumi_core::state::AppState;
+use kasumi_core::data_path_plan::DataPathPlan;
+use kasumi_core::state::{AppState, ProxyMode};
 
 use crate::commands::{self, CommandError, Response};
 use crate::lifecycle::resolve_and_write_config;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
-use kasumi_log::{ks_error, ks_info};
+use kasumi_log::{ks_error, ks_info, ks_warn};
 
 use crate::targets::LIFECYCLE as AREA;
 
@@ -32,6 +33,16 @@ pub(super) enum LifecycleCmd {
 pub(super) struct RunningPath {
     pub config: CoreConfig,
     pub profile_id: String,
+}
+
+/// A live OS-proxy re-point computed while holding `state_write`, to be applied
+/// only after the write guard is released so external commands never block state
+/// readers.
+#[derive(Debug, Clone)]
+pub(super) struct LiveProxyApply {
+    pub mode: ProxyMode,
+    pub plan: DataPathPlan,
+    pub generation: u64,
 }
 
 impl Service {
@@ -65,7 +76,12 @@ impl Service {
                     // Clear any previously-set OS proxy before tearing down the old
                     // data path so a failed stop or config build never leaves the OS
                     // pointed at a dead port.
-                    self.platform.clear_os_proxy().await;
+                    if let Err(e) = self.platform.clear_os_proxy().await {
+                        ks_warn!(AREA, "OS proxy clear before start failed: {e}");
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                 }
                 self.platform
                     .stop_data_path(StopDataPath {
@@ -77,9 +93,20 @@ impl Service {
                 // an edit made just before (a profile switch) or during this start
                 // must not raise "restart to apply" over the restart itself.
                 self.note_data_path_stopped();
-                let (built, profile_id) = resolve_and_write_config(&*self.platform, id.as_deref())
-                    .await
-                    .map_err(|e| e.0)?;
+                let (built, profile_id) = match resolve_and_write_config(
+                    &*self.platform,
+                    id.as_deref(),
+                    Some(&self.state_write),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // blocked stays true: the OS proxy is already cleared and no
+                        // data path is running.
+                        return Err(e.0);
+                    }
+                };
                 ks_info!(
                     AREA,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",
@@ -92,22 +119,63 @@ impl Service {
                     // pointing at a dead port.
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
-                    self.platform.clear_os_proxy().await;
+                    if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                        ks_warn!(
+                            AREA,
+                            "OS proxy clear after failed start failed: {clear_err}"
+                        );
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                     drop(blocked);
                     self.note_data_path_stopped();
                     return Err(e.to_string());
                 }
                 // With the data-path up, align the OS proxy with the mode (set for
                 // system/pac, cleared otherwise — covers mode switches).
-                {
+                let os_proxy_applied = {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = false;
-                    self.platform
+                    // Supersede live actions captured for the replaced data path.
+                    self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
+                    let os_proxy_applied = match self
+                        .platform
                         .set_os_proxy(built.plan.mode, &built.plan)
-                        .await;
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(e) => {
+                            ks_warn!(AREA, "OS proxy apply after start failed: {e}");
+                            false
+                        }
+                    };
+                    let applied_mode = built.plan.mode;
+                    // Publish baseline and validity while still holding `os_proxy_blocked`
+                    // so a concurrent live action cannot observe/publish a newer invalid
+                    // state that this earlier start result would overwrite.
+                    self.note_data_path_started(built, profile_id);
+                    if os_proxy_applied {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    } else {
+                        // The new apply failed. It may have written some OS settings before
+                        // failing, so the live OS state is unknown. Keep `applied_mode` as the
+                        // baseline so a later selection of another mode re-applies (including a
+                        // clear for ProxyOnly).
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                        if applied_mode != ProxyMode::ProxyOnly {
+                            self.pending_restart.store(true, Ordering::SeqCst);
+                        } else {
+                            // ProxyOnly means "no OS proxy", which matches the cleared state.
+                            self.pending_restart.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    drop(blocked);
+                    os_proxy_applied
+                };
+                if os_proxy_applied {
+                    self.settle_pending_restart().await;
                 }
-                self.note_data_path_started(built, profile_id);
-                self.settle_pending_restart().await;
                 ks_info!(AREA, "{verb} complete");
                 Ok(())
             }
@@ -116,7 +184,12 @@ impl Service {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
                     // A stopped core must never leave the OS pointed at a dead port.
-                    self.platform.clear_os_proxy().await;
+                    if let Err(e) = self.platform.clear_os_proxy().await {
+                        ks_warn!(AREA, "OS proxy clear on stop failed: {e}");
+                        self.os_proxy_valid.store(false, Ordering::SeqCst);
+                    } else {
+                        self.os_proxy_valid.store(true, Ordering::SeqCst);
+                    }
                 }
                 self.platform
                     .stop_data_path(StopDataPath::default())
@@ -169,9 +242,15 @@ impl Service {
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
     async fn settle_pending_restart(&self) {
-        let _g = self.state_write.lock().await;
-        if let Some(state) = crate::state::read_app_state(&*self.platform).await {
-            self.refresh_pending_restart(&state).await;
+        let action = {
+            let _g = self.state_write.lock().await;
+            let Some(state) = crate::state::read_app_state(&*self.platform).await else {
+                return;
+            };
+            self.refresh_pending_restart(&state).await
+        };
+        if let Some(action) = action {
+            self.apply_live_proxy_action(action).await;
         }
     }
 
@@ -180,31 +259,31 @@ impl Service {
     /// re-point (mode moved within the non-tun family, identical build), or a
     /// flip of `pending_restart`. Emits a status frame when the flag changes so
     /// clients react immediately instead of waiting for the next push tick.
-    pub(super) async fn refresh_pending_restart(&self, state: &AppState) {
+    ///
+    /// Returns a live OS-proxy action when the mode switch can be applied without a
+    /// restart. The caller must apply it only after releasing `state_write`, because
+    /// `set_os_proxy` runs external commands.
+    pub(super) async fn refresh_pending_restart(&self, state: &AppState) -> Option<LiveProxyApply> {
         // Clone the baseline out so no std lock is held across the build below.
-        let Some(running) = self.running_config.lock().unwrap().clone() else {
-            return;
-        };
-        let running_missing = !state
-            .profiles
-            .iter()
-            .any(|p| p.meta().id == running.profile_id);
+        let running = self.running_config.lock().unwrap().clone()?;
+        // Any decision we make here supersedes a previously produced live-proxy action.
+        let generation = self.os_proxy_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let Some(active_id) = state.active_id.as_deref() else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
-            return;
+            return None;
         };
         // A state that can't build (e.g. the active profile was just removed or
         // switched to an unbuildable fallback) still leaves the running core stale
-        // when the running profile is gone or no longer active.
+        // when the running profile is gone or no longer active. A failed build can
+        // also invalidate an already-deferred live proxy action (generation bumped,
+        // action skipped), so keep restart pending rather than silently discarding it.
         let Ok(next_cfg) = commands::build_profile_config(&*self.platform, state, active_id) else {
-            if (running_missing || active_id != running.profile_id)
-                && self.set_pending_restart(true)
-            {
+            if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
-            return;
+            return None;
         };
         let effect = mutation_effect(&running.config, &next_cfg);
         if effect != MutationEffect::SetPending(true) && running.profile_id != active_id {
@@ -212,31 +291,84 @@ impl Service {
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
-                let blocked = self.os_proxy_blocked.lock().await;
-                if *blocked {
-                    drop(blocked);
-                    if !self.pending_restart.swap(true, Ordering::SeqCst) {
-                        self.emit_status().await;
-                    }
-                    return;
-                }
-                self.platform.set_os_proxy(mode, &next_cfg.plan).await;
-                drop(blocked);
-                if let Some(running) = self.running_config.lock().unwrap().as_mut() {
-                    running.config.plan.mode = mode;
-                }
-                // The live re-point applies what was outstanding too (an earlier save
-                // left no active profile), so nothing is pending any more.
-                if self.set_pending_restart(false) {
-                    self.emit_status().await;
-                }
+                let plan = next_cfg.plan.clone();
+                Some(LiveProxyApply {
+                    mode,
+                    plan,
+                    generation,
+                })
             }
             MutationEffect::SetPending(pending) => {
+                let pending = pending || !self.os_proxy_valid.load(Ordering::SeqCst);
                 if self.set_pending_restart(pending) {
                     self.emit_status().await;
                 }
+                None
             }
         }
+    }
+
+    /// Apply a live OS-proxy re-point after `state_write` has been released.
+    ///
+    /// The OS proxy is re-pointed only when the action is still current: a newer
+    /// mutation may have produced a later action, or Stop may have cleared/blocked
+    /// the data path.
+    pub(super) async fn apply_live_proxy_action(&self, action: LiveProxyApply) {
+        let blocked = self.os_proxy_blocked.lock().await;
+        if *blocked {
+            drop(blocked);
+            if self.set_pending_restart(true) {
+                self.emit_status().await;
+            }
+            return;
+        }
+        let stale = {
+            let running = self.running_config.lock().unwrap();
+            running.is_none()
+        };
+        if stale || self.os_proxy_generation.load(Ordering::SeqCst) != action.generation {
+            return;
+        }
+        if let Err(e) = self.platform.set_os_proxy(action.mode, &action.plan).await {
+            ks_warn!(AREA, "live OS proxy apply failed: {e}");
+            let write = self.state_write.lock().await;
+            self.os_proxy_valid.store(false, Ordering::SeqCst);
+            let changed = self.set_pending_restart(true);
+            drop(write);
+            if changed {
+                self.emit_status().await;
+            }
+            drop(blocked);
+            return;
+        }
+
+        // Commit the completed OS-proxy change under the state-write guard so a
+        // concurrent mutation cannot read or write the baseline/pending flag between
+        // the generation check and the update.
+        let write = self.state_write.lock().await;
+        let current = self.os_proxy_generation.load(Ordering::SeqCst);
+        let mut changed = false;
+        if let Some(running) = self.running_config.lock().unwrap().as_mut() {
+            // The OS call above changed the real system proxy to `action.mode`.
+            // Record that even when a newer mutation superseded this action, so the
+            // next decision compares against the actual OS state and can produce a
+            // corrective action.
+            running.config.plan.mode = action.mode;
+            self.os_proxy_valid.store(true, Ordering::SeqCst);
+            if current == action.generation {
+                changed = self.pending_restart.swap(false, Ordering::SeqCst);
+            } else {
+                // A newer mutation superseded this action after the OS call changed the
+                // real proxy. The baseline now reflects that real OS state; flag restart so
+                // the next decision can produce a corrective action if needed.
+                changed = !self.pending_restart.swap(true, Ordering::SeqCst);
+            }
+        }
+        drop(write);
+        if changed {
+            self.emit_status().await;
+        }
+        drop(blocked);
     }
 
     /// Flip `pending_restart` under the running-path lock and answer whether it
@@ -286,6 +418,13 @@ impl LifecycleControl for Service {
         }
     }
     async fn note_state_saved(&self, state: &AppState) {
-        self.refresh_pending_restart(state).await;
+        let action = self.refresh_pending_restart(state).await;
+        *self.pending_live_proxy.lock().await = action;
+    }
+    async fn flush_live_proxy(&self) {
+        let action = self.pending_live_proxy.lock().await.take();
+        if let Some(action) = action {
+            self.apply_live_proxy_action(action).await;
+        }
     }
 }

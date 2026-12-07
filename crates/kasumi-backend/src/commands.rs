@@ -49,7 +49,7 @@ use kasumi_log::ks_warn;
 use crate::targets::SYS as AREA;
 
 use crate::fs::{list_names, read_text, write_text};
-use crate::fsjson::read_json;
+use crate::fsjson::{read_json, try_read_json};
 use crate::net::{FetchUrlOptions, fetch_url, used_ports};
 use crate::platform::{AppInfo, Platform};
 
@@ -462,7 +462,11 @@ pub(crate) async fn check_readiness(
 }
 
 /// Run one command against `platform`, returning its typed reply.
-pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response, CommandError> {
+pub async fn dispatch(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    cmd: Command,
+) -> Result<Response, CommandError> {
     let paths = platform.paths();
     match cmd {
         Command::ReadState => {
@@ -772,15 +776,17 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::ChainCandidates { profile } => {
-            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::ProfileIds(chain_candidates(&profile, &profiles)))
         }
 
         Command::ChainConflicts { profile } => {
-            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::HopConflicts(chain_conflicts(&profile, &profiles)))
         }
@@ -814,34 +820,40 @@ pub async fn dispatch(platform: &dyn Platform, cmd: Command) -> Result<Response,
         }
 
         Command::ResolveCores { profiles } => {
-            let settings = crate::state::read_state_shell_on(platform)
+            let settings = crate::state::try_read_state_shell_on(platform)
                 .await
+                .map_err(err)?
                 .map(|s| s.settings)
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let stored: Vec<Profile> = read_json(platform, &paths.profiles)
+            let stored: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
             )))
         }
 
-        Command::Ping { profile_id } => crate::jobs::run_ping(platform, &profile_id)
+        Command::Ping { profile_id } => crate::jobs::run_ping(platform, state_write, &profile_id)
             .await
             .map(Response::Ping)
             .map_err(err),
         // A test-core start failure surfaces as a WS error (ok:false); `Ok(None)`
         // still means "core ran, server unreachable" — a normal no-result.
-        Command::RealPing { profile_id } => crate::jobs::run_real_ping(platform, &profile_id)
-            .await
-            .map(Response::Ping)
-            .map_err(err),
-        Command::SpeedTest { profile_id } => crate::jobs::run_speed_test(platform, &profile_id)
-            .await
-            .map(Response::Speed)
-            .map_err(err),
+        Command::RealPing { profile_id } => {
+            crate::jobs::run_real_ping(platform, state_write, &profile_id)
+                .await
+                .map(Response::Ping)
+                .map_err(err)
+        }
+        Command::SpeedTest { profile_id } => {
+            crate::jobs::run_speed_test(platform, state_write, &profile_id)
+                .await
+                .map(Response::Speed)
+        }
+        .map_err(err),
         Command::CheckReadiness { profile_id } => {
             let report = check_readiness(platform, profile_id.as_deref()).await?;
             Ok(Response::Readiness(Box::new(report)))
@@ -959,7 +971,9 @@ mod tests {
     #[tokio::test]
     async fn read_state_defaults_when_missing() {
         let (p, _d) = TestPlatform::new();
-        let r = dispatch(&p, Command::ReadState).await.unwrap();
+        let r = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+            .await
+            .unwrap();
         let Response::State(state) = r else {
             panic!("expected state")
         };
@@ -973,7 +987,9 @@ mod tests {
         crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
             .await
             .unwrap();
-        let err = dispatch(&p, Command::ReadState).await.unwrap_err();
+        let err = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+            .await
+            .unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
 
         let (p, _d) = TestPlatform::new();
@@ -983,7 +999,9 @@ mod tests {
         crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
             .await
             .unwrap();
-        let err = dispatch(&p, Command::ReadState).await.unwrap_err();
+        let err = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+            .await
+            .unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
     }
 
@@ -1006,6 +1024,7 @@ mod tests {
 
         let err = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::CheckReadiness {
                 profile_id: Some("p1".into()),
             },
@@ -1017,6 +1036,7 @@ mod tests {
 
         let err = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::DumpConfig {
                 profile_id: "p1".into(),
             },
@@ -1069,7 +1089,11 @@ mod tests {
 
         // One Mutate writes both files; ReadState merges them back into one canonical
         // state with profiles included.
-        let Response::State(state) = dispatch(&p, Command::ReadState).await.unwrap() else {
+        let Response::State(state) =
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+                .await
+                .unwrap()
+        else {
             panic!()
         };
         assert_eq!(state.active_id, None);
@@ -1097,9 +1121,11 @@ mod tests {
     #[tokio::test]
     async fn open_url_rejects_non_http() {
         let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
         let open = |url: &str| {
             dispatch(
                 &p,
+                &lock,
                 Command::OpenUrl {
                     url: url.to_owned(),
                 },
@@ -1145,9 +1171,11 @@ mod tests {
         crate::sub_meta::seed_entry(&p, "s1", Some(stored), &["s1"])
             .await
             .unwrap();
+        let lock = crate::state::StateWriteLock::new();
         let resolve = |sub_id: Option<&str>, input: Option<Box<IdentityInput>>| {
             dispatch(
                 &p,
+                &lock,
                 Command::ResolveRequestIdentity {
                     sub_id: sub_id.map(str::to_owned),
                     input,
@@ -1199,13 +1227,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.0, "the SOCKS and HTTP ports are both 10808");
         // Nothing was written.
-        let Response::State(state) = dispatch(&p, Command::ReadState).await.unwrap() else {
+        let Response::State(state) =
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+                .await
+                .unwrap()
+        else {
             panic!()
         };
         assert_eq!(state.settings.local_http_port, None);
 
         let Response::PortCollision(check) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::CheckLocalPorts {
                 settings: Box::new(clashing),
             },
@@ -1244,10 +1277,13 @@ mod tests {
         };
         // A commented-out domain leaves the rule out instead of widening it.
         let rules = vec![rule("example.com"), rule("# example.com"), rule("")];
-        let Response::Flags(flags) = dispatch(&p, Command::CatchAllRules { rules })
-            .await
-            .unwrap()
-        else {
+        let Response::Flags(flags) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::CatchAllRules { rules },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(flags, [false, false, true]);
@@ -1258,6 +1294,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let e = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::Mutate {
                 intent: Box::new(MutationIntent::SetActive { id: None }),
             },
@@ -1274,6 +1311,7 @@ mod tests {
         let taken = listener.local_addr().unwrap().port();
         let r = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::FreePorts {
                 start: Some(taken),
                 count: Some(2),
@@ -1294,7 +1332,13 @@ mod tests {
         std::fs::write(p.paths().dat_dir.join("geosite.dat"), b"x").unwrap();
         std::fs::write(p.paths().dat_dir.join("geoip.dat"), b"y").unwrap();
         std::fs::write(p.paths().dat_dir.join("notes.txt"), b"z").unwrap();
-        let Response::Assets(a) = dispatch(&p, Command::ListAssets).await.unwrap() else {
+        let Response::Assets(a) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ListAssets,
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(a, vec!["geoip.dat", "geosite.dat"]);
@@ -1303,7 +1347,13 @@ mod tests {
     #[tokio::test]
     async fn capabilities_shaped_from_platform() {
         let (p, _d) = TestPlatform::new();
-        let Response::Capabilities(c) = dispatch(&p, Command::Capabilities).await.unwrap() else {
+        let Response::Capabilities(c) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::Capabilities,
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(c.xray_version, "Xray 25.5.16");
@@ -1317,6 +1367,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let Response::Text(t) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::Log {
                 target: Some(LogTarget::Xray),
                 lines: None,
@@ -1333,6 +1384,7 @@ mod tests {
             .unwrap();
         let Response::Text(t) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::Log {
                 target: Some(LogTarget::Xray),
                 lines: Some(2),
@@ -1394,7 +1446,9 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            dispatch(&p, Command::ClearLogs).await.unwrap(),
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::ClearLogs)
+                .await
+                .unwrap(),
             Response::Ok
         ));
         assert_eq!(
@@ -1404,9 +1458,13 @@ mod tests {
             Some("")
         );
         assert!(matches!(
-            dispatch(&p, Command::RotateLogs { max_kb: Some(1) })
-                .await
-                .unwrap(),
+            dispatch(
+                &p,
+                &crate::state::StateWriteLock::new(),
+                Command::RotateLogs { max_kb: Some(1) }
+            )
+            .await
+            .unwrap(),
             Response::Ok
         ));
     }
@@ -1414,7 +1472,11 @@ mod tests {
     #[tokio::test]
     async fn status_reports_platform_state() {
         let (p, _d) = TestPlatform::new();
-        let Response::Status(s) = dispatch(&p, Command::Status).await.unwrap() else {
+        let Response::Status(s) =
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::Status)
+                .await
+                .unwrap()
+        else {
             panic!()
         };
         assert_eq!(s.service.state, RunState::Connecting);
@@ -1424,7 +1486,11 @@ mod tests {
     #[tokio::test]
     async fn ws_info_none_when_missing() {
         let (p, _d) = TestPlatform::new();
-        let Response::WsInfo(info) = dispatch(&p, Command::WsInfo).await.unwrap() else {
+        let Response::WsInfo(info) =
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::WsInfo)
+                .await
+                .unwrap()
+        else {
             panic!()
         };
         assert!(info.is_none());
@@ -1441,10 +1507,13 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &vec![prof])
             .await
             .unwrap();
-        let Response::Text(cfg) = dispatch(&p, Command::DumpConfig { profile_id: id })
-            .await
-            .unwrap()
-        else {
+        let Response::Text(cfg) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DumpConfig { profile_id: id },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
@@ -1459,6 +1528,7 @@ mod tests {
             .unwrap();
         let e = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::DumpConfig {
                 profile_id: "nope".into(),
             },
@@ -1474,7 +1544,13 @@ mod tests {
     async fn capabilities_list_the_protocols_the_cores_cannot_run() {
         let (p, _d) = TestPlatform::new();
         p.set_unavailable(&[Protocol::Naive]);
-        let Response::Capabilities(c) = dispatch(&p, Command::Capabilities).await.unwrap() else {
+        let Response::Capabilities(c) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::Capabilities,
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(c.unavailable_protocols, [Protocol::Naive]);
@@ -1486,11 +1562,13 @@ mod tests {
         p.set_unavailable(&[Protocol::Naive]);
         let vless = "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni=s#Home";
         let text = format!("{vless}\n{NAIVE_LINK}");
-        let Response::ImportInput(r) =
-            dispatch(&p, Command::ResolveImportInput { text: text.clone() })
-                .await
-                .unwrap()
-        else {
+        let Response::ImportInput(r) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveImportInput { text: text.clone() },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(r.share_text, vless);
@@ -1503,6 +1581,7 @@ mod tests {
         // The parser never hands back a profile that couldn't start either.
         let Response::Profiles(profiles) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ParseShareLinks {
                 text,
                 group_id: None,
@@ -1576,10 +1655,13 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let link = crate::testutil::crypt1_link("https://sub.example.com/s?t=1");
         let text = format!("{link}\nhapp://add/https://a.example/s\nhapp://toggle\nvless://x");
-        let Response::ImportInput(r) = dispatch(&p, Command::ResolveImportInput { text })
-            .await
-            .unwrap()
-        else {
+        let Response::ImportInput(r) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveImportInput { text },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         let subs: Vec<(&str, bool)> = r
@@ -1594,26 +1676,36 @@ mod tests {
         assert_eq!(r.unsupported.len(), 1);
         assert_eq!(r.share_text, "vless://x");
 
-        let Response::Text(url) = dispatch(&p, Command::RevealSubscriptionUrl { url: link })
-            .await
-            .unwrap()
-        else {
+        let Response::Text(url) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::RevealSubscriptionUrl { url: link },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(url, "https://sub.example.com/s?t=1");
         let incy = crate::testutil::incy_link("https://sub.example.com/i", None);
-        let Response::Text(url) = dispatch(&p, Command::RevealSubscriptionUrl { url: incy })
-            .await
-            .unwrap()
-        else {
+        let Response::Text(url) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::RevealSubscriptionUrl { url: incy },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(url, "https://sub.example.com/i");
         let plain = "https://sub.example.com/s".to_owned();
         assert!(
-            dispatch(&p, Command::RevealSubscriptionUrl { url: plain })
-                .await
-                .is_err()
+            dispatch(
+                &p,
+                &crate::state::StateWriteLock::new(),
+                Command::RevealSubscriptionUrl { url: plain }
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1622,6 +1714,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let Response::Profiles(profs) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ParseShareLinks {
                 text: "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni=s#Home".into(),
                 group_id: None,
@@ -1634,6 +1727,7 @@ mod tests {
         assert_eq!(profs.len(), 1);
         let Response::Text(link) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(profs[0].clone()),
             },
@@ -1657,6 +1751,7 @@ mod tests {
         pinned_tuic.tls_mut().unwrap().pcs = pin.into();
         let err = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(pinned_tuic),
             },
@@ -1674,6 +1769,7 @@ mod tests {
         pinned_naive.tls_mut().unwrap().pcs = pin.into();
         let err = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(pinned_naive),
             },
@@ -1692,6 +1788,7 @@ mod tests {
         spki_vless.tls_mut().unwrap().pcs_kind = PinKind::Spki;
         let err = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(spki_vless),
             },
@@ -1707,6 +1804,7 @@ mod tests {
         let unpinned_tuic = parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
         let Response::Text(link) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(unpinned_tuic),
             },
@@ -1721,6 +1819,7 @@ mod tests {
             parse_share_link("naive+https://u:pw@n.ex:443?sni=n.ex", None).unwrap();
         let Response::Text(link) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(unpinned_naive),
             },
@@ -1737,6 +1836,7 @@ mod tests {
         cert_vless.tls_mut().unwrap().pcs_kind = PinKind::Cert;
         let Response::Text(link) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildShareLink {
                 profile: Box::new(cert_vless),
             },
@@ -1765,6 +1865,7 @@ mod tests {
         // b already dials through a, so a has nothing left to dial through.
         let Response::ProfileIds(ids) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ChainCandidates {
                 profile: Box::new(a),
             },
@@ -1779,6 +1880,7 @@ mod tests {
         let draft = parse_share_link("trojan://pw@n.ex:443#N", None).unwrap();
         let Response::ProfileIds(ids) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ChainCandidates {
                 profile: Box::new(draft),
             },
@@ -1808,6 +1910,7 @@ mod tests {
 
         let Response::HopConflicts(found) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ChainConflicts {
                 profile: Box::new(draft),
             },
@@ -1818,6 +1921,60 @@ mod tests {
         };
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "tuic");
+    }
+
+    #[tokio::test]
+    async fn chain_commands_surface_corrupt_profiles() {
+        use kasumi_core::share::parse_share_link;
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().profiles, b"{not json")
+            .await
+            .unwrap();
+        let draft = parse_share_link("trojan://pw@e.x:443#N", None).unwrap();
+        let err = dispatch(
+            &p,
+            &lock,
+            Command::ChainCandidates {
+                profile: Box::new(draft.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+        let err = dispatch(
+            &p,
+            &lock,
+            Command::ChainConflicts {
+                profile: Box::new(draft),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_cores_surfaces_corrupt_state_files() {
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().profiles, b"{not json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().app_state, b"{not json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("app-state.json"), "{err}");
     }
 
     #[tokio::test]
@@ -1845,10 +2002,13 @@ mod tests {
             )
             .unwrap(),
         ];
-        let Response::CoreResolutions(rs) = dispatch(&p, Command::ResolveCores { profiles })
-            .await
-            .unwrap()
-        else {
+        let Response::CoreResolutions(rs) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveCores { profiles },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(rs.len(), 4);
@@ -1899,6 +2059,7 @@ mod tests {
 
         let Response::CoreResolutions(rs) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ResolveCores {
                 profiles: vec![pinned_ss],
             },
@@ -1961,11 +2122,13 @@ mod tests {
                 Some("hop"),
             ),
         ];
-        let Response::CoreResolutions(rs) =
-            dispatch(&p, Command::ResolveCores { profiles: drafts })
-                .await
-                .unwrap()
-        else {
+        let Response::CoreResolutions(rs) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveCores { profiles: drafts },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(rs[0].resolved, CoreEngine::SingBox);
@@ -2000,10 +2163,13 @@ mod tests {
             .unwrap();
         let profiles =
             vec![parse_share_link("vless://u@e.x:443?type=tcp&security=tls", None).unwrap()];
-        let Response::CoreResolutions(rs) = dispatch(&p, Command::ResolveCores { profiles })
-            .await
-            .unwrap()
-        else {
+        let Response::CoreResolutions(rs) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveCores { profiles },
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         // Selectable profile follows the persisted coreByProtocol table.
@@ -2016,6 +2182,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let e = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::DownloadAsset {
                 filename: "../escape".into(),
                 url: "http://example".into(),
@@ -2059,9 +2226,13 @@ mod tests {
         write_json_atomic(&p, &p.paths().app_state, &default_app_state())
             .await
             .unwrap();
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::CheckReadiness { profile_id: None },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2072,6 +2243,7 @@ mod tests {
 
         let res = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::CheckReadiness {
                 profile_id: Some("nonexistent".into()),
             },
@@ -2102,9 +2274,13 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::CheckReadiness { profile_id: None },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2159,9 +2335,13 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::CheckReadiness { profile_id: None },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2188,9 +2368,13 @@ mod tests {
             .await
             .unwrap();
 
-        let res = dispatch(&p, Command::CheckReadiness { profile_id: None })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::CheckReadiness { profile_id: None },
+        )
+        .await
+        .unwrap();
         let Response::Readiness(report) = res else {
             panic!("expected Readiness response");
         };
@@ -2218,9 +2402,13 @@ mod tests {
             .unwrap();
 
         for profile_id in [None, Some(exit.meta().id.clone())] {
-            let res = dispatch(&p, Command::CheckReadiness { profile_id })
-                .await
-                .unwrap();
+            let res = dispatch(
+                &p,
+                &crate::state::StateWriteLock::new(),
+                Command::CheckReadiness { profile_id },
+            )
+            .await
+            .unwrap();
             let Response::Readiness(report) = res else {
                 panic!("expected Readiness response");
             };
@@ -2244,6 +2432,7 @@ mod tests {
 
         let res = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ValidateProfile {
                 profile: Box::new(prof),
             },
@@ -2270,6 +2459,7 @@ mod tests {
 
         let res = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::SwitchProfileProtocol {
                 profile: Box::new(prof),
                 protocol: Protocol::Trojan,
@@ -2293,6 +2483,7 @@ mod tests {
 
         let res = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::BuildRouteShare {
                 route: Box::new(r),
                 blocks: Vec::new(),
@@ -2308,6 +2499,7 @@ mod tests {
 
         let res2 = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ParseRoutePackage {
                 text: payload.export_json,
             },
@@ -2330,6 +2522,7 @@ mod tests {
         };
         let res = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ValidateAssetDraft {
                 draft,
                 taken_names: vec!["geoip.dat".into()],
@@ -2369,9 +2562,13 @@ mod tests {
             }],
             source_sub_id: None,
         };
-        let res = dispatch(&p, Command::AnalyzeRuleBlocks { blocks: vec![b] })
-            .await
-            .unwrap();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::AnalyzeRuleBlocks { blocks: vec![b] },
+        )
+        .await
+        .unwrap();
         let Response::BlockCatchAllReports(reports) = res else {
             panic!("expected BlockCatchAllReports response");
         };
@@ -2382,6 +2579,7 @@ mod tests {
 
         let res2 = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ParseRoutingRules {
                 text: r#"[{"outboundTag": "direct", "ip": ["geoip:cn"]}]"#.into(),
             },
@@ -2397,6 +2595,7 @@ mod tests {
 
         let res_regex = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ValidateFilterRegex {
                 pattern: "(?i)germany".into(),
             },
@@ -2410,6 +2609,7 @@ mod tests {
 
         let res_regex_bad = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ValidateFilterRegex {
                 pattern: "[a-z".into(),
             },
@@ -2423,6 +2623,7 @@ mod tests {
 
         let res_sec = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::CheckSubscriptionUrlSecurity {
                 url: "http://192.168.1.1/sub".into(),
             },
@@ -2440,6 +2641,7 @@ mod tests {
         let u = reqwest::Url::parse(&url).unwrap();
         let res_tls = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::ProbeTlsCert {
                 host: u.host_str().unwrap().to_string(),
                 port: u.port().unwrap(),
@@ -2501,9 +2703,13 @@ mod tests {
             .await
             .unwrap();
 
-        let Response::RouteAssignments(assignments) =
-            dispatch(&p, Command::ResolveRoutes).await.unwrap()
-        else {
+        let Response::RouteAssignments(assignments) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveRoutes,
+        )
+        .await
+        .unwrap() else {
             panic!("expected RouteAssignments response");
         };
         assert_eq!(assignments["p1"].route_id, "r-sub");
@@ -2512,6 +2718,7 @@ mod tests {
 
         let Response::SubOwnership(info) = dispatch(
             &p,
+            &crate::state::StateWriteLock::new(),
             Command::SubOwnership {
                 sub_id: "s1".into(),
             },
@@ -2529,8 +2736,13 @@ mod tests {
         let (p, _d) = TestPlatform::new();
 
         // Verified empty state (no files on disk) succeeds with empty assignments.
-        let Response::RouteAssignments(empty) = dispatch(&p, Command::ResolveRoutes).await.unwrap()
-        else {
+        let Response::RouteAssignments(empty) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveRoutes,
+        )
+        .await
+        .unwrap() else {
             panic!("expected RouteAssignments response");
         };
         assert!(empty.is_empty());
@@ -2539,10 +2751,19 @@ mod tests {
         crate::fs::write_text(&p, &p.paths().app_state, "{ not json")
             .await
             .unwrap();
-        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
         assert!(
             dispatch(
                 &p,
+                &crate::state::StateWriteLock::new(),
+                Command::ResolveRoutes
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &p,
+                &crate::state::StateWriteLock::new(),
                 Command::SubOwnership {
                     sub_id: "s1".into(),
                 },
@@ -2558,10 +2779,19 @@ mod tests {
         crate::fs::write_text(&p, &p.paths().profiles, "{ not json")
             .await
             .unwrap();
-        assert!(dispatch(&p, Command::ResolveRoutes).await.is_err());
         assert!(
             dispatch(
                 &p,
+                &crate::state::StateWriteLock::new(),
+                Command::ResolveRoutes
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &p,
+                &crate::state::StateWriteLock::new(),
                 Command::SubOwnership {
                     sub_id: "s1".into(),
                 },
@@ -2574,9 +2804,13 @@ mod tests {
         write_json_atomic(&p, &p.paths().profiles, &Vec::<Profile>::new())
             .await
             .unwrap();
-        let Response::RouteAssignments(verified_empty) =
-            dispatch(&p, Command::ResolveRoutes).await.unwrap()
-        else {
+        let Response::RouteAssignments(verified_empty) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::ResolveRoutes,
+        )
+        .await
+        .unwrap() else {
             panic!("expected RouteAssignments response");
         };
         assert!(verified_empty.is_empty());

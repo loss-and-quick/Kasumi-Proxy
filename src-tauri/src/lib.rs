@@ -744,7 +744,7 @@ pub fn run() {
                     // exited without clearing (a hard crash) — the privileged helper
                     // already reaped its data-path, so the record is an orphan. Restore
                     // the user's OS proxy from it before bringing the data-path up.
-                    platform.clear_os_proxy().await;
+                    let _ = platform.clear_os_proxy().await;
                     anyhow::Ok(build_service(platform).await)
                 };
                 let built =
@@ -821,7 +821,7 @@ pub fn run() {
             // pointing at a dead local port. Idempotent + a no-op with no record.
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let tauri::RunEvent::Exit = event {
-                tauri::async_runtime::block_on(desktop::clear_os_proxy());
+                let _ = tauri::async_runtime::block_on(desktop::clear_os_proxy());
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let _ = event;

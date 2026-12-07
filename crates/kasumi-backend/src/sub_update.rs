@@ -97,7 +97,7 @@ pub(crate) async fn tick(
     last_attempt: &mut HashMap<String, i64>,
     on_applied: &(dyn Fn(SubAppliedEvent) + Send + Sync),
 ) {
-    let state = match try_read_app_state(platform).await {
+    let state = match crate::state::try_read_app_state_locked(platform, state_write).await {
         Ok(Some(state)) => state,
         Ok(None) => return,
         Err(e) => {
@@ -716,6 +716,7 @@ async fn apply(
         }
     };
     drop(write);
+    lifecycle.flush_live_proxy().await;
     if let Some(next_id) = restart_to {
         let _ = match &next_id {
             Some(id) => lifecycle.restart(Some(id.clone())).await,

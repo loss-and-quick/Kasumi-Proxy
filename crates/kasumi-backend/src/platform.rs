@@ -223,6 +223,9 @@ pub struct FileMeta {
     pub modified_secs: u64,
 }
 
+/// An advisory cross-process file lock held for the lifetime of the value.
+pub struct StateFileLock(#[allow(dead_code)] pub(crate) std::fs::File);
+
 /// Options for [`Platform::stop_data_path`].
 #[derive(Debug, Clone, Default)]
 pub struct StopDataPath {
@@ -289,12 +292,16 @@ pub trait Platform: Send + Sync {
     /// The first apply records the pre-existing OS proxy so [`Platform::clear_os_proxy`]
     /// can restore it rather than blank a proxy the user configured by hand.
     /// Default: no-op for platforms without an OS-proxy integration.
-    async fn set_os_proxy(&self, _mode: ProxyMode, _plan: &DataPathPlan) {}
+    async fn set_os_proxy(&self, _mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Undo [`Platform::set_os_proxy`]: restore the OS proxy from the record it wrote,
     /// or leave the OS proxy untouched when there is no record (it isn't ours).
     /// Idempotent; called on every data-path stop whatever the mode. Default: no-op.
-    async fn clear_os_proxy(&self) {}
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Current data-path status (liveness + traffic counters).
     async fn service_state(&self) -> anyhow::Result<ServiceState>;
@@ -486,6 +493,36 @@ pub trait Platform: Send + Sync {
             self.sync_dir(parent).await?;
         }
         Ok(())
+    }
+
+    /// Write `bytes` into a temp sibling and flush + `sync_all`, returning the temp
+    /// path without renaming it into place.
+    async fn stage_file_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> std::io::Result<std::path::PathBuf> {
+        crate::fsjson::os::stage_bytes_atomic(path, bytes).await
+    }
+
+    /// Rename a staged temp file into place, removing the temp on failure.
+    async fn commit_staged_file(&self, tmp: &Path, path: &Path) -> std::io::Result<()> {
+        crate::fsjson::os::commit_staged_file(tmp, path).await
+    }
+
+    /// Create `path` with `bytes` only if it does not already exist.
+    async fn write_file_if_absent(&self, path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+        crate::fs::os::write_file_if_absent(path, bytes).await
+    }
+
+    /// Acquire a shared cross-process lock for reading the split app-state pair.
+    async fn lock_state_shared(&self) -> std::io::Result<Option<StateFileLock>> {
+        crate::fs::os::lock_file_shared(&self.paths().data_dir.join("app-state.lock")).await
+    }
+
+    /// Acquire an exclusive cross-process lock for writing the split app-state pair.
+    async fn lock_state_exclusive(&self) -> std::io::Result<Option<StateFileLock>> {
+        crate::fs::os::lock_file_exclusive(&self.paths().data_dir.join("app-state.lock")).await
     }
 
     /// Rename or move `from` to `to`.

@@ -113,12 +113,15 @@ pub fn orphaned_tun_rules(listing: &str) -> Vec<Vec<String>> {
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
-    let state = crate::state::try_read_app_state(platform)
-        .await
-        .map_err(CommandError)?
-        .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
+    let state = match state_write {
+        Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
+        None => crate::state::try_read_app_state(platform).await,
+    }
+    .map_err(CommandError)?
+    .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -273,7 +276,15 @@ pub async fn sync_geo_asset(
     ];
     // geodat2srs reports every failure on stderr and exits non-zero; without that
     // text a broken conversion is indistinguishable from one that never ran.
-    let converted = match run(&argv, RunOpts::default()).await {
+    let converted = match run(
+        &argv,
+        RunOpts {
+            timeout: Some(Duration::from_secs(120)),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
         Ok(r) if r.code == 0 => true,
         Ok(r) => {
             ks_warn!(
@@ -627,7 +638,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
         assert!(err.0.contains("not valid JSON"), "{err}");
         assert!(!err.0.contains("app-state not found"), "{err}");
     }
@@ -671,7 +682,7 @@ mod tests {
             .unwrap();
 
         // No explicit id → uses active_id.
-        let (built, built_id) = resolve_and_write_config(&p, None).await.unwrap();
+        let (built, built_id) = resolve_and_write_config(&p, None, None).await.unwrap();
         assert_eq!(built_id, id);
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
@@ -847,13 +858,13 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
         assert!(err.0.contains("geosite.dat"));
 
         // If the geo file exists, it succeeds.
         tokio::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo")
             .await
             .unwrap();
-        assert!(resolve_and_write_config(&p, None).await.is_ok());
+        assert!(resolve_and_write_config(&p, None, None).await.is_ok());
     }
 }

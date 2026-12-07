@@ -44,14 +44,18 @@ pub mod os {
         }
     }
 
-    /// Stage `data` into a temp sibling, flush + `sync_all`, and rename over `path`,
-    /// cleaning up the temp file on any failure. `inject_write_err` lets tests
-    /// simulate mid-write failures after the temp file is created.
-    pub(crate) async fn write_bytes_atomic_stage_with<F>(
+    /// Write `data` into a temp sibling and flush + `sync_all`, returning the temp
+    /// path without renaming it into place. The caller commits it with
+    /// [`commit_staged_file`] or removes it on failure.
+    pub(crate) async fn stage_bytes_atomic(path: &Path, data: &[u8]) -> std::io::Result<PathBuf> {
+        stage_bytes_atomic_with(path, data, || Ok(())).await
+    }
+
+    pub(crate) async fn stage_bytes_atomic_with<F>(
         path: &Path,
         data: &[u8],
         inject_write_err: F,
-    ) -> std::io::Result<()>
+    ) -> std::io::Result<PathBuf>
     where
         F: FnOnce() -> std::io::Result<()>,
     {
@@ -86,11 +90,31 @@ pub mod os {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e);
         }
-        if let Err(e) = tokio::fs::rename(&tmp, path).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        Ok(tmp)
+    }
+
+    /// Rename a staged temp file into place, removing the temp on failure.
+    pub(crate) async fn commit_staged_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+        if let Err(e) = tokio::fs::rename(tmp, path).await {
+            let _ = tokio::fs::remove_file(tmp).await;
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Stage `data` into a temp sibling, flush + `sync_all`, and rename over `path`,
+    /// cleaning up the temp file on any failure. `inject_write_err` lets tests
+    /// simulate mid-write failures after the temp file is created.
+    pub(crate) async fn write_bytes_atomic_stage_with<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        let tmp = stage_bytes_atomic_with(path, data, inject_write_err).await?;
+        commit_staged_file(&tmp, path).await
     }
 
     pub(crate) async fn write_bytes_atomic_stage(path: &Path, data: &[u8]) -> std::io::Result<()> {

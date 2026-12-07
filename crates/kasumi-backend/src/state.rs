@@ -5,28 +5,34 @@
 use std::path::Path;
 
 use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel};
-use kasumi_log::ks_warn;
+use kasumi_log::{ks_debug, ks_warn};
 
 use crate::targets::STATE as AREA;
 use log::LevelFilter;
 use serde_json::Value;
 
-use crate::fsjson::{read_json, try_read_json, write_json_atomic};
+use crate::fsjson::read_json;
 use crate::platform::Platform;
 
 /// Serializes every persisted-state writer (and split-file reader) so concurrent
 /// read-modify-write cycles cannot overwrite each other or observe torn files.
-pub(crate) struct StateWriteLock(tokio::sync::Mutex<()>);
+pub struct StateWriteLock(tokio::sync::Mutex<()>);
 
 /// Proof that the caller holds [`StateWriteLock`] across its read-modify-write.
-pub(crate) struct StateWriteGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+pub struct StateWriteGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+
+impl Default for StateWriteLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl StateWriteLock {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(tokio::sync::Mutex::new(()))
     }
 
-    pub(crate) async fn lock(&self) -> StateWriteGuard<'_> {
+    pub async fn lock(&self) -> StateWriteGuard<'_> {
         StateWriteGuard(self.0.lock().await)
     }
 
@@ -38,14 +44,54 @@ impl StateWriteLock {
     }
 }
 
+async fn read_raw(
+    platform: &dyn Platform,
+    path: &std::path::Path,
+) -> Result<Option<Vec<u8>>, String> {
+    platform
+        .read_file(path)
+        .await
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// Read the split app-state + profiles pair as one [`AppState`], returning
 /// `Ok(None)` only when neither file exists on disk, and `Err` when either file
 /// cannot be read, is invalid JSON, or fails schema migration/deserialization.
 pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppState>, String> {
+    let _flock = match platform.lock_state_shared().await {
+        Ok(lock) => lock,
+        Err(e) => {
+            ks_debug!(AREA, "app-state lock: {e}");
+            None
+        }
+    };
     let paths = platform.paths();
-    let doc = try_read_json::<Value>(platform, &paths.app_state).await?;
-    let profiles = try_read_json::<Value>(platform, &paths.profiles).await?;
-    let Some(mut doc) = doc else {
+    let mut attempt = 0usize;
+    let (app_state_bytes, profiles_bytes) = loop {
+        let app_state_before = read_raw(platform, &paths.app_state).await?;
+        let profiles_before = read_raw(platform, &paths.profiles).await?;
+        let app_state_after = read_raw(platform, &paths.app_state).await?;
+        let profiles_after = read_raw(platform, &paths.profiles).await?;
+        if app_state_before == app_state_after && profiles_before == profiles_after {
+            break (app_state_after, profiles_after);
+        }
+        if attempt >= 5 {
+            return Err("app-state changed during read; please retry".to_owned());
+        }
+        attempt += 1;
+        ks_debug!(AREA, "app-state changed during read; retrying");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+
+    let profiles = match profiles_bytes {
+        Some(bytes) => Some(
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|e| format!("{} is not valid JSON: {e}", paths.profiles.display()))?,
+        ),
+        None => None,
+    };
+
+    let Some(app_state_bytes) = app_state_bytes else {
         if profiles.is_some() {
             return Err(format!(
                 "{} is missing while {} exists",
@@ -55,6 +101,8 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
         }
         return Ok(None);
     };
+    let mut doc: Value = serde_json::from_slice(&app_state_bytes)
+        .map_err(|e| format!("{} is not valid JSON: {e}", paths.app_state.display()))?;
     // Profiles live in their own file; fold them into the one document the
     // migration ladder operates on. The legacy layout kept them inline in
     // app-state.json, so only override when profiles.json actually has some.
@@ -90,11 +138,43 @@ pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
     }
 }
 
+/// Like [`try_read_app_state`], but serialized in-process with state writers.
+pub(crate) async fn try_read_app_state_locked(
+    platform: &dyn Platform,
+    state_write: &StateWriteLock,
+) -> Result<Option<AppState>, String> {
+    let _guard = state_write.lock().await;
+    try_read_app_state(platform).await
+}
+
+/// Like [`read_app_state`], but serialized in-process with state writers.
+pub(crate) async fn read_app_state_locked(
+    platform: &dyn Platform,
+    state_write: &StateWriteLock,
+) -> Option<AppState> {
+    let _guard = state_write.lock().await;
+    read_app_state(platform).await
+}
+
 /// `app-state.json` alone, upgraded the same way, for readers that want the
 /// settings or the active id without loading every profile. Not normalized: that
 /// needs the profiles (a dangling `active_id` is judged against them).
 pub async fn read_state_shell_on(platform: &dyn Platform) -> Option<AppState> {
     migrated(read_json(platform, &platform.paths().app_state).await?)
+}
+
+/// Like [`read_state_shell_on`], but surfaces corrupt/unreadable files as `Err`
+/// instead of collapsing them to `None`.
+pub async fn try_read_state_shell_on(platform: &dyn Platform) -> Result<Option<AppState>, String> {
+    let Some(mut doc) =
+        crate::fsjson::try_read_json::<Value>(platform, &platform.paths().app_state).await?
+    else {
+        return Ok(None);
+    };
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let state: AppState =
+        serde_json::from_value(doc).map_err(|e| format!("invalid app-state: {e}"))?;
+    Ok(Some(state))
 }
 
 /// [`read_state_shell_on`] over a raw path for callers without a [`Platform`].
@@ -162,15 +242,73 @@ pub(crate) async fn write_app_state(
     state: &AppState,
     _write: &StateWriteGuard<'_>,
 ) -> std::io::Result<()> {
+    let _flock = match platform.lock_state_exclusive().await {
+        Ok(lock) => lock,
+        Err(e) => {
+            ks_debug!(AREA, "app-state lock: {e}");
+            None
+        }
+    };
     let paths = platform.paths();
-    write_json_atomic(platform, &paths.profiles, &state.profiles).await?;
     let mut shell = state.clone();
     shell.profiles = Vec::new();
     // A typed state has the current shape whatever version it was handed over
     // with (the UI's wholesale replace carries none), and a lower stamp would
     // run the migrations over it again on the next read.
     shell.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
-    write_json_atomic(platform, &paths.app_state, &shell).await
+
+    let profiles_json = serde_json::to_vec(&state.profiles)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let shell_json = serde_json::to_vec(&shell)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    // Stage both files before committing either rename, so a failure preparing
+    // the second file cannot leave profiles.json already switched to the new
+    // save while app-state.json stays old.
+    let profiles_tmp = platform
+        .stage_file_atomic(&paths.profiles, &profiles_json)
+        .await?;
+    let shell_tmp = match platform
+        .stage_file_atomic(&paths.app_state, &shell_json)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = platform.remove_file(&profiles_tmp).await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = platform
+        .commit_staged_file(&profiles_tmp, &paths.profiles)
+        .await
+    {
+        let _ = platform.remove_file(&shell_tmp).await;
+        return Err(e);
+    }
+    // Profiles.json was already renamed. If this second rename fails, the temp
+    // shell is removed (its data never landed) — the window is limited to the
+    // rename pair itself.
+    if let Err(e) = platform
+        .commit_staged_file(&shell_tmp, &paths.app_state)
+        .await
+    {
+        let _ = platform.remove_file(&shell_tmp).await;
+        return Err(e);
+    }
+    // Both renames landed; a directory-sync failure now means durability is
+    // uncertain, not that the save failed — report it, but keep the mutation's
+    // in-memory follow-through (pending restart, log level) consistent with the
+    // persisted state.
+    if let Some(parent) = paths
+        .profiles
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = platform.sync_dir(parent).await
+    {
+        ks_warn!(AREA, "app-state saved but dir sync failed: {e}");
+    }
+    Ok(())
 }
 
 /// Seeds persisted app state for tests.
@@ -189,6 +327,7 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
+    use crate::fsjson::write_json_atomic;
     use crate::testutil::{TestPlatform, sample_vless};
     use kasumi_core::profile::Profile;
     use kasumi_core::state::default_app_state;
@@ -328,7 +467,7 @@ mod tests {
         next.profiles.push(p2);
         next.active_id = Some("p2".into());
 
-        // ENOSPC on the first write (profiles.json) leaves both files intact.
+        // ENOSPC while staging profiles.json leaves both files intact.
         p.fail_write(Some(ErrorKind::StorageFull));
         let err = write_app_state(&p, &next, &lock.lock().await)
             .await
@@ -339,41 +478,29 @@ mod tests {
         assert_eq!(loaded.active_id.as_deref(), Some("p1"));
         assert_eq!(loaded.profiles.len(), 1);
 
-        // ENOSPC on the second write (app-state.json) leaves app-state.json intact.
+        // ENOSPC while staging app-state.json leaves both files intact (profiles.json
+        // must not be committed before the second stage succeeds).
         p.fail_write_on("app-state.json", ErrorKind::StorageFull);
         let err = write_app_state(&p, &next, &lock.lock().await)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::StorageFull);
         p.fail_write(None);
-        let shell = read_state_shell_on(&p).await.unwrap();
-        assert_eq!(shell.active_id.as_deref(), Some("p1"));
+        let loaded = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(loaded.active_id.as_deref(), Some("p1"));
+        assert_eq!(loaded.profiles.len(), 1);
 
-        // sync_dir failure on the first file (profiles.json) installs the new profiles
-        // list before app-state.json is touched.
+        // A directory-sync failure happens after both renames: the save succeeds
+        // (durability is uncertain, the state is not), so the on-disk pair stays
+        // consistent and reflects the new state.
         p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next, &lock.lock().await)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
-        p.fail_sync_dir(None);
-        let after_profiles = try_read_app_state(&p).await.unwrap().unwrap();
-        assert_eq!(after_profiles.profiles.len(), 2);
-
-        // sync_dir failure after the first write (profiles.json) leaves app-state.json at "p1".
-        write_app_state(&p, &initial, &lock.lock().await)
+        write_app_state(&p, &next, &lock.lock().await)
             .await
             .unwrap();
-        p.fail_sync_dir(Some(ErrorKind::Other));
-        let err = write_app_state(&p, &next, &lock.lock().await)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Other);
         p.fail_sync_dir(None);
-        let shell = read_state_shell_on(&p).await.unwrap();
-        assert_eq!(shell.active_id.as_deref(), Some("p1"));
-        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
-        assert_eq!(profs.len(), 2);
+        let loaded = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(loaded.active_id.as_deref(), Some("p2"));
+        assert_eq!(loaded.profiles.len(), 2);
 
         let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
             .unwrap()
@@ -381,5 +508,139 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn write_app_state_shell_rename_failure_leaves_profiles_committed() {
+        // The residual window: profiles.json can be renamed before app-state.json's
+        // rename fails. The pair then stays mixed (new profiles, old shell) until the
+        // next successful save — the documented trade-off of the two-rename commit.
+        let (p, _d) = TestPlatform::new();
+        let mut initial = default_app_state();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "p1".into();
+        initial.profiles = vec![p1];
+        initial.active_id = Some("p1".into());
+        let lock = StateWriteLock::new();
+        write_app_state(&p, &initial, &lock.lock().await)
+            .await
+            .unwrap();
+
+        let mut next = initial.clone();
+        let mut p2 = sample_vless();
+        p2.meta_mut().id = "p2".into();
+        next.profiles.push(p2);
+        next.active_id = Some("p2".into());
+
+        p.fail_rename_on("app-state.json", ErrorKind::Other);
+        let err = write_app_state(&p, &next, &lock.lock().await)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+
+        // Profiles are committed; the shell is not.
+        let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
+        assert_eq!(profs.len(), 2);
+        let shell = read_state_shell_on(&p).await.unwrap();
+        assert_eq!(shell.active_id.as_deref(), Some("p1"));
+
+        let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_retries_when_app_state_changes_mid_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use kasumi_core::contract::ServiceState;
+        use kasumi_core::data_path_plan::{DataPathPlan, HostTraits};
+
+        use crate::net::ProxyStatus;
+        use crate::platform::{BackendPaths, Engine, PlatformCapabilities, StopDataPath};
+
+        struct TornReadPlatform {
+            inner: Arc<TestPlatform>,
+            swapped: AtomicBool,
+            next_app_state: Vec<u8>,
+            next_profiles: Vec<u8>,
+        }
+
+        #[async_trait]
+        impl Platform for TornReadPlatform {
+            fn paths(&self) -> &BackendPaths {
+                self.inner.paths()
+            }
+            fn host_traits(&self) -> HostTraits {
+                self.inner.host_traits()
+            }
+            async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
+                self.inner.start_data_path(plan).await
+            }
+            async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
+                self.inner.stop_data_path(opts).await
+            }
+            async fn service_state(&self) -> anyhow::Result<ServiceState> {
+                self.inner.service_state().await
+            }
+            async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
+                self.inner.capabilities().await
+            }
+            fn core_path(&self, engine: Engine) -> std::path::PathBuf {
+                self.inner.core_path(engine)
+            }
+            async fn proxy_status(&self) -> anyhow::Result<ProxyStatus> {
+                self.inner.proxy_status().await
+            }
+            async fn read_file(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+                let name = path.file_name().and_then(|n| n.to_str());
+                if name == Some("profiles.json") && !self.swapped.swap(true, Ordering::SeqCst) {
+                    let old_profiles = crate::fs::os::read_file(path).await?;
+                    tokio::fs::write(self.inner.paths().app_state.clone(), &self.next_app_state)
+                        .await?;
+                    tokio::fs::write(self.inner.paths().profiles.clone(), &self.next_profiles)
+                        .await?;
+                    return Ok(old_profiles);
+                }
+                crate::fs::os::read_file(path).await
+            }
+        }
+
+        let (inner, _d) = TestPlatform::new();
+        let inner = Arc::new(inner);
+
+        let mut state_v1 = default_app_state();
+        let mut p1 = sample_vless();
+        p1.meta_mut().id = "p1".into();
+        state_v1.profiles = vec![p1];
+        state_v1.active_id = Some("p1".into());
+        seed_app_state(inner.as_ref(), &state_v1).await.unwrap();
+
+        let mut state_v2 = state_v1.clone();
+        let mut p2 = sample_vless();
+        p2.meta_mut().id = "p2".into();
+        state_v2.profiles.push(p2);
+        state_v2.active_id = Some("p2".into());
+        let mut shell_v2 = state_v2.clone();
+        shell_v2.profiles = Vec::new();
+        shell_v2.schema_version = kasumi_core::migrate::SCHEMA_VERSION;
+
+        let platform = TornReadPlatform {
+            inner: inner.clone(),
+            swapped: AtomicBool::new(false),
+            next_app_state: serde_json::to_vec(&shell_v2).unwrap(),
+            next_profiles: serde_json::to_vec(&state_v2.profiles).unwrap(),
+        };
+
+        let loaded = try_read_app_state(&platform).await.unwrap().unwrap();
+        assert!(platform.swapped.load(Ordering::SeqCst));
+        assert_eq!(loaded.active_id.as_deref(), Some("p2"));
+        assert!(loaded.profiles.iter().any(|p| p.meta().id == "p1"));
+        assert!(loaded.profiles.iter().any(|p| p.meta().id == "p2"));
     }
 }
