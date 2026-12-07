@@ -221,7 +221,6 @@ pub mod os {
                 let mut file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o600)
                     .open(&tmp2)
                     .await?;
                 let write_res: std::io::Result<()> = async {
