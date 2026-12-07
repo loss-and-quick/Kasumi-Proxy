@@ -47,7 +47,7 @@ use kasumi_core::sub_policy::safe_provider_link;
 use kasumi_log::{Area, ks_warn};
 
 use crate::fs::{list_names, read_text, write_text};
-use crate::fsjson::read_json;
+use crate::fsjson::{read_json, try_read_json};
 use crate::net::{FetchUrlOptions, fetch_url, used_ports};
 use crate::platform::{AppInfo, Platform};
 
@@ -774,15 +774,17 @@ pub async fn dispatch(
         }
 
         Command::ChainCandidates { profile } => {
-            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::ProfileIds(chain_candidates(&profile, &profiles)))
         }
 
         Command::ChainConflicts { profile } => {
-            let profiles: Vec<Profile> = read_json(platform, &paths.profiles)
+            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::HopConflicts(chain_conflicts(&profile, &profiles)))
         }
@@ -816,14 +818,16 @@ pub async fn dispatch(
         }
 
         Command::ResolveCores { profiles } => {
-            let settings = crate::state::read_state_shell_on(platform)
+            let settings = crate::state::try_read_state_shell_on(platform)
                 .await
+                .map_err(err)?
                 .map(|s| s.settings)
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let stored: Vec<Profile> = read_json(platform, &paths.profiles)
+            let stored: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
+                .map_err(err)?
                 .unwrap_or_default();
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
@@ -1915,6 +1919,60 @@ mod tests {
         };
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "tuic");
+    }
+
+    #[tokio::test]
+    async fn chain_commands_surface_corrupt_profiles() {
+        use kasumi_core::share::parse_share_link;
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().profiles, b"{not json")
+            .await
+            .unwrap();
+        let draft = parse_share_link("trojan://pw@e.x:443#N", None).unwrap();
+        let err = dispatch(
+            &p,
+            &lock,
+            Command::ChainCandidates {
+                profile: Box::new(draft.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+        let err = dispatch(
+            &p,
+            &lock,
+            Command::ChainConflicts {
+                profile: Box::new(draft),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_cores_surfaces_corrupt_state_files() {
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().profiles, b"{not json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("profiles.json"), "{err}");
+
+        let (p, _d) = TestPlatform::new();
+        let lock = crate::state::StateWriteLock::new();
+        tokio::fs::write(&p.paths().app_state, b"{not json")
+            .await
+            .unwrap();
+        let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("app-state.json"), "{err}");
     }
 
     #[tokio::test]
