@@ -117,6 +117,8 @@ impl Service {
                 let os_proxy_applied = {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = false;
+                    // Supersede live actions captured for the replaced data path.
+                    self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
                     match self
                         .platform
                         .set_os_proxy(built.plan.mode, &built.plan)
@@ -134,17 +136,14 @@ impl Service {
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
                 } else {
-                    // The OS proxy was already cleared at the start of this command and the
-                    // new apply failed, so the live OS state is not `applied_mode`. Record the
-                    // cleared state to keep the baseline honest; pending_restart stays set so a
-                    // later selection retries instead of being treated as a no-op.
-                    if let Some(running) = self.running_config.lock().unwrap().as_mut() {
-                        running.config.plan.mode = ProxyMode::ProxyOnly;
-                    }
+                    // The new apply failed. It may have written some OS settings before
+                    // failing, so the live OS state is unknown. Keep `applied_mode` as the
+                    // baseline so a later selection of another mode re-applies (including a
+                    // clear for ProxyOnly).
                     if applied_mode != ProxyMode::ProxyOnly {
                         self.pending_restart.store(true, Ordering::SeqCst);
                     } else {
-                        // ProxyOnly means "no OS proxy" which matches the cleared state.
+                        // ProxyOnly means "no OS proxy", which matches the cleared state.
                         self.pending_restart.store(false, Ordering::SeqCst);
                     }
                 }

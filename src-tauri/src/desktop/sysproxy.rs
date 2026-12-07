@@ -438,9 +438,22 @@ mod linux {
 
     /// Only touch gsettings when the proxy schema is installed, so minimal systems
     /// (no `gsettings-desktop-schemas`) don't spew errors.
-    async fn gnome_schema_present() -> bool {
+    async fn gnome_schema_present() -> Result<bool, ()> {
         let (code, out) = run_out(&["gsettings", "list-schemas"]).await;
-        code == 0 && out.lines().any(|l| l.trim() == "org.gnome.system.proxy")
+        if code == -1 {
+            if !which("gsettings") {
+                return Ok(false);
+            }
+            ks_warn!(
+                Area::Platform,
+                "gsettings list-schemas failed/timed out; skipping OS proxy apply"
+            );
+            return Err(());
+        }
+        if code != 0 {
+            return Ok(false);
+        }
+        Ok(out.lines().any(|l| l.trim() == "org.gnome.system.proxy"))
     }
 
     async fn gsettings(args: &[&str]) -> bool {
@@ -450,8 +463,10 @@ mod linux {
     }
 
     async fn gsettings_manual(socks_port: u16, http_port: u16) -> bool {
-        if !gnome_schema_present().await {
-            return true;
+        match gnome_schema_present().await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(()) => return false,
         }
         let http = http_port.to_string();
         let socks = socks_port.to_string();
@@ -471,8 +486,10 @@ mod linux {
     }
 
     async fn gsettings_auto(pac_url: &str) -> bool {
-        if !gnome_schema_present().await {
-            return true;
+        match gnome_schema_present().await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(()) => return false,
         }
         let mut ok = true;
         ok &= gsettings(&["org.gnome.system.proxy", "mode", "auto"]).await;
@@ -481,8 +498,10 @@ mod linux {
     }
 
     async fn gsettings_none() -> bool {
-        if !gnome_schema_present().await {
-            return true;
+        match gnome_schema_present().await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(()) => return false,
         }
         gsettings(&["org.gnome.system.proxy", "mode", "none"]).await
     }
