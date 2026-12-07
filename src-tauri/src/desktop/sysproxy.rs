@@ -356,7 +356,17 @@ mod linux {
                 // Persist only still-failed layers. Never delete the only recovery record
                 // before a replacement is durably in place.
                 if backup::write(&path, &remaining) {
-                    backup::delete(&remaining_path);
+                    if remaining_path.exists() {
+                        let fallback_updated = backup::write(&remaining_path, &remaining);
+                        backup::delete(&remaining_path);
+                        if remaining_path.exists() && !fallback_updated {
+                            ks_warn!(
+                                Area::Platform,
+                                "OS proxy restore partially failed and stale backup fallback could not be retired"
+                            );
+                            return false;
+                        }
+                    }
                     ks_warn!(
                         Area::Platform,
                         "OS proxy restore partially failed; keeping backup record for retry"
