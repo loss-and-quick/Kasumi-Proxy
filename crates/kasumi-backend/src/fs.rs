@@ -210,6 +210,16 @@ pub mod os {
                 ) =>
             {
                 let _ = tokio::fs::remove_file(&tmp).await;
+                // Cross-process publication lock: rename() replaces an existing
+                // destination on POSIX, so without coordination two processes can
+                // both publish and each return Ok(true) with different content.
+                let lock_path = path.with_extension("publish-lock");
+                let _lock = lock_file_exclusive(&lock_path).await?.ok_or_else(|| {
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "parent directory missing for publish lock",
+                    )
+                })?;
                 if path.exists() {
                     return Ok(false);
                 }
