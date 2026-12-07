@@ -27,6 +27,11 @@ struct RecordingPlatform {
     hold_stop: AtomicBool,
     stop_entered: tokio::sync::Notify,
     stop_release: tokio::sync::Notify,
+    /// When set, `set_os_proxy` parks until `os_proxy_release` so a test can act
+    /// while a live OS-proxy update is in flight.
+    hold_os_proxy: AtomicBool,
+    os_proxy_entered: tokio::sync::Notify,
+    os_proxy_release: tokio::sync::Notify,
     /// The running core's `force-in` port the connectivity probe goes through;
     /// 0 = no proxy to probe.
     core_socks: AtomicU16,
@@ -71,6 +76,9 @@ impl RecordingPlatform {
                 hold_stop: AtomicBool::new(false),
                 stop_entered: tokio::sync::Notify::new(),
                 stop_release: tokio::sync::Notify::new(),
+                hold_os_proxy: AtomicBool::new(false),
+                os_proxy_entered: tokio::sync::Notify::new(),
+                os_proxy_release: tokio::sync::Notify::new(),
                 core_socks: AtomicU16::new(0),
                 started: StdMutex::new(None),
                 network: StdMutex::new(None),
@@ -98,11 +106,17 @@ impl Platform for RecordingPlatform {
             app_routing: AppRouting::PerProcess,
         }
     }
-    async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) {
+    async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
+        if self.hold_os_proxy.load(Ordering::SeqCst) {
+            self.os_proxy_entered.notify_one();
+            self.os_proxy_release.notified().await;
+        }
+        Ok(())
     }
-    async fn clear_os_proxy(&self) {
+    async fn clear_os_proxy(&self) -> Result<(), String> {
         self.log("clear_os_proxy");
+        Ok(())
     }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
@@ -808,6 +822,79 @@ async fn non_tun_mode_switch_applies_live_without_pending_restart() {
 
     // system → tun crosses the tun boundary: a restart is required.
     set_settings(&svc, |s| s.proxy_mode = ProxyMode::Tun).await;
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn read_state_is_not_blocked_while_set_os_proxy_is_in_flight() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    platform.hold_os_proxy.store(true, Ordering::SeqCst);
+    let mut switching = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move {
+            set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+        }
+    });
+    platform.os_proxy_entered.notified().await;
+
+    // ReadState takes state_write; it must complete immediately even while
+    // set_os_proxy is parked inside os_proxy_blocked.
+    let read = tokio::time::timeout(Duration::from_millis(200), svc.dispatch(Command::ReadState))
+        .await
+        .expect("ReadState must not wait for in-flight set_os_proxy");
+    assert!(read.is_ok());
+    assert!(!switching.is_finished());
+
+    platform.hold_os_proxy.store(false, Ordering::SeqCst);
+    platform.os_proxy_release.notify_one();
+    (&mut switching).await.unwrap();
+    assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    // Compute a live-mode action under state_write, then supersede it with a
+    // newer mutation before applying the stale action.
+    let stale_action = {
+        let _write = svc.state_write.lock().await;
+        let mut state = crate::state::read_app_state(&*platform).await.unwrap();
+        state.settings.proxy_mode = ProxyMode::System;
+        svc.refresh_pending_restart(&state)
+            .await
+            .expect("live mode switch produces an action")
+    };
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::Tun).await;
+    assert!(pending_restart(&svc).await);
+
+    svc.apply_live_proxy_action(stale_action).await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System"),
+        "stale live-proxy action must not run after a newer mutation"
+    );
     assert!(pending_restart(&svc).await);
 }
 

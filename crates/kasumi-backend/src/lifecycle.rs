@@ -271,7 +271,15 @@ pub async fn sync_geo_asset(
     ];
     // geodat2srs reports every failure on stderr and exits non-zero; without that
     // text a broken conversion is indistinguishable from one that never ran.
-    let converted = match run(&argv, RunOpts::default()).await {
+    let converted = match run(
+        &argv,
+        RunOpts {
+            timeout: Some(Duration::from_secs(120)),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
         Ok(r) if r.code == 0 => true,
         Ok(r) => {
             ks_warn!(

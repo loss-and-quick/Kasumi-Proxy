@@ -186,12 +186,16 @@ impl Platform for RemotePlatform {
     // Deliberately answered by the local half, NOT forwarded: the OS proxy lives in
     // the logged-in user's session (gsettings/D-Bus/HKCU) — the GUI's, not the
     // helper's root/LocalSystem one.
-    async fn set_os_proxy(&self, mode: kasumi_core::state::ProxyMode, plan: &DataPathPlan) {
-        self.local.set_os_proxy(mode, plan).await;
+    async fn set_os_proxy(
+        &self,
+        mode: kasumi_core::state::ProxyMode,
+        plan: &DataPathPlan,
+    ) -> Result<(), String> {
+        self.local.set_os_proxy(mode, plan).await
     }
 
-    async fn clear_os_proxy(&self) {
-        self.local.clear_os_proxy().await;
+    async fn clear_os_proxy(&self) -> Result<(), String> {
+        self.local.clear_os_proxy().await
     }
 
     async fn boot_init(&self) -> anyhow::Result<()> {

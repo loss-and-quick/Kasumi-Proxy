@@ -51,7 +51,16 @@ pub trait LifecycleControl: Send + Sync {
     async fn note_assets_changed(&self) {}
     /// A refresh saved `state` and left the running core alone. The core may now
     /// stand for a re-created active profile, or need a restart to match.
+    ///
+    /// The refresh is judged here (under the caller's state-write guard when the
+    /// caller holds one). Any live OS-proxy re-point it produces is stashed and must
+    /// be applied with [`Self::flush_live_proxy`] after that guard is released.
     async fn note_state_saved(&self, _state: &kasumi_core::state::AppState) {}
+
+    /// Apply a live OS-proxy re-point deferred by [`Self::note_state_saved`].
+    /// Called after the state-write guard is released so external commands do not
+    /// block state readers.
+    async fn flush_live_proxy(&self) {}
 }
 
 #[cfg(test)]

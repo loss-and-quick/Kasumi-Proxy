@@ -41,9 +41,20 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{WindowsOs as OsSeam, apps, network, resume, routing};
 
+use std::time::Duration;
+
 use kasumi_backend::proc::{RunOpts, run};
 use kasumi_core::state::ProxyMode;
 use kasumi_log::{Area, ks_debug, ks_error};
+
+/// Short bound for OS helper commands (gsettings/ip/route/netsh/reg/...).
+/// These should complete quickly; a hang here must not wedge the service.
+const OS_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longer bound for Windows Start-Menu app enumeration (`apps.rs`), which walks
+/// shortcuts and extracts icons via COM and runs outside any service lock.
+#[cfg(target_os = "windows")]
+pub(crate) const APP_ENUM_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Align the OS-level proxy with the active `mode`: `system` points the OS proxy at
 /// the core's local inbound, `pac` starts the PAC server and points the OS at it;
@@ -53,23 +64,29 @@ use kasumi_log::{Area, ks_debug, ks_error};
 ///
 /// The first apply snapshots the pre-existing OS proxy into an ownership record so a
 /// later clear restores it rather than blanking a proxy the user set by hand.
-pub async fn apply_os_proxy(mode: ProxyMode, socks_port: u16, http_port: u16, pac_port: u16) {
+pub async fn apply_os_proxy(
+    mode: ProxyMode,
+    socks_port: u16,
+    http_port: u16,
+    pac_port: u16,
+) -> Result<(), String> {
     match mode {
         ProxyMode::System => {
             pac::stop().await;
-            sysproxy::set_system_proxy(socks_port, http_port).await;
+            sysproxy::set_system_proxy(socks_port, http_port).await
         }
         ProxyMode::Pac => {
             if let Some(url) = pac::start(pac_port, http_port, socks_port).await {
-                sysproxy::set_pac(&url).await;
+                sysproxy::set_pac(&url).await
             } else {
-                // The PAC port is taken — leave the OS un-proxied rather than
-                // pointed at someone else's server.
+                // The PAC port is taken — keep the previous OS proxy state so a
+                // failed live switch does not strand the running core behind a
+                // cleared OS proxy.
                 ks_error!(
                     Area::Platform,
-                    "pac server failed to bind; OS proxy left cleared"
+                    "pac server failed to bind; OS proxy left unchanged"
                 );
-                sysproxy::clear_system_proxy().await;
+                Err("pac server failed to bind".to_string())
             }
         }
         ProxyMode::Tun | ProxyMode::ProxyOnly => clear_os_proxy().await,
@@ -111,9 +128,13 @@ fn proxy_mode_from_state(text: &str) -> ProxyMode {
 /// Undo [`apply_os_proxy`]: stop the PAC server, then restore the OS proxy from the
 /// ownership record and drop it. With no record the current OS proxy isn't ours and
 /// is left untouched. Idempotent — safe whatever mode was (or wasn't) active.
-pub async fn clear_os_proxy() {
+pub async fn clear_os_proxy() -> Result<(), String> {
     pac::stop().await;
-    sysproxy::clear_system_proxy().await;
+    if sysproxy::clear_system_proxy().await {
+        Ok(())
+    } else {
+        Err("OS proxy clear/restore failed".to_string())
+    }
 }
 
 /// Run a command, discarding output and returning its exit code. The desktop path
@@ -125,7 +146,25 @@ pub async fn clear_os_proxy() {
 /// `capabilities::raise_net_admin_ambient`), so no per-call cap handling here.
 pub(crate) async fn silent(args: &[&str]) -> i32 {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let code = kasumi_backend::proc::silent(&argv).await;
+    let code = match run(
+        &argv,
+        RunOpts {
+            timeout: Some(OS_CMD_TIMEOUT),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
+        Ok(r) => r.code,
+        Err(e) => {
+            ks_debug!(
+                Area::Proc,
+                "command failed to run ({e}): {}",
+                argv.join(" ")
+            );
+            -1
+        }
+    };
     if code != 0 {
         ks_debug!(Area::Proc, "command exited {code}: {}", argv.join(" "));
     }
@@ -134,8 +173,21 @@ pub(crate) async fn silent(args: &[&str]) -> i32 {
 
 /// Run a command, returning `(exit_code, stdout)`.
 pub(crate) async fn run_out(args: &[&str]) -> (i32, String) {
+    run_out_with_timeout(args, OS_CMD_TIMEOUT).await
+}
+
+/// Run a command with an explicit timeout, returning `(exit_code, stdout)`.
+pub(crate) async fn run_out_with_timeout(args: &[&str], limit: Duration) -> (i32, String) {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    match run(&argv, RunOpts::default()).await {
+    match run(
+        &argv,
+        RunOpts {
+            timeout: Some(limit),
+            ..RunOpts::default()
+        },
+    )
+    .await
+    {
         Ok(r) => (r.code, r.stdout),
         Err(e) => {
             ks_debug!(

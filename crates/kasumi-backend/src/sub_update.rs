@@ -735,6 +735,7 @@ async fn apply(
         }
     };
     drop(write);
+    lifecycle.flush_live_proxy().await;
     if let Some(next_id) = restart_to {
         let _ = match &next_id {
             Some(id) => lifecycle.restart(Some(id.clone())).await,
