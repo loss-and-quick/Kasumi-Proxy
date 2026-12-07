@@ -161,6 +161,20 @@ pub async fn read_state_shell_on(platform: &dyn Platform) -> Option<AppState> {
     migrated(read_json(platform, &platform.paths().app_state).await?)
 }
 
+/// Like [`read_state_shell_on`], but surfaces corrupt/unreadable files as `Err`
+/// instead of collapsing them to `None`.
+pub async fn try_read_state_shell_on(platform: &dyn Platform) -> Result<Option<AppState>, String> {
+    let Some(mut doc) =
+        crate::fsjson::try_read_json::<Value>(platform, &platform.paths().app_state).await?
+    else {
+        return Ok(None);
+    };
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let state: AppState =
+        serde_json::from_value(doc).map_err(|e| format!("invalid app-state: {e}"))?;
+    Ok(Some(state))
+}
+
 /// [`read_state_shell_on`] over a raw path for callers without a [`Platform`].
 pub async fn read_state_shell(app_state: &Path) -> Option<AppState> {
     migrated(crate::fsjson::os::read_json(app_state).await?)
