@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel};
-use kasumi_log::{Area, ks_debug, ks_warn};
+use kasumi_log::{ks_debug, ks_warn};
+
+use crate::targets::STATE as AREA;
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -59,7 +61,7 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
     let _flock = match platform.lock_state_shared().await {
         Ok(lock) => lock,
         Err(e) => {
-            ks_debug!(Area::State, "app-state lock: {e}");
+            ks_debug!(AREA, "app-state lock: {e}");
             None
         }
     };
@@ -77,7 +79,7 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
             return Err("app-state changed during read; please retry".to_owned());
         }
         attempt += 1;
-        ks_debug!(Area::State, "app-state changed during read; retrying");
+        ks_debug!(AREA, "app-state changed during read; retrying");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     };
 
@@ -130,7 +132,7 @@ pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
     match try_read_app_state(platform).await {
         Ok(state) => state,
         Err(e) => {
-            ks_warn!(Area::State, "{e}");
+            ks_warn!(AREA, "{e}");
             None
         }
     }
@@ -243,7 +245,7 @@ pub(crate) async fn write_app_state(
     let _flock = match platform.lock_state_exclusive().await {
         Ok(lock) => lock,
         Err(e) => {
-            ks_debug!(Area::State, "app-state lock: {e}");
+            ks_debug!(AREA, "app-state lock: {e}");
             None
         }
     };
@@ -304,7 +306,7 @@ pub(crate) async fn write_app_state(
         .filter(|p| !p.as_os_str().is_empty())
         && let Err(e) = platform.sync_dir(parent).await
     {
-        ks_warn!(Area::State, "app-state saved but dir sync failed: {e}");
+        ks_warn!(AREA, "app-state saved but dir sync failed: {e}");
     }
     Ok(())
 }

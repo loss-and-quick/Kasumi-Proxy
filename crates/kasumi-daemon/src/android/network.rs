@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 
 use super::paths::IP;
 use super::{default_uplink, run_out};
-use kasumi_log::{Area, ks_info};
+use kasumi_log::ks_info;
+
+use crate::targets::PLATFORM as AREA;
 
 /// How long the rule events of one switch keep coming before the watcher looks.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -75,7 +77,7 @@ async fn check(last: &mut Option<String>, tx: &mpsc::Sender<()>) {
     };
     if Some(&cur) != last.as_ref() {
         ks_info!(
-            Area::Platform,
+            AREA,
             "uplink: {} -> {cur}",
             last.as_deref().unwrap_or("none")
         );

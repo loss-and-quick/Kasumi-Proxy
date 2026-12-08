@@ -131,7 +131,9 @@ async fn finish_disconnected_conn(
     platform: &std::sync::Arc<dyn kasumi_backend::platform::Platform>,
     finish_timeout: std::time::Duration,
 ) -> bool {
-    use kasumi_log::{Area, ks_warn};
+    use kasumi_log::ks_warn;
+
+    use crate::targets::HELPER as AREA;
 
     let shut_down = if let Some(conn) = active.as_ref() {
         tokio::select! {
@@ -139,7 +141,7 @@ async fn finish_disconnected_conn(
             _ = shutdown.notified() => true,
             _ = tokio::time::sleep(finish_timeout) => {
                 ks_warn!(
-                    Area::Helper,
+                    AREA,
                     "timed out waiting for disconnected client task; aborting"
                 );
                 false
@@ -177,7 +179,9 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<AcceptedClient<S>>>,
 {
-    use kasumi_log::{Area, ks_warn};
+    use kasumi_log::ks_warn;
+
+    use crate::targets::HELPER as AREA;
 
     let srv = server::Server::new(platform.clone(), None);
     let mut active: Option<server::ActiveConn> = None;
@@ -229,7 +233,7 @@ where
                 continue;
             }
             _ = &mut first_client, if owner.is_some() && !served_any => {
-                ks_warn!(Area::Helper, "no GUI connected within 60s; exiting");
+                ks_warn!(AREA, "no GUI connected within 60s; exiting");
                 break;
             }
         };
@@ -248,7 +252,7 @@ where
                     session::admit(owner, client, Some(conn.session))
                 {
                     ks_warn!(
-                        Area::Helper,
+                        AREA,
                         "refusing a GUI in session {client:?}: the data-path is held"
                     );
                     tokio::spawn(refuse(stream, owner));
@@ -280,7 +284,7 @@ where
             }
             session::Admission::Refuse { owner } => {
                 ks_warn!(
-                    Area::Helper,
+                    AREA,
                     "refusing a GUI in session {client:?}: the data-path is held"
                 );
                 tokio::spawn(refuse(stream, owner));

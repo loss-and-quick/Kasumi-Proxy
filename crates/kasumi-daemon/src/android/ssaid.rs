@@ -6,7 +6,9 @@ use std::fmt;
 
 use base64::Engine as _;
 
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::PLATFORM as AREA;
 
 /// One `<setting>` of the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,7 +52,7 @@ pub fn path(user: u32) -> String {
 pub async fn read(user: u32) -> Option<Vec<SettingEntry>> {
     let bytes = tokio::fs::read(path(user)).await.ok()?;
     parse_settings(&bytes)
-        .inspect_err(|e| ks_warn!(Area::Platform, "{}: {e}", path(user)))
+        .inspect_err(|e| ks_warn!(AREA, "{}: {e}", path(user)))
         .ok()
 }
 

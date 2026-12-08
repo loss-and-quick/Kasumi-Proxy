@@ -96,6 +96,6 @@ shellcheck -s sh module/*.sh
 
 ## Logging
 
-Log through the facade in `crates/kasumi-log`, never with `println!`: pick an area
-(`ks_info!(Area::Lifecycle, …)`), and keep credentials out of the message — a
-subscription URL is the credential. See [docs/logging.md](docs/logging.md).
+Log through the facade in `crates/kasumi-log`, never with `println!`: declare a local
+`Area` target and log through it (`ks_info!(AREA, …)`), and keep credentials out of the
+message — a subscription URL is the credential. See [docs/logging.md](docs/logging.md).

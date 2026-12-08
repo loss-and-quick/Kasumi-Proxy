@@ -41,7 +41,9 @@ use kasumi_backend::fsjson::os::write_text_atomic;
 
 use super::paths::{CMD, DUMPSYS, TC, TETHER_OFFLOAD_SAVED};
 use super::{run_out, silent};
-use kasumi_log::{Area, ks_info, ks_warn};
+use kasumi_log::{ks_info, ks_warn};
+
+use crate::targets::PLATFORM as AREA;
 
 const OFFLOAD_KEY: &str = "tether_offload_disabled";
 /// What `settings get` prints for a key that is not set.
@@ -115,7 +117,7 @@ pub async fn reconcile_hw_offload() {
         let running = tethering_dump().await.is_some_and(|d| hal_started(&d));
         if suppress_hw_offload().await && running {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "tethering: hardware offload stays on for the running tethering \
                  session until the hotspot / USB tethering is restarted"
             );
@@ -127,7 +129,7 @@ pub async fn reconcile_hw_offload() {
         && let Some(dump) = tethering_dump().await
         && last_offload_event(&dump) == Some(false)
     {
-        ks_info!(Area::Platform, "tethering: hardware offload stopped");
+        ks_info!(AREA, "tethering: hardware offload stopped");
         HW_OFFLOAD_BYPASS.store(false, Ordering::Relaxed);
     }
 }
@@ -142,7 +144,7 @@ async fn suppress_hw_offload() -> bool {
     let reply = settings(&["get", "global", OFFLOAD_KEY]).await;
     let Some(prev) = reply.and_then(|(code, out)| saved_value(&out).filter(|_| code == 0)) else {
         ks_warn!(
-            Area::Platform,
+            AREA,
             "tethering offload: cannot read {OFFLOAD_KEY}, leaving it alone"
         );
         return false;

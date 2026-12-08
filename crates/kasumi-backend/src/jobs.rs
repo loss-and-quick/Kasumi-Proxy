@@ -28,6 +28,8 @@ use crate::net::{
 use crate::platform::{Engine, Platform};
 use kasumi_log::{Area, ks_debug, ks_info, ks_warn};
 
+const AREA: Area = Area::new("kasumi::jobs");
+
 struct Loaded {
     profile: Profile,
     state: AppState,
@@ -239,7 +241,7 @@ where
 {
     if !platform.core_exists(engine).await {
         ks_warn!(
-            Area::Jobs,
+            AREA,
             "test core binary missing: {}",
             platform.core_path(engine).display()
         );
@@ -248,11 +250,11 @@ where
     // The platform writes the config and log under its own runtime dir (the
     // privileged helper owns them) so no caller-chosen path crosses the privilege
     // boundary. The GUI can still read/clean them up afterwards.
-    ks_debug!(Area::Jobs, "test core {engine:?} starting on port {port}");
+    ks_debug!(AREA, "test core {engine:?} starting on port {port}");
     let mut core = match platform.spawn_test_core(engine, port, &cfg.text).await {
         Ok(c) => c,
         Err(e) => {
-            ks_warn!(Area::Jobs, "test core spawn failed on port {port}: {e}");
+            ks_warn!(AREA, "test core spawn failed on port {port}: {e}");
             platform.cleanup_test_core(port).await;
             let reason = format!("failed to start test core: {e}");
             // Nothing ran, so there is no core log to keep — the reason itself is
@@ -281,7 +283,7 @@ where
         // start, TLS error, dead upstream) is diagnosable, not a silent None.
         if measured.is_none() {
             ks_info!(
-                Area::Jobs,
+                AREA,
                 "test core on port {port}: no probe result; core log: {}",
                 log_tail(platform, port, 6).await
             );
@@ -292,7 +294,7 @@ where
         // user sees the real reason (bad config, port in use, TLS error, …).
         let tail = log_tail(platform, port, 5).await;
         ks_warn!(
-            Area::Jobs,
+            AREA,
             "test core on port {port} did not start; core log: {tail}"
         );
         Err(if tail.is_empty() {
@@ -504,7 +506,7 @@ async fn real_ping(
     .await
     .inspect(|r| {
         ks_info!(
-            Area::Jobs,
+            AREA,
             "real-ping {} port {test_port}: {r:?} ({})",
             loaded.profile.meta().remarks,
             cfg.measured
@@ -607,7 +609,7 @@ async fn speed_test(
     .await
     .inspect(|r| {
         ks_info!(
-            Area::Jobs,
+            AREA,
             "speed-test {} port {test_port}: {r:?} ({})",
             loaded.profile.meta().remarks,
             cfg.measured

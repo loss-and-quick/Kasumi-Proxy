@@ -47,6 +47,10 @@ use kasumi_backend::proc::{RunOpts, run};
 use kasumi_core::state::ProxyMode;
 use kasumi_log::{Area, ks_debug, ks_error};
 
+use crate::targets::PLATFORM as PLATFORM_AREA;
+
+const PROC_AREA: Area = Area::new("kasumi::proc");
+
 /// Short bound for OS helper commands (gsettings/ip/route/netsh/reg/...).
 /// These should complete quickly; a hang here must not wedge the service.
 const OS_CMD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,7 +87,7 @@ pub async fn apply_os_proxy(
                 // failed live switch does not strand the running core behind a
                 // cleared OS proxy.
                 ks_error!(
-                    Area::Platform,
+                    PLATFORM_AREA,
                     "pac server failed to bind; OS proxy left unchanged"
                 );
                 Err("pac server failed to bind".to_string())
@@ -157,16 +161,12 @@ pub(crate) async fn silent(args: &[&str]) -> i32 {
     {
         Ok(r) => r.code,
         Err(e) => {
-            ks_debug!(
-                Area::Proc,
-                "command failed to run ({e}): {}",
-                argv.join(" ")
-            );
+            ks_debug!(PROC_AREA, "command failed to run ({e}): {}", argv.join(" "));
             -1
         }
     };
     if code != 0 {
-        ks_debug!(Area::Proc, "command exited {code}: {}", argv.join(" "));
+        ks_debug!(PROC_AREA, "command exited {code}: {}", argv.join(" "));
     }
     code
 }
@@ -190,11 +190,7 @@ pub(crate) async fn run_out_with_timeout(args: &[&str], limit: Duration) -> (i32
     {
         Ok(r) => (r.code, r.stdout),
         Err(e) => {
-            ks_debug!(
-                Area::Proc,
-                "command failed to run ({e}): {}",
-                argv.join(" ")
-            );
+            ks_debug!(PROC_AREA, "command failed to run ({e}): {}", argv.join(" "));
             (-1, String::new())
         }
     }

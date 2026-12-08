@@ -9,14 +9,15 @@
 //! It sits on the `log` facade rather than replacing it: the crate is a leaf with no
 //! IO of its own beyond the sink it installs, and every existing `log::` call site
 //! keeps working. What this crate adds on top is the part no logging library
-//! provides — the area taxonomy, the one record format, the redaction helpers and
+//! provides — typed log targets, the one record format, the redaction helpers and
 //! the in-memory tail that survives the moment before the log file exists.
 //!
 //! Layering:
 //!
 //! - [`ks_error!`] / [`ks_warn!`] / [`ks_info!`] / [`ks_debug!`] tag a record with an
 //!   [`Area`], which becomes the `log` target, so `RUST_LOG=info,kasumi::lifecycle=debug`
-//!   selects by area instead of by module path.
+//!   selects by area instead of by module path. Modules declare their own areas with
+//!   [`Area::new`]; the logger only owns the format and its own internal area.
 //! - [`init`] installs the sink (stderr and/or a file). It is idempotent and cannot
 //!   fail: a second call is a no-op, because `log::set_boxed_logger` only ever
 //!   succeeds once per process and a logger that panics at startup is worse than one
@@ -42,59 +43,29 @@ use std::time::Instant;
 
 use log::{Level, LevelFilter, Metadata, Record};
 
-/// The subsystem a record belongs to. The variant becomes the `log` target
-/// (`kasumi::<area>`), which is what the level directives and the in-app filters
-/// match against — so an area is a routing decision, not a comment.
+/// A log target declared by the module that owns the event.
+///
+/// The target is the `log` target (`kasumi::<area>`), which is what level
+/// directives and the in-app filters match against — so an area is a routing
+/// decision, not a comment. Modules declare their own areas next to the code
+/// that logs; the logger does not keep a central list of application subsystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Area {
-    /// Data-path bring-up/teardown: start, stop, restart, profile and mode switches.
-    Lifecycle,
-    /// The `Service` itself: command dispatch, watchers, background ticks.
-    Service,
-    /// The `Platform` implementations: routes, sysctl, OS proxy, privileges.
-    Platform,
-    /// State and config files on disk: reads, writes, migrations.
-    State,
-    /// Latency/speed probes and their throwaway test cores.
-    Jobs,
-    /// Connectivity probing and outbound requests.
-    Net,
-    /// Subscription fetching and applying.
-    Sub,
-    /// Geo asset fetching and conversion.
-    Asset,
-    /// Process spawning, liveness checks, exit codes.
-    Proc,
-    /// The daemon's HTTP/WS server and the desktop bridges.
-    Ws,
-    /// The frontend bridge boundary.
-    Ui,
-    /// The privileged helper process.
-    Helper,
-    /// The logger and the process itself (panics, install failures).
-    Sys,
-}
+pub struct Area(&'static str);
 
 impl Area {
+    /// Declare a log target. Use a stable, namespaced string (`kasumi::<subsystem>`)
+    /// so `RUST_LOG` directives keep working across refactors.
+    pub const fn new(target: &'static str) -> Self {
+        Self(target)
+    }
+
     /// The `log` target for this area.
     pub const fn target(self) -> &'static str {
-        match self {
-            Area::Lifecycle => "kasumi::lifecycle",
-            Area::Service => "kasumi::service",
-            Area::Platform => "kasumi::platform",
-            Area::State => "kasumi::state",
-            Area::Jobs => "kasumi::jobs",
-            Area::Net => "kasumi::net",
-            Area::Sub => "kasumi::sub",
-            Area::Asset => "kasumi::asset",
-            Area::Proc => "kasumi::proc",
-            Area::Ws => "kasumi::ws",
-            Area::Ui => "kasumi::ui",
-            Area::Helper => "kasumi::helper",
-            Area::Sys => "kasumi::sys",
-        }
+        self.0
     }
 }
+
+const SYS_AREA: Area = Area::new("kasumi::sys");
 
 /// Longest message kept in one record. A core log tail can be kilobytes; a single
 /// runaway record must not cost more than a screenful of the log viewer.
@@ -302,7 +273,7 @@ pub fn set_panic_hook() {
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            ks_error!(Area::Sys, "panic: {info}");
+            ks_error!(SYS_AREA, "panic: {info}");
             previous(info);
         }));
     });
@@ -482,45 +453,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn targets_are_namespaced_and_unique() {
-        let areas = [
-            Area::Lifecycle,
-            Area::Service,
-            Area::Platform,
-            Area::State,
-            Area::Jobs,
-            Area::Net,
-            Area::Sub,
-            Area::Asset,
-            Area::Proc,
-            Area::Ws,
-            Area::Ui,
-            Area::Helper,
-            Area::Sys,
-        ];
-        for area in areas {
-            assert_eq!(
-                area.target(),
-                format!("kasumi::{}", area_target_suffix(area))
-            );
-        }
-        let mut targets: Vec<&str> = areas.iter().map(|a| a.target()).collect();
-        targets.sort_unstable();
-        targets.dedup();
-        assert_eq!(targets.len(), areas.len());
+    fn locally_defined_area_target_is_used_verbatim() {
+        const AREA: Area = Area::new("kasumi::custom_probe");
+        assert_eq!(AREA.target(), "kasumi::custom_probe");
     }
 
-    fn area_target_suffix(area: Area) -> &'static str {
-        area.target().trim_start_matches("kasumi::")
+    #[test]
+    fn custom_area_target_passes_into_record() {
+        const AREA: Area = Area::new("kasumi::my_module");
+        let line = format_line(
+            "2026-02-11T09:14:02.131+00:00",
+            0.0,
+            Level::Info,
+            AREA.target(),
+            "hello",
+        );
+        assert!(line.contains(" kasumi::my_module hello"));
+    }
+
+    #[test]
+    fn default_directives_cover_locally_defined_targets() {
+        let filter = LiveFilter::new(DEFAULT_DIRECTIVES);
+        let our_debug = Metadata::builder()
+            .level(Level::Debug)
+            .target("kasumi::freshly_declared_module")
+            .build();
+        let dep_debug = Metadata::builder()
+            .level(Level::Debug)
+            .target("hyper::client")
+            .build();
+        let our_info = Metadata::builder()
+            .level(Level::Info)
+            .target("kasumi::freshly_declared_module")
+            .build();
+        assert!(filter.enabled(&our_debug));
+        assert!(filter.enabled(&our_info));
+        assert!(!filter.enabled(&dep_debug));
     }
 
     #[test]
     fn line_has_timestamp_elapsed_level_target_and_message() {
+        const AREA: Area = Area::new("kasumi::lifecycle");
         let line = format_line(
             "2026-02-11T09:14:02.131+00:00",
             12.5,
             Level::Info,
-            Area::Lifecycle.target(),
+            AREA.target(),
             "start requested",
         );
         assert_eq!(
@@ -532,11 +510,12 @@ mod tests {
 
     #[test]
     fn newlines_in_a_message_are_escaped() {
+        const AREA: Area = Area::new("kasumi::proc");
         let line = format_line(
             "2026-02-11T09:14:02.131+00:00",
             0.0,
             Level::Warn,
-            Area::Proc.target(),
+            AREA.target(),
             "core failed:\nfirst\nsecond\r\nthird",
         );
         assert_eq!(line.lines().count(), 1);
@@ -545,12 +524,13 @@ mod tests {
 
     #[test]
     fn long_messages_are_capped() {
+        const AREA: Area = Area::new("kasumi::sub");
         let message = "x".repeat(MAX_MESSAGE_CHARS + 500);
         let line = format_line(
             "2026-02-11T09:14:02.131+00:00",
             0.0,
             Level::Error,
-            Area::Sub.target(),
+            AREA.target(),
             &message,
         );
         assert!(line.ends_with('…'));

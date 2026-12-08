@@ -217,7 +217,9 @@ mod linux {
 
     use super::backup::{self, ApplyDecision, ClearDecision};
     use crate::desktop::{run_out, silent};
-    use kasumi_log::{Area, ks_warn};
+    use kasumi_log::ks_warn;
+
+    use crate::targets::PLATFORM as AREA;
 
     const HOST: &str = "127.0.0.1";
     const IGNORE_GNOME: &str = "['localhost', '127.0.0.0/8', '::1']";
@@ -361,14 +363,14 @@ mod linux {
                         backup::delete(&remaining_path);
                         if remaining_path.exists() && !fallback_updated {
                             ks_warn!(
-                                Area::Platform,
+                                AREA,
                                 "OS proxy restore partially failed and stale backup fallback could not be retired"
                             );
                             return false;
                         }
                     }
                     ks_warn!(
-                        Area::Platform,
+                        AREA,
                         "OS proxy restore partially failed; keeping backup record for retry"
                     );
                     return false;
@@ -378,14 +380,14 @@ mod linux {
                     // remove stale original so released layers are not replayed.
                     backup::delete(&path);
                     ks_warn!(
-                        Area::Platform,
+                        AREA,
                         "OS proxy restore partially failed; keeping backup record for retry"
                     );
                     return false;
                 }
                 let _ = from_remaining;
                 ks_warn!(
-                    Area::Platform,
+                    AREA,
                     "OS proxy restore partially failed and backup record could not be persisted"
                 );
                 false
@@ -488,7 +490,7 @@ mod linux {
                     }
                     ClearDecision::BlankClear => {
                         ks_warn!(
-                            Area::Platform,
+                            AREA,
                             "invalid OS proxy backup record exists; refusing to apply over unknown proxy ownership"
                         );
                         false
@@ -526,7 +528,7 @@ mod linux {
         let ok = g && k && e;
         if !ok {
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "OS proxy clear incomplete (some layers could not be reset)"
             );
         }
@@ -544,7 +546,7 @@ mod linux {
                 return Ok(false);
             }
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "gsettings list-schemas failed/timed out; skipping OS proxy apply"
             );
             return Err(());
@@ -615,7 +617,7 @@ mod linux {
                 return Ok(None);
             }
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "gsettings list-schemas failed/timed out; skipping OS proxy snapshot"
             );
             return Err(());
@@ -629,7 +631,7 @@ mod linux {
             if code != 0 {
                 if code == -1 {
                     ks_warn!(
-                        Area::Platform,
+                        AREA,
                         "gsettings get {schema} {key} failed/timed out; skipping OS proxy snapshot"
                     );
                     return Err(());
@@ -765,7 +767,7 @@ mod linux {
             .await;
             if code == -1 {
                 ks_warn!(
-                    Area::Platform,
+                    AREA,
                     "kreadconfig for {key} failed/timed out; skipping OS proxy snapshot"
                 );
                 return Err(());
@@ -882,7 +884,7 @@ mod linux {
                     return Ok(None);
                 }
                 ks_warn!(
-                    Area::Platform,
+                    AREA,
                     "systemctl --user show-environment failed/timed out; skipping OS proxy snapshot"
                 );
                 return Err(());

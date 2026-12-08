@@ -9,6 +9,12 @@ use kasumi_backend::proc::{kill_if_running, write_pidfile};
 use kasumi_backend::{Command, Response, Service, dispatch};
 use kasumi_log::{Area, LogConfig};
 
+use crate::targets::{PLATFORM as PLATFORM_AREA, WS as WS_AREA};
+
+const SERVICE_AREA: Area = Area::new("kasumi::service");
+const STATE_AREA: Area = Area::new("kasumi::state");
+const LIFECYCLE_AREA: Area = Area::new("kasumi::lifecycle");
+
 use crate::android::AndroidPlatform;
 use crate::android::paths::DAEMON_PIDFILE;
 use crate::server;
@@ -32,18 +38,18 @@ async fn run_daemon(platform: Arc<dyn Platform>) {
     // info; override at runtime with RUST_LOG (e.g. RUST_LOG=debug).
     kasumi_log::pin_module(COOKIE_STORE, log::LevelFilter::Info);
     kasumi_log::init(&LogConfig::default());
-    kasumi_log::ks_info!(Area::Service, "kasumi-proxy daemon starting");
+    kasumi_log::ks_info!(SERVICE_AREA, "kasumi-proxy daemon starting");
 
     // One-time boot setup (route tables, sysctl locks, seed lifecycle state).
     // boot_init creates RUN_DIR, so the pidfile write below has somewhere to land.
     if let Err(e) = platform.boot_init().await {
-        kasumi_log::ks_error!(Area::Platform, "boot init failed: {e}");
+        kasumi_log::ks_error!(PLATFORM_AREA, "boot init failed: {e}");
     }
 
     // Record our own pid so `kasumi-proxy stop` (uninstall.sh) can find and
     // terminate this process, which runs the graceful teardown below.
     if let Err(e) = write_pidfile(DAEMON_PIDFILE, std::process::id() as i32).await {
-        kasumi_log::ks_error!(Area::State, "could not write {DAEMON_PIDFILE}: {e}");
+        kasumi_log::ks_error!(STATE_AREA, "could not write {DAEMON_PIDFILE}: {e}");
         std::process::exit(1);
     }
 
@@ -62,7 +68,7 @@ async fn run_daemon(platform: Arc<dyn Platform>) {
     });
 
     if let Err(e) = server::serve(service).await {
-        kasumi_log::ks_error!(Area::Ws, "server error: {e}");
+        kasumi_log::ks_error!(WS_AREA, "server error: {e}");
         std::process::exit(1);
     }
 }
@@ -82,12 +88,12 @@ async fn run_stop(platform: Arc<dyn Platform>) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/data/adb/kasumi-proxy/bin/kasumi-proxy".to_owned());
     if let Err(e) = kill_if_running(DAEMON_PIDFILE, &[exe], true).await {
-        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop daemon: {e}");
+        kasumi_log::ks_error!(LIFECYCLE_AREA, "failed to stop daemon: {e}");
         print_error(&e.to_string());
         std::process::exit(1);
     }
     if let Err(e) = platform.stop_data_path(StopDataPath::default()).await {
-        kasumi_log::ks_error!(Area::Lifecycle, "failed to stop data path: {e}");
+        kasumi_log::ks_error!(LIFECYCLE_AREA, "failed to stop data path: {e}");
         print_error(&e.to_string());
         std::process::exit(1);
     }

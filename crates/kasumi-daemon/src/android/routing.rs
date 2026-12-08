@@ -13,7 +13,9 @@ use kasumi_core::tun::{
     TUN2_IPV6_CIDR,
 };
 
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+use crate::targets::PLATFORM as AREA;
 
 use super::paths::{IP, IP6TABLES, IPTABLES};
 use super::tethering::clear_tethering;
@@ -455,7 +457,7 @@ async fn clear_legacy_port_rules(socks_port: u16, http_port: u16) {
             // Without the listing the legacy rules cannot be enumerated; say so
             // instead of letting the teardown report a clean stop.
             ks_warn!(
-                Area::Platform,
+                AREA,
                 "legacy port-rule cleanup skipped: {ipt} -S OUTPUT failed ({code})"
             );
             continue;

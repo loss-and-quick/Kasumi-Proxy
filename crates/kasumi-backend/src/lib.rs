@@ -23,6 +23,7 @@ pub mod state_mw;
 pub mod sub_cookies;
 pub mod sub_meta;
 pub mod sub_update;
+pub(crate) mod targets;
 pub mod tls_probe;
 pub mod updater;
 

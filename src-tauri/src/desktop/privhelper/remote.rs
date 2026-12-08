@@ -29,7 +29,10 @@ use super::client::{PersistentClient, PersistentConnClosed};
 use super::proto::{PrivReply, PrivRequest};
 use crate::desktop::DesktopPlatform;
 #[cfg(unix)]
-use kasumi_log::{Area, ks_warn};
+use kasumi_log::ks_warn;
+
+#[cfg(unix)]
+use crate::targets::HELPER as AREA;
 
 /// How long the GUI waits for the helper's answer to a TLS probe. The helper's own
 /// five-second deadline covers the probe; this covers the wait for its reply, so a
@@ -389,20 +392,20 @@ impl Platform for RemotePlatform {
                     )));
                 }
                 Ok(Ok(other)) => {
-                    ks_warn!(Area::Helper, "unexpected reply to ProbeTlsCert: {other:?}");
+                    ks_warn!(AREA, "unexpected reply to ProbeTlsCert: {other:?}");
                     return Err(kasumi_backend::commands::CommandError(format!(
                         "TLS probe through helper returned unexpected reply: {other:?}"
                     )));
                 }
                 Ok(Err(e)) => {
-                    ks_warn!(Area::Helper, "TLS probe through the helper failed: {e}");
+                    ks_warn!(AREA, "TLS probe through the helper failed: {e}");
                     return Err(kasumi_backend::commands::CommandError(format!(
                         "TLS probe through privileged helper failed: {e}"
                     )));
                 }
                 Err(_) => {
                     ks_warn!(
-                        Area::Helper,
+                        AREA,
                         "TLS probe: the helper did not answer in {}s",
                         HELPER_PROBE_TIMEOUT.as_secs()
                     );
@@ -432,8 +435,8 @@ impl Platform for RemotePlatform {
             };
             match self.client.call_oneshot(req).await {
                 Ok(PrivReply::Latency { ms }) => return ms,
-                Ok(other) => ks_warn!(Area::Helper, "unexpected reply to TcpPing: {other:?}"),
-                Err(e) => ks_warn!(Area::Helper, "tcp-ping through the helper failed: {e}"),
+                Ok(other) => ks_warn!(AREA, "unexpected reply to TcpPing: {other:?}"),
+                Err(e) => ks_warn!(AREA, "tcp-ping through the helper failed: {e}"),
             }
         }
         // Windows binds the uplink (`IP_UNICAST_IF`) without privilege.

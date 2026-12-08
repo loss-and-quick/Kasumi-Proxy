@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use kasumi_log::{Area, ks_warn};
 
+const AREA: Area = Area::new("kasumi::net");
+
 /// Connect to `host:port` with the socket bound to the physical uplink the way test
 /// cores bind their outbounds, so an active tun can't capture it. Without a
 /// resolvable uplink it connects unbound, which is right for a latency probe.
@@ -99,7 +101,7 @@ async fn connect_one(
             )));
         }
         Err(e) => ks_warn!(
-            Area::Net,
+            AREA,
             "uplink connect {host}: uplink bind failed, connecting unbound: {e}"
         ),
     }
