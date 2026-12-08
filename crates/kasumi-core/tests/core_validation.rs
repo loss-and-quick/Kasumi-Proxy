@@ -1962,6 +1962,52 @@ fn provider_custom_validates_against_real_xray() {
     validate_all(provider_custom_cases());
 }
 
+#[test]
+fn provider_custom_with_dns_subsystem_rules_validates_against_real_xray() {
+    let raw = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "dns": {
+            "servers": [
+                {"tag": "happ-dns-remote", "address": "1.1.1.1"},
+                {"tag": "happ-dns-domestic", "address": "223.5.5.5"}
+            ]
+        },
+        "outbounds": [
+            { "tag": "proxy", "protocol": "vless",
+              "settings": { "vnext": [{ "address": "srv.example", "port": 443,
+                  "users": [{ "id": UUID, "encryption": "none" }] }] },
+              "streamSettings": { "network": "tcp", "security": "tls",
+                  "tlsSettings": { "serverName": "srv.example" } } },
+            { "tag": "direct", "protocol": "freedom" }
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["happ-dns-domestic"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["socks", "http"], "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let profile: Profile = serde_json::from_value(json!({
+        "protocol": "custom",
+        "meta": { "id": "dns-subsystem", "remarks": "dns-subsystem", "groupId": "g-main" },
+        "raw": raw.to_string(),
+        "origin": "provider",
+    }))
+    .unwrap();
+    validate_all(vec![Case {
+        name: "provider-custom/dns-subsystem-rules".to_string(),
+        profile,
+        settings: AdvancedSettings::default(),
+        rules: plain_rules(),
+        needs_geo: false,
+        others: vec![],
+    }]);
+}
+
 /// The configs a probe's test core runs: a provider profile whose default path is
 /// a balancer, and a user's own config, which a probe runs through the sanitised
 /// view of it so its own listeners stay out and Kasumi's inbounds are there.

@@ -2505,3 +2505,630 @@ fn empty_rule_target_strings_are_treated_as_unset() {
         );
     }
 }
+
+#[test]
+fn dns_server_tags_to_direct_on_proxy_config_are_dropped_and_entry_stays_proxy() {
+    let cfg = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "dns": {
+            "servers": [
+                {"tag": "happ-dns-remote", "address": "1.1.1.1"},
+                {"tag": "happ-dns-domestic", "address": "223.5.5.5"}
+            ]
+        },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["happ-dns-domestic"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["socks", "http"], "outboundTag": "proxy"}
+            ]
+        }
+    });
+
+    let sanitized =
+        sanitize_provider_xray(&cfg).expect("dns subsystem rules must not break import");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    assert!(
+        sanitized.dropped.iter().any(|p| p == "dns"),
+        "dns must be dropped: {:?}",
+        sanitized.dropped
+    );
+    assert!(
+        sanitized.dropped.contains(&"routing.rules[0]".to_string()),
+        "dns rule 0 must be dropped: {:?}",
+        sanitized.dropped
+    );
+    assert!(
+        sanitized.dropped.contains(&"routing.rules[1]".to_string()),
+        "dns rule 1 must be dropped: {:?}",
+        sanitized.dropped
+    );
+
+    let persisted = sanitized.into_provider_json();
+    let rules = persisted["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1, "only listener rule remains: {persisted}");
+    assert_eq!(rules[0]["outboundTag"], "proxy");
+
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize succeeds");
+    assert!(
+        !resanitized
+            .dropped
+            .iter()
+            .any(|p| p.starts_with("routing.rules[")),
+        "no rule-drop warnings after idempotent re-sanitize: {:?}",
+        resanitized.dropped
+    );
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+}
+
+#[test]
+fn dns_server_tags_with_conflicting_targets_drop_dns_rules_and_reject_as_no_proxy_entry() {
+    let cfg = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}
+        ],
+        "dns": {
+            "servers": [
+                {"tag": "happ-dns-remote", "address": "1.1.1.1"},
+                {"tag": "happ-dns-domestic", "address": "223.5.5.5"}
+            ]
+        },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "outboundTag": "proxy"},
+                {"type": "field", "inboundTag": ["happ-dns-domestic"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+
+    let err = sanitize_provider_xray(&cfg).unwrap_err();
+    assert_eq!(err, SanitizeError::NoProxyEntry);
+}
+
+#[test]
+fn dns_subsystem_conflict_does_not_abort_sub_ingest_batch() {
+    use happ_sub::MergeMode;
+    use kasumi_core::sub_ingest::{IngestInput, SubWarning, ingest};
+
+    let bad = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "dns": {
+            "servers": [
+                {"tag": "happ-dns-remote", "address": "1.1.1.1"},
+                {"tag": "happ-dns-domestic", "address": "223.5.5.5"}
+            ]
+        },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "outboundTag": "proxy"},
+                {"type": "field", "inboundTag": ["happ-dns-domestic"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let good = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "dns": {
+            "servers": [
+                {"tag": "happ-dns-remote", "address": "1.1.1.1"},
+                {"tag": "happ-dns-domestic", "address": "223.5.5.5"}
+            ]
+        },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["happ-dns-domestic"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let body = serde_json::to_vec(&json!([bad, good])).unwrap();
+    let ing = ingest(&IngestInput {
+        url: "https://sub.example.org/s",
+        headers: &[],
+        body: &body,
+        stored: None,
+        merge: MergeMode::Full,
+        allow_provider_configs: true,
+        title: "Sub",
+    })
+    .expect("batch import should skip only the bad config");
+    assert_eq!(ing.profiles.len(), 1);
+    assert!(
+        ing.warnings
+            .iter()
+            .any(|w| matches!(w, SubWarning::RejectedConfigs { count: 1 })),
+        "expected RejectedConfigs warning: {:?}",
+        ing.warnings
+    );
+}
+
+#[test]
+fn dns_tag_and_default_dns_module_rules_are_dropped() {
+    let explicit = json!({
+        "dns": { "tag": "my-dns" },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["my-dns"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&explicit).expect("explicit dns.tag rule dropped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(persisted["routing"]["rules"].as_array().unwrap().len(), 1);
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+
+    let implicit = json!({
+        "dns": { "servers": ["1.1.1.1"] },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["dns-module"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&implicit).expect("default dns-module rule dropped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(persisted["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        sanitize_provider_xray(&persisted)
+            .unwrap()
+            .into_provider_json(),
+        persisted
+    );
+}
+
+#[test]
+fn api_reverse_metrics_non_listener_rules_are_dropped_with_and_without_inbounds() {
+    let cfg_with_inbounds = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "api": {"tag": "api"},
+        "reverse": {
+            "portals": [{"tag": "portal-in", "domain": "p.example.com"}],
+            "bridges": [{"tag": "bridge-in", "domain": "b.example.com"}]
+        },
+        "metrics": {"tag": "metrics-in"},
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+                {"type": "field", "inboundTag": ["portal-in"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["bridge-in"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["metrics-in"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["socks"], "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg_with_inbounds).expect("subsystem rules dropped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    let rules = persisted["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["inboundTag"][0], "socks");
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+
+    let cfg_without_inbounds = json!({
+        "api": {"tag": "api"},
+        "metrics": {"tag": "metrics-in"},
+        "reverse": { "portals": [{"tag": "portal-in"}] },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+                {"type": "field", "inboundTag": ["metrics-in"], "outboundTag": "direct"},
+                {"type": "field", "inboundTag": ["portal-in"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg_without_inbounds).expect("subsystem rules dropped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(persisted["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        sanitize_provider_xray(&persisted)
+            .unwrap()
+            .into_provider_json(),
+        persisted
+    );
+}
+
+#[test]
+fn mixed_listener_and_dns_inbound_tag_still_applies_to_listener() {
+    let cfg = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "dns": { "servers": [{"tag": "happ-dns-remote", "address": "1.1.1.1"}] },
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks", "happ-dns-remote"], "outboundTag": "node-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("mixed rule still applies to socks");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    assert!(
+        !sanitized.dropped.contains(&"routing.rules[0]".to_string()),
+        "mixed rule must not be stripped: {:?}",
+        sanitized.dropped
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(
+        persisted["routing"]["rules"][0]["inboundTag"],
+        json!(["socks"]),
+        "subsystem tag must be stripped from persisted mixed rule: {persisted}"
+    );
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize with inbounds");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+    assert_eq!(
+        resanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+
+    let cfg_without_inbounds = json!({
+        "dns": { "servers": [{"tag": "happ-dns-remote", "address": "1.1.1.1"}] },
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks", "happ-dns-remote"], "outboundTag": "node-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let sanitized =
+        sanitize_provider_xray(&cfg_without_inbounds).expect("mixed rule applies without inbounds");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    assert!(
+        !sanitized.dropped.contains(&"routing.rules[0]".to_string()),
+        "mixed rule must not be stripped without inbounds: {:?}",
+        sanitized.dropped
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(
+        persisted["routing"]["rules"][0]["inboundTag"],
+        json!(["socks"]),
+        "subsystem tag must be stripped from persisted mixed rule without inbounds: {persisted}"
+    );
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize without inbounds");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+    assert_eq!(
+        resanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+}
+
+#[test]
+fn real_listener_ambiguity_still_rejected() {
+    let socks_http = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks"], "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["http"], "outboundTag": "node-b"}
+            ]
+        }
+    });
+    let err = sanitize_provider_xray(&socks_http).unwrap_err();
+    assert_eq!(
+        err,
+        SanitizeError::Incompatible {
+            path: "routing.rules".into(),
+            reason: "inbound rules have ambiguous targets",
+        }
+    );
+
+    let socks_scoped_http_default = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks"], "outboundTag": "node-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "node-b"}
+            ]
+        }
+    });
+    let err = sanitize_provider_xray(&socks_scoped_http_default).unwrap_err();
+    assert_eq!(
+        err,
+        SanitizeError::Incompatible {
+            path: "routing.rules".into(),
+            reason: "inbound rules have ambiguous targets",
+        }
+    );
+}
+
+#[test]
+fn per_listener_tcp_udp_resolution_uses_udp_service_fallback() {
+    let udp_direct = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks"], "network": "tcp", "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["socks"], "network": "udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&udp_direct).expect("udp service fallback applies");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    assert!(
+        sanitized.dropped.contains(&"routing.udpPolicy".to_string()),
+        "udpPolicy warning must be recorded: {:?}",
+        sanitized.dropped
+    );
+
+    let udp_proxy_conflict = json!({
+        "inbounds": [{"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080}],
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks"], "network": "tcp", "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["socks"], "network": "udp", "outboundTag": "node-b"}
+            ]
+        }
+    });
+    let err = sanitize_provider_xray(&udp_proxy_conflict).unwrap_err();
+    assert_eq!(
+        err,
+        SanitizeError::Incompatible {
+            path: "routing.rules".into(),
+            reason: "ambiguous TCP and UDP targets",
+        }
+    );
+}
+
+#[test]
+fn unknown_inbound_tag_without_declared_inbounds_stays_listener_scoped() {
+    let cfg = json!({
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks-in"], "outboundTag": "node-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let sanitized =
+        sanitize_provider_xray(&cfg).expect("unknown listener tag without inbounds remains scoped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(persisted["routing"]["rules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn multi_listener_udp_service_fallback_warns_once() {
+    let cfg = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "outbounds": [server("node-a"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks", "http"], "network": "tcp", "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["socks", "http"], "network": "udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("multi-listener udp fallback applies");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    let udp_warnings = sanitized
+        .fragment
+        .dropped_warnings
+        .iter()
+        .filter(|w| w.as_str() == "routing.udpPolicy")
+        .count();
+    assert_eq!(
+        udp_warnings, 1,
+        "udpPolicy warning must be emitted once: {:?}",
+        sanitized.fragment.dropped_warnings
+    );
+    let persisted = sanitized.into_provider_json();
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+}
+
+#[test]
+fn conditional_rule_scoped_to_subsystem_tag_drops_cleanly_and_is_idempotent() {
+    let cfg = json!({
+        "dns": { "servers": [{"tag": "happ-dns-remote", "address": "1.1.1.1"}] },
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["happ-dns-remote"], "domain": ["example.com"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("conditional subsystem rule drops");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    assert!(
+        sanitized.dropped.contains(&"routing.rules[0]".to_string()),
+        "conditional subsystem rule must be warned: {:?}",
+        sanitized.dropped
+    );
+    let persisted = sanitized.into_provider_json();
+    let rules = persisted["routing"]["rules"].as_array().unwrap();
+    assert_eq!(
+        rules.len(),
+        2,
+        "conditional rule remains in routing: {persisted}"
+    );
+    assert_eq!(rules[0]["domain"][0], "example.com");
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+}
+
+#[test]
+fn metrics_default_tag_is_dropped_when_metrics_tag_omitted() {
+    let cfg = json!({
+        "metrics": {"listen": "127.0.0.1:11111"},
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["Metrics"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("default Metrics tag rule dropped");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("proxy".into())
+    );
+    assert!(
+        sanitized.dropped.contains(&"routing.rules[0]".to_string()),
+        "Metrics rule must be dropped: {:?}",
+        sanitized.dropped
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(persisted["routing"]["rules"].as_array().unwrap().len(), 1);
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize");
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+}
+
+#[test]
+fn mixed_rule_subsystem_tag_is_stripped_before_persistence_without_declared_inbounds() {
+    let cfg = json!({
+        "dns": { "tag": "dns-in" },
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["socks"], "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["socks", "dns-in"], "outboundTag": "node-b"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "node-a"}
+            ]
+        }
+    });
+
+    let sanitized = sanitize_provider_xray(&cfg).expect("initial sanitize succeeds");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    let persisted = sanitized.into_provider_json();
+    assert_eq!(
+        persisted["routing"]["rules"][1]["inboundTag"],
+        json!(["socks"]),
+        "subsystem tag must be stripped from mixed rule: {persisted}"
+    );
+    let resanitized = sanitize_provider_xray(&persisted).expect("re-sanitize succeeds");
+    assert_eq!(
+        resanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+    assert_eq!(resanitized.clone().into_provider_json(), persisted);
+
+    let profile = custom_provider(persisted.clone());
+    let compiled = compile_custom_profile(
+        match &profile {
+            kasumi_core::profile::Profile::Custom(c) => c,
+            _ => panic!("expected custom profile"),
+        },
+        &[],
+        BuildKind::Runtime,
+    )
+    .expect("compile_custom_profile succeeds after sanitization");
+    assert_eq!(compiled.target, Target::Outbound("proxy".into()));
+}
+
+#[test]
+fn declaration_order_precedence_between_unscoped_and_scoped_rules() {
+    let unscoped_first = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "node-a"},
+                {"type": "field", "inboundTag": ["http"], "outboundTag": "node-b"}
+            ]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&unscoped_first).expect("unscoped-first resolves");
+    assert_eq!(
+        sanitized.fragment.entry,
+        kasumi_core::provider_graph::TargetRef::Outbound("node-a".into())
+    );
+
+    let scoped_first = json!({
+        "inbounds": [
+            {"tag": "socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080},
+            {"tag": "http", "protocol": "http", "listen": "127.0.0.1", "port": 1081}
+        ],
+        "outbounds": [server("node-a"), server("node-b")],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["http"], "outboundTag": "node-b"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "node-a"}
+            ]
+        }
+    });
+    let err = sanitize_provider_xray(&scoped_first).unwrap_err();
+    assert_eq!(
+        err,
+        SanitizeError::Incompatible {
+            path: "routing.rules".into(),
+            reason: "inbound rules have ambiguous targets",
+        },
+        "scoped rule before unscoped makes http resolve to node-b while socks resolves to node-a"
+    );
+}

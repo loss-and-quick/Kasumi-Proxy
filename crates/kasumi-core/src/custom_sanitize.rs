@@ -131,6 +131,100 @@ impl fmt::Display for SanitizeError {
 
 impl std::error::Error for SanitizeError {}
 
+/// Case-insensitive top-level/key lookup: provider JSON may use non-canonical
+/// field casing, and we still need to recognize dropped subsystem blocks.
+fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    obj.get(key).or_else(|| {
+        obj.iter()
+            .find(|(k, _)| eq_ignore_simple_case(k, key))
+            .map(|(_, v)| v)
+    })
+}
+
+fn push_tag(tags: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    let owned = t.to_string();
+    if seen.insert(owned.clone()) {
+        tags.push(owned);
+    }
+}
+
+/// Collect inbound tags owned by Xray internal subsystems that Kasumi drops from
+/// provider configs (dns/api/reverse/metrics). Routing rules scoped only to these
+/// tags are subsystem plumbing, not client-listener entry routes; knowing the tags
+/// lets the graph builder drop those rules instead of misclassifying them as
+/// ambiguous/default-route listeners.
+fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(dns) = get_ci(top, "dns").and_then(Value::as_object) {
+        // Xray generates `xray.system.<uuid>` when dns.tag is empty, but many real
+        // provider configs use the conventional `dns-module`; record it as a
+        // best-effort default so those rules are dropped cleanly.
+        if let Some(tag) = get_ci(dns, "tag").and_then(Value::as_str) {
+            if tag.trim().is_empty() {
+                push_tag(&mut tags, &mut seen, "dns-module");
+            } else {
+                push_tag(&mut tags, &mut seen, tag);
+            }
+        } else {
+            push_tag(&mut tags, &mut seen, "dns-module");
+        }
+        if let Some(servers) = get_ci(dns, "servers").and_then(Value::as_array) {
+            for server in servers {
+                if let Some(tag) = server
+                    .as_object()
+                    .and_then(|o| get_ci(o, "tag"))
+                    .and_then(Value::as_str)
+                {
+                    push_tag(&mut tags, &mut seen, tag);
+                }
+            }
+        }
+    }
+
+    if let Some(api) = get_ci(top, "api").and_then(Value::as_object)
+        && let Some(tag) = get_ci(api, "tag").and_then(Value::as_str)
+    {
+        push_tag(&mut tags, &mut seen, tag);
+    }
+
+    if let Some(reverse) = get_ci(top, "reverse").and_then(Value::as_object) {
+        for section in ["portals", "bridges"] {
+            if let Some(items) = get_ci(reverse, section).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(tag) = item
+                        .as_object()
+                        .and_then(|o| get_ci(o, "tag"))
+                        .and_then(Value::as_str)
+                    {
+                        push_tag(&mut tags, &mut seen, tag);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(metrics) = get_ci(top, "metrics").and_then(Value::as_object) {
+        // Xray defaults metrics.tag to "Metrics" when omitted (infra/conf/metrics.go).
+        if let Some(tag) = get_ci(metrics, "tag").and_then(Value::as_str) {
+            if tag.trim().is_empty() {
+                push_tag(&mut tags, &mut seen, "Metrics");
+            } else {
+                push_tag(&mut tags, &mut seen, tag);
+            }
+        } else {
+            push_tag(&mut tags, &mut seen, "Metrics");
+        }
+    }
+
+    tags
+}
+
 /// Keep only the allowlisted parts of a provider's Xray config.
 pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError> {
     if exceeds(v, limits().max_body_bytes) {
@@ -154,6 +248,7 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
         .collect();
 
     let mut ingress_tags = Vec::new();
+    let has_inbounds = top.get("inbounds").and_then(Value::as_array).is_some();
     if let Some(inbounds) = top.get("inbounds").and_then(Value::as_array) {
         if !dropped.contains(&"inbounds".to_string()) {
             dropped.push("inbounds".to_string());
@@ -167,6 +262,8 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
             }
         }
     }
+
+    let dropped_inbound_tags = collect_dropped_inbound_tags(top);
 
     let raw = top
         .get("outbounds")
@@ -188,7 +285,7 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
         return Err(SanitizeError::NoProxyOutbound);
     }
 
-    let routing = sanitize_routing(top.get("routing"), &mut dropped)?;
+    let mut routing = sanitize_routing(top.get("routing"), &mut dropped)?;
     let remarks = top
         .get("remarks")
         .and_then(Value::as_str)
@@ -196,13 +293,82 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
     let observatory = sanitize_observatory(top.get("observatory"), &mut dropped)?;
     let burst_observatory = sanitize_burst_observatory(top.get("burstObservatory"), &mut dropped)?;
 
-    let fragment = ProviderFragment::build(
+    let fragment = ProviderFragment::build_with_scope(
         outbounds,
         routing.as_ref(),
         observatory.as_ref(),
         burst_observatory.as_ref(),
         &ingress_tags,
+        has_inbounds,
+        &dropped_inbound_tags,
     )?;
+
+    if let Some(routing_val) = routing.as_mut()
+        && let Some(rules) = routing_val.get_mut("rules").and_then(Value::as_array_mut)
+    {
+        let stripped: std::collections::HashSet<usize> =
+            fragment.stripped_rule_indices.iter().copied().collect();
+        let virtual_tags: std::collections::HashSet<&str> = fragment
+            .contexts
+            .iter()
+            .map(|c| c.virtual_tag.as_str())
+            .collect();
+        let ingress_tag_set: std::collections::HashSet<&str> =
+            ingress_tags.iter().map(String::as_str).collect();
+        let dropped_inbound_tag_set: std::collections::HashSet<&str> =
+            dropped_inbound_tags.iter().map(String::as_str).collect();
+
+        for (i, rule) in rules.iter_mut().enumerate() {
+            if stripped.contains(&i) {
+                continue;
+            }
+            let Some(rule_obj) = rule.as_object_mut() else {
+                continue;
+            };
+            let Some(inbound_tag) = rule_obj.get_mut("inboundTag") else {
+                continue;
+            };
+            let Value::Array(tags_arr) = inbound_tag else {
+                continue;
+            };
+            let has_virtual = tags_arr
+                .iter()
+                .any(|v| v.as_str().is_some_and(|t| virtual_tags.contains(t)));
+            if has_virtual {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(tags_arr.len());
+            let mut stripped_any = false;
+            for v in tags_arr.iter() {
+                let Some(t) = v.as_str() else {
+                    kept.push(v.clone());
+                    continue;
+                };
+                let in_ingress = ingress_tag_set.contains(t);
+                let in_dropped = dropped_inbound_tag_set.contains(t);
+                let is_non_listener = (has_inbounds || in_dropped) && !in_ingress;
+                if is_non_listener {
+                    stripped_any = true;
+                } else {
+                    kept.push(v.clone());
+                }
+            }
+            if stripped_any && !kept.is_empty() && kept.len() != tags_arr.len() {
+                *tags_arr = kept;
+                push_dropped(&mut dropped, format!("routing.rules[{i}].inboundTag"));
+            }
+        }
+
+        if !stripped.is_empty() {
+            let mut to_remove: Vec<usize> = stripped.into_iter().collect();
+            to_remove.sort_unstable();
+            for idx in to_remove.into_iter().rev() {
+                if idx < rules.len() {
+                    rules.remove(idx);
+                }
+            }
+        }
+    }
 
     for warning in &fragment.dropped_warnings {
         if !dropped.contains(warning) {
