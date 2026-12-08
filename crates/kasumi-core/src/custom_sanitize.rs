@@ -298,16 +298,65 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
         &dropped_inbound_tags,
     )?;
 
-    if !fragment.stripped_rule_indices.is_empty()
-        && let Some(routing_val) = routing.as_mut()
+    if let Some(routing_val) = routing.as_mut()
         && let Some(rules) = routing_val.get_mut("rules").and_then(Value::as_array_mut)
     {
-        let mut to_remove = fragment.stripped_rule_indices.clone();
-        to_remove.sort_unstable();
-        to_remove.dedup();
-        for idx in to_remove.into_iter().rev() {
-            if idx < rules.len() {
-                rules.remove(idx);
+        let stripped: std::collections::HashSet<usize> =
+            fragment.stripped_rule_indices.iter().copied().collect();
+        let virtual_tags: std::collections::HashSet<&str> = fragment
+            .contexts
+            .iter()
+            .map(|c| c.virtual_tag.as_str())
+            .collect();
+
+        for (i, rule) in rules.iter_mut().enumerate() {
+            if stripped.contains(&i) {
+                continue;
+            }
+            let Some(rule_obj) = rule.as_object_mut() else {
+                continue;
+            };
+            let Some(inbound_tag) = rule_obj.get_mut("inboundTag") else {
+                continue;
+            };
+            let Value::Array(tags_arr) = inbound_tag else {
+                continue;
+            };
+            let has_virtual = tags_arr
+                .iter()
+                .any(|v| v.as_str().is_some_and(|t| virtual_tags.contains(t)));
+            if has_virtual {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(tags_arr.len());
+            let mut stripped_any = false;
+            for v in tags_arr.iter() {
+                let Some(t) = v.as_str() else {
+                    kept.push(v.clone());
+                    continue;
+                };
+                let is_non_listener = (!ingress_tags.iter().any(|x| x == t)
+                    && dropped_inbound_tags.iter().any(|x| x == t))
+                    || (has_inbounds && !ingress_tags.iter().any(|x| x == t));
+                if is_non_listener {
+                    stripped_any = true;
+                } else {
+                    kept.push(v.clone());
+                }
+            }
+            if stripped_any && !kept.is_empty() && kept.len() != tags_arr.len() {
+                *tags_arr = kept;
+                push_dropped(&mut dropped, format!("routing.rules[{i}].inboundTag"));
+            }
+        }
+
+        if !stripped.is_empty() {
+            let mut to_remove: Vec<usize> = stripped.into_iter().collect();
+            to_remove.sort_unstable();
+            for idx in to_remove.into_iter().rev() {
+                if idx < rules.len() {
+                    rules.remove(idx);
+                }
             }
         }
     }
