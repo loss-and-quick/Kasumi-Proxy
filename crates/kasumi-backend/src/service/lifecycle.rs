@@ -14,7 +14,7 @@ use crate::updater::LifecycleControl;
 
 use kasumi_log::{ks_error, ks_info, ks_warn};
 
-use crate::targets::LIFECYCLE as AREA;
+use crate::targets::{LIFECYCLE as AREA, SERVICE as SERVICE_AREA};
 
 use super::Service;
 
@@ -77,7 +77,7 @@ impl Service {
                     // data path so a failed stop or config build never leaves the OS
                     // pointed at a dead port.
                     if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(AREA, "OS proxy clear before start failed: {e}");
+                        ks_warn!(SERVICE_AREA, "OS proxy clear before start failed: {e}");
                         self.os_proxy_valid.store(false, Ordering::SeqCst);
                     } else {
                         self.os_proxy_valid.store(true, Ordering::SeqCst);
@@ -121,7 +121,7 @@ impl Service {
                     *blocked = true;
                     if let Err(clear_err) = self.platform.clear_os_proxy().await {
                         ks_warn!(
-                            AREA,
+                            SERVICE_AREA,
                             "OS proxy clear after failed start failed: {clear_err}"
                         );
                         self.os_proxy_valid.store(false, Ordering::SeqCst);
@@ -146,7 +146,7 @@ impl Service {
                     {
                         Ok(()) => true,
                         Err(e) => {
-                            ks_warn!(AREA, "OS proxy apply after start failed: {e}");
+                            ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
                             false
                         }
                     };
@@ -185,7 +185,7 @@ impl Service {
                     *blocked = true;
                     // A stopped core must never leave the OS pointed at a dead port.
                     if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(AREA, "OS proxy clear on stop failed: {e}");
+                        ks_warn!(SERVICE_AREA, "OS proxy clear on stop failed: {e}");
                         self.os_proxy_valid.store(false, Ordering::SeqCst);
                     } else {
                         self.os_proxy_valid.store(true, Ordering::SeqCst);
@@ -330,7 +330,7 @@ impl Service {
             return;
         }
         if let Err(e) = self.platform.set_os_proxy(action.mode, &action.plan).await {
-            ks_warn!(AREA, "live OS proxy apply failed: {e}");
+            ks_warn!(SERVICE_AREA, "live OS proxy apply failed: {e}");
             let write = self.state_write.lock().await;
             self.os_proxy_valid.store(false, Ordering::SeqCst);
             let changed = self.set_pending_restart(true);

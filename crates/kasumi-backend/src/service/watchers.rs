@@ -11,8 +11,9 @@ use kasumi_core::contract::{
 
 use kasumi_log::ks_warn;
 
-use crate::targets::{LIFECYCLE as LIFECYCLE_AREA, STATE as STATE_AREA, SYS as SYS_AREA};
-const SERVICE_AREA: kasumi_log::Area = kasumi_log::Area::new("kasumi::service");
+use crate::targets::{
+    LIFECYCLE as LIFECYCLE_AREA, SERVICE as SERVICE_AREA, STATE as STATE_AREA, SYS as SYS_AREA,
+};
 
 use crate::platform::{Platform, StopDataPath};
 use crate::{asset_update, sub_update, updater};
