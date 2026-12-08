@@ -36,6 +36,7 @@ const zh = {
   "overview.addProfile": "去添加",
   "overview.openResources": "资源",
   "overview.needsAssets": "使用此路由模式前请先下载地理资源文件。",
+  "overview.stateUnreadable": "无法读取已保存的状态——当前配置文件和设置可能不正确。",
   "overview.download": "下载",
   "overview.upload": "上传",
   "overview.uptime": "运行时长",

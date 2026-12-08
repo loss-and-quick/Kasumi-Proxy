@@ -39,6 +39,8 @@ const en = {
   "overview.addProfile": "Add one",
   "overview.openResources": "Resources",
   "overview.needsAssets": "Download geo resource files before using this routing mode.",
+  "overview.stateUnreadable":
+    "Saved settings could not be read — the active profile and settings may be wrong.",
   "overview.download": "Download",
   "overview.upload": "Upload",
   "overview.uptime": "Uptime",

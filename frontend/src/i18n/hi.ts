@@ -37,6 +37,8 @@ const hi = {
   "overview.addProfile": "जोड़ें",
   "overview.openResources": "संसाधन",
   "overview.needsAssets": "इस रूटिंग मोड का उपयोग करने से पहले जियो संसाधन फ़ाइलें डाउनलोड करें।",
+  "overview.stateUnreadable":
+    "सहेजी गई सेटिंग्स पढ़ी नहीं जा सकीं — सक्रिय प्रोफ़ाइल और सेटिंग्स गलत हो सकती हैं।",
   "overview.download": "डाउनलोड",
   "overview.upload": "अपलोड",
   "overview.uptime": "अपटाइम",

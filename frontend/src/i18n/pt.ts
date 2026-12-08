@@ -38,6 +38,8 @@ const pt = {
   "overview.openResources": "Recursos",
   "overview.needsAssets":
     "Baixe os arquivos de recursos geográficos antes de usar este modo de roteamento.",
+  "overview.stateUnreadable":
+    "Não foi possível ler o estado salvo — o perfil ativo e as configurações podem estar errados.",
   "overview.download": "Download",
   "overview.upload": "Upload",
   "overview.uptime": "Tempo ativo",

@@ -30,9 +30,11 @@ export const commands = {
 	 *  The single entry every UI action funnels through: run one typed [`Command`] and
 	 *  return its typed [`Response`]. Lifecycle commands serialize inside the Service;
 	 *  everything else is the stateless dispatch. Mirrors the daemon's WS envelope, so
-	 *  the desktop and Android frontends share one command list.
+	 *  the desktop and Android frontends share one command list. The error travels as
+	 *  `{ code, message }`, the same shape the WS reply carries, so the UI branches on
+	 *  the code on both platforms.
 	 */
-	dispatch: (cmd: Command_Deserialize) => typedError<Response_Serialize, string>(__TAURI_INVOKE("dispatch", { cmd })),
+	dispatch: (cmd: Command_Deserialize) => typedError<Response_Serialize, CommandError>(__TAURI_INVOKE("dispatch", { cmd })),
 	/**
 	 *  Resolves once startup is over: null when the data-path is ready, otherwise the
 	 *  [`StartupProblem`]. Never resolves after a failure shown in the native dialog,
@@ -592,6 +594,17 @@ export type ChangeDecision = {
 
 /**  One client request. The tag `cmd` selects the variant; fields are its inputs. */
 export type Command = Command_Serialize | Command_Deserialize;
+
+/**
+ *  Bad input or a failed operation; transports send it as `{ code, message }` so the
+ *  caller can branch on the code and show the message.
+ */
+export type CommandError = {
+	code: CommandErrorCode,
+	message: string,
+};
+
+export type CommandErrorCode = "stateUnreadable" | "stateSchemaTooNew" | "revisionConflict" | "outcomeUnknown";
 
 /**  One client request. The tag `cmd` selects the variant; fields are its inputs. */
 export type Command_Deserialize = ({ cmd: "readState" }) & { allowInsecure?: never; alpn?: never; backup?: never; blocks?: never; count?: never; disableSni?: never; draft?: never; filename?: never; groupId?: never; host?: never; input?: never; insecure?: never; intent?: never; kind?: never; lines?: never; maxKb?: never; mode?: never; pattern?: never; port?: never; profile?: never; profileId?: never; profiles?: never; protocol?: never; route?: never; rules?: never; settings?: never; sni?: never; span?: never; start?: never; subId?: never; takenNames?: never; target?: never; text?: never; url?: never; userAgent?: never } |
@@ -1995,6 +2008,13 @@ export type ServiceStatus_Deserialize = {
 	 *  verdict or for an older daemon.
 	 */
 	latencyCheckedAtMs?: number | null,
+	/**
+	 *  Why the saved state could not be read, when it could not be. Status is answered
+	 *  from process truth, so it survives a corrupt document; this field is how a client
+	 *  tells "the user picked nothing" from "the pick is unreadable" instead of showing
+	 *  both as `activeId: null`.
+	 */
+	stateError?: StateReadError | null,
 } & ServiceState_Deserialize;
 
 /**  Full status frame pushed to clients: runtime facts + active profile + core label. */
@@ -2033,6 +2053,13 @@ export type ServiceStatus_Serialize = {
 	 *  verdict or for an older daemon.
 	 */
 	latencyCheckedAtMs: number | null,
+	/**
+	 *  Why the saved state could not be read, when it could not be. Status is answered
+	 *  from process truth, so it survives a corrupt document; this field is how a client
+	 *  tells "the user picked nothing" from "the pick is unreadable" instead of showing
+	 *  both as `activeId: null`.
+	 */
+	stateError: StateReadError | null,
 } & ServiceState_Serialize;
 
 export type Shadowsocks = {
@@ -2090,6 +2117,36 @@ export type StartupProblem =
  *  versioned handshake).
  */
 { kind: "helperOutdated"; appProtocol: number; helperProtocol: number | null };
+
+/**
+ *  A fail-closed persisted-state read failure. Carry the code; the Display contains
+ *  only the file/category, never the stored values.
+ */
+export type StateReadError = {
+	code: StateReadErrorCode,
+	message: string,
+};
+
+/**
+ *  Machine-readable codes for persisted-state read failures. Serialized as their
+ *  camelCase name so a client can branch on the code; never carry stored credentials or
+ *  raw decoder detail into the wire format. The backend maps these onto
+ *  [`CommandErrorCode`]. No caller classifies an error by substring — it matches the
+ *  code.
+ */
+export type StateReadErrorCode =
+/**  A state file could not be read (IO error, permission, etc.). */
+"unreadable" |
+/**  A state file is not valid JSON. */
+"notJson" |
+/**  A state file is not the expected app-state shape. */
+"wrongShape" |
+/**  The `schemaVersion` stamp is present but not a usable integer. */
+"schemaMalformed" |
+/**  The `schemaVersion` stamp is newer than this build reads. */
+"schemaTooNew" |
+/**  A required companion state file is missing (legacy migration only). */
+"missingCompanion";
 
 /**  Live service status pushed to the UI (the 1 Hz + on-change stream). */
 export type StatusChanged = StatusChanged_Serialize | StatusChanged_Deserialize;

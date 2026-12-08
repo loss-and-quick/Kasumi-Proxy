@@ -7,6 +7,7 @@
 // ============================================================
 
 import { commands, events } from "../generated/bindings";
+import { commandFailure } from "../store/errors";
 import type { Bridge } from "./bridge";
 import { createBridge, type Dispatch, type PushStreams } from "./dispatch-bridge";
 import { errorStack, logError } from "./logger";
@@ -17,7 +18,8 @@ import { errorStack, logError } from "./logger";
 const dispatch: Dispatch = async (cmd) => {
   try {
     const res = await commands.dispatch(cmd);
-    if (res.status === "error") throw new Error(res.error);
+    // The backend's failure keeps its code: the UI branches on that, not on text.
+    if (res.status === "error") throw commandFailure(res.error);
     return res.data;
   } catch (e) {
     // Name the command: an IPC failure arrives as a bare "channel closed", which

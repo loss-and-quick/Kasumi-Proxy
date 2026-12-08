@@ -38,6 +38,8 @@ const es = {
   "overview.openResources": "Recursos",
   "overview.needsAssets":
     "Descarga los archivos de recursos geográficos antes de usar este modo de enrutamiento.",
+  "overview.stateUnreadable":
+    "No se pudo leer el estado guardado: el perfil activo y los ajustes pueden ser incorrectos.",
   "overview.download": "Descarga",
   "overview.upload": "Subida",
   "overview.uptime": "Tiempo activo",

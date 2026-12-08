@@ -38,6 +38,8 @@ const ru = {
   "overview.openResources": "Ресурсы",
   "overview.needsAssets":
     "Скачайте файлы геоданных перед использованием этого режима маршрутизации.",
+  "overview.stateUnreadable":
+    "Не удалось прочитать сохранённые настройки — активный профиль и настройки могут быть неверны.",
   "overview.download": "Скачивание",
   "overview.upload": "Отдача",
   "overview.uptime": "Время работы",

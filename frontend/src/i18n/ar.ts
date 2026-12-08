@@ -37,6 +37,8 @@ const ar = {
   "overview.addProfile": "إضافة",
   "overview.openResources": "الموارد",
   "overview.needsAssets": "قم بتنزيل ملفات الموارد الجغرافية قبل استخدام هذا وضع التوجيه.",
+  "overview.stateUnreadable":
+    "تعذّرت قراءة الإعدادات المحفوظة — قد يكون الملف النشط والإعدادات غير صحيحة.",
   "overview.download": "التنزيل",
   "overview.upload": "الرفع",
   "overview.uptime": "مدة التشغيل",

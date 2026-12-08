@@ -38,6 +38,8 @@ const vi = {
   "overview.openResources": "Tài nguyên",
   "overview.needsAssets":
     "Tải xuống các tệp tài nguyên địa lý trước khi sử dụng chế độ định tuyến này.",
+  "overview.stateUnreadable":
+    "Không đọc được trạng thái đã lưu — hồ sơ đang dùng và cài đặt có thể không đúng.",
   "overview.download": "Tải xuống",
   "overview.upload": "Tải lên",
   "overview.uptime": "Thời gian hoạt động",
