@@ -255,6 +255,57 @@ pub fn check_readiness_with(
     Ok(check.finish())
 }
 
+/// Async counterpart to [`check_readiness_with`] for platforms that need to
+/// check required geo assets through an async filesystem boundary.
+pub async fn check_readiness_with_async<F, Fut>(
+    state: &AppState,
+    profile_id: Option<&str>,
+    host: HostTraits,
+    unavailable: &[Protocol],
+    srs_dir: &str,
+    tune: impl FnOnce(CoreEngine, &mut serde_json::Value),
+    mut check_assets: Option<&mut F>,
+) -> Result<ReadinessReport, String>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
+        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
+            check.set_config_error(msg);
+        } else {
+            let rules = resolve_route(state, profile);
+            match build_core_config(
+                profile,
+                &state.settings,
+                &rules,
+                &state.profiles,
+                srs_dir,
+                host,
+            ) {
+                Ok(mut built) => {
+                    tune(engine, &mut built.config);
+                    if let Some(has_asset) = check_assets.as_mut() {
+                        let cfg_text = serde_json::to_string_pretty(&built.config)
+                            .map_err(|e| e.to_string())?;
+                        let mut missing: Vec<String> = Vec::new();
+                        for asset in required_geo_assets(engine, &cfg_text) {
+                            if !has_asset(asset).await {
+                                missing.push(asset.to_owned());
+                            }
+                        }
+                        missing.sort();
+                        check.set_missing_geo_assets(missing);
+                    }
+                }
+                Err(msg) => check.set_config_error(msg),
+            }
+        }
+    }
+    Ok(check.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

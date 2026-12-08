@@ -38,13 +38,30 @@ struct Loaded {
 /// just fires one `RealPing`/`SpeedTest` per profile (solo or batch) and can keep
 /// adding more; these limiters serialise them so the cores never overrun the
 /// device. The permit count tracks the user's setting: change it and the next
-/// acquisition rebuilds the semaphore at the new size.
+/// acquisition adjusts the existing semaphore so held permits do not briefly
+/// double the concurrency bound.
 fn limiter(cell: &OnceLock<Mutex<(usize, Arc<Semaphore>)>>, limit: usize) -> Arc<Semaphore> {
     let limit = limit.max(1);
     let m = cell.get_or_init(|| Mutex::new((limit, Arc::new(Semaphore::new(limit)))));
     let mut g = m.lock().unwrap();
-    if g.0 != limit {
-        *g = (limit, Arc::new(Semaphore::new(limit)));
+    if limit > g.0 {
+        g.1.add_permits(limit - g.0);
+        g.0 = limit;
+    } else if limit < g.0 {
+        let diff = g.0 - limit;
+        let forgotten = g.1.forget_permits(diff);
+        let held_above = diff.saturating_sub(forgotten);
+        g.0 = limit;
+        if held_above > 0 {
+            let sem = g.1.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Ok(p) = sem.acquire_many(held_above as u32).await {
+                        p.forget();
+                    }
+                });
+            }
+        }
     }
     g.1.clone()
 }
@@ -318,7 +335,7 @@ struct TestConfig {
 
 /// The SOCKS-only config a test core runs, tuned for this platform like the main
 /// core's (on Android, for one, a socket mark leaves the core unreachable).
-fn build_test_config(
+async fn build_test_config(
     platform: &dyn Platform,
     engine: Engine,
     loaded: &Loaded,
@@ -371,7 +388,7 @@ fn build_test_config(
     // A config that still names geo data — xray's fake-DNS server pins
     // `geoip:!private` — would die the same silent way on a file that is not there.
     // Say what is absent while we can.
-    let missing = crate::lifecycle::missing_geo_assets(platform, engine, &text);
+    let missing = crate::lifecycle::missing_geo_assets(platform, engine, &text).await;
     if !missing.is_empty() {
         return Err(format!(
             "the test core needs geo data that is not downloaded: {} (add it in Resource files)",
@@ -441,7 +458,7 @@ async fn real_ping(
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
-    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)?;
+    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir).await?;
     let url = loaded
         .state
         .settings
@@ -537,7 +554,7 @@ async fn speed_test(
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
-    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)?;
+    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir).await?;
     let url = loaded
         .state
         .settings
@@ -788,6 +805,7 @@ mod tests {
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
         let cfg = build_test_config(&p, CoreEngine::SingBox, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
             .expect("a probe needs no geo data");
 
         let value: serde_json::Value = serde_json::from_str(&cfg.text).unwrap();
@@ -812,14 +830,19 @@ mod tests {
         let loaded = loaded_with(&prof, state);
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
-        let err =
-            build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir).unwrap_err();
+        let err = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
+            .unwrap_err();
         assert!(err.contains("geoip.dat"), "{err}");
 
         tokio::fs::write(p.paths().dat_dir.join("geoip.dat"), b"geo")
             .await
             .unwrap();
-        assert!(build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir).is_ok());
+        assert!(
+            build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+                .await
+                .is_ok()
+        );
     }
 
     /// Custom mode's raw routing JSON is the user's own rules: a probe left them in and
@@ -836,6 +859,7 @@ mod tests {
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
         let cfg = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
             .expect("custom routing needs no geo data in a probe");
 
         assert!(!cfg.text.contains("geosite"), "{}", cfg.text);
@@ -896,6 +920,7 @@ mod tests {
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
         let cfg = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
             .expect("a provider probe builds");
         let value: serde_json::Value = serde_json::from_str(&cfg.text).unwrap();
         let balancer = &value["routing"]["balancers"][0];
@@ -950,6 +975,7 @@ mod tests {
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
         let cfg = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
             .expect("a provider probe needs no geo data");
         assert!(!cfg.text.contains("geosite"), "{}", cfg.text);
     }
@@ -972,6 +998,7 @@ mod tests {
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
         let cfg = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
             .expect("a user config is probed through its sanitised view");
         let value: serde_json::Value = serde_json::from_str(&cfg.text).unwrap();
         let inbound = |tag: &str| {
@@ -1005,8 +1032,9 @@ mod tests {
         let loaded = loaded_with(&prof, default_app_state());
         let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
 
-        let err =
-            build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir).unwrap_err();
+        let err = build_test_config(&p, CoreEngine::Xray, &loaded, TEST_PORT_BASE, &srs_dir)
+            .await
+            .unwrap_err();
         assert_eq!(err, "cannot be tested: no proxy outbound");
     }
 
@@ -1153,6 +1181,7 @@ mod tests {
         let xray_loaded = loaded_with(&xray_prof, state.clone());
         let xray_cfg =
             build_test_config(&p, CoreEngine::Xray, &xray_loaded, TEST_PORT_BASE, &srs_dir)
+                .await
                 .unwrap();
         let xray_val: serde_json::Value = serde_json::from_str(&xray_cfg.text).unwrap();
         let xray_inbounds = xray_val["inbounds"].as_array().unwrap();
@@ -1175,6 +1204,7 @@ mod tests {
             TEST_PORT_BASE,
             &srs_dir,
         )
+        .await
         .unwrap();
         let sb_val: serde_json::Value = serde_json::from_str(&sb_cfg.text).unwrap();
         let sb_inbounds = sb_val["inbounds"].as_array().unwrap();
@@ -1429,7 +1459,9 @@ mod tests {
             let test_port = lease.base();
             let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
             let loaded = loaded_with(&prof, state);
-            let cfg = build_test_config(&p, engine, &loaded, test_port, &srs_dir).unwrap();
+            let cfg = build_test_config(&p, engine, &loaded, test_port, &srs_dir)
+                .await
+                .unwrap();
             let socks_res = with_test_core(
                 &p,
                 engine,

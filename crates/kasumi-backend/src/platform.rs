@@ -355,8 +355,12 @@ pub trait Platform: Send + Sync {
     }
 
     /// Whether a geo asset file exists in the platform's dat directory.
-    fn has_asset(&self, filename: &str) -> bool {
-        self.paths().dat_dir.join(filename).is_file()
+    async fn has_asset(&self, filename: &str) -> bool {
+        let p = self.paths().dat_dir.join(filename);
+        tokio::fs::metadata(p)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
     }
 
     /// Mutate a freshly built core config in place to apply OS-specific knobs the

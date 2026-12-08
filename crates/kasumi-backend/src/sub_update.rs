@@ -349,8 +349,18 @@ async fn fetch_and_map(
         .proxy_status()
         .await
         .map_err(|e| SubFetchError::plain(&e.to_string()))?;
-    let stored = sub_meta::read_all(platform).await;
-    let stored = stored_for_url(stored.get(&sub.id), &sub.url);
+    let stored = match sub_meta::read_all(platform).await {
+        Ok(all) => stored_for_url(all.get(&sub.id), &sub.url).cloned(),
+        Err(e) => {
+            ks_warn!(
+                Area::Sub,
+                "subscription {}: cannot read sub-meta.json: {e}",
+                sub.remarks
+            );
+            None
+        }
+    };
+    let stored = stored.as_ref();
     let consented = consented_keys(sub, stored.map(|s| &s.meta));
     let request = resolve_request(
         platform,
@@ -1771,7 +1781,7 @@ mod tests {
         assert_eq!(ids, ["old"]);
         let last_error = after.subscriptions[0].last_error.as_deref().unwrap_or("");
         assert!(last_error.contains(error), "{last_error}");
-        assert!(sub_meta::read_all(p).await.is_empty());
+        assert!(sub_meta::read_all(p).await.unwrap().is_empty());
     }
 
     const LINK: &[u8] =
@@ -1803,7 +1813,7 @@ mod tests {
         assert_eq!(after.profiles[0].meta().remarks, "Fresh");
         // The fragment of the decrypted URL is read; the meta is keyed by the link.
         assert_eq!(s.remarks, "Hidden");
-        let stored = sub_meta::read_all(&p).await.remove("s1").unwrap();
+        let stored = sub_meta::read_all(&p).await.unwrap().remove("s1").unwrap();
         assert_eq!(stored.source_url, link);
     }
 
@@ -1871,13 +1881,13 @@ mod tests {
         assert_eq!(request_line, "GET /s?token=1 HTTP/1.1");
         assert_eq!(next.subscriptions[0].url, url, "the URL is kept as typed");
         assert_eq!(next.subscriptions[0].last_error, None);
-        let stored = sub_meta::read_all(&p).await.remove("s1").unwrap();
+        let stored = sub_meta::read_all(&p).await.unwrap().remove("s1").unwrap();
         assert_eq!(stored.source_url, url);
         assert_eq!(stored.meta.profile_title(), Some("FromFragment"));
     }
 
     async fn stored_announce(p: &TestPlatform) -> Option<String> {
-        let stored = sub_meta::read_all(p).await.remove("s1").unwrap();
+        let stored = sub_meta::read_all(p).await.unwrap().remove("s1").unwrap();
         stored.meta.announce().map(str::to_owned)
     }
 
@@ -1930,7 +1940,7 @@ mod tests {
             .await
             .unwrap();
         update(&p).await;
-        let all = sub_meta::read_all(&p).await;
+        let all = sub_meta::read_all(&p).await.unwrap();
         assert_eq!(all.keys().collect::<Vec<_>>(), ["s1"]);
     }
 
@@ -2439,7 +2449,7 @@ mod tests {
         );
 
         // Previous metadata is retained
-        let stored_after = sub_meta::read_all(&p).await;
+        let stored_after = sub_meta::read_all(&p).await.unwrap();
         assert_eq!(
             stored_after
                 .get("s1")
@@ -3085,7 +3095,7 @@ mod tests {
         assert_eq!(ids, ["old"]);
         assert_eq!(after.active_id.as_deref(), Some("old"));
 
-        let meta = crate::sub_meta::read_all(&p).await;
+        let meta = crate::sub_meta::read_all(&p).await.unwrap();
         assert!(
             !meta.contains_key("s1"),
             "sub-meta must not be written: {meta:?}"
@@ -3119,7 +3129,7 @@ mod tests {
         assert_eq!(after.subscriptions[0].count, 0);
         assert!(after.subscriptions[0].last_updated.is_empty());
 
-        let meta = crate::sub_meta::read_all(&p).await;
+        let meta = crate::sub_meta::read_all(&p).await.unwrap();
         assert!(
             !meta.contains_key("s1"),
             "sub-meta must not be written: {meta:?}"

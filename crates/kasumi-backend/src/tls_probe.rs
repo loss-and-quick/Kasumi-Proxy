@@ -73,29 +73,6 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
-/// Probe with a plain, unbound connect. A platform whose own tun would capture that
-/// connect escapes it through [`Platform::probe_tls_dial`] instead; this stays for
-/// callers that already hold the socket semantics they want (and for the tests).
-pub async fn probe_tls_cert(
-    host: &str,
-    port: u16,
-    sni: Option<&str>,
-    alpn: &[String],
-    insecure: bool,
-    disable_sni: bool,
-) -> Result<TlsCertInfo, CommandError> {
-    probe_with(
-        host,
-        port,
-        sni,
-        alpn,
-        insecure,
-        disable_sni,
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-}
-
 /// Run the probe over a socket the caller opened, applying the shared deadline. The
 /// platform decides how that socket reaches the server (see
 /// [`Platform::probe_tls_dial`]).
@@ -210,6 +187,26 @@ pub async fn probe_over_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn probe_tls_cert(
+        host: &str,
+        port: u16,
+        sni: Option<&str>,
+        alpn: &[String],
+        insecure: bool,
+        disable_sni: bool,
+    ) -> Result<TlsCertInfo, CommandError> {
+        probe_with(
+            host,
+            port,
+            sni,
+            alpn,
+            insecure,
+            disable_sni,
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await
+    }
 
     #[tokio::test]
     async fn probe_self_signed_cert_success() {

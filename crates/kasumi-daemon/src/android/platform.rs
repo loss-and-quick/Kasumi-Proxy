@@ -468,7 +468,7 @@ async fn start_inner(
     let native = matches!(plan.tun, TunPlan::Native { .. });
 
     let cfg_text = read_text(cfg).await.unwrap_or_default();
-    if let Err(e) = validate_geo_assets(platform, plan.engine, &cfg_text) {
+    if let Err(e) = validate_geo_assets(platform, plan.engine, &cfg_text).await {
         return fail(&e.0).await;
     }
 
