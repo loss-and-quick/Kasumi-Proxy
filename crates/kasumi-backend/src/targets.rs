@@ -10,6 +10,7 @@ pub(crate) const ASSET: Area = Area::new("kasumi::asset");
 pub(crate) const PROC: Area = Area::new("kasumi::proc");
 pub(crate) const LIFECYCLE: Area = Area::new("kasumi::lifecycle");
 pub(crate) const SERVICE: Area = Area::new("kasumi::service");
+pub(crate) const SUB: Area = Area::new("kasumi::sub");
 pub(crate) const SYS: Area = Area::new("kasumi::sys");
 
 #[cfg(test)]
@@ -23,6 +24,7 @@ mod tests {
         assert_eq!(PROC.target(), "kasumi::proc");
         assert_eq!(LIFECYCLE.target(), "kasumi::lifecycle");
         assert_eq!(SERVICE.target(), "kasumi::service");
+        assert_eq!(SUB.target(), "kasumi::sub");
         assert_eq!(SYS.target(), "kasumi::sys");
     }
 }

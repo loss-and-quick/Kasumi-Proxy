@@ -50,10 +50,9 @@ use crate::platform::Platform;
 use crate::state::{StateWriteLock, try_read_app_state};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
+use crate::targets::SUB as AREA;
 use crate::updater::{self, LifecycleControl, now_ms};
-use kasumi_log::{Area, ks_info, ks_warn};
-
-const AREA: Area = Area::new("kasumi::sub");
+use kasumi_log::{ks_info, ks_warn};
 
 /// Used unless the provider sends `subscription-request-timeout`. Longer than
 /// Happ's 7 s: a fetch through the proxy can be slow.
@@ -346,7 +345,7 @@ async fn fetch_and_map(
         Ok(all) => stored_for_url(all.get(&sub.id), &sub.url).cloned(),
         Err(e) => {
             ks_warn!(
-                Area::Sub,
+                AREA,
                 "subscription {}: cannot read sub-meta.json: {e}",
                 sub.remarks
             );

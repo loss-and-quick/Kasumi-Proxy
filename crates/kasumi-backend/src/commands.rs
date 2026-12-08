@@ -46,7 +46,7 @@ pub use crate::tls_probe::TlsCertInfo;
 use kasumi_core::sub_policy::safe_provider_link;
 use kasumi_log::ks_warn;
 
-use crate::targets::SYS as AREA;
+use crate::targets::{SUB as SUB_AREA, SYS as AREA};
 
 use crate::fs::{list_names, read_text, write_text};
 use crate::fsjson::{read_json, try_read_json};
@@ -763,10 +763,7 @@ pub async fn dispatch(
                 Some(s) => match crate::sub_meta::read_all(platform).await {
                     Ok(mut all) => all.remove(&s.id),
                     Err(e) => {
-                        ks_warn!(
-                            Area::Sub,
-                            "request identity: cannot read sub-meta.json: {e}"
-                        );
+                        ks_warn!(SUB_AREA, "request identity: cannot read sub-meta.json: {e}");
                         None
                     }
                 },
