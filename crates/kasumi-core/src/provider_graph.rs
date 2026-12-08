@@ -537,6 +537,7 @@ pub struct ProviderFragment {
     pub entry: TargetRef,
     pub plain_entry: bool,
     pub dropped_warnings: Vec<String>,
+    pub stripped_rule_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,11 +552,31 @@ pub struct ActiveOutbounds {
 
 impl ProviderFragment {
     pub fn build(
+        raw_outbounds: Vec<Value>,
+        routing: Option<&Value>,
+        observatory: Option<&Value>,
+        burst_observatory: Option<&Value>,
+        inbound_tags: &[String],
+    ) -> Result<Self, SanitizeError> {
+        Self::build_with_scope(
+            raw_outbounds,
+            routing,
+            observatory,
+            burst_observatory,
+            inbound_tags,
+            false,
+            &[],
+        )
+    }
+
+    pub(crate) fn build_with_scope(
         mut raw_outbounds: Vec<Value>,
         routing: Option<&Value>,
         observatory: Option<&Value>,
         burst_observatory: Option<&Value>,
         inbound_tags: &[String],
+        has_inbounds: bool,
+        dropped_inbound_tags: &[String],
     ) -> Result<Self, SanitizeError> {
         if raw_outbounds.is_empty() {
             return Err(SanitizeError::NoOutbounds);
@@ -1146,6 +1167,7 @@ impl ProviderFragment {
         }
 
         let mut dropped_warnings = Vec::new();
+        let mut stripped_rule_indices: Vec<usize> = Vec::new();
 
         // Validate balancer observatory coverage
         for (i, b) in fragment_balancers.iter_mut().enumerate() {
@@ -1278,6 +1300,23 @@ impl ProviderFragment {
                     continue;
                 }
 
+                // Subsystem rules (dns/api/reverse/metrics) target internal Xray
+                // plumbing, not client listeners. Dropping them here (before target
+                // lookup) prevents false ambiguity/unknown-target failures and keeps
+                // sanitized routing idempotent once those subsystems are stripped.
+                if !is_virtual && !in_tags.is_empty() {
+                    let all_known_non_listener = in_tags
+                        .iter()
+                        .all(|t| !inbound_tags.contains(t) && dropped_inbound_tags.contains(t));
+                    let absent_from_declared_inbounds =
+                        has_inbounds && !in_tags.iter().any(|t| inbound_tags.contains(t));
+                    if all_known_non_listener || absent_from_declared_inbounds {
+                        dropped_warnings.push(format!("routing.rules[{i}]"));
+                        stripped_rule_indices.push(i);
+                        continue;
+                    }
+                }
+
                 match &target {
                     TargetRef::Outbound(ot) => {
                         if !seen_tags.contains(ot.as_str()) {
@@ -1361,45 +1400,28 @@ impl ProviderFragment {
         }
 
         // External entry target
-        let mut listener_unconditional_targets: Vec<(Vec<String>, TargetRef)> = Vec::new();
-        for r in &validated_rules {
-            if !r.is_virtual && !r.inbound_tags.is_empty() {
-                let mut tags = r.inbound_tags.clone();
-                tags.sort();
-                listener_unconditional_targets.push((tags, r.target.clone()));
-            }
-        }
-        if !listener_unconditional_targets.is_empty() {
-            let first_target = &listener_unconditional_targets[0].1;
-            for (_tags, target) in &listener_unconditional_targets[1..] {
-                if target != first_target {
-                    return Err(SanitizeError::Incompatible {
-                        path: "routing.rules".into(),
-                        reason: "inbound rules have ambiguous targets",
-                    });
-                }
-            }
-        }
-
         let entry_applicable: Vec<&ValidatedRule> =
             validated_rules.iter().filter(|r| !r.is_virtual).collect();
-
-        let entry_tcp_target = entry_applicable
-            .iter()
-            .find(|r| rule_covers_network(&r.map, "tcp"))
-            .map(|r| r.target.clone())
-            .unwrap_or_else(|| TargetRef::Outbound(default_handler.clone()));
-
-        let entry_udp_target = entry_applicable
-            .iter()
-            .find(|r| rule_covers_network(&r.map, "udp"))
-            .map(|r| r.target.clone())
-            .unwrap_or_else(|| TargetRef::Outbound(default_handler.clone()));
-
-        let entry = if entry_tcp_target == entry_udp_target {
-            entry_tcp_target
-        } else {
-            let udp_is_service = match &entry_udp_target {
+        let has_listener_rules = entry_applicable.iter().any(|r| !r.inbound_tags.is_empty());
+        let resolve_entry = |rules: &[&ValidatedRule],
+                             default_handler: &str,
+                             fragment_outbounds: &[FragmentOutbound],
+                             dropped_warnings: &mut Vec<String>|
+         -> Result<TargetRef, SanitizeError> {
+            let tcp_target = rules
+                .iter()
+                .find(|r| rule_covers_network(&r.map, "tcp"))
+                .map(|r| r.target.clone())
+                .unwrap_or_else(|| TargetRef::Outbound(default_handler.to_string()));
+            let udp_target = rules
+                .iter()
+                .find(|r| rule_covers_network(&r.map, "udp"))
+                .map(|r| r.target.clone())
+                .unwrap_or_else(|| TargetRef::Outbound(default_handler.to_string()));
+            if tcp_target == udp_target {
+                return Ok(tcp_target);
+            }
+            let udp_is_service = match &udp_target {
                 TargetRef::Outbound(t) => fragment_outbounds
                     .iter()
                     .find(|o| o.tag == *t)
@@ -1408,14 +1430,71 @@ impl ProviderFragment {
                 TargetRef::Balancer(_) => false,
             };
             if udp_is_service {
-                dropped_warnings.push("routing.udpPolicy".to_string());
-                entry_tcp_target
+                if !dropped_warnings.iter().any(|w| w == "routing.udpPolicy") {
+                    dropped_warnings.push("routing.udpPolicy".to_string());
+                }
+                Ok(tcp_target)
             } else {
-                return Err(SanitizeError::Incompatible {
+                Err(SanitizeError::Incompatible {
                     path: "routing.rules".into(),
                     reason: "ambiguous TCP and UDP targets",
-                });
+                })
             }
+        };
+
+        let entry = if has_listener_rules {
+            // Resolve entry per real client listener. When inbounds are declared,
+            // every declared listener must agree; otherwise fall back to distinct
+            // listener tags referenced by remaining rules (excluding known subsystem
+            // tags so mixed listener+subsystem rules don't invent a fake listener).
+            let listener_tags: Vec<String> = if has_inbounds && !inbound_tags.is_empty() {
+                inbound_tags.to_vec()
+            } else {
+                let mut tags = Vec::new();
+                for r in &entry_applicable {
+                    for t in &r.inbound_tags {
+                        if !tags.contains(t) && !dropped_inbound_tags.contains(t) {
+                            tags.push(t.clone());
+                        }
+                    }
+                }
+                tags
+            };
+
+            let mut agreed: Option<TargetRef> = None;
+            for ltag in &listener_tags {
+                let applicable: Vec<&ValidatedRule> = entry_applicable
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        r.inbound_tags.is_empty() || r.inbound_tags.iter().any(|t| t == ltag)
+                    })
+                    .collect();
+                let resolved = resolve_entry(
+                    &applicable,
+                    &default_handler,
+                    &fragment_outbounds,
+                    &mut dropped_warnings,
+                )?;
+                if let Some(prev) = &agreed {
+                    if prev != &resolved {
+                        return Err(SanitizeError::Incompatible {
+                            path: "routing.rules".into(),
+                            reason: "inbound rules have ambiguous targets",
+                        });
+                    }
+                } else {
+                    agreed = Some(resolved);
+                }
+            }
+            agreed.unwrap_or_else(|| TargetRef::Outbound(default_handler.clone()))
+        } else {
+            resolve_entry(
+                &entry_applicable,
+                &default_handler,
+                &fragment_outbounds,
+                &mut dropped_warnings,
+            )?
         };
 
         // A loopback entry only re-enters routing, so what Kasumi's traffic
@@ -1694,6 +1773,7 @@ impl ProviderFragment {
             entry,
             plain_entry,
             dropped_warnings,
+            stripped_rule_indices,
         })
     }
 
