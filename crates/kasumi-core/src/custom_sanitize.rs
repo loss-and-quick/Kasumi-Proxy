@@ -308,6 +308,10 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
             .iter()
             .map(|c| c.virtual_tag.as_str())
             .collect();
+        let ingress_tag_set: std::collections::HashSet<&str> =
+            ingress_tags.iter().map(String::as_str).collect();
+        let dropped_inbound_tag_set: std::collections::HashSet<&str> =
+            dropped_inbound_tags.iter().map(String::as_str).collect();
 
         for (i, rule) in rules.iter_mut().enumerate() {
             if stripped.contains(&i) {
@@ -335,9 +339,9 @@ pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError>
                     kept.push(v.clone());
                     continue;
                 };
-                let is_non_listener = (!ingress_tags.iter().any(|x| x == t)
-                    && dropped_inbound_tags.iter().any(|x| x == t))
-                    || (has_inbounds && !ingress_tags.iter().any(|x| x == t));
+                let in_ingress = ingress_tag_set.contains(t);
+                let in_dropped = dropped_inbound_tag_set.contains(t);
+                let is_non_listener = (has_inbounds || in_dropped) && !in_ingress;
                 if is_non_listener {
                     stripped_any = true;
                 } else {
