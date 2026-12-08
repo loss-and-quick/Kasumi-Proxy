@@ -141,10 +141,14 @@ fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     })
 }
 
-fn push_tag(tags: &mut Vec<String>, raw: &str) {
+fn push_tag(tags: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
     let t = raw.trim();
-    if !t.is_empty() && !tags.iter().any(|x| x == t) {
-        tags.push(t.to_string());
+    if t.is_empty() {
+        return;
+    }
+    let owned = t.to_string();
+    if seen.insert(owned.clone()) {
+        tags.push(owned);
     }
 }
 
@@ -155,6 +159,7 @@ fn push_tag(tags: &mut Vec<String>, raw: &str) {
 /// ambiguous/default-route listeners.
 fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
     let mut tags = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     if let Some(dns) = get_ci(top, "dns").and_then(Value::as_object) {
         // Xray generates `xray.system.<uuid>` when dns.tag is empty, but many real
@@ -162,12 +167,12 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
         // best-effort default so those rules are dropped cleanly.
         if let Some(tag) = get_ci(dns, "tag").and_then(Value::as_str) {
             if tag.trim().is_empty() {
-                push_tag(&mut tags, "dns-module");
+                push_tag(&mut tags, &mut seen, "dns-module");
             } else {
-                push_tag(&mut tags, tag);
+                push_tag(&mut tags, &mut seen, tag);
             }
         } else {
-            push_tag(&mut tags, "dns-module");
+            push_tag(&mut tags, &mut seen, "dns-module");
         }
         if let Some(servers) = get_ci(dns, "servers").and_then(Value::as_array) {
             for server in servers {
@@ -176,7 +181,7 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
                     .and_then(|o| get_ci(o, "tag"))
                     .and_then(Value::as_str)
                 {
-                    push_tag(&mut tags, tag);
+                    push_tag(&mut tags, &mut seen, tag);
                 }
             }
         }
@@ -185,7 +190,7 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
     if let Some(api) = get_ci(top, "api").and_then(Value::as_object)
         && let Some(tag) = get_ci(api, "tag").and_then(Value::as_str)
     {
-        push_tag(&mut tags, tag);
+        push_tag(&mut tags, &mut seen, tag);
     }
 
     if let Some(reverse) = get_ci(top, "reverse").and_then(Value::as_object) {
@@ -197,7 +202,7 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
                         .and_then(|o| get_ci(o, "tag"))
                         .and_then(Value::as_str)
                     {
-                        push_tag(&mut tags, tag);
+                        push_tag(&mut tags, &mut seen, tag);
                     }
                 }
             }
@@ -208,12 +213,12 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
         // Xray defaults metrics.tag to "Metrics" when omitted (infra/conf/metrics.go).
         if let Some(tag) = get_ci(metrics, "tag").and_then(Value::as_str) {
             if tag.trim().is_empty() {
-                push_tag(&mut tags, "Metrics");
+                push_tag(&mut tags, &mut seen, "Metrics");
             } else {
-                push_tag(&mut tags, tag);
+                push_tag(&mut tags, &mut seen, tag);
             }
         } else {
-            push_tag(&mut tags, "Metrics");
+            push_tag(&mut tags, &mut seen, "Metrics");
         }
     }
 
