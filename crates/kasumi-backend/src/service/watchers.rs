@@ -9,7 +9,7 @@ use kasumi_core::contract::{
     AssetsUpdatedEvent, PushFrame, RunState, ServiceState, SubAppliedEvent,
 };
 
-use kasumi_log::ks_warn;
+use kasumi_log::{ks_debug, ks_warn};
 
 use crate::targets::{
     LIFECYCLE as LIFECYCLE_AREA, SERVICE as SERVICE_AREA, STATE as STATE_AREA, SYS as SYS_AREA,
@@ -51,6 +51,11 @@ impl Drop for ProbeSlot {
 }
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+/// How many times the boot auto-start re-reads a state it could not read. The first
+/// boot read can race the data dir being mounted or written; a permanent failure must
+/// still not turn into a spin.
+const AUTO_START_READ_ATTEMPTS: u32 = 3;
+const AUTO_START_READ_BACKOFF: Duration = Duration::from_millis(200);
 /// How often the log files are trimmed to `settings.log_rotate_max_kb`. A phone can
 /// run for days between app launches, and nothing else bounds a log that only this
 /// process writes.
@@ -81,13 +86,43 @@ impl Service {
         })
     }
 
+    /// Whether the watchdog should probe connectivity now. A document that cannot be
+    /// read answers `Err` instead of "enabled": the check is a request through the
+    /// user's server, and a read failure must not start sending them.
+    pub(super) async fn connectivity_check_enabled(
+        &self,
+    ) -> Result<bool, kasumi_core::state::StateReadError> {
+        Ok(crate::state::try_read_state_shell_on(&*self.platform)
+            .await?
+            .is_none_or(|s| s.settings.connectivity_check))
+    }
+
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(state) = crate::state::read_state_shell_on(&*self.platform).await else {
+        // The boot start is a single attempt: a document that cannot be read right now
+        // (the data dir still settling, a slow disk) must not spend it. Retry briefly,
+        // then give the claim back so a later uplink change tries again.
+        let mut attempt = 0;
+        let state = loop {
+            match crate::state::try_read_state_shell_on(&*self.platform).await {
+                Ok(state) => break state,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt > AUTO_START_READ_ATTEMPTS {
+                        self.auto_started.store(false, Ordering::SeqCst);
+                        ks_warn!(SERVICE_AREA, "auto-start deferred: {e}");
+                        return;
+                    }
+                    ks_debug!(SERVICE_AREA, "auto-start read failed, retrying: {e}");
+                    tokio::time::sleep(AUTO_START_READ_BACKOFF).await;
+                }
+            }
+        };
+        let Some(state) = state else {
             return;
         };
         if state.active_id.is_none() || !state.settings.auto_start {
@@ -237,6 +272,9 @@ impl Service {
         tokio::spawn(async move {
             let mut last_probe = None;
             let mut last_offload_bypass = false;
+            // One warn per outage, not one per tick: a corrupt document would otherwise
+            // repeat the same line every 5 s for as long as it stays broken.
+            let mut state_error_reported = false;
             loop {
                 tokio::time::sleep(WATCHDOG_INTERVAL).await;
                 let state = this.platform.service_state().await.ok();
@@ -263,9 +301,22 @@ impl Service {
                 // Probe at once for a fresh core, every tick while it can't reach the
                 // internet (so recovery shows quickly), and every PROBE_INTERVAL once
                 // it can. Nothing is sent when the user turned the check off.
-                let check = crate::state::read_state_shell_on(&*this.platform)
-                    .await
-                    .is_none_or(|s| s.settings.connectivity_check);
+                //
+                // An unreadable document does not say whether the check is on, and a
+                // probe is a request through the user's server: skip the tick and retry
+                // rather than treat the failure as "enabled". The status frame carries
+                // the failure, so it is not silent.
+                let check = match this.connectivity_check_enabled().await {
+                    Ok(check) => check,
+                    Err(e) => {
+                        if !state_error_reported {
+                            state_error_reported = true;
+                            ks_warn!(STATE_AREA, "connectivity check paused: {e}");
+                        }
+                        continue;
+                    }
+                };
+                state_error_reported = false;
                 if !check {
                     continue;
                 }
@@ -383,26 +434,14 @@ impl Service {
 /// loop that calls it — a missing state just means "no cap known"; a corrupt one
 /// is still logged so it doesn't fail silently.
 pub(super) async fn trim_logs_once(platform: &dyn Platform) {
-    let doc = match crate::fsjson::try_read_json::<serde_json::Value>(
-        platform,
-        &platform.paths().app_state,
-    )
-    .await
-    {
-        Ok(doc) => doc,
+    // The settings-only projection, not a raw parse: it validates the schema stamp
+    // before the ladder can clamp a newer document, and it survives a corrupt
+    // profiles file — a broken profile list must not stop logs from being trimmed.
+    let state = match crate::state::try_read_state_shell_on(platform).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
         Err(e) => {
-            ks_warn!(STATE_AREA, "{e}");
-            return;
-        }
-    };
-    let Some(mut doc) = doc else {
-        return;
-    };
-    kasumi_core::migrate::migrate_app_state(&mut doc);
-    let state: kasumi_core::state::AppState = match serde_json::from_value(doc) {
-        Ok(state) => state,
-        Err(e) => {
-            ks_warn!(STATE_AREA, "invalid app-state for log trimming: {e}");
+            ks_warn!(STATE_AREA, "no log cap applied: {e}");
             return;
         }
     };

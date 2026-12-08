@@ -150,7 +150,7 @@ async fn run_cli(platform: Arc<dyn Platform>, args: &[String]) {
     match result {
         Ok(resp) => print_response(resp),
         Err(e) => {
-            print_error(&e.0);
+            print_error(&e.to_string());
             std::process::exit(1);
         }
     }

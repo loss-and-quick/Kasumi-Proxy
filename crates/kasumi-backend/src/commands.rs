@@ -38,15 +38,15 @@ use kasumi_core::route::{
 use kasumi_core::share::export_share_link;
 use kasumi_core::singbox_config::{apply_singbox_cache_file, matches_every_connection};
 use kasumi_core::state::{
-    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule,
-    default_app_state,
+    AdvancedSettings, AppState, DEFAULT_LOG_ROTATE_KB, PortCollision, RoutingRule, StateReadError,
+    StateReadErrorCode, default_app_state,
 };
 
 pub use crate::tls_probe::TlsCertInfo;
 use kasumi_core::sub_policy::safe_provider_link;
-use kasumi_log::ks_warn;
+use kasumi_log::{ks_debug, ks_warn};
 
-use crate::targets::{SUB as SUB_AREA, SYS as AREA};
+use crate::targets::{STATE as STATE_AREA, SUB as SUB_AREA, SYS as AREA};
 
 use crate::fs::{list_names, read_text, write_text};
 use crate::fsjson::{read_json, try_read_json};
@@ -69,20 +69,75 @@ pub fn command_name(command: &Command) -> String {
     }
 }
 
-/// Bad input or a failed operation; transports map it to their error form.
-#[derive(Debug, Clone)]
-pub struct CommandError(pub String);
+/// Bad input or a failed operation; transports send it as `{ code, message }` so the
+/// caller can branch on the code and show the message.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandError {
+    pub code: CommandErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandErrorCode {
+    StateUnreadable,
+    StateSchemaTooNew,
+    RevisionConflict,
+    OutcomeUnknown,
+}
+
+impl fmt::Display for CommandErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            CommandErrorCode::StateUnreadable => "state-unreadable",
+            CommandErrorCode::StateSchemaTooNew => "state-schema-too-new",
+            CommandErrorCode::RevisionConflict => "revision-conflict",
+            CommandErrorCode::OutcomeUnknown => "outcome-unknown",
+        };
+        write!(f, "{name}")
+    }
+}
 
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{} ({})", self.message, self.code)
     }
 }
 
 impl std::error::Error for CommandError {}
 
-fn err(msg: impl Into<String>) -> CommandError {
-    CommandError(msg.into())
+/// A generic failure with no more specific code: the operation's own error, not a
+/// state or conflict classification.
+pub fn err(msg: impl Into<String>) -> CommandError {
+    CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: msg.into(),
+    }
+}
+
+impl CommandError {
+    /// The stored state is from a build that writes a schema this one does not read.
+    pub fn state_schema_too_new(message: impl Into<String>) -> Self {
+        Self {
+            code: CommandErrorCode::StateSchemaTooNew,
+            message: message.into(),
+        }
+    }
+}
+
+/// Map a persisted-state read failure onto the command error code that reaches the
+/// transport. A too-new schema keeps its own code so the UI can tell the user to
+/// update the app; every other read failure is the generic state failure.
+pub(crate) fn state_error(e: StateReadError) -> CommandError {
+    let code = match e.code {
+        StateReadErrorCode::SchemaTooNew => CommandErrorCode::StateSchemaTooNew,
+        _ => CommandErrorCode::StateUnreadable,
+    };
+    CommandError {
+        code,
+        message: e.message,
+    }
 }
 
 /// One client request. The tag `cmd` selects the variant; fields are its inputs.
@@ -445,7 +500,7 @@ pub(crate) async fn check_readiness(
 ) -> Result<ReadinessReport, CommandError> {
     let state = crate::state::try_read_app_state(platform)
         .await
-        .map_err(err)?
+        .map_err(state_error)?
         .unwrap_or_else(default_app_state);
     let srs_dir = platform.paths().srs_dir.to_str().unwrap_or("");
     let mut has_asset = |f| platform.has_asset(f);
@@ -476,7 +531,7 @@ pub async fn dispatch(
             // client-side merge/normalize, mirroring the single Mutate write path).
             let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::State(Box::new(state)))
         }
@@ -601,10 +656,17 @@ pub async fn dispatch(
         }
 
         Command::RotateLogs { max_kb } => {
-            let default_kb = crate::state::read_state_shell_on(platform)
-                .await
-                .map(|s| s.settings.log_rotate_max_kb)
-                .unwrap_or(DEFAULT_LOG_ROTATE_KB);
+            // Settings-only reader with a declared fallback: an unreadable document
+            // rotates by the default cap rather than not at all — a log that only grows
+            // is the worse failure, and nothing here is a security or routing policy.
+            let default_kb = match crate::state::try_read_state_shell_on(platform).await {
+                Ok(state) => state.map(|s| s.settings.log_rotate_max_kb),
+                Err(e) => {
+                    ks_debug!(STATE_AREA, "rotating by the default cap: {e}");
+                    None
+                }
+            }
+            .unwrap_or(DEFAULT_LOG_ROTATE_KB);
             let kb = max_kb
                 .map(i64::from)
                 .filter(|&v| v > 0)
@@ -631,7 +693,13 @@ pub async fn dispatch(
                 .service_state()
                 .await
                 .map_err(|e| err(e.to_string()))?;
-            let state = crate::state::read_state_shell_on(platform).await;
+            let state = match crate::state::try_read_state_shell_on(platform).await {
+                Ok(state) => (state, None),
+                Err(e) => {
+                    ks_warn!(STATE_AREA, "status without the saved state: {e}");
+                    (None, Some(e))
+                }
+            };
             let running_id = if service.engine.is_some() {
                 platform.running_profile_id().await
             } else {
@@ -642,12 +710,13 @@ pub async fn dispatch(
             // itself whenever it is up.
             Ok(Response::Status(Box::new(ServiceStatus {
                 service,
-                active_id: state.and_then(|s| s.active_id),
+                active_id: state.0.and_then(|s| s.active_id),
                 running_id,
                 core: String::new(),
                 pending_restart: false,
                 latency_ms: None,
                 latency_checked_at_ms: None,
+                state_error: state.1,
             })))
         }
 
@@ -656,7 +725,7 @@ pub async fn dispatch(
         Command::DumpConfig { profile_id } => {
             let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .ok_or_else(|| err("app-state not found"))?;
             let built = build_profile_config(platform, &state, &profile_id)?;
             let text =
@@ -754,7 +823,7 @@ pub async fn dispatch(
         Command::ResolveRequestIdentity { sub_id, input } => {
             let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_else(default_app_state);
             let sub = sub_id
                 .as_deref()
@@ -785,7 +854,7 @@ pub async fn dispatch(
         Command::ChainCandidates { profile } => {
             let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_default();
             Ok(Response::ProfileIds(chain_candidates(&profile, &profiles)))
         }
@@ -793,7 +862,7 @@ pub async fn dispatch(
         Command::ChainConflicts { profile } => {
             let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_default();
             Ok(Response::HopConflicts(chain_conflicts(&profile, &profiles)))
         }
@@ -809,7 +878,7 @@ pub async fn dispatch(
         Command::ResolveRoutes => {
             let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::RouteAssignments(resolve_route_assignments(
                 &state,
@@ -819,7 +888,7 @@ pub async fn dispatch(
         Command::SubOwnership { sub_id } => {
             let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_else(default_app_state);
             Ok(Response::SubOwnership(
                 kasumi_core::mutate::sub_ownership_info(&state, &sub_id),
@@ -829,14 +898,14 @@ pub async fn dispatch(
         Command::ResolveCores { profiles } => {
             let settings = crate::state::try_read_state_shell_on(platform)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .map(|s| s.settings)
                 .unwrap_or_default();
             // The given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
             let stored: Vec<Profile> = try_read_json(platform, &paths.profiles)
                 .await
-                .map_err(err)?
+                .map_err(state_error)?
                 .unwrap_or_default();
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
@@ -845,22 +914,19 @@ pub async fn dispatch(
 
         Command::Ping { profile_id } => crate::jobs::run_ping(platform, state_write, &profile_id)
             .await
-            .map(Response::Ping)
-            .map_err(err),
+            .map(Response::Ping),
         // A test-core start failure surfaces as a WS error (ok:false); `Ok(None)`
         // still means "core ran, server unreachable" — a normal no-result.
         Command::RealPing { profile_id } => {
             crate::jobs::run_real_ping(platform, state_write, &profile_id)
                 .await
                 .map(Response::Ping)
-                .map_err(err)
         }
         Command::SpeedTest { profile_id } => {
             crate::jobs::run_speed_test(platform, state_write, &profile_id)
                 .await
                 .map(Response::Speed)
         }
-        .map_err(err),
         Command::CheckReadiness { profile_id } => {
             let report = check_readiness(platform, profile_id.as_deref()).await?;
             Ok(Response::Readiness(Box::new(report)))
@@ -903,7 +969,7 @@ pub(crate) async fn run_mutation(
 ) -> Result<AppState, CommandError> {
     let prev = crate::state::try_read_app_state(platform)
         .await
-        .map_err(err)?
+        .map_err(state_error)?
         .unwrap_or_else(default_app_state);
     let mut next =
         kasumi_core::mutate::run_mutation_in_memory(&prev, intent, platform.supports_proxy_modes())
@@ -997,7 +1063,7 @@ mod tests {
         let err = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
             .await
             .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
 
         let (p, _d) = TestPlatform::new();
         crate::fs::write_text(&p, &p.paths().app_state, "{}")
@@ -1009,7 +1075,48 @@ mod tests {
         let err = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
             .await
             .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_state_carries_the_schema_code_the_ui_branches_on() {
+        let (p, _d) = TestPlatform::new();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc["schemaVersion"] = serde_json::json!(kasumi_core::migrate::SCHEMA_VERSION + 1);
+        crate::fsjson::write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+
+        let err = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
+            .await
+            .unwrap_err();
+        // The UI has to tell "update the app" apart from "the file is broken"; the
+        // message alone would force it to match text.
+        assert_eq!(err.code, CommandErrorCode::StateSchemaTooNew);
+
+        // And the wire form keeps both fields, so no transport has to re-derive them.
+        let wire = serde_json::to_value(&err).unwrap();
+        assert_eq!(wire["code"], "stateSchemaTooNew");
+        assert!(wire["message"].as_str().unwrap().contains("newer"));
+    }
+
+    #[tokio::test]
+    async fn status_still_answers_while_the_state_is_unreadable() {
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
+            .await
+            .unwrap();
+
+        // Status drives the whole UI shell and the Stop button. It reads the settings
+        // projection best-effort: an unreadable file costs the active id, not the view.
+        let Response::Status(status) =
+            dispatch(&p, &crate::state::StateWriteLock::new(), Command::Status)
+                .await
+                .unwrap()
+        else {
+            panic!("status must answer with unreadable state")
+        };
+        assert!(status.active_id.is_none());
     }
 
     #[tokio::test]
@@ -1038,8 +1145,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
-        assert!(!err.0.contains("app-state not found"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+        assert!(!err.message.contains("app-state not found"), "{err}");
 
         let err = dispatch(
             &p,
@@ -1050,8 +1157,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
-        assert!(!err.0.contains("app-state not found"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+        assert!(!err.message.contains("app-state not found"), "{err}");
     }
 
     #[tokio::test]
@@ -1146,12 +1253,12 @@ mod tests {
             "https://localhost/",
         ] {
             let e = open(url).await.unwrap_err();
-            assert!(e.0.contains("refusing"), "{url}: {e}");
+            assert!(e.message.contains("refusing"), "{url}: {e}");
         }
         // A public link passes the check and reaches the platform, which has no
         // browser in tests.
         let e = open("https://example.org/renew").await.unwrap_err();
-        assert!(e.0.contains("not supported"), "{e}");
+        assert!(e.message.contains("not supported"), "{e}");
     }
 
     #[tokio::test]
@@ -1262,7 +1369,7 @@ mod tests {
         let e = run_mutation(&p, &set(clashing.clone()), &write)
             .await
             .unwrap_err();
-        assert_eq!(e.0, "the SOCKS and HTTP ports are both 10808");
+        assert_eq!(e.message, "the SOCKS and HTTP ports are both 10808");
         // Nothing was written.
         let Response::State(state) =
             dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
@@ -1338,7 +1445,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(e.0.contains("must be dispatched through the Service"));
+        assert!(e.message.contains("must be dispatched through the Service"));
     }
 
     #[tokio::test]
@@ -1572,7 +1679,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(e.0.contains("profile not found"));
+        assert!(e.message.contains("profile not found"));
     }
 
     const NAIVE_LINK: &str = "naive+https://u:p@n.example:443#Naive";
@@ -1645,7 +1752,11 @@ mod tests {
         state.profiles = vec![naive.clone(), exit.clone()];
         for id in [naive.meta().id.clone(), exit.meta().id.clone()] {
             let e = build_profile_config(&p, &state, &id).unwrap_err();
-            assert!(e.0.contains("Naive isn't available on Android"), "{}", e.0);
+            assert!(
+                e.message.contains("Naive isn't available on Android"),
+                "{}",
+                e.message
+            );
         }
     }
 
@@ -1684,7 +1795,7 @@ mod tests {
 
         // The id that exists only on disk is unknown to the snapshot.
         let err = build_profile_config(&p, &mem_state, &disk_id).unwrap_err();
-        assert!(err.0.contains("profile not found"), "{}", err.0);
+        assert!(err.message.contains("profile not found"), "{}", err.message);
     }
 
     #[tokio::test]
@@ -1796,7 +1907,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.0
+            err.message
                 .contains("tuic share links do not support TLS pinning"),
             "{err:?}"
         );
@@ -1814,7 +1925,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.0
+            err.message
                 .contains("naive share links do not support TLS pinning"),
             "{err:?}"
         );
@@ -1833,7 +1944,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.0
+            err.message
                 .contains("vless share links do not support public key (SPKI) pinning"),
             "{err:?}"
         );
@@ -1978,7 +2089,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("profiles.json"), "{err}");
+        assert!(err.message.contains("profiles.json"), "{err}");
         let err = dispatch(
             &p,
             &lock,
@@ -1988,7 +2099,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("profiles.json"), "{err}");
+        assert!(err.message.contains("profiles.json"), "{err}");
     }
 
     #[tokio::test]
@@ -2001,7 +2112,7 @@ mod tests {
         let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
             .await
             .unwrap_err();
-        assert!(err.0.contains("profiles.json"), "{err}");
+        assert!(err.message.contains("profiles.json"), "{err}");
 
         let (p, _d) = TestPlatform::new();
         let lock = crate::state::StateWriteLock::new();
@@ -2011,7 +2122,7 @@ mod tests {
         let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
             .await
             .unwrap_err();
-        assert!(err.0.contains("app-state.json"), "{err}");
+        assert!(err.message.contains("app-state.json"), "{err}");
     }
 
     #[tokio::test]
@@ -2228,7 +2339,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.0, "invalid filename");
+        assert_eq!(e.message, "invalid filename");
     }
 
     #[test]
@@ -2479,11 +2590,9 @@ mod tests {
         let Response::ProfileIssues(issues) = res else {
             panic!("expected ProfileIssues response");
         };
-        assert!(
-            issues
-                .iter()
-                .any(|i| i.field == "remarks" && i.issue == ProfileValidationIssue::RemarksRequired)
-        );
+        assert!(issues
+            .iter()
+            .any(|i| i.field == "remarks" && i.issue == ProfileValidationIssue::RemarksRequired));
     }
 
     #[tokio::test]
@@ -2883,7 +2992,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("dup-id"), "{err}");
+        assert!(err.message.contains("dup-id"), "{err}");
 
         let mut replacement = default_app_state();
         let mut r1 = vless();
@@ -2900,7 +3009,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("r-dup"), "{err}");
+        assert!(err.message.contains("r-dup"), "{err}");
 
         let err = run_mutation(
             &p,
@@ -2913,7 +3022,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("dup-id"), "{err}");
+        assert!(err.message.contains("dup-id"), "{err}");
 
         let mut backup = default_app_state();
         let mut b1 = vless();
@@ -2933,9 +3042,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("b-dup"), "{err}");
+        assert!(err.message.contains("b-dup"), "{err}");
 
-        let stored = crate::state::read_app_state(&p).await.unwrap();
+        let stored = crate::state::read_app_state_or_skip(&p).await.unwrap();
         assert_eq!(stored.profiles.len(), 1);
         assert_eq!(stored.profiles[0].meta().group_id, "g-main");
     }
@@ -2971,7 +3080,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
         assert_eq!(
             crate::fs::read_text(&p, &p.paths().profiles).await.unwrap(),
             corrupt_profiles
@@ -3003,7 +3112,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
         assert_eq!(
             crate::fs::read_text(&p, &p.paths().app_state)
                 .await
@@ -3049,7 +3158,7 @@ mod tests {
         assert_eq!(g.sub_id.as_deref(), Some("s1"));
         assert_eq!(created.subscriptions[0].group_id.as_deref(), Some("g-prov"));
 
-        let persisted = crate::state::read_app_state(&p).await.unwrap();
+        let persisted = crate::state::read_app_state_or_skip(&p).await.unwrap();
         let persisted_g = persisted.groups.iter().find(|g| g.id == "g-prov").unwrap();
         assert_eq!(persisted_g.sub_id.as_deref(), Some("s1"));
 
@@ -3202,7 +3311,7 @@ mod tests {
             );
             // The next step reads what was persisted, not the reply.
             assert_eq!(
-                crate::state::read_app_state(&p).await.unwrap(),
+                crate::state::read_app_state_or_skip(&p).await.unwrap(),
                 harness,
                 "step {step} persisted a state the harness does not produce"
             );
@@ -3212,7 +3321,7 @@ mod tests {
         // owns it yet, and reuse by name does not claim it back: the saved subscription
         // points at a group that does not name it. Both paths agree on that, so the
         // assertions above hold either way.
-        let after = crate::state::read_app_state(&p).await.unwrap();
+        let after = crate::state::read_app_state_or_skip(&p).await.unwrap();
         let group = after.groups.iter().find(|g| g.id == "g-prov").unwrap();
         assert_eq!(group.sub_id, None, "the clear must survive the second save");
         assert_eq!(
@@ -3335,7 +3444,7 @@ mod tests {
             crate::state::seed_app_state(&p, &initial).await.unwrap();
 
             if let Some(check) = &case.expected_sub_ownership {
-                let actual = crate::state::read_app_state(&p).await.unwrap();
+                let actual = crate::state::read_app_state_or_skip(&p).await.unwrap();
                 assert_eq!(
                     kasumi_core::mutate::owned_group_left_empty(&actual, &check.sub_id),
                     check.expected.empty_owned_group,
@@ -3358,16 +3467,17 @@ mod tests {
                     .err()
                     .unwrap_or_else(|| panic!("expected error in case: {}", case.name));
                 assert!(
-                    err.0.contains(expected_err),
+                    err.message.contains(expected_err),
                     "error mismatch in case {}: got {:?}, expected substring {:?}",
                     case.name,
-                    err.0,
+                    err.message,
                     expected_err
                 );
                 continue;
             }
-            let actual = result
-                .unwrap_or_else(|e| panic!("unexpected error in case {}: {}", case.name, e.0));
+            let actual = result.unwrap_or_else(|e| {
+                panic!("unexpected error in case {}: {}", case.name, e.message)
+            });
             let expected = build_state(
                 case.expected
                     .as_ref()

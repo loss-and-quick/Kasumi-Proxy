@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use kasumi_core::data_path_state::DataPathState;
+use kasumi_core::state::StateReadError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -160,7 +161,12 @@ pub mod os {
         match serde_json::from_slice(&bytes) {
             Ok(value) => Some(value),
             Err(e) => {
-                kasumi_log::ks_warn!(AREA, "{} is not valid JSON: {e}", path.display());
+                kasumi_log::ks_warn!(
+                    AREA,
+                    "{} is not valid JSON: {}",
+                    path.display(),
+                    super::describe_serde_error(&e)
+                );
                 None
             }
         }
@@ -312,23 +318,93 @@ pub async fn fail_data_path(
     anyhow::bail!("{reason}")
 }
 
+/// A serde failure with untrusted values taken out. serde renders a type error as
+/// `invalid type: string "the-value", expected u16`, and that value comes straight
+/// out of the document, where a field can hold a password, a UUID or a subscription
+/// URL. An `unknown variant` is the same problem from the other direction: it is a tag
+/// this build does not know, sent by a client that may have put anything there, so it
+/// cannot be told apart from a token that happens to be alphanumeric. What survives is
+/// the diagnosis — the file, the expected type and the list of accepted variants, the
+/// position — plus a field *name*, which is schema, not stored data.
+pub fn describe_serde_error(e: &serde_json::Error) -> String {
+    let raw = e.to_string();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    let mut value_taken = false;
+    while let Some(at) = rest.find(['"', '`']) {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let quote = tail.as_bytes()[0];
+        let after = &tail[1..];
+        // serde quotes the offending value after `invalid type:`/`invalid value:` — with
+        // its type in between (`integer `7``, `string "abc"`) — the unrecognised tag
+        // after `unknown variant`, and the schema name after `missing field`/`unknown
+        // field`/`duplicate field` or in the `expected …` list. Only the first quoted
+        // span of a value clause is the value; everything else is schema.
+        let redact = !value_taken
+            && (out.contains("invalid type: ")
+                || out.contains("invalid value: ")
+                || out.contains("unknown variant "));
+        let Some(end) = closing_quote(after, quote) else {
+            // A span this message never closes is the value itself, cut short.
+            out.push(quote as char);
+            out.push('\u{2026}');
+            return out;
+        };
+        if redact {
+            value_taken = true;
+            out.push(quote as char);
+            out.push('\u{2026}');
+            out.push(quote as char);
+        } else {
+            out.push_str(&tail[..end + 2]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the quoted span opened at `body` closes. serde prints a value with its escapes
+/// intact (`string "s\"ecret"`), so a backslash skips the byte after it: a quote inside
+/// the value must not end the span early and leave the rest of the value outside it.
+fn closing_quote(body: &str, quote: u8) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Parse `path` into `T`, distinguishing a missing file (`Ok(None)`) from an I/O
-/// or JSON parse failure (`Err`).
+/// failure, a document that is not JSON, and one that is JSON of the wrong shape.
+/// The codes let a caller fail closed without reading message text.
 pub async fn try_read_json<T: DeserializeOwned>(
     platform: &dyn Platform,
     path: impl AsRef<Path>,
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>, StateReadError> {
     let path = path.as_ref();
     let Some(bytes) = platform
         .read_file(path)
         .await
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        .map_err(|e| StateReadError::unreadable(path, e.to_string()))?
     else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+        if e.is_syntax() || e.is_eof() {
+            // Syntax errors report a position, not a value; the redactor is a no-op here
+            // and keeps that true if serde ever starts quoting what it choked on.
+            StateReadError::not_json(path, describe_serde_error(&e))
+        } else {
+            StateReadError::wrong_shape(path, describe_serde_error(&e))
+        }
+    })
 }
 
 /// Parse `path` into `T`, or `None` if it's missing or not valid JSON for `T`. A
@@ -350,7 +426,12 @@ pub async fn read_json<T: DeserializeOwned>(
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(e) => {
-            kasumi_log::ks_warn!(AREA, "{} is not valid JSON: {e}", path.display());
+            kasumi_log::ks_warn!(
+                AREA,
+                "{} is not valid JSON: {}",
+                path.display(),
+                describe_serde_error(&e)
+            );
             None
         }
     }
@@ -391,6 +472,71 @@ mod tests {
 
     use super::*;
     use crate::testutil::TestPlatform;
+
+    #[test]
+    fn a_serde_value_is_redacted_and_a_field_name_is_not() {
+        // The shapes serde actually renders, each built from a real parse so the test
+        // fails if serde's wording changes under us.
+        let value = serde_json::from_str::<std::collections::BTreeMap<String, u16>>(
+            r#"{"localSocksPort":"s3cret-pw"}"#,
+        )
+        .unwrap_err();
+        let shown = describe_serde_error(&value);
+        assert!(!shown.contains("s3cret-pw"), "{shown}");
+        assert!(shown.contains("invalid type: string"), "{shown}");
+        assert!(shown.contains("expected u16"), "{shown}");
+
+        let value =
+            serde_json::from_str::<std::collections::BTreeMap<String, u8>>(r#"{"port":300}"#)
+                .unwrap_err();
+        let shown = describe_serde_error(&value);
+        assert!(!shown.contains("300"), "{shown}");
+
+        // A value containing a quote is printed with its escape intact; the span must
+        // not end at that inner quote and leave the rest of the value outside it.
+        let value = serde_json::from_str::<std::collections::BTreeMap<String, u16>>(
+            r#"{"localSocksPort":"s\"ecret-tail"}"#,
+        )
+        .unwrap_err();
+        let shown = describe_serde_error(&value);
+        for leaked in ["ecret-tail", "ecret"] {
+            assert!(!shown.contains(leaked), "leaked {leaked:?} in {shown}");
+        }
+        assert!(shown.contains("expected u16"), "{shown}");
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Named {
+            #[allow(dead_code)]
+            remarks: String,
+        }
+        let missing = serde_json::from_str::<Named>("{}").unwrap_err();
+        let shown = describe_serde_error(&missing);
+        // A field name is schema, not stored data: it is what makes the error useful.
+        assert!(shown.contains("remarks"), "{shown}");
+
+        // An unknown tag is untrusted input and cannot be told apart from a token, so
+        // it never comes back; the accepted list is what makes the error diagnosable.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Tag {
+            #[allow(dead_code)]
+            Status,
+        }
+        for value in [
+            "noSuchCommand",
+            "s3cretpw",
+            "https://sub.example/secret-token",
+            "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+            "s3cret pw",
+        ] {
+            let unknown =
+                serde_json::from_str::<Tag>(&serde_json::to_string(value).unwrap()).unwrap_err();
+            let shown = describe_serde_error(&unknown);
+            assert!(!shown.contains(value), "leaked {value:?} in {shown}");
+            assert!(shown.contains("unknown variant"), "{shown}");
+            assert!(shown.contains("expected `status`"), "{shown}");
+        }
+    }
 
     #[tokio::test]
     async fn read_missing_or_garbage_is_none() {
@@ -440,7 +586,7 @@ mod tests {
         let err = try_read_json::<serde_json::Value>(&platform, &p)
             .await
             .unwrap_err();
-        assert!(err.contains("cannot read"), "{err}");
+        assert!(err.message.contains("cannot read"), "{err}");
     }
 
     #[tokio::test]

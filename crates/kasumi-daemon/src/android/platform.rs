@@ -2,7 +2,6 @@
 //! owning only the OS-specific parts — routing, sysctl locks, `/dev/net/tun`, and
 //! the per-uid app filter.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -206,11 +205,19 @@ async fn set_failed(reason: &str) {
     mark_data_path_failed(DATA_PATH_STATE_FILE, reason).await;
 }
 
+/// The saved advanced settings, or `None` when they are absent or unreadable. This is
+/// the fail-visible projection: no caller substitutes a default policy for `None` — a
+/// start fails, and the tethering watcher keeps the last policy it could read.
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
     let path = backend_paths().app_state;
-    let settings = kasumi_backend::state::read_state_shell(&path)
-        .await
-        .map(|s| s.settings);
+    let settings = match kasumi_backend::state::try_read_state_shell(&path).await {
+        Ok(state) => state.map(|s| s.settings),
+        Err(e) => {
+            // A coded failure, not a guess: the caller decides what to do without it.
+            ks_warn!(AREA, "app-state is unreadable: {e}");
+            None
+        }
+    };
     // The tethering watcher polls this every few seconds: warn once per
     // corruption, not once per poll. A successful read re-arms the warning.
     static WARNED_UNREADABLE: AtomicBool = AtomicBool::new(false);
@@ -232,19 +239,13 @@ pub(super) async fn read_settings() -> Option<AdvancedSettings> {
     settings
 }
 
-async fn read_app_filter() -> AppFilter {
-    match read_settings().await {
-        Some(s) => AppFilter {
-            capture_mode: s.app_capture_mode,
-            entries: s.app_filter,
-            strict: s.strict_route,
-        },
-        None => AppFilter {
-            capture_mode: Default::default(),
-            entries: BTreeMap::new(),
-            strict: false,
-        },
-    }
+async fn read_app_filter() -> Option<AppFilter> {
+    let settings = read_settings().await?;
+    Some(AppFilter {
+        capture_mode: settings.app_capture_mode,
+        entries: settings.app_filter,
+        strict: settings.strict_route,
+    })
 }
 
 pub(super) async fn read_iface(file: &str) -> Option<String> {
@@ -256,7 +257,7 @@ pub(super) async fn read_iface(file: &str) -> Option<String> {
 
 /// (Re)install the per-app guards for the running data path: its local proxy
 /// ports and the tun devices it brought up (see `routing::guard_rules`).
-async fn refresh_guards(ports: &LocalPorts) {
+async fn refresh_guards(filter: &AppFilter, ports: &LocalPorts) {
     let ports = [ports.socks, ports.http, ports.force];
     let tun = read_iface(TUN_IFACE_FILE).await;
     let tun2 = read_iface(TUN2_IFACE_FILE).await;
@@ -264,7 +265,7 @@ async fn refresh_guards(ports: &LocalPorts) {
         .into_iter()
         .flatten()
         .collect();
-    apply_guards(&read_app_filter().await, &ports, &tuns).await;
+    apply_guards(filter, &ports, &tuns).await;
 }
 
 async fn ensure_tun_node() {
@@ -368,6 +369,7 @@ async fn bring_up_external_tun(
     platform: &dyn Platform,
     plan: &DataPathPlan,
     ext: &ExternalTun,
+    resolved: &AppFilter,
 ) -> anyhow::Result<()> {
     let mut ifaces = Vec::new();
     for h in plan.helpers() {
@@ -411,7 +413,14 @@ async fn bring_up_external_tun(
             entries: f.entries.clone(),
             strict: f.strict,
         },
-        None => read_app_filter().await,
+        // A host that does not route apps by uid leaves the filter out of the plan;
+        // the start resolved it from the saved settings already, so use that rather
+        // than guessing at capture-everything.
+        None => AppFilter {
+            capture_mode: resolved.capture_mode,
+            entries: resolved.entries.clone(),
+            strict: resolved.strict,
+        },
     };
     let rs = RoutingState {
         tun_iface,
@@ -469,9 +478,17 @@ async fn start_inner(
     }
     let native = matches!(plan.tun, TunPlan::Native { .. });
 
+    // The per-app capture policy, resolved once: the guards below and the external-tun
+    // routing both name the bypassed/forced uids from it. Without it there is no
+    // honest guard set to install — rebuilding from an empty filter would silently
+    // drop the user's carve-outs — so the start fails closed instead.
+    let Some(filter) = read_app_filter().await else {
+        return fail("cannot read the per-app capture policy").await;
+    };
+
     let cfg_text = read_text(cfg).await.unwrap_or_default();
     if let Err(e) = validate_geo_assets(platform, plan.engine, &cfg_text).await {
-        return fail(&e.0).await;
+        return fail(&e.message).await;
     }
 
     if plan.engine == CoreEngine::SingBox {
@@ -521,7 +538,7 @@ async fn start_inner(
         // An external tun engine needs a userspace tun + helper + manual routing;
         // a native sing-box auto_routes its own tun.
         if let TunPlan::External(ext) = &plan.tun {
-            bring_up_external_tun(platform, plan, ext).await?;
+            bring_up_external_tun(platform, plan, ext, &filter).await?;
         }
 
         if verify_core_alive(core_pid, bin, 6, Duration::from_millis(250)).await {
@@ -557,7 +574,7 @@ async fn start_inner(
     // own iptables during startup and shells `iptables` without `-w`. Another holder
     // of the global xtables.lock (netd) can still fail that start; the loop above
     // retries it.
-    refresh_guards(&plan.ports).await;
+    refresh_guards(&filter, &plan.ports).await;
     // Hotspot / tethering clients, if the user asked for them (watches the setting
     // and the tethering interfaces for as long as the data path runs).
     start_tether_watcher(if native {
@@ -717,7 +734,10 @@ impl Platform for AndroidPlatform {
         let rs = RoutingState {
             tun_iface: read_iface(TUN_IFACE_FILE).await,
             tun2_iface: read_iface(TUN2_IFACE_FILE).await,
-            filter: read_app_filter().await,
+            // Teardown removes every rule it installed; an unreadable filter only costs
+            // the per-app ones it would have named, and refusing to tear down would
+            // leave the proxy running. Nothing is captured with it either way.
+            filter: read_app_filter().await.unwrap_or_default(),
             socks_port: read_state()
                 .await
                 .map(|d| d.socks_port)

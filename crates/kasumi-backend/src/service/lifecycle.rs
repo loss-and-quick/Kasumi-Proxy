@@ -7,7 +7,7 @@ use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
 use kasumi_core::data_path_plan::DataPathPlan;
 use kasumi_core::state::{AppState, ProxyMode};
 
-use crate::commands::{self, CommandError, Response};
+use crate::commands::{self, CommandError, Response, err};
 use crate::lifecycle::resolve_and_write_config;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
@@ -50,14 +50,14 @@ impl Service {
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
         {
             let _g = self.serialize.lock().await;
-            self.run_lifecycle(lc).await.map_err(CommandError)?;
+            self.run_lifecycle(lc).await?;
         }
         self.emit_status().await;
         Ok(Response::Ok)
     }
 
     /// The lifecycle switch, run without the lock (the caller holds the one).
-    pub(super) async fn run_lifecycle(&self, cmd: LifecycleCmd) -> Result<(), String> {
+    pub(super) async fn run_lifecycle(&self, cmd: LifecycleCmd) -> Result<(), CommandError> {
         // One record per lifecycle command, before anything can fail: the funnel
         // every start, stop, restart and auto-update passes through, and the only
         // place that knows which profile and mode were asked for.
@@ -88,7 +88,7 @@ impl Service {
                         keep_service_state: true,
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| err(e.to_string()))?;
                 // Nothing runs until the new start lands, so nothing can be stale:
                 // an edit made just before (a profile switch) or during this start
                 // must not raise "restart to apply" over the restart itself.
@@ -104,7 +104,7 @@ impl Service {
                     Err(e) => {
                         // blocked stays true: the OS proxy is already cleared and no
                         // data path is running.
-                        return Err(e.0);
+                        return Err(e);
                     }
                 };
                 ks_info!(
@@ -130,7 +130,7 @@ impl Service {
                     }
                     drop(blocked);
                     self.note_data_path_stopped();
-                    return Err(e.to_string());
+                    return Err(err(e.to_string()));
                 }
                 // With the data-path up, align the OS proxy with the mode (set for
                 // system/pac, cleared otherwise — covers mode switches).
@@ -194,7 +194,7 @@ impl Service {
                 self.platform
                     .stop_data_path(StopDataPath::default())
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| err(e.to_string()))?;
                 // Only once the data path is down: drop the running-config baseline
                 // and clear the stale-assets flag.
                 self.note_data_path_stopped();
@@ -244,7 +244,7 @@ impl Service {
     async fn settle_pending_restart(&self) {
         let action = {
             let _g = self.state_write.lock().await;
-            let Some(state) = crate::state::read_app_state(&*self.platform).await else {
+            let Some(state) = crate::state::read_app_state_or_skip(&*self.platform).await else {
                 return;
             };
             self.refresh_pending_restart(&state).await
@@ -398,16 +398,24 @@ impl Service {
 #[async_trait::async_trait]
 impl LifecycleControl for Service {
     async fn start(&self, profile_id: Option<String>) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::Start(profile_id)).await
+        self.run_lifecycle(LifecycleCmd::Start(profile_id))
+            .await
+            .map_err(|e| e.message)
     }
     async fn stop(&self) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::Stop).await
+        self.run_lifecycle(LifecycleCmd::Stop)
+            .await
+            .map_err(|e| e.message)
     }
     async fn restart(&self, profile_id: Option<String>) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::Restart(profile_id)).await
+        self.run_lifecycle(LifecycleCmd::Restart(profile_id))
+            .await
+            .map_err(|e| e.message)
     }
     async fn reload_app_filter(&self) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::ReloadAppFilter).await
+        self.run_lifecycle(LifecycleCmd::ReloadAppFilter)
+            .await
+            .map_err(|e| e.message)
     }
     async fn running_profile_id(&self) -> Option<String> {
         Service::running_profile_id(self)

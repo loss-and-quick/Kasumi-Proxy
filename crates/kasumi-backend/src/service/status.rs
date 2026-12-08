@@ -13,6 +13,7 @@ use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
 use kasumi_log::{Area, ks_debug, ks_warn};
 
 const PLATFORM_AREA: Area = Area::new("kasumi::platform");
+const STATE_AREA: Area = Area::new("kasumi::state");
 const NET_AREA: Area = Area::new("kasumi::net");
 
 use super::Service;
@@ -71,8 +72,23 @@ impl Service {
                 return None;
             }
         };
-        let state = crate::state::read_state_shell_on(&*self.platform).await;
-        let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
+        // Status is answered from process truth, so an unreadable saved state does not
+        // stop it: the state-derived parts fall away and the failure itself is reported
+        // in `state_error`, so a client can tell "nothing selected" from "cannot read".
+        let (state, state_error) =
+            match crate::state::try_read_state_shell_on(&*self.platform).await {
+                Ok(state) => (state, None),
+                Err(e) => {
+                    ks_warn!(STATE_AREA, "status without the saved state: {e}");
+                    (None, Some(e))
+                }
+            };
+        // The check is unknown when the document cannot be read. Assume it is on, so a
+        // running core is not called Connected without a probe that actually landed.
+        let check = state
+            .as_ref()
+            .map(|s| s.settings.connectivity_check)
+            .unwrap_or(true);
         let active_id = state.and_then(|s| s.active_id);
         // A core that outlived the process which started it leaves no in-memory
         // baseline here: what it dials is then whatever the data-path record says it
@@ -135,6 +151,7 @@ impl Service {
                 || self.assets_stale.load(Ordering::SeqCst),
             latency_ms,
             latency_checked_at_ms,
+            state_error,
         })
     }
 
@@ -152,7 +169,17 @@ impl Service {
             Ok(p) if p.running => p,
             _ => return Connectivity::Unknown,
         };
-        let state = crate::state::read_state_shell_on(&*self.platform).await;
+        // The probe itself is user-visible either way (the ping tap, or the watchdog
+        // gating it), so an unreadable document falls back to the default delay URL and
+        // timeout instead of silently measuring nothing. Only settings are involved —
+        // no probe runs "because the read failed".
+        let state = match crate::state::try_read_state_shell_on(&*self.platform).await {
+            Ok(state) => state,
+            Err(e) => {
+                ks_debug!(STATE_AREA, "probing with default URL and timeout: {e}");
+                None
+            }
+        };
         let url = state
             .as_ref()
             .and_then(|s| s.settings.delay_test_url.clone())
@@ -229,9 +256,15 @@ impl Service {
     async fn probed_profile(&self) -> Option<String> {
         match self.running_profile_id() {
             Some(id) => Some(id),
-            None => crate::state::read_state_shell_on(&*self.platform)
-                .await
-                .and_then(|s| s.active_id),
+            // The verdict then names no profile, which status reads as "says nothing
+            // about the active one" — the conservative answer, not a guessed profile.
+            None => match crate::state::try_read_state_shell_on(&*self.platform).await {
+                Ok(state) => state.and_then(|s| s.active_id),
+                Err(e) => {
+                    ks_debug!(STATE_AREA, "probe verdict names no profile: {e}");
+                    None
+                }
+            },
         }
     }
 

@@ -19,7 +19,7 @@ use kasumi_core::singbox_config::build_singbox_bridge_config;
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config};
+use crate::commands::{CommandError, build_profile_config, err, state_error};
 use crate::fs::{
     create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
     write_text,
@@ -120,8 +120,8 @@ pub async fn resolve_and_write_config(
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
         None => crate::state::try_read_app_state(platform).await,
     }
-    .map_err(CommandError)?
-    .ok_or_else(|| CommandError("app-state not found".to_owned()))?;
+    .map_err(state_error)?
+    .ok_or_else(|| err("app-state not found"))?;
     let id = profile_id
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -139,12 +139,11 @@ pub async fn resolve_and_write_config(
         CoreEngine::SingBox => &paths.singbox_config,
         CoreEngine::Xray => &paths.xray_config,
     };
-    let cfg_text =
-        serde_json::to_string_pretty(&built.config).map_err(|e| CommandError(e.to_string()))?;
+    let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
     validate_geo_assets(platform, engine, &cfg_text).await?;
     write_text_atomic(platform, cfg_path, &cfg_text)
         .await
-        .map_err(|e| CommandError(e.to_string()))?;
+        .map_err(|e| err(e.to_string()))?;
     Ok((built, id))
 }
 
@@ -183,7 +182,7 @@ pub async fn validate_geo_assets(
     if missing.is_empty() {
         return Ok(());
     }
-    Err(CommandError(format!(
+    Err(err(format!(
         "missing required geo asset(s): {}",
         missing.join(", ")
     )))
@@ -646,8 +645,8 @@ mod tests {
             .unwrap();
 
         let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
-        assert!(err.0.contains("not valid JSON"), "{err}");
-        assert!(!err.0.contains("app-state not found"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+        assert!(!err.message.contains("app-state not found"), "{err}");
     }
 
     #[test]
@@ -821,7 +820,7 @@ mod tests {
         let err = validate_geo_assets(&p, CoreEngine::Xray, cfg)
             .await
             .unwrap_err();
-        assert!(err.0.contains("geosite.dat"));
+        assert!(err.message.contains("geosite.dat"));
 
         // When present, succeeds.
         std::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo").unwrap();
@@ -868,7 +867,7 @@ mod tests {
             .unwrap();
 
         let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
-        assert!(err.0.contains("geosite.dat"));
+        assert!(err.message.contains("geosite.dat"));
 
         // If the geo file exists, it succeeds.
         tokio::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo")

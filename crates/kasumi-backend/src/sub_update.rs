@@ -48,6 +48,8 @@ use crate::net::{
 };
 use crate::platform::Platform;
 use crate::state::{StateWriteLock, try_read_app_state};
+
+use crate::commands::{CommandError, err, state_error};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::targets::SUB as AREA;
@@ -193,12 +195,13 @@ pub(crate) async fn update_subscription(
     state_write: &StateWriteLock,
     cookies: &Arc<SubCookies>,
     sub_id: &str,
-) -> Result<AppState, String> {
+) -> Result<AppState, CommandError> {
     let state = try_read_app_state(platform)
-        .await?
-        .ok_or_else(|| "no app state".to_string())?;
+        .await
+        .map_err(state_error)?
+        .ok_or_else(|| err("no app state"))?;
     let Some(sub) = state.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
-        return Err(format!("subscription not found: {sub_id}"));
+        return Err(err(format!("subscription not found: {sub_id}")));
     };
 
     if sub.url.trim().is_empty() {
@@ -234,8 +237,9 @@ pub(crate) async fn update_subscription(
                 Ok(None) => {
                     let _write = state_write.lock().await;
                     try_read_app_state(platform)
-                        .await?
-                        .ok_or_else(|| "state unavailable after apply".to_string())
+                        .await
+                        .map_err(state_error)?
+                        .ok_or_else(|| err("state unavailable after apply"))
                 }
                 Err(e) => Err(e),
             }
@@ -251,12 +255,12 @@ async fn record_and_reload(
     state_write: &StateWriteLock,
     sub_id: &str,
     e: SubFetchError,
-) -> Result<AppState, String> {
+) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
         record_error(platform, state_write, sub_id, &e).await
     };
-    state.ok_or(e.message)
+    state.ok_or_else(|| err(e.message))
 }
 
 /// A failed update: the message for the log, the kind for the UI to translate.
@@ -574,7 +578,7 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Result<Option<AppState>, String> {
+) -> Result<Option<AppState>, CommandError> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
@@ -583,7 +587,7 @@ async fn apply(
     let current = match try_read_app_state(platform).await {
         Ok(Some(state)) => state,
         Ok(None) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(state_error(e)),
     };
     #[cfg(test)]
     pause_after_state_read(&sub.id).await;
@@ -665,7 +669,7 @@ async fn apply(
             "sub-update {}: persisting state failed: {e}",
             sub.remarks
         );
-        return Err(format!("persisting subscription state failed: {e}"));
+        return Err(err(format!("persisting subscription state failed: {e}")));
     }
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
@@ -813,7 +817,7 @@ async fn record_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{read_app_state, seed_app_state};
+    use crate::state::{read_app_state_or_skip, seed_app_state};
     use crate::testutil::{TestPlatform, http_response, sample_vless, serve, serve_tls};
     use kasumi_core::state::default_app_state;
     use std::sync::Mutex as StdMutex;
@@ -996,7 +1000,7 @@ mod tests {
         )
         .await;
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.subscriptions[0].last_error.is_some());
         assert!(lc.calls.lock().unwrap().is_empty());
     }
@@ -1223,7 +1227,7 @@ mod tests {
         .expect("apply returns the new state");
         assert_eq!(next.subscriptions[0].count, 1);
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.profiles.iter().any(|x| x.meta().id == "fresh"));
         assert!(!after.profiles.iter().any(|x| x.meta().id == "old"));
         // Active belonged to s1, follows the renamed endpoint, config differs, and
@@ -1332,7 +1336,7 @@ mod tests {
         .unwrap()
         .expect("apply returns the new state");
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert_eq!(after.routes[1].profiles, ["fresh"]);
     }
 
@@ -1345,7 +1349,7 @@ mod tests {
         let err = update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "nope")
             .await
             .unwrap_err();
-        assert!(err.contains("subscription not found"));
+        assert!(err.message.contains("subscription not found"));
     }
 
     #[tokio::test]
@@ -1359,8 +1363,8 @@ mod tests {
         let err = update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
             .await
             .unwrap_err();
-        assert!(err.contains("not valid JSON"), "{err}");
-        assert!(!err.contains("no app state"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+        assert!(!err.message.contains("no app state"), "{err}");
     }
 
     #[tokio::test]
@@ -1492,7 +1496,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let (base, requests) = serve_tls(LINK).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         // The test server's certificate is self-signed.
         state.subscriptions[0].allow_insecure = true;
         seed_app_state(&p, &state).await.unwrap();
@@ -1552,7 +1556,7 @@ mod tests {
         phone(&p);
         let (base, requests) = serve(vec![http_response(200, &[], LINK)]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].client = kasumi_core::request_identity::RequestClient::Incy;
         seed_app_state(&p, &state).await.unwrap();
         let after = update(&p).await;
@@ -1598,7 +1602,7 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let (base, requests) = serve(vec![http_response(200, &[], LINK)]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].user_agent = "v2rayNG/1.10.16".into();
         state.subscriptions[0].request.send_hwid = Some(false);
         seed_app_state(&p, &state).await.unwrap();
@@ -1752,7 +1756,7 @@ mod tests {
     }
 
     async fn assert_kept(p: &TestPlatform, error: &str) {
-        let after = read_app_state(p).await.unwrap();
+        let after = read_app_state_or_skip(p).await.unwrap();
         let ids: Vec<&str> = after
             .profiles
             .iter()
@@ -1890,7 +1894,7 @@ mod tests {
         let (base, _) = serve(vec![a, b]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
         update(&p).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].last_updated.clear(); // due again
         seed_app_state(&p, &state).await.unwrap();
         tick(
@@ -1903,7 +1907,7 @@ mod tests {
             &|_| {},
         )
         .await;
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(
             !after.subscriptions[0].last_updated.is_empty(),
             "tick applied"
@@ -1925,7 +1929,11 @@ mod tests {
     }
 
     async fn sub_after(p: &TestPlatform) -> Subscription {
-        read_app_state(p).await.unwrap().subscriptions.remove(0)
+        read_app_state_or_skip(p)
+            .await
+            .unwrap()
+            .subscriptions
+            .remove(0)
     }
 
     #[tokio::test]
@@ -2199,7 +2207,7 @@ mod tests {
 
         // Accepted: the next failure falls back to it.
         let (fb, fb_requests) = serve(vec![http_response(200, &[], LINK)]).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
         seed_app_state(&p, &state).await.unwrap();
         let s = update(&p).await.subscriptions.remove(0);
@@ -2226,7 +2234,7 @@ mod tests {
         .await;
         let (base, _) = serve(vec![http_response(503, &[], b"down")]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
         seed_app_state(&p, &state).await.unwrap();
 
@@ -2257,7 +2265,7 @@ mod tests {
         let body = [LINK, b"happ://routing/off\n"].concat();
         let (base, _) = serve(vec![http_response(200, &[], &body)]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.routes.push(kasumi_core::route::Route {
             id: "sub-route-s1".into(),
             name: "Provider".into(),
@@ -2317,7 +2325,7 @@ mod tests {
         );
         assert_eq!(s.audit.len(), 1);
 
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         let digest = s.pending_changes[0].digest.clone();
         kasumi_core::sub_changes::resolve_changes(&mut state, "s1", &[digest], true, None, "t");
         seed_app_state(&p, &state).await.unwrap();
@@ -2357,7 +2365,7 @@ mod tests {
         let (base, requests) = serve(vec![crate::testutil::STALL.to_vec()]).await;
         let (fb, fb_requests) = serve(vec![http_response(200, &[], LINK)]).await;
         with_old_profile(&p, &format!("{base}/s")).await;
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].request_timeout_secs = Some(50);
         state.subscriptions[0].fallback_url = Some(format!("{fb}/backup"));
         seed_app_state(&p, &state).await.unwrap();
@@ -2396,7 +2404,7 @@ mod tests {
         let url = format!("{base}/s");
         with_old_profile(&p, &url).await;
 
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].allow_provider_configs = true;
         seed_app_state(&p, &state).await.unwrap();
 
@@ -2454,7 +2462,7 @@ mod tests {
         let url = format!("{base}/s");
         with_old_profile(&p, &url).await;
 
-        let mut state = read_app_state(&p).await.unwrap();
+        let mut state = read_app_state_or_skip(&p).await.unwrap();
         state.subscriptions[0].allow_provider_configs = true;
         seed_app_state(&p, &state).await.unwrap();
 
@@ -3064,9 +3072,12 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.is_empty(), "persist failure must be reported: {err}");
+        assert!(
+            !err.message.is_empty(),
+            "persist failure must be reported: {err}"
+        );
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         let ids: Vec<&str> = after
             .profiles
             .iter()
@@ -3102,9 +3113,12 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.is_empty(), "write failure must be surfaced: {err}");
+        assert!(
+            !err.message.is_empty(),
+            "write failure must be surfaced: {err}"
+        );
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.profiles.is_empty());
         assert_eq!(after.subscriptions[0].count, 0);
         assert!(after.subscriptions[0].last_updated.is_empty());
