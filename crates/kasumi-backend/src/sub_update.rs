@@ -835,23 +835,32 @@ async fn record_error(
             return Ok(Some(prev));
         }
         let mut next = prev.clone();
+        // The offer decision is recomputed per attempt, but its log line is a
+        // side effect of the committed outcome only: a stale retry must not
+        // repeat it, and an uncommitted attempt must not claim it happened.
+        let mut offered: Option<String> = None;
         for x in next.subscriptions.iter_mut() {
             if x.id == sub_id {
                 x.last_error = Some(e.message.clone());
                 x.last_error_kind.clone_from(&e.kind);
                 if e.needs_consent && offer_provider_configs(x, &now_iso()) {
-                    ks_info!(
-                        AREA,
-                        "subscription {}: asked to allow its Xray configs",
-                        x.remarks
-                    );
+                    offered = Some(x.remarks.clone());
                 }
             }
         }
         match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
             .await
         {
-            Ok(_) => return Ok(Some(next)),
+            Ok(_) => {
+                if let Some(remarks) = &offered {
+                    ks_info!(
+                        AREA,
+                        "subscription {}: asked to allow its Xray configs",
+                        remarks
+                    );
+                }
+                return Ok(Some(next));
+            }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
             Err(crate::state::StateCommitError::PreCommit(_)) => {
                 return match try_read_app_state(platform).await {

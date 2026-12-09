@@ -257,6 +257,10 @@ async fn pause_after_state_read(asset_id: &str) {
     let _ = pause.release.await;
 }
 
+/// Whether an unreadable-state outage still has to be warned about from
+/// [`mark_updated`]: one warning per outage, re-armed by a successful read.
+static MARK_UPDATED_READ_WARN: crate::state::OutageWarn = crate::state::OutageWarn::new();
+
 pub(crate) async fn mark_updated(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
@@ -268,8 +272,22 @@ pub(crate) async fn mark_updated(
     // re-applied to the newer state (the download already happened).
     for _ in 0..16 {
         let snapshot = match crate::state::try_read_state_snapshot(platform).await {
-            Ok(Some(snapshot)) => snapshot,
-            _ => return,
+            Ok(Some(snapshot)) => {
+                MARK_UPDATED_READ_WARN.clear();
+                snapshot
+            }
+            Ok(None) => return,
+            Err(e) => {
+                // Skip the stamp (never commit over an unreadable document),
+                // warned once per outage: this runs again next tick.
+                if MARK_UPDATED_READ_WARN.report() {
+                    ks_warn!(
+                        AREA,
+                        "asset-update: could not read state to stamp {asset_id}: {e}"
+                    );
+                }
+                return;
+            }
         };
         #[cfg(test)]
         pause_after_state_read(asset_id).await;
@@ -663,6 +681,31 @@ mod tests {
             Some(kasumi_core::state::LogLevel::Debug),
             "the concurrent edit survives the stamp"
         );
+    }
+
+    #[tokio::test]
+    async fn mark_updated_skips_an_unreadable_state_without_writing() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.asset_files = vec![asset("unreadable-stamp-asset", "", None)];
+        seed_app_state(&p, &state).await.unwrap();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not json")
+            .await
+            .unwrap();
+        let corrupt = std::fs::read(p.paths().app_state.clone()).unwrap();
+
+        // The skip policy: no stamp, and the damaged bytes stay untouched —
+        // a later tick re-reads and warns once per outage instead of paving.
+        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4242).await;
+        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4243).await;
+        assert_eq!(std::fs::read(p.paths().app_state.clone()).unwrap(), corrupt);
+
+        // Readable again: the next stamp lands normally.
+        std::fs::remove_file(p.paths().app_state.clone()).unwrap();
+        seed_app_state(&p, &state).await.unwrap();
+        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4244).await;
+        let after = read_app_state_or_skip(&p).await.unwrap();
+        assert_eq!(after.asset_files[0].last_updated, Some(4244));
     }
 
     #[tokio::test]
