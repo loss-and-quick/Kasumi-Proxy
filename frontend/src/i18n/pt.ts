@@ -12,6 +12,7 @@ const pt = {
   "app.loadError.body":
     "Não foi possível carregar o estado salvo do aplicativo. Verifique os detalhes do erro abaixo e tente novamente. Nenhum estado padrão foi carregado.",
   "app.loadError.retry": "Tentar novamente",
+  "app.loadError.stop": "Parar o serviço",
   "startup.helperOutdated.title": "O assistente é de outra versão",
   "startup.helperOutdated.body":
     "O Kasumi Proxy controla o túnel por meio de um assistente em segundo plano, e o que foi encontrado pertence a outra versão do app. Reinicie o Kasumi Proxy. Se a mensagem aparecer de novo, reinstale o app para que os dois correspondam.",

@@ -17,6 +17,15 @@ export class CommandFailure extends Error {
 export const commandFailure = (error: CommandError): CommandFailure =>
   new CommandFailure(error.code, error.message);
 
+/** Whether a transport payload really carries the `{ code, message }` shape. A
+ *  native Tauri or socket failure can arrive as a plain string, and its text must
+ *  survive instead of becoming a typed failure with an undefined code. */
+export function isCommandError(value: unknown): value is CommandError {
+  if (typeof value !== "object" || value === null) return false;
+  const { code, message } = value as Partial<CommandError>;
+  return typeof code === "string" && typeof message === "string";
+}
+
 /** The code of a failed call, or `null` for a failure that carries none (a closed
  *  socket, a local throw). */
 export function errorCode(error: unknown): CommandErrorCode | null {

@@ -35,6 +35,7 @@ import type {
   RoutingRule,
   RuleBlock_Serialize as RuleBlock,
   RunState,
+  StateReadError,
   SubAppliedEvent,
   SubOwnershipInfo,
   TestKind,
@@ -311,6 +312,9 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
   return {
     state,
     error: typeof s.error === "string" ? s.error : undefined,
+    // The saved-state failure beside process truth: dropping it here is what made
+    // the overview show an unreadable state as "no profile selected".
+    stateError: parseStateReadError(s.stateError),
     activeId: typeof s.activeId === "string" ? s.activeId : null,
     runningId: typeof s.runningId === "string" ? s.runningId : null,
     uploadBytes: typeof s.uploadBytes === "number" ? s.uploadBytes : 0,
@@ -322,6 +326,14 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
     tetherOffloadBypass: s.tetherOffloadBypass === true,
   };
+}
+
+/** A `{ code, message }` read failure from the wire, or `null` for a healthy frame. */
+function parseStateReadError(value: unknown): StateReadError | null {
+  if (!value || typeof value !== "object") return null;
+  const { code, message } = value as Record<string, unknown>;
+  if (typeof code !== "string" || typeof message !== "string") return null;
+  return { code: code as StateReadError["code"], message };
 }
 
 /** Parse a raw capabilities payload into a typed `Capabilities`. */

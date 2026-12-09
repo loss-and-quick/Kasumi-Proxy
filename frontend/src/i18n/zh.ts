@@ -11,6 +11,7 @@ const zh = {
   "app.loadError.title": "无法加载状态",
   "app.loadError.body": "无法加载已保存的应用状态。请查看下方的错误详情后重试。未加载默认状态。",
   "app.loadError.retry": "重试",
+  "app.loadError.stop": "停止服务",
   "startup.helperOutdated.title": "后台助手来自其他版本",
   "startup.helperOutdated.body":
     "Kasumi Proxy 通过后台助手运行隧道，但找到的助手属于另一个版本的应用。请重新启动 Kasumi Proxy。如果此消息再次出现，请重新安装应用，使应用与助手的版本一致。",

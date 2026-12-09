@@ -12,6 +12,7 @@ const es = {
   "app.loadError.body":
     "No se pudo cargar el estado guardado de la aplicación. Revisa los detalles del error abajo y vuelve a intentarlo. No se han cargado valores predeterminados.",
   "app.loadError.retry": "Reintentar",
+  "app.loadError.stop": "Detener el servicio",
   "startup.helperOutdated.title": "El asistente es de otra versión",
   "startup.helperOutdated.body":
     "Kasumi Proxy gestiona el túnel mediante un asistente en segundo plano, y el que encontró pertenece a otra versión de la aplicación. Reinicia Kasumi Proxy. Si el mensaje vuelve a aparecer, reinstala la aplicación para que ambos coincidan.",

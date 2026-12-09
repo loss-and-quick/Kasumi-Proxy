@@ -4,6 +4,7 @@ import {
   CommandFailure,
   errorCode,
   errorMessage,
+  isCommandError,
   isStateSchemaTooNew,
   isStateUnreadable,
 } from "../errors";
@@ -51,5 +52,17 @@ describe("errorMessage", () => {
   it("reads the message of an Error and stringifies anything else", () => {
     expect(errorMessage(new CommandFailure("stateUnreadable", "corrupt"))).toBe("corrupt");
     expect(errorMessage("plain string")).toBe("plain string");
+  });
+});
+
+describe("isCommandError", () => {
+  it("accepts only the backend's { code, message } shape", () => {
+    expect(isCommandError({ code: "stateUnreadable", message: "corrupt" })).toBe(true);
+    // A native transport failure keeps its own text: it is not a typed failure.
+    expect(isCommandError("channel closed")).toBe(false);
+    expect(isCommandError({ message: "no code" })).toBe(false);
+    expect(isCommandError({ code: "stateUnreadable" })).toBe(false);
+    expect(isCommandError(null)).toBe(false);
+    expect(isCommandError(undefined)).toBe(false);
   });
 });

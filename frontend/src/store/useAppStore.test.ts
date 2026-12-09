@@ -370,6 +370,25 @@ describe("useAppStore", () => {
     expect(bridge.onStatus).toHaveBeenCalledTimes(1);
   });
 
+  it("hydrate keeps process status when the saved state cannot be read", async () => {
+    // A strict read failure must not hide a running core: the load-error screen
+    // offers Stop from process truth alone.
+    bridge.readState.mockRejectedValueOnce(new Error("app-state.json: newer schema"));
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", runningId: "p1" });
+
+    await useAppStore.getState().hydrate();
+
+    const state = useAppStore.getState();
+    expect(state.hydrated).toBe(false);
+    expect(state.hydrateError).toBe("app-state.json: newer schema");
+    expect(bridge.onStatus).toHaveBeenCalledTimes(1);
+    expect(bridge.status).toHaveBeenCalled();
+    expect(state.service.state).toBe("connected");
+    expect(state.service.runningId).toBe("p1");
+    // Nothing was invented from a document that could not be read.
+    expect(state.profiles).toEqual([]);
+  });
+
   it("computes upload and download rates from successive service samples", async () => {
     let statusListener: ((status: ServiceStatus) => void) | undefined;
     bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {

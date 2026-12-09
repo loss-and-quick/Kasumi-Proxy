@@ -7,7 +7,7 @@
 // ============================================================
 
 import { commands, events } from "../generated/bindings";
-import { commandFailure } from "../store/errors";
+import { commandFailure, isCommandError } from "../store/errors";
 import type { Bridge } from "./bridge";
 import { createBridge, type Dispatch, type PushStreams } from "./dispatch-bridge";
 import { errorStack, logError } from "./logger";
@@ -18,8 +18,12 @@ import { errorStack, logError } from "./logger";
 const dispatch: Dispatch = async (cmd) => {
   try {
     const res = await commands.dispatch(cmd);
-    // The backend's failure keeps its code: the UI branches on that, not on text.
-    if (res.status === "error") throw commandFailure(res.error);
+    if (res.status === "error") {
+      // The backend's failure keeps its code: the UI branches on that, not on text.
+      // A native IPC failure can arrive as a bare string, and that text is the only
+      // diagnosis there is.
+      throw isCommandError(res.error) ? commandFailure(res.error) : new Error(String(res.error));
+    }
     return res.data;
   } catch (e) {
     // Name the command: an IPC failure arrives as a bare "channel closed", which

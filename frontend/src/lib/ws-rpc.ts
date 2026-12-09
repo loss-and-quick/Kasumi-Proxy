@@ -15,7 +15,7 @@ import type {
   WsInfo,
 } from "../generated/bindings";
 import { WS_HEARTBEAT_MS } from "../generated/defaults";
-import { commandFailure } from "../store/errors";
+import { commandFailure, errorMessage, isCommandError } from "../store/errors";
 import { execNative, getModuleId, hasKsuNativeApi } from "./ksu-webui";
 import { logDebug, logWarn } from "./logger";
 
@@ -115,7 +115,8 @@ function handleMessage(ws: WebSocket, ev: MessageEvent): void {
   if (!waiter) return;
   pending.delete(msg.id);
   if (msg.ok && msg.value) waiter.resolve(msg.value);
-  else waiter.reject(msg.error ? commandFailure(msg.error) : new Error("rpc failed"));
+  else if (isCommandError(msg.error)) waiter.reject(commandFailure(msg.error));
+  else waiter.reject(new Error(errorMessage(msg.error ?? "rpc failed")));
 }
 
 const RECONNECT_FIRST_MS = 1000;
