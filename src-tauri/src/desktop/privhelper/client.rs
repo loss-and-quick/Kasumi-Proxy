@@ -190,11 +190,7 @@ impl PersistentClient {
     }
 
     pub(super) async fn call(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
-        let reply = self.call_raw(req).await?;
-        if let PrivReply::Err { message } = reply {
-            anyhow::bail!("{message}");
-        }
-        Ok(reply)
+        reply_or_error(self.call_raw(req).await?)
     }
 
     pub(super) async fn call_raw(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
@@ -204,8 +200,8 @@ impl PersistentClient {
 
 /// A helper failure becomes an `Err`. A saved-state read failure is rebuilt as the
 /// typed cause: the lifecycle maps it to its code, and the boot auto-start claim goes
-/// back for a later trigger.
-#[cfg(unix)]
+/// back for a later trigger. Both clients use it, so the Windows one cannot report a
+/// rolled-back start as a success.
 fn reply_or_error(reply: PrivReply) -> anyhow::Result<PrivReply> {
     match reply {
         PrivReply::Err { message } => anyhow::bail!("{message}"),
@@ -1421,6 +1417,42 @@ mod persistent_conn_tests {
 
     use super::super::proto::{PROTOCOL_VERSION, PrivReply, PrivRequest, WireReply, WireRequest};
     use super::{Conn, PersistentConn};
+
+    #[tokio::test]
+    async fn a_persistent_client_rejects_a_state_error_reply() {
+        // The Windows client reads the same replies as the unix one: a rolled-back
+        // start must not be reported as success.
+        let (persistent, server_stream) = persistent_from_duplex(4096);
+        let client = super::PersistentClient {
+            inner: persistent,
+            addr: "pipe".into(),
+            next_id: AtomicU64::new(1),
+        };
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server_stream);
+            let mut lines = BufReader::new(read).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let wire: WireRequest = serde_json::from_str(&line).unwrap();
+            let mut buf = serde_json::to_vec(&WireReply {
+                id: Some(wire.id),
+                reply: PrivReply::StateErr {
+                    code: kasumi_core::state::StateReadErrorCode::SchemaTooNew,
+                    message: "app-state.json: newer schema".into(),
+                },
+            })
+            .unwrap();
+            buf.push(b'\n');
+            write.write_all(&buf).await.unwrap();
+            write.flush().await.unwrap();
+        });
+
+        let e = client.call(PrivRequest::BootInit).await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<kasumi_core::state::StateReadError>()
+                .map(|s| s.code),
+            Some(kasumi_core::state::StateReadErrorCode::SchemaTooNew)
+        );
+    }
 
     fn persistent_from_duplex(buf: usize) -> (PersistentConn, tokio::io::DuplexStream) {
         let (client_stream, server_stream) = tokio::io::duplex(buf);
