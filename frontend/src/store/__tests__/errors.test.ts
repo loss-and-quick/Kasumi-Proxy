@@ -7,6 +7,7 @@ import {
   isCommandError,
   isStateSchemaTooNew,
   isStateUnreadable,
+  isSuperseded,
 } from "../errors";
 
 describe("CommandFailure", () => {
@@ -29,6 +30,14 @@ describe("errorCode", () => {
     expect(errorCode(new Error("the daemon stopped responding"))).toBeNull();
     expect(errorCode("plain string")).toBeNull();
     expect(errorCode(undefined)).toBeNull();
+  });
+});
+
+describe("isSuperseded", () => {
+  it("is true only for the superseded code", () => {
+    expect(isSuperseded(new CommandFailure("superseded", "source changed"))).toBe(true);
+    expect(isSuperseded(new CommandFailure("stateUnreadable", "corrupt"))).toBe(false);
+    expect(isSuperseded(new Error("other"))).toBe(false);
   });
 });
 

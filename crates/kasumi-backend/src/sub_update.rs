@@ -49,7 +49,7 @@ use crate::net::{
 use crate::platform::Platform;
 use crate::state::{StateWriteLock, try_read_app_state};
 
-use crate::commands::{CommandError, err, state_error};
+use crate::commands::{CommandError, CommandErrorCode, err, state_error};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::targets::SUB as AREA;
@@ -185,7 +185,16 @@ pub(crate) async fn tick(
             Err(e) => {
                 ks_warn!(AREA, "sub-update {}: failed: {}", sub.remarks, e.message);
                 let _g = serialize.lock().await;
-                if let Err(err) = record_error(platform, state_write, &sub.id, &sub.url, &e).await {
+                if let Err(err) = record_error(
+                    platform,
+                    state_write,
+                    &sub.id,
+                    &sub.url,
+                    sub.fallback_url.as_deref(),
+                    &e,
+                )
+                .await
+                {
                     ks_warn!(AREA, "sub-update {}: {}", sub.remarks, err.message);
                 }
             }
@@ -218,13 +227,31 @@ pub(crate) async fn update_subscription(
 
     if sub.url.trim().is_empty() {
         let e = SubFetchError::plain("subscription URL is required");
-        return record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await;
+        return record_and_reload(
+            platform,
+            serialize,
+            state_write,
+            sub_id,
+            &sub.url,
+            sub.fallback_url.as_deref(),
+            e,
+        )
+        .await;
     }
     let filter = match compile_subscription_filter(&sub.filter) {
         Ok(f) => f,
         Err(msg) => {
             let e = SubFetchError::plain(&msg);
-            return record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await;
+            return record_and_reload(
+                platform,
+                serialize,
+                state_write,
+                sub_id,
+                &sub.url,
+                sub.fallback_url.as_deref(),
+                e,
+            )
+            .await;
         }
     };
 
@@ -256,7 +283,18 @@ pub(crate) async fn update_subscription(
                 Err(e) => Err(e),
             }
         }
-        Err(e) => record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await,
+        Err(e) => {
+            record_and_reload(
+                platform,
+                serialize,
+                state_write,
+                sub_id,
+                &sub.url,
+                sub.fallback_url.as_deref(),
+                e,
+            )
+            .await
+        }
     }
 }
 
@@ -267,11 +305,12 @@ async fn record_and_reload(
     state_write: &StateWriteLock,
     sub_id: &str,
     source_url: &str,
+    fallback_url: Option<&str>,
     e: SubFetchError,
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, source_url, &e).await?
+        record_error(platform, state_write, sub_id, source_url, fallback_url, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -580,6 +619,15 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
 /// the URL (and its fallback), the name filter, the fetch client/mode and the
 /// TLS/provider-config consent the mapping was computed with. A batch fetched from
 /// one source must never land on another subscription saved under the same id.
+/// The subscription was repointed while its update was in flight. Distinct from a
+/// genuine failure: the caller must not record this against the replacement source.
+fn superseded_err() -> CommandError {
+    CommandError {
+        code: CommandErrorCode::Superseded,
+        message: "subscription changed while it was being updated; please retry".into(),
+    }
+}
+
 fn same_fetch_source(current: &Subscription, fetched: &Subscription) -> bool {
     current.url == fetched.url
         && current.filter == fetched.filter
@@ -644,9 +692,7 @@ async fn apply(
         // source's profiles under the new URL and report a successful refresh.
         // (Refetching is the caller's next update, not this commit's job.)
         if !same_fetch_source(&cur_sub, sub) {
-            return Err(err(
-                "subscription changed while it was being updated; please retry",
-            ));
+            return Err(superseded_err());
         }
 
         let outcome_ref = outcome.as_ref();
@@ -829,6 +875,7 @@ async fn record_error(
     state_write: &StateWriteLock,
     sub_id: &str,
     source_url: &str,
+    fallback_url: Option<&str>,
     e: &SubFetchError,
 ) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
@@ -859,11 +906,13 @@ async fn record_error(
         let Some(cur) = prev.subscriptions.iter().find(|x| x.id == sub_id) else {
             return Ok(Some(prev));
         };
-        // The error belongs to the request this caller made: if the source was
-        // since saved under a different URL, attaching it would blame (and offer
-        // provider configs for) a subscription that never produced it.
-        if cur.url != source_url {
-            return Ok(Some(prev));
+        // The error belongs to the request this caller made: if the source (URL
+        // or fallback) was since saved differently, attaching it would blame (and
+        // offer provider configs for) a subscription that never produced it. The
+        // distinct superseded outcome keeps a manual refresh from reporting the
+        // replacement's unchanged state as a successful update.
+        if cur.url != source_url || cur.fallback_url.as_deref() != fallback_url {
+            return Err(superseded_err());
         }
         let mut next = prev.clone();
         // The offer decision is recomputed per attempt, but its log line is a
@@ -2961,6 +3010,7 @@ mod tests {
                     &StateWriteLock::new(),
                     "pause-record-sub",
                     "u",
+                    None,
                     &SubFetchError::plain("boom"),
                 )
                 .await

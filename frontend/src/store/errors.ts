@@ -45,6 +45,11 @@ export const isStateUnreadable = (error: unknown): boolean => {
   return code === "stateUnreadable" || code === "stateSchemaTooNew";
 };
 
+/** Whether the update was superseded: the subscription was repointed while its
+ *  fetch was in flight, so the failure belongs to the old source. Nothing may be
+ *  recorded against the replacement subscription, and no success may be reported. */
+export const isSuperseded = (error: unknown): boolean => errorCode(error) === "superseded";
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

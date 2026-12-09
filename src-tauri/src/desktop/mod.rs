@@ -120,40 +120,17 @@ pub fn saved_proxy_mode() -> ProxyMode {
 /// isn't one of the four modes.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn proxy_mode_from_state(text: &str) -> ProxyMode {
+    // The backend's strict parse is the verdict: a document it rejects (wrong
+    // storage version, unsupported inner schema, malformed state) keeps the safe
+    // Tun fallback instead of selecting a platform from half a document.
     let extract = || -> Option<ProxyMode> {
-        let mut doc: serde_json::Value = serde_json::from_str(text).ok()?;
-        // The single document wraps the state in a storage envelope; a legacy
-        // bare document is the state itself. Only a supported envelope (this
-        // build's storage version, a valid revision, an object state) is
-        // unwrapped — anything else keeps the safe Tun fallback rather than
-        // trusting half a document this build does not understand.
-        if doc.get("storageVersion").is_some() {
-            if doc
-                .get("storageVersion")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
-                || doc
-                    .get("revision")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_none()
-                || !doc.get("state").is_some_and(serde_json::Value::is_object)
-            {
-                return None;
-            }
-            doc = doc.get("state")?.clone();
-        }
-        // The stamp is judged before the ladder runs, exactly like a backend
-        // read: a future (or malformed) stamp must not be clamped into a
-        // supported-looking document that then selects the PAC platform.
-        if let Some(stamp) = doc.get("schemaVersion") {
-            let current = u64::from(kasumi_core::migrate::SCHEMA_VERSION);
-            if stamp.as_u64().is_none_or(|s| s > current) {
-                return None;
-            }
-        }
-        kasumi_core::migrate::migrate_app_state(&mut doc);
-        let field = doc.get("settings")?.get("proxyMode")?.clone();
-        serde_json::from_value::<ProxyMode>(field).ok()
+        let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+        let state = kasumi_backend::state::parse_persisted_document(
+            std::path::Path::new("app-state.json"),
+            &doc,
+        )
+        .ok()?;
+        Some(state.settings.proxy_mode)
     };
     extract().unwrap_or(ProxyMode::Tun)
 }
@@ -229,6 +206,18 @@ pub(crate) async fn run_out_with_timeout(args: &[&str], limit: Duration) -> (i32
 mod tests {
     use super::*;
 
+    /// A full backend-shaped state document with `mode` selected: the strict
+    /// parse behind `proxy_mode_from_state` rejects anything less.
+    fn full_state_json(mode: ProxyMode) -> String {
+        let mut state = kasumi_core::state::default_app_state();
+        state.settings.proxy_mode = mode;
+        serde_json::to_string(&state).unwrap()
+    }
+
+    fn enveloped(state_json: &str) -> String {
+        format!(r#"{{"storageVersion":1,"revision":4,"state":{state_json}}}"#)
+    }
+
     #[test]
     fn proxy_mode_reads_each_value() {
         for (wire, expected) in [
@@ -237,41 +226,50 @@ mod tests {
             ("system", ProxyMode::System),
             ("pac", ProxyMode::Pac),
         ] {
-            let doc = format!(r#"{{"settings":{{"proxyMode":"{wire}"}}}}"#);
+            let doc = full_state_json(expected);
             assert_eq!(proxy_mode_from_state(&doc), expected, "for {wire}");
         }
     }
 
     #[test]
     fn proxy_mode_reads_through_the_storage_envelope() {
-        let doc = r#"{"storageVersion":1,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#;
-        assert_eq!(proxy_mode_from_state(doc), ProxyMode::Pac);
-        // A supported stamp keeps the PAC document on the non-Tun path.
-        let doc = format!(
-            r#"{{"storageVersion":1,"revision":4,"state":{{"schemaVersion":{},"settings":{{"proxyMode":"pac"}}}}}}"#,
-            kasumi_core::migrate::SCHEMA_VERSION
-        );
+        let doc = enveloped(&full_state_json(ProxyMode::Pac));
+        assert_eq!(proxy_mode_from_state(&doc), ProxyMode::Pac);
+        // A supported stamp keeps the PAC document on the non-Tun path. (The
+        // full state already carries the current stamp.)
+        let mut stamped: serde_json::Value =
+            serde_json::from_str(&full_state_json(ProxyMode::Pac)).unwrap();
+        stamped["schemaVersion"] = serde_json::json!(kasumi_core::migrate::SCHEMA_VERSION);
+        let doc = enveloped(&stamped.to_string());
         assert_eq!(proxy_mode_from_state(&doc), ProxyMode::Pac);
     }
 
     #[test]
     fn proxy_mode_falls_back_to_tun_for_an_unsupported_envelope() {
+        let pac = full_state_json(ProxyMode::Pac);
+        let mut future: serde_json::Value = serde_json::from_str(&pac).unwrap();
+        future["schemaVersion"] = serde_json::json!(9999);
+        let mut malformed: serde_json::Value = serde_json::from_str(&pac).unwrap();
+        malformed["schemaVersion"] = serde_json::json!("x");
+        let mut wrong_shape: serde_json::Value = serde_json::from_str(&pac).unwrap();
+        wrong_shape["profiles"] = serde_json::json!("x");
         for doc in [
             // A storage version this build does not understand.
-            r#"{"storageVersion":99,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#,
+            format!(r#"{{"storageVersion":99,"revision":4,"state":{pac}}}"#),
             // Missing or malformed revision.
-            r#"{"storageVersion":1,"state":{"settings":{"proxyMode":"pac"}}}"#,
-            r#"{"storageVersion":1,"revision":"4","state":{"settings":{"proxyMode":"pac"}}}"#,
+            format!(r#"{{"storageVersion":1,"state":{pac}}}"#),
+            format!(r#"{{"storageVersion":1,"revision":"4","state":{pac}}}"#),
             // State is not an object.
-            r#"{"storageVersion":1,"revision":4,"state":"pac"}"#,
-            // A future inner schema stamp: rejected before platform selection.
-            r#"{"storageVersion":1,"revision":4,"state":{"schemaVersion":9999,"settings":{"proxyMode":"pac"}}}"#,
-            // A malformed inner schema stamp.
-            r#"{"storageVersion":1,"revision":4,"state":{"schemaVersion":"x","settings":{"proxyMode":"pac"}}}"#,
+            r#"{"storageVersion":1,"revision":4,"state":"pac"}"#.to_string(),
+            // A future or malformed inner schema stamp.
+            enveloped(&future.to_string()),
+            enveloped(&malformed.to_string()),
+            // Inner state the backend's strict parse rejects.
+            enveloped(&wrong_shape.to_string()),
             // storageVersion itself malformed.
-            r#"{"storageVersion":"1","revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#,
+            format!(r#"{{"storageVersion":"1","revision":4,"state":{pac}}}"#),
         ] {
-            assert_eq!(proxy_mode_from_state(doc), ProxyMode::Tun, "{doc}");
+            assert_eq!(proxy_mode_from_state(&doc), ProxyMode::Tun, "{doc}");
         }
     }
 

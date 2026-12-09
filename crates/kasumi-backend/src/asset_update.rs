@@ -305,18 +305,21 @@ pub(crate) async fn mark_updated(
             revision,
             state: prev,
         } = snapshot;
-        let Some(cur) = prev.asset_files.iter().find(|a| a.id == asset_id) else {
+        // The stamp belongs to the download from `url` into `filename`: match
+        // id, URL and filename together (ids need not be unique in a saved
+        // state), and stamp only that entry. If the asset was since repointed,
+        // stamping would delay the new source's due fetch; unrelated concurrent
+        // edits still retry above.
+        let Some(_) = prev
+            .asset_files
+            .iter()
+            .find(|a| a.id == asset_id && a.url == url && a.remarks == filename)
+        else {
             return;
         };
-        // The stamp belongs to the download from `url` into `filename`: if the
-        // asset was since repointed, stamping it would delay the new source's
-        // due fetch. Unrelated concurrent edits still retry above.
-        if cur.url != url || cur.remarks != filename {
-            return;
-        }
         let mut next = prev.clone();
         for a in next.asset_files.iter_mut() {
-            if a.id == asset_id {
+            if a.id == asset_id && a.url == url && a.remarks == filename {
                 a.last_updated = Some(now);
             }
         }

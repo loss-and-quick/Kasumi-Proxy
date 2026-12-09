@@ -37,7 +37,7 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorMessage, ReportedError } from "./errors";
+import { errorMessage, isSuperseded, ReportedError } from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -647,7 +647,11 @@ export const useAppStore = create<Store>((set, get) => {
       // active data-path when affected; we just reflect the result.
       next = await bridge.applySubscription(id);
     } catch (e: unknown) {
-      await mutate({ kind: "setSubError", id, message: errorMessage(e) });
+      // A superseded update fetched the old source: recording its error on the
+      // replacement subscription would blame a source that was never fetched.
+      if (!isSuperseded(e)) {
+        await mutate({ kind: "setSubError", id, message: errorMessage(e) });
+      }
       get().notify(translateCurrent("store.sub.updateFailed", { name: sub.remarks }));
       return;
     }

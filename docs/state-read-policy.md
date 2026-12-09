@@ -11,12 +11,13 @@ described below.
 
 A pre-envelope install keeps its state in that file plus a legacy
 `profiles.json` sidecar (or inline profiles in older documents). That pair is
-still read strictly, and the first commit migrates it: the original shell bytes
-are preserved in `app-state.legacy-backup.json` (and the original sidecar bytes
-in `profiles.legacy-backup.json`, when a sidecar exists), the single document
-is written and read back, and the legacy files themselves — the replaced shell
-and the `profiles.json` still sitting beside it — are never deleted, only no
-longer read as current state.
+still read strictly, and the first commit migrates it: the shell at
+`app-state.json` is replaced by the live envelope, and only
+`app-state.legacy-backup.json` retains the original shell bytes (the original
+sidecar bytes likewise survive in `profiles.legacy-backup.json`, when a sidecar
+exists). The legacy files themselves are never deleted — the backup holds the
+old shell, and the original `profiles.json` remains at its existing path — but
+neither is read as current state afterwards.
 
 A reader that cannot tell "nothing is stored" from "the file is damaged" turns
 the second into the first, and the caller then behaves as if the user had

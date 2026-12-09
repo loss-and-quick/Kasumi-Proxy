@@ -197,6 +197,20 @@ fn read_error_to_io(e: &StateReadError) -> std::io::Error {
 /// Parse and validate a persisted domain document: stamp first, then the
 /// migration ladder, then the typed shape. No normalization — that needs the
 /// profiles and belongs to the full read alone.
+/// Parse a whole persisted document — storage envelope or legacy bare state —
+/// strictly: envelope shape and revision, then the inner schema stamp and the
+/// full state. Shared with callers (the desktop startup reader) that must reach
+/// the same verdict as a backend read instead of approximating one.
+pub fn parse_persisted_document(path: &Path, doc: &Value) -> Result<AppState, StateReadError> {
+    match envelope_revision(path, doc)? {
+        Some(_) => {
+            let inner = doc.get("state").cloned().unwrap_or(Value::Null);
+            parse_state_doc(path, inner)
+        }
+        None => parse_state_doc(path, doc.clone()),
+    }
+}
+
 fn parse_state_doc(path: &Path, mut doc: Value) -> Result<AppState, StateReadError> {
     validate_schema_stamp(path, &doc)?;
     kasumi_core::migrate::migrate_app_state(&mut doc);

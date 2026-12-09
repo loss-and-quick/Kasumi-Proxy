@@ -84,6 +84,10 @@ pub enum CommandErrorCode {
     StateUnreadable,
     StateSchemaTooNew,
     RevisionConflict,
+    /// The subscription was repointed while its update was in flight: the fetched
+    /// batch (or its error) belongs to the old source, so nothing was applied.
+    /// Callers must not record it against the replacement subscription.
+    Superseded,
     OutcomeUnknown,
 }
 
@@ -93,6 +97,7 @@ impl fmt::Display for CommandErrorCode {
             CommandErrorCode::StateUnreadable => "state-unreadable",
             CommandErrorCode::StateSchemaTooNew => "state-schema-too-new",
             CommandErrorCode::RevisionConflict => "revision-conflict",
+            CommandErrorCode::Superseded => "superseded",
             CommandErrorCode::OutcomeUnknown => "outcome-unknown",
         };
         write!(f, "{name}")
