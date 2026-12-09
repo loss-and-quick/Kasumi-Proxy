@@ -15,7 +15,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use kasumi_backend::commands::{CommandError, err};
+use kasumi_backend::commands::CommandError;
+#[cfg(unix)]
+use kasumi_backend::commands::err;
 use kasumi_backend::net::ProxyStatus;
 use kasumi_backend::platform::{
     AppFilterCapability, BackendPaths, Engine, Platform, PlatformCapabilities, StopDataPath,
