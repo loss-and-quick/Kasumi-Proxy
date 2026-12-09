@@ -357,7 +357,13 @@ pub fn describe_serde_error(e: &serde_json::Error) -> String {
             } else {
                 "\", expected "
             };
-            let boundary = unescaped_separator(after, sep, out.contains("unknown variant "));
+            let boundary = if out.contains("unknown variant ") {
+                // serde prints the tag raw, without escaping it, so a backslash in it
+                // is data: only the final separator is the real boundary.
+                after.rfind(sep)
+            } else {
+                unescaped_separator(after, sep)
+            };
             let Some(at) = boundary else {
                 // No trustworthy boundary: keep the category and drop the rest rather
                 // than guess where the value ends.
@@ -389,9 +395,11 @@ pub fn describe_serde_error(e: &serde_json::Error) -> String {
 /// containing `\", expected ` must not be cut there and leak its tail. `last` picks
 /// the final occurrence, which is the real boundary when the value may contain the
 /// separator itself.
-fn unescaped_separator(body: &str, sep: &str, last: bool) -> Option<usize> {
+/// Where `sep` starts in `body`, ignoring an occurrence whose leading quote is
+/// escaped by a backslash: serde prints a string value with its escapes intact, so a
+/// value containing `\", expected ` must not be cut there and leak its tail.
+fn unescaped_separator(body: &str, sep: &str) -> Option<usize> {
     let bytes = body.as_bytes();
-    let mut found = None;
     let mut from = 0;
     while let Some(i) = body[from..].find(sep) {
         let at = from + i;
@@ -401,14 +409,11 @@ fn unescaped_separator(body: &str, sep: &str, last: bool) -> Option<usize> {
             .take_while(|b| **b == b'\\')
             .count();
         if backslashes % 2 == 0 {
-            if !last {
-                return Some(at);
-            }
-            found = Some(at);
+            return Some(at);
         }
         from = at + 1;
     }
-    found
+    None
 }
 
 /// Where the quoted span opened at `body` closes. serde prints a value with its escapes
@@ -593,6 +598,13 @@ mod tests {
             assert!(shown.contains("unknown variant"), "{shown}");
             assert!(shown.contains("expected `status`"), "{shown}");
         }
+
+        // A raw tag is printed unescaped, so a trailing backslash is data, not an
+        // escape: it must not hide the real boundary and leak the part before it.
+        let unknown = serde_json::from_str::<Tag>(r#""x`, expected SECRET-TAIL\\""#).unwrap_err();
+        let shown = describe_serde_error(&unknown);
+        assert!(!shown.contains("SECRET-TAIL"), "leaked the tail in {shown}");
+        assert!(shown.contains("expected `status`"), "{shown}");
     }
 
     #[tokio::test]

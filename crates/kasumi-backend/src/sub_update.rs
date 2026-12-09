@@ -56,6 +56,9 @@ use crate::targets::SUB as AREA;
 use crate::updater::{self, LifecycleControl, now_ms};
 use kasumi_log::{ks_info, ks_warn};
 
+/// One warning per outage while the saved state cannot be read.
+static STATE_READ_WARN: crate::state::OutageWarn = crate::state::OutageWarn::new();
+
 /// Used unless the provider sends `subscription-request-timeout`. Longer than
 /// Happ's 7 s: a fetch through the proxy can be slow.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,10 +102,17 @@ pub(crate) async fn tick(
     on_applied: &(dyn Fn(SubAppliedEvent) + Send + Sync),
 ) {
     let state = match crate::state::try_read_app_state_locked(platform, state_write).await {
-        Ok(Some(state)) => state,
+        Ok(Some(state)) => {
+            STATE_READ_WARN.clear();
+            state
+        }
         Ok(None) => return,
         Err(e) => {
-            ks_warn!(AREA, "sub-update: could not read state: {e}");
+            // One warning per outage: this tick repeats every interval while the
+            // document stays broken.
+            if STATE_READ_WARN.report() {
+                ks_warn!(AREA, "sub-update: could not read state: {e}");
+            }
             return;
         }
     };

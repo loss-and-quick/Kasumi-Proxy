@@ -27,7 +27,7 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Wire envelope for a request sent from the GUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +154,13 @@ pub enum PrivReply {
     },
     /// An operation failed; carries the reason (a stringified `anyhow::Error`).
     Err {
+        message: String,
+    },
+    /// An operation failed because the saved state could not be read. The code
+    /// survives so the lifecycle answers with a state command error instead of an
+    /// unknown outcome; an ordinary failure stays in [`Self::Err`].
+    StateErr {
+        code: kasumi_core::state::StateReadErrorCode,
         message: String,
     },
     /// The data-path belongs to another GUI, in Windows session `owner` (see
@@ -375,6 +382,10 @@ mod tests {
             PrivReply::TlsCert { cert: None },
             PrivReply::Err {
                 message: "boom".into(),
+            },
+            PrivReply::StateErr {
+                code: kasumi_core::state::StateReadErrorCode::SchemaTooNew,
+                message: "app-state.json: newer schema".into(),
             },
             PrivReply::OtherSession { owner: Some(2) },
             PrivReply::OtherSession { owner: None },

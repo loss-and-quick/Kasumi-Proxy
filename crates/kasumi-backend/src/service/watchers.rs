@@ -439,6 +439,9 @@ impl Service {
     }
 }
 
+/// One warning per outage while the saved state cannot be read.
+static TRIM_WARN: crate::state::OutageWarn = crate::state::OutageWarn::new();
+
 /// One trim pass: apply the configured cap to every log file. Best-effort like the
 /// loop that calls it — a missing state just means "no cap known"; a corrupt one
 /// is still logged so it doesn't fail silently.
@@ -447,10 +450,16 @@ pub(super) async fn trim_logs_once(platform: &dyn Platform) {
     // before the ladder can clamp a newer document, and it survives a corrupt
     // profiles file — a broken profile list must not stop logs from being trimmed.
     let state = match crate::state::try_read_state_shell_on(platform).await {
-        Ok(Some(state)) => state,
+        Ok(Some(state)) => {
+            TRIM_WARN.clear();
+            state
+        }
         Ok(None) => return,
         Err(e) => {
-            ks_warn!(STATE_AREA, "no log cap applied: {e}");
+            // One warning per outage, not one per trim pass.
+            if TRIM_WARN.report() {
+                ks_warn!(STATE_AREA, "no log cap applied: {e}");
+            }
             return;
         }
     };

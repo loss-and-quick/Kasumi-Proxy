@@ -3,6 +3,7 @@
 //! [`AppState`] so the daemon and the UI see the same shape.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel, StateReadError};
 use kasumi_log::{ks_debug, ks_warn};
@@ -175,13 +176,43 @@ pub async fn try_read_app_state(
 /// [`try_read_app_state`] when the failure has to be reported.
 pub async fn read_app_state_or_skip(platform: &dyn Platform) -> Option<AppState> {
     match try_read_app_state(platform).await {
-        Ok(state) => state,
+        Ok(state) => {
+            READ_FAILURE_REPORTED.clear();
+            state
+        }
         Err(e) => {
-            ks_warn!(AREA, "{e}");
+            // One warning per outage: background ticks call this every few seconds,
+            // and a corrupt document would otherwise repeat the same line for as long
+            // as it stays broken. A successful read re-arms it.
+            if READ_FAILURE_REPORTED.report() {
+                ks_warn!(AREA, "{e}");
+            }
             None
         }
     }
 }
+
+/// Whether a repeated failure still has to be reported: true for the first one of an
+/// outage, false while it continues. [`Self::clear`] re-arms it after a success.
+#[derive(Default)]
+pub(crate) struct OutageWarn(AtomicBool);
+
+impl OutageWarn {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// True when this is the first report since the last [`Self::clear`].
+    pub(crate) fn report(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+static READ_FAILURE_REPORTED: OutageWarn = OutageWarn::new();
 
 /// Like [`try_read_app_state`], but serialized in-process with state writers.
 pub(crate) async fn try_read_app_state_locked(

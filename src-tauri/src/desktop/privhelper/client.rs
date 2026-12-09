@@ -97,11 +97,7 @@ impl Client {
     pub async fn call(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
         #[cfg(unix)]
         {
-            let reply = self.call_raw(req).await?;
-            if let PrivReply::Err { message } = reply {
-                anyhow::bail!("{message}");
-            }
-            Ok(reply)
+            reply_or_error(self.call_raw(req).await?)
         }
         #[cfg(not(unix))]
         {
@@ -203,6 +199,23 @@ impl PersistentClient {
 
     pub(super) async fn call_raw(&self, req: PrivRequest) -> anyhow::Result<PrivReply> {
         self.inner.call_raw(&self.next_id, req, &self.addr).await
+    }
+}
+
+/// A helper failure becomes an `Err`. A saved-state read failure is rebuilt as the
+/// typed cause: the lifecycle maps it to its code, and the boot auto-start claim goes
+/// back for a later trigger.
+#[cfg(unix)]
+fn reply_or_error(reply: PrivReply) -> anyhow::Result<PrivReply> {
+    match reply {
+        PrivReply::Err { message } => anyhow::bail!("{message}"),
+        PrivReply::StateErr { code, message } => {
+            Err(anyhow::Error::new(kasumi_core::state::StateReadError {
+                code,
+                message,
+            }))
+        }
+        other => Ok(other),
     }
 }
 
@@ -381,6 +394,31 @@ mod tests {
     use serde_json::Value;
 
     use super::super::proto::PROTOCOL_VERSION;
+    use super::reply_or_error;
+
+    #[test]
+    fn a_state_error_reply_is_rebuilt_as_the_typed_cause() {
+        let e = reply_or_error(PrivReply::StateErr {
+            code: kasumi_core::state::StateReadErrorCode::SchemaTooNew,
+            message: "app-state.json: newer schema".into(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<kasumi_core::state::StateReadError>()
+                .map(|s| s.code),
+            Some(kasumi_core::state::StateReadErrorCode::SchemaTooNew)
+        );
+
+        let e = reply_or_error(PrivReply::Err {
+            message: "boom".into(),
+        })
+        .unwrap_err();
+        assert!(
+            e.downcast_ref::<kasumi_core::state::StateReadError>()
+                .is_none()
+        );
+        assert!(e.to_string().contains("boom"));
+    }
 
     use kasumi_backend::net::ProxyStatus;
     use kasumi_backend::platform::{

@@ -439,12 +439,20 @@ impl Server {
     }
 }
 
-/// `Ok(())` → `PrivReply::Ok`, otherwise the stringified error.
+/// `Ok(())` → `PrivReply::Ok`, otherwise the error. A saved-state read failure keeps
+/// its code, so the GUI can map it onto the state command error; every other failure
+/// is stringified.
 fn to_reply(r: anyhow::Result<()>) -> PrivReply {
     match r {
         Ok(()) => PrivReply::Ok,
-        Err(e) => PrivReply::Err {
-            message: e.to_string(),
+        Err(e) => match e.downcast::<kasumi_core::state::StateReadError>() {
+            Ok(state) => PrivReply::StateErr {
+                code: state.code,
+                message: state.message,
+            },
+            Err(other) => PrivReply::Err {
+                message: other.to_string(),
+            },
         },
     }
 }
@@ -900,6 +908,22 @@ mod tests {
     use kasumi_core::contract::ServiceState;
     use kasumi_core::data_path_plan::{DataPathPlan, HostTraits};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_state_read_failure_keeps_its_code_across_the_reply() {
+        // The GUI maps this back to a state command error; an ordinary failure stays
+        // a plain message.
+        let reply = to_reply(Err(anyhow::Error::new(
+            kasumi_core::state::StateReadError {
+                code: kasumi_core::state::StateReadErrorCode::SchemaTooNew,
+                message: "app-state.json: newer schema".into(),
+            },
+        )));
+        assert!(matches!(reply, PrivReply::StateErr { .. }), "{reply:?}");
+
+        let reply = to_reply(Err(anyhow::anyhow!("boom")));
+        assert!(matches!(reply, PrivReply::Err { .. }), "{reply:?}");
+    }
 
     /// Minimal platform that records SpawnTestCore calls and returns a dummy core.
     struct RecordingPlatform {
