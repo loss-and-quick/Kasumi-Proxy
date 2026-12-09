@@ -3073,8 +3073,8 @@ mod tests {
         fresh.meta_mut().id = "fresh".into();
         fresh.meta_mut().remarks = "Fresh".into();
 
-        // The first file seed_app_state persists is profiles.json.
-        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        // ENOSPC staging the single document must surface and persist nothing.
+        p.fail_write_on("app-state.json", std::io::ErrorKind::StorageFull);
         let lc = RecordingLifecycle::running("old");
         let err = apply(
             &p,
@@ -3117,7 +3117,7 @@ mod tests {
         state.subscriptions = vec![sub("s1", &base)];
         seed_app_state(&p, &state).await.unwrap();
 
-        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        p.fail_write_on("app-state.json", std::io::ErrorKind::StorageFull);
         let err = update_subscription(
             &p,
             &lifecycle(),

@@ -39,9 +39,9 @@ pub struct Service {
     platform: Arc<dyn Platform>,
     /// The single in-flight lifecycle chain; held across a start/stop/restart.
     serialize: Mutex<()>,
-    /// Serializes every persisted-state writer (and split-file reader) so
-    /// concurrent edits and background updaters cannot read-modify-write over each
-    /// other or observe torn files.
+    /// Serializes every persisted-state writer (and locked reader) so
+    /// concurrent edits and background updaters cannot read-modify-write over
+    /// each other.
     state_write: StateWriteLock,
     events: broadcast::Sender<PushFrame>,
     /// Installed core version labels, probed once at construction.

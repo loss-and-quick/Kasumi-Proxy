@@ -2033,7 +2033,9 @@ async fn auto_start_retries_a_state_it_could_not_read() {
         "nothing starts from an unreadable document"
     );
 
-    // Readable again: the next trigger starts the saved profile.
+    // Readable again: the next trigger starts the saved profile. The corrupt
+    // bytes are removed first — a commit never paves over a damaged document.
+    std::fs::remove_file(&platform.paths().app_state).unwrap();
     seed_active(&platform).await;
     {
         let _g = svc.serialize.lock().await;
@@ -2076,9 +2078,8 @@ async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    // profiles.json is damaged while the settings shell still reads: the boot read
-    // succeeds, and the failure only shows up when the start loads the pair.
-    crate::fs::write_text(&*platform, &platform.paths().profiles, "{ not json")
+    // The single document is damaged: no read of it can succeed.
+    crate::fs::write_text(&*platform, &platform.paths().app_state, "{ not json")
         .await
         .unwrap();
 
@@ -2099,7 +2100,9 @@ async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
         "nothing starts from an unreadable document"
     );
 
-    // Readable again: the next trigger starts the saved profile.
+    // Readable again (the damaged bytes are gone): the next trigger starts the
+    // saved profile.
+    std::fs::remove_file(&platform.paths().app_state).unwrap();
     seed_active(&platform).await;
     {
         let _g = svc.serialize.lock().await;

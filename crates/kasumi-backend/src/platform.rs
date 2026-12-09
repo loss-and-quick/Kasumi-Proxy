@@ -519,12 +519,12 @@ pub trait Platform: Send + Sync {
         crate::fs::os::write_file_if_absent(path, bytes).await
     }
 
-    /// Acquire a shared cross-process lock for reading the split app-state pair.
+    /// Acquire a shared cross-process lock for reading the state document.
     async fn lock_state_shared(&self) -> std::io::Result<Option<StateFileLock>> {
         crate::fs::os::lock_file_shared(&self.paths().data_dir.join("app-state.lock")).await
     }
 
-    /// Acquire an exclusive cross-process lock for writing the split app-state pair.
+    /// Acquire an exclusive cross-process lock for writing the state document.
     async fn lock_state_exclusive(&self) -> std::io::Result<Option<StateFileLock>> {
         crate::fs::os::lock_file_exclusive(&self.paths().data_dir.join("app-state.lock")).await
     }

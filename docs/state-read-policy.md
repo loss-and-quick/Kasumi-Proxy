@@ -1,6 +1,14 @@
 # Reading the saved state
 
-`app-state.json` and `profiles.json` are the only copy of what the user configured:
+`app-state.json` is the only copy of what the user configured: one document
+holding a backend-private storage envelope (storage version, a monotonic local
+revision, and the full state — profiles included) around the settings,
+subscriptions, routing rules and capture policy. It is atomically replaced on
+every commit, so a reader only ever observes one complete generation. A
+pre-envelope install keeps its state in that file plus a legacy `profiles.json`
+sidecar (or inline profiles in older documents); that pair is still read
+strictly and migrated by the first commit, which preserves readable backup
+copies of the legacy files first and never deletes them:
 profiles, subscriptions, routing rules, app capture policy, settings. A reader that
 cannot tell "nothing is stored" from "the file is damaged" turns the second into the
 first, and the caller then behaves as if the user had chosen an empty policy. That is
@@ -27,14 +35,23 @@ The `Display` text names the file and the category only — never a stored value
 never serde's own rendering of the offending value, which is how a subscription URL, a
 password or a UUID would reach a log or a client.
 
+Commits go through `StateStore`: the next envelope (revision bumped by one) is
+staged, flushed and synced in a temp sibling, then atomically renamed over the
+document. A failure before the rename leaves the old generation and revision
+untouched. The rename is the commit point — a directory-sync failure after it
+is reported as a committed outcome with a durability warning, never as an
+uncommitted error a caller could replay. Readers observe the complete old or
+the complete new document and never write or recover anything.
+
 ## Strict readers
 
 These are the general-purpose API. They are the default choice.
 
 | Reader | Returns |
 | --- | --- |
-| `state::try_read_app_state` | `Result<Option<AppState>, StateReadError>` — the pair, normalized |
-| `state::try_read_state_shell_on` | `Result<Option<AppState>, StateReadError>` — `app-state.json` alone (settings, active id) |
+| `state::try_read_app_state` | `Result<Option<AppState>, StateReadError>` — the document, normalized |
+| `state::try_read_state_snapshot` | `Result<Option<StateSnapshot>, StateReadError>` — the document with its storage revision |
+| `state::try_read_state_shell_on` | `Result<Option<AppState>, StateReadError>` — the state inside the envelope (settings, active id); for a legacy split pair, `app-state.json` alone |
 | `fsjson::try_read_json` | `Result<Option<T>, StateReadError>` |
 
 ## Best-effort readers and their policies
@@ -65,7 +82,7 @@ URL and timeout for a probe the user asked for, an unknown profile name, a skipp
 | Android guards and TUN policy | Resolve the capture policy once at start and fail the start if it is unreadable; never substitute an empty policy. The tethering watcher keeps the last policy it read rather than treating a failure as "off" |
 | Desktop TUN exclusions | Fail the start rather than run without the user's exclusions |
 | Connectivity probes | A background probe is paused — an unreadable document does not say the check is on; an explicit probe still runs with the default URL |
-| Settings-only readers (log level, log cap, HTTP port) | Keep working from the settings-only projection; a corrupt `profiles.json` does not disable them |
+| Settings-only readers (log level, log cap, HTTP port) | Keep working from the settings-only projection; for a legacy split pair a corrupt `profiles.json` does not disable them (the single document has no sidecar to outlive) |
 | Boot auto-start | Retries the read briefly, then hands the single attempt back so a later trigger can start |
 | Log trimming | Reads the shell only; a damaged stamp is not migrated by the trimmer |
 

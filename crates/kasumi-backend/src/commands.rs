@@ -967,17 +967,35 @@ pub(crate) async fn run_mutation(
     intent: &MutationIntent,
     write: &crate::state::StateWriteGuard<'_>,
 ) -> Result<AppState, CommandError> {
-    let prev = crate::state::try_read_app_state(platform)
-        .await
-        .map_err(state_error)?
-        .unwrap_or_else(default_app_state);
-    let mut next =
-        kasumi_core::mutate::run_mutation_in_memory(&prev, intent, platform.supports_proxy_modes())
-            .map_err(err)?;
-    persist_with_chain(platform, &prev, &mut next, write)
-        .await
-        .map_err(|e| err(e.to_string()))?;
-    Ok(next)
+    // A writer in another process may commit between our read and our write
+    // (the in-process guard cannot serialize across processes). The commit is
+    // checked against the revision we read; on a mismatch the pure mutation
+    // is re-derived from the newer state rather than overwriting it.
+    for _ in 0..16 {
+        let snapshot = crate::state::try_read_state_snapshot(platform)
+            .await
+            .map_err(state_error)?;
+        let (prev, expected_revision) = match &snapshot {
+            Some(s) => (s.state.clone(), s.revision),
+            None => (default_app_state(), 0),
+        };
+        let mut next = kasumi_core::mutate::run_mutation_in_memory(
+            &prev,
+            intent,
+            platform.supports_proxy_modes(),
+        )
+        .map_err(err)?;
+        match persist_with_chain_at_revision(platform, &prev, &mut next, write, expected_revision)
+            .await
+        {
+            Ok(_) => return Ok(next),
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(e)) => return Err(err(e.to_string())),
+        }
+    }
+    Err(err(
+        "state changed concurrently too many times; please retry",
+    ))
 }
 
 /// Run the write-side middleware chain over `prev` → `next`, then persist `next`.
@@ -991,15 +1009,53 @@ pub(crate) async fn persist_with_chain(
     next: &mut AppState,
     write: &crate::state::StateWriteGuard<'_>,
 ) -> std::io::Result<()> {
+    persist_with_chain_inner(platform, prev, next, write, None)
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
+            crate::state::StateCommitError::PreCommit(io) => io,
+            crate::state::StateCommitError::StaleRevision { .. } => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "state changed concurrently; please retry",
+            ),
+        })
+}
+
+/// [`persist_with_chain`] at a known revision: the commit lands only if the
+/// visible document is still the generation the caller read.
+async fn persist_with_chain_at_revision(
+    platform: &dyn Platform,
+    prev: &AppState,
+    next: &mut AppState,
+    write: &crate::state::StateWriteGuard<'_>,
+    expected_revision: u64,
+) -> Result<crate::state::CommitOutcome, crate::state::StateCommitError> {
+    persist_with_chain_inner(platform, prev, next, write, Some(expected_revision)).await
+}
+
+async fn persist_with_chain_inner(
+    platform: &dyn Platform,
+    prev: &AppState,
+    next: &mut AppState,
+    write: &crate::state::StateWriteGuard<'_>,
+    expected_revision: Option<u64>,
+) -> Result<crate::state::CommitOutcome, crate::state::StateCommitError> {
     crate::state_mw::default_chain().run(prev, next);
-    crate::state::write_app_state(platform, next, write).await?;
+    let outcome = match expected_revision {
+        Some(revision) => {
+            crate::state::StateStore::commit_if_revision(platform, next, write, revision).await?
+        }
+        None => crate::state::write_app_state(platform, next, write)
+            .await
+            .map_err(crate::state::StateCommitError::PreCommit)?,
+    };
     // Every write carries the settings, so this is where a changed log level
     // reaches the running process — the UI's setting must not need a restart.
     crate::state::apply_app_log_level(platform).await;
     // Whichever path dropped a profile (UI delete, provider refresh, backup
     // replace), its retained test logs go with it.
     crate::jobs::remove_dropped_test_logs(platform, prev, next).await;
-    Ok(())
+    Ok(outcome)
 }
 
 /// Every log file the app keeps, in the order the viewer lists them.
@@ -1132,7 +1188,7 @@ mod tests {
             .await
             .unwrap();
         drop(write);
-        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
             .await
             .unwrap();
 
@@ -1229,7 +1285,10 @@ mod tests {
         let doc: serde_json::Value = crate::fsjson::read_json(&p, &p.paths().app_state)
             .await
             .unwrap();
-        assert_eq!(doc["schemaVersion"], kasumi_core::migrate::SCHEMA_VERSION);
+        assert_eq!(
+            doc["state"]["schemaVersion"],
+            kasumi_core::migrate::SCHEMA_VERSION
+        );
     }
 
     #[tokio::test]
@@ -3050,7 +3109,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_mutation_fails_closed_and_preserves_files_when_state_is_corrupt() {
+    async fn run_mutation_fails_closed_and_preserves_the_file_when_state_is_corrupt() {
         let (p, _d) = TestPlatform::new();
         let lock = crate::state::StateWriteLock::new();
         let write = lock.lock().await;
@@ -3062,66 +3121,36 @@ mod tests {
             .await
             .unwrap();
 
-        // Corrupt profiles.json: run_mutation must fail and leave both files untouched.
-        let corrupt_profiles = "{ not valid json";
-        crate::fs::write_text(&p, &p.paths().profiles, corrupt_profiles)
-            .await
-            .unwrap();
-        let app_state_before = crate::fs::read_text(&p, &p.paths().app_state)
+        // Corrupt the single document: run_mutation must fail and leave its
+        // bytes untouched — never pave it over with defaults.
+        let corrupt = "{ not valid json";
+        crate::fs::write_text(&p, &p.paths().app_state, corrupt)
             .await
             .unwrap();
 
-        let err = run_mutation(
-            &p,
-            &MutationIntent::SetActive {
-                id: Some("keep-me".into()),
-            },
-            &write,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.message.contains("not valid JSON"), "{err}");
-        assert_eq!(
-            crate::fs::read_text(&p, &p.paths().profiles).await.unwrap(),
-            corrupt_profiles
-        );
-        assert_eq!(
-            crate::fs::read_text(&p, &p.paths().app_state)
-                .await
-                .unwrap(),
-            app_state_before
-        );
-
-        // Restore valid profiles.json and corrupt app-state.json: run_mutation must fail
-        // and leave both files untouched.
-        write_json_atomic(&p, &p.paths().profiles, &initial.profiles)
-            .await
-            .unwrap();
-        let corrupt_state = "{ not valid json";
-        crate::fs::write_text(&p, &p.paths().app_state, corrupt_state)
-            .await
-            .unwrap();
-        let profiles_before = crate::fs::read_text(&p, &p.paths().profiles).await.unwrap();
-
-        let err = run_mutation(
-            &p,
-            &MutationIntent::SetActive {
-                id: Some("keep-me".into()),
-            },
-            &write,
-        )
-        .await
-        .unwrap_err();
+        let intent = MutationIntent::SetActive {
+            id: Some("keep-me".into()),
+        };
+        let err = run_mutation(&p, &intent, &write).await.unwrap_err();
         assert!(err.message.contains("not valid JSON"), "{err}");
         assert_eq!(
             crate::fs::read_text(&p, &p.paths().app_state)
                 .await
                 .unwrap(),
-            corrupt_state
+            corrupt
         );
+
+        // Valid JSON of the wrong shape fails the same way, bytes preserved.
+        crate::fs::write_text(&p, &p.paths().app_state, "[]")
+            .await
+            .unwrap();
+        let err = run_mutation(&p, &intent, &write).await.unwrap_err();
+        assert!(err.message.contains("app-state.json"), "{err}");
         assert_eq!(
-            crate::fs::read_text(&p, &p.paths().profiles).await.unwrap(),
-            profiles_before
+            crate::fs::read_text(&p, &p.paths().app_state)
+                .await
+                .unwrap(),
+            "[]"
         );
     }
 

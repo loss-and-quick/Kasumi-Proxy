@@ -122,6 +122,13 @@ pub fn saved_proxy_mode() -> ProxyMode {
 fn proxy_mode_from_state(text: &str) -> ProxyMode {
     let extract = || -> Option<ProxyMode> {
         let mut doc: serde_json::Value = serde_json::from_str(text).ok()?;
+        // The single document wraps the state in a storage envelope; a legacy
+        // bare document is the state itself.
+        if doc.get("storageVersion").is_some()
+            && let Some(state) = doc.get("state").cloned()
+        {
+            doc = state;
+        }
         kasumi_core::migrate::migrate_app_state(&mut doc);
         let field = doc.get("settings")?.get("proxyMode")?.clone();
         serde_json::from_value::<ProxyMode>(field).ok()
@@ -211,6 +218,12 @@ mod tests {
             let doc = format!(r#"{{"settings":{{"proxyMode":"{wire}"}}}}"#);
             assert_eq!(proxy_mode_from_state(&doc), expected, "for {wire}");
         }
+    }
+
+    #[test]
+    fn proxy_mode_reads_through_the_storage_envelope() {
+        let doc = r#"{"storageVersion":1,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#;
+        assert_eq!(proxy_mode_from_state(doc), ProxyMode::Pac);
     }
 
     #[test]

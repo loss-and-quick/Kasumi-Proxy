@@ -189,6 +189,22 @@ impl TestPlatform {
         });
     }
 
+    /// A second platform over the same directories, with its own fault slots:
+    /// the stand-in for another process sharing one data dir, so only the
+    /// cross-process file lock (not in-process state) serializes the two.
+    pub fn sibling(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            bin_dir: self.bin_dir.clone(),
+            converted: Mutex::new(Vec::new()),
+            convert_fails: AtomicBool::new(false),
+            identity: Mutex::new(IdentityFixture::default()),
+            unavailable: Mutex::new(&[]),
+            tuned: Mutex::new(Vec::new()),
+            io_faults: Mutex::new(IoFaults::default()),
+        }
+    }
+
     pub fn new() -> (Self, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_path_buf();
