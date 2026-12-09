@@ -185,7 +185,7 @@ pub(crate) async fn tick(
             Err(e) => {
                 ks_warn!(AREA, "sub-update {}: failed: {}", sub.remarks, e.message);
                 let _g = serialize.lock().await;
-                if let Err(err) = record_error(platform, state_write, &sub.id, &e).await {
+                if let Err(err) = record_error(platform, state_write, &sub.id, &sub.url, &e).await {
                     ks_warn!(AREA, "sub-update {}: {}", sub.remarks, err.message);
                 }
             }
@@ -218,13 +218,13 @@ pub(crate) async fn update_subscription(
 
     if sub.url.trim().is_empty() {
         let e = SubFetchError::plain("subscription URL is required");
-        return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+        return record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await;
     }
     let filter = match compile_subscription_filter(&sub.filter) {
         Ok(f) => f,
         Err(msg) => {
             let e = SubFetchError::plain(&msg);
-            return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+            return record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await;
         }
     };
 
@@ -256,7 +256,7 @@ pub(crate) async fn update_subscription(
                 Err(e) => Err(e),
             }
         }
-        Err(e) => record_and_reload(platform, serialize, state_write, sub_id, e).await,
+        Err(e) => record_and_reload(platform, serialize, state_write, sub_id, &sub.url, e).await,
     }
 }
 
@@ -266,11 +266,12 @@ async fn record_and_reload(
     serialize: &Mutex<()>,
     state_write: &StateWriteLock,
     sub_id: &str,
+    source_url: &str,
     e: SubFetchError,
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &e).await?
+        record_error(platform, state_write, sub_id, source_url, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -575,6 +576,20 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
     }
 }
 
+/// Whether `current` still describes the subscription whose fields the fetch used:
+/// the URL (and its fallback), the name filter, the fetch client/mode and the
+/// TLS/provider-config consent the mapping was computed with. A batch fetched from
+/// one source must never land on another subscription saved under the same id.
+fn same_fetch_source(current: &Subscription, fetched: &Subscription) -> bool {
+    current.url == fetched.url
+        && current.filter == fetched.filter
+        && current.fallback_url == fetched.fallback_url
+        && current.allow_insecure == fetched.allow_insecure
+        && current.update_mode == fetched.update_mode
+        && current.client == fetched.client
+        && current.allow_provider_configs == fetched.allow_provider_configs
+}
+
 /// Apply a fetched-and-mapped body to the current state, persisting it and — when the
 /// active profile is affected and its rebuilt config changed — restarting the
 /// data-path. Returns the new persisted state (`Ok(None)` if the subscription vanished, or
@@ -623,6 +638,15 @@ async fn apply(
         };
         if require_enabled && !cur_sub.enabled {
             return Ok(None);
+        }
+        // The batch was fetched from `sub`'s source: if another process saved a
+        // different source under this id meanwhile, committing would store the old
+        // source's profiles under the new URL and report a successful refresh.
+        // (Refetching is the caller's next update, not this commit's job.)
+        if !same_fetch_source(&cur_sub, sub) {
+            return Err(err(
+                "subscription changed while it was being updated; please retry",
+            ));
         }
 
         let outcome_ref = outcome.as_ref();
@@ -804,6 +828,7 @@ async fn record_error(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
     sub_id: &str,
+    source_url: &str,
     e: &SubFetchError,
 ) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
@@ -831,7 +856,13 @@ async fn record_error(
         } = snapshot;
         #[cfg(test)]
         pause_after_state_read(sub_id).await;
-        if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
+        let Some(cur) = prev.subscriptions.iter().find(|x| x.id == sub_id) else {
+            return Ok(Some(prev));
+        };
+        // The error belongs to the request this caller made: if the source was
+        // since saved under a different URL, attaching it would blame (and offer
+        // provider configs for) a subscription that never produced it.
+        if cur.url != source_url {
             return Ok(Some(prev));
         }
         let mut next = prev.clone();
@@ -862,17 +893,16 @@ async fn record_error(
                 return Ok(Some(next));
             }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
-            Err(crate::state::StateCommitError::PreCommit(_)) => {
-                return match try_read_app_state(platform).await {
-                    Ok(state) => Ok(state),
-                    Err(read_err) => {
-                        ks_warn!(
-                            AREA,
-                            "sub-update: could not reload state after record error: {read_err}"
-                        );
-                        Err(state_error(read_err))
-                    }
-                };
+            Err(crate::state::StateCommitError::PreCommit(e)) => {
+                // The error could not be saved: reloading the unchanged state and
+                // returning it as success would announce an update that never
+                // recorded the failure (and, with no previous lastError, look
+                // exactly like a successful refresh).
+                ks_warn!(
+                    AREA,
+                    "sub-update: could not save the subscription error: {e}"
+                );
+                return Err(err(format!("could not save the subscription error: {e}")));
             }
         }
     }
@@ -2828,6 +2858,84 @@ mod tests {
         );
     }
 
+    /// Commit a changed subscription source from a sibling platform while an
+    /// apply is paused between its read and its write.
+    async fn sibling_source_edit(platform: &TestPlatform) {
+        let sibling = platform.sibling();
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let snapshot = crate::state::try_read_state_snapshot(&sibling)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut edited = snapshot.state.clone();
+        edited.subscriptions[0].url = "other-url".into();
+        crate::state::StateStore::commit_if_revision(&sibling, &edited, &write, snapshot.revision)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_a_batch_fetched_from_a_superseded_source() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let stored = sub("pause-apply-source-sub", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-apply-source-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let mut node = sample_vless();
+        node.meta_mut().id = "node-1".into();
+        let mapped = map_fetched_subscription_profiles(&[node], &stored, &profile_filter_regex(""));
+        let applying = {
+            let p = p.clone();
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let lc = RecordingLifecycle::new();
+                apply(
+                    &*p,
+                    &lc,
+                    &StateWriteLock::new(),
+                    &stored,
+                    mapped,
+                    None,
+                    false,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("apply reaches the seam")
+            .unwrap();
+
+        // Another process repoints the subscription while apply is paused: the
+        // fetched batch belongs to the old source and must not land on the new one.
+        sibling_source_edit(&p).await;
+        drop(release);
+
+        let err = applying.await.unwrap().unwrap_err();
+        assert!(
+            err.message.contains("changed while it was being updated"),
+            "{err}"
+        );
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(stored_after.subscriptions[0].url, "other-url");
+        assert!(
+            stored_after.profiles.is_empty(),
+            "the superseded batch must not be committed"
+        );
+    }
+
     #[tokio::test]
     async fn record_error_reapplies_onto_a_newer_generation() {
         let _seam = APPLY_PAUSE_TESTS.lock().await;
@@ -2852,6 +2960,7 @@ mod tests {
                     &*p,
                     &StateWriteLock::new(),
                     "pause-record-sub",
+                    "u",
                     &SubFetchError::plain("boom"),
                 )
                 .await

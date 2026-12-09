@@ -190,7 +190,15 @@ pub(crate) async fn tick(
         match apply_asset(platform, &asset.remarks, &body).await {
             Ok(changed) => {
                 refreshed.push(asset.remarks.clone());
-                mark_updated(platform, state_write, &asset.id, now).await;
+                mark_updated(
+                    platform,
+                    state_write,
+                    &asset.id,
+                    &asset.url,
+                    &asset.remarks,
+                    now,
+                )
+                .await;
                 if changed && core_running(platform).await {
                     ks_info!(
                         AREA,
@@ -265,6 +273,8 @@ pub(crate) async fn mark_updated(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
     asset_id: &str,
+    url: &str,
+    filename: &str,
     now: i64,
 ) {
     let write = state_write.lock().await;
@@ -295,7 +305,13 @@ pub(crate) async fn mark_updated(
             revision,
             state: prev,
         } = snapshot;
-        if !prev.asset_files.iter().any(|a| a.id == asset_id) {
+        let Some(cur) = prev.asset_files.iter().find(|a| a.id == asset_id) else {
+            return;
+        };
+        // The stamp belongs to the download from `url` into `filename`: if the
+        // asset was since repointed, stamping it would delay the new source's
+        // due fetch. Unrelated concurrent edits still retry above.
+        if cur.url != url || cur.remarks != filename {
             return;
         }
         let mut next = prev.clone();
@@ -642,7 +658,15 @@ mod tests {
         let stamping = {
             let p = p.clone();
             tokio::spawn(async move {
-                mark_updated(&*p, &StateWriteLock::new(), "pause-geoip", 4242).await
+                mark_updated(
+                    &*p,
+                    &StateWriteLock::new(),
+                    "pause-geoip",
+                    "",
+                    "pause-geoip.dat",
+                    4242,
+                )
+                .await
             })
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
@@ -696,14 +720,38 @@ mod tests {
 
         // The skip policy: no stamp, and the damaged bytes stay untouched —
         // a later tick re-reads and warns once per outage instead of paving.
-        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4242).await;
-        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4243).await;
+        mark_updated(
+            &p,
+            &StateWriteLock::new(),
+            "unreadable-stamp-asset",
+            "",
+            "unreadable-stamp-asset.dat",
+            4242,
+        )
+        .await;
+        mark_updated(
+            &p,
+            &StateWriteLock::new(),
+            "unreadable-stamp-asset",
+            "",
+            "unreadable-stamp-asset.dat",
+            4243,
+        )
+        .await;
         assert_eq!(std::fs::read(p.paths().app_state.clone()).unwrap(), corrupt);
 
         // Readable again: the next stamp lands normally.
         std::fs::remove_file(p.paths().app_state.clone()).unwrap();
         seed_app_state(&p, &state).await.unwrap();
-        mark_updated(&p, &StateWriteLock::new(), "unreadable-stamp-asset", 4244).await;
+        mark_updated(
+            &p,
+            &StateWriteLock::new(),
+            "unreadable-stamp-asset",
+            "",
+            "unreadable-stamp-asset.dat",
+            4244,
+        )
+        .await;
         let after = read_app_state_or_skip(&p).await.unwrap();
         assert_eq!(after.asset_files[0].last_updated, Some(4244));
     }

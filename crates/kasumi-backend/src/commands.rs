@@ -994,9 +994,10 @@ pub(crate) async fn run_mutation(
             Err(crate::state::StateCommitError::PreCommit(e)) => return Err(err(e.to_string())),
         }
     }
-    Err(err(
-        "state changed concurrently too many times; please retry",
-    ))
+    Err(CommandError {
+        code: CommandErrorCode::RevisionConflict,
+        message: "state changed concurrently too many times; please retry".into(),
+    })
 }
 
 /// Run the write-side middleware chain over `prev` -> `next`, then persist

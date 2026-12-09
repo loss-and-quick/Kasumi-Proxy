@@ -1308,11 +1308,19 @@ mod tests {
         let shell_before = std::fs::read(p.paths().app_state.clone()).unwrap();
         let profiles_before = std::fs::read(p.paths().profiles.clone()).unwrap();
 
+        // Directly at the commit: only commit-time legacy validation stands
+        // between a corrupt sidecar and being paved over.
         let lock = StateWriteLock::new();
-        let err = write_app_state(&p, &default_app_state(), &lock.lock().await)
+        let write = lock.lock().await;
+        let err = StateStore::commit_if_revision(&p, &default_app_state(), &write, 0)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+        match err {
+            StateCommitError::PreCommit(e) => {
+                assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
+            }
+            other => panic!("expected a pre-commit failure, got {other:?}"),
+        }
         // Nothing was paved over with defaults: both files keep their bytes.
         assert_eq!(
             std::fs::read(p.paths().app_state.clone()).unwrap(),
@@ -1807,7 +1815,7 @@ mod tests {
         }
     }
 
-    fn legacy_pair(platform: &dyn Platform) -> (Vec<u8>, Vec<u8>) {
+    async fn legacy_pair(platform: &dyn Platform) -> (Vec<u8>, Vec<u8>) {
         let mut shell = default_app_state();
         shell.profiles = Vec::new();
         let mut prof = sample_vless();
@@ -1815,8 +1823,14 @@ mod tests {
         shell.active_id = Some("p1".into());
         let shell_bytes = serde_json::to_vec(&shell).unwrap();
         let profiles_bytes = serde_json::to_vec(&vec![prof]).unwrap();
-        std::fs::write(&platform.paths().app_state, &shell_bytes).unwrap();
-        std::fs::write(&platform.paths().profiles, &profiles_bytes).unwrap();
+        platform
+            .write_file(&platform.paths().app_state, &shell_bytes)
+            .await
+            .unwrap();
+        platform
+            .write_file(&platform.paths().profiles, &profiles_bytes)
+            .await
+            .unwrap();
         (shell_bytes, profiles_bytes)
     }
 
@@ -1826,7 +1840,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let (inner, _d) = TestPlatform::new();
-        legacy_pair(&inner);
+        legacy_pair(&inner).await;
         let committed = Arc::new(AtomicBool::new(false));
         let platform = ReadBackFailPlatform {
             inner,
@@ -1856,7 +1870,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let (inner, _d) = TestPlatform::new();
-        legacy_pair(&inner);
+        legacy_pair(&inner).await;
         let committed = Arc::new(AtomicBool::new(false));
         let platform = ReadBackFailPlatform {
             inner,

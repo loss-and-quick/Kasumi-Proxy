@@ -142,6 +142,15 @@ fn proxy_mode_from_state(text: &str) -> ProxyMode {
             }
             doc = doc.get("state")?.clone();
         }
+        // The stamp is judged before the ladder runs, exactly like a backend
+        // read: a future (or malformed) stamp must not be clamped into a
+        // supported-looking document that then selects the PAC platform.
+        if let Some(stamp) = doc.get("schemaVersion") {
+            let current = u64::from(kasumi_core::migrate::SCHEMA_VERSION);
+            if stamp.as_u64().is_none_or(|s| s > current) {
+                return None;
+            }
+        }
         kasumi_core::migrate::migrate_app_state(&mut doc);
         let field = doc.get("settings")?.get("proxyMode")?.clone();
         serde_json::from_value::<ProxyMode>(field).ok()
@@ -237,6 +246,12 @@ mod tests {
     fn proxy_mode_reads_through_the_storage_envelope() {
         let doc = r#"{"storageVersion":1,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#;
         assert_eq!(proxy_mode_from_state(doc), ProxyMode::Pac);
+        // A supported stamp keeps the PAC document on the non-Tun path.
+        let doc = format!(
+            r#"{{"storageVersion":1,"revision":4,"state":{{"schemaVersion":{},"settings":{{"proxyMode":"pac"}}}}}}"#,
+            kasumi_core::migrate::SCHEMA_VERSION
+        );
+        assert_eq!(proxy_mode_from_state(&doc), ProxyMode::Pac);
     }
 
     #[test]
@@ -249,6 +264,10 @@ mod tests {
             r#"{"storageVersion":1,"revision":"4","state":{"settings":{"proxyMode":"pac"}}}"#,
             // State is not an object.
             r#"{"storageVersion":1,"revision":4,"state":"pac"}"#,
+            // A future inner schema stamp: rejected before platform selection.
+            r#"{"storageVersion":1,"revision":4,"state":{"schemaVersion":9999,"settings":{"proxyMode":"pac"}}}"#,
+            // A malformed inner schema stamp.
+            r#"{"storageVersion":1,"revision":4,"state":{"schemaVersion":"x","settings":{"proxyMode":"pac"}}}"#,
             // storageVersion itself malformed.
             r#"{"storageVersion":"1","revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#,
         ] {

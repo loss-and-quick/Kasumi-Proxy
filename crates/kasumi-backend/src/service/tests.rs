@@ -1617,8 +1617,15 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
         let p = platform.clone() as Arc<dyn Platform>;
         let svc = Arc::clone(&svc);
         async move {
-            crate::asset_update::mark_updated(&*p, &svc.state_write, "geoip-lock-test", 123456789)
-                .await
+            crate::asset_update::mark_updated(
+                &*p,
+                &svc.state_write,
+                "geoip-lock-test",
+                "http://example.com/geoip.dat",
+                "geoip.dat",
+                123456789,
+            )
+            .await
         }
     });
     reached_rx.await.unwrap();
@@ -2035,7 +2042,10 @@ async fn auto_start_retries_a_state_it_could_not_read() {
 
     // Readable again: the next trigger starts the saved profile. The corrupt
     // bytes are removed first — a commit never paves over a damaged document.
-    std::fs::remove_file(&platform.paths().app_state).unwrap();
+    platform
+        .remove_file(&platform.paths().app_state)
+        .await
+        .unwrap();
     seed_active(&platform).await;
     {
         let _g = svc.serialize.lock().await;

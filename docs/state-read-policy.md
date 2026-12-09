@@ -90,7 +90,7 @@ URL and timeout for a probe the user asked for, an unknown profile name, a skipp
 | Android guards and TUN policy | Resolve the capture policy once at start and fail the start if it is unreadable; never substitute an empty policy. The tethering watcher keeps the last policy it read rather than treating a failure as "off" |
 | Desktop TUN exclusions | Fail the start rather than run without the user's exclusions |
 | Connectivity probes | A background probe is paused — an unreadable document does not say the check is on; an explicit probe still runs with the default URL |
-| Settings-only readers (log level, log cap, HTTP port) | Keep working from the settings-only projection; for a legacy split pair a corrupt `profiles.json` does not disable them (the single document has no sidecar to outlive) |
+| Settings-only readers (log level, log cap, HTTP port) | Keep working from the settings-only projection when only a legacy split pair's `profiles.json` sidecar is damaged; if the document itself fails validation (an envelope with an invalid profile included), they follow their own error or fallback path instead |
 | Boot auto-start | Retries the read briefly, then hands the single attempt back so a later trigger can start |
 | Log trimming | Reads the shell only; a damaged stamp is not migrated by the trimmer |
 
