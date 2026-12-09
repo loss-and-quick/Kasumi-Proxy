@@ -49,7 +49,7 @@ use kasumi_log::{ks_debug, ks_warn};
 use crate::targets::{STATE as STATE_AREA, SUB as SUB_AREA, SYS as AREA};
 
 use crate::fs::{list_names, read_text, write_text};
-use crate::fsjson::{read_json, try_read_json};
+use crate::fsjson::read_json;
 use crate::net::{FetchUrlOptions, fetch_url, used_ports};
 use crate::platform::{AppInfo, Platform};
 
@@ -138,6 +138,16 @@ pub(crate) fn state_error(e: StateReadError) -> CommandError {
         code,
         message: e.message,
     }
+}
+
+/// The stored profiles, read from the persisted state document (envelope or
+/// legacy pair). Empty when nothing is stored yet.
+async fn stored_profiles(platform: &dyn Platform) -> Result<Vec<Profile>, CommandError> {
+    Ok(crate::state::try_read_app_state(platform)
+        .await
+        .map_err(state_error)?
+        .map(|s| s.profiles)
+        .unwrap_or_default())
 }
 
 /// One client request. The tag `cmd` selects the variant; fields are its inputs.
@@ -852,18 +862,12 @@ pub async fn dispatch(
         }
 
         Command::ChainCandidates { profile } => {
-            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
-                .await
-                .map_err(state_error)?
-                .unwrap_or_default();
+            let profiles = stored_profiles(platform).await?;
             Ok(Response::ProfileIds(chain_candidates(&profile, &profiles)))
         }
 
         Command::ChainConflicts { profile } => {
-            let profiles: Vec<Profile> = try_read_json(platform, &paths.profiles)
-                .await
-                .map_err(state_error)?
-                .unwrap_or_default();
+            let profiles = stored_profiles(platform).await?;
             Ok(Response::HopConflicts(chain_conflicts(&profile, &profiles)))
         }
 
@@ -896,17 +900,16 @@ pub async fn dispatch(
         }
 
         Command::ResolveCores { profiles } => {
-            let settings = crate::state::try_read_state_shell_on(platform)
-                .await
-                .map_err(state_error)?
-                .map(|s| s.settings)
-                .unwrap_or_default();
-            // The given profiles may be unsaved drafts: they stand in for their
+            // One snapshot supplies both settings and stored profiles. The
+            // given profiles may be unsaved drafts: they stand in for their
             // stored copies while the chains are walked.
-            let stored: Vec<Profile> = try_read_json(platform, &paths.profiles)
+            let state = crate::state::try_read_app_state(platform)
                 .await
-                .map_err(state_error)?
-                .unwrap_or_default();
+                .map_err(state_error)?;
+            let (settings, stored) = match state {
+                Some(s) => (s.settings, s.profiles),
+                None => (Default::default(), Vec::new()),
+            };
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
             )))
@@ -2031,9 +2034,9 @@ mod tests {
         let mut b = parse_share_link("trojan://pw@b.ex:443#B", None).unwrap();
         b.meta_mut().id = "b".into();
         b.meta_mut().via = Some("a".into());
-        write_json_atomic(&p, &p.paths().profiles, &vec![a.clone(), b])
-            .await
-            .unwrap();
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b];
+        crate::state::seed_app_state(&p, &state).await.unwrap();
 
         // b already dials through a, so a has nothing left to dial through.
         let Response::ProfileIds(ids) = dispatch(
@@ -2074,9 +2077,9 @@ mod tests {
         tuic.meta_mut().id = "tuic".into();
         let mut plain = parse_share_link("trojan://pw@p.ex:443#P", None).unwrap();
         plain.meta_mut().id = "plain".into();
-        write_json_atomic(&p, &p.paths().profiles, &vec![tuic, plain])
-            .await
-            .unwrap();
+        let mut state = default_app_state();
+        state.profiles = vec![tuic, plain];
+        crate::state::seed_app_state(&p, &state).await.unwrap();
         let mut draft =
             parse_share_link("vless://u@e.x:443?type=xhttp&security=tls#E", None).unwrap();
         draft.meta_mut().id = "draft".into();
@@ -2277,10 +2280,9 @@ mod tests {
             p
         };
         let (p, _d) = TestPlatform::new();
-        let stored = vec![named("tuic://u:pw@t.ex:443?sni=t.ex", "hop", None)];
-        write_json_atomic(&p, &p.paths().profiles, &stored)
-            .await
-            .unwrap();
+        let mut state = default_app_state();
+        state.profiles = vec![named("tuic://u:pw@t.ex:443?sni=t.ex", "hop", None)];
+        crate::state::seed_app_state(&p, &state).await.unwrap();
 
         // An unsaved draft dialing through the stored sing-box-only hop.
         let drafts = vec![
