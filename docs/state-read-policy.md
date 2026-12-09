@@ -5,16 +5,18 @@ profiles, subscriptions, routing rules, app capture policy, settings — held in
 one document: a backend-private storage envelope (storage version, a monotonic
 local revision, and the full state, profiles included). It is atomically
 replaced on every commit, so a reader only ever observes one complete
-generation. Copies of it also exist outside the read path: a backup the user
-exports, and, for a pre-envelope install being migrated, the preserved legacy
-files described below. Those copies are never consulted as current state; only
-the document above is.
+generation. Other copies of the state exist, but none of them is consulted as
+current state: a backup the user exports, and the preserved pre-envelope files
+described below.
 
 A pre-envelope install keeps its state in that file plus a legacy
 `profiles.json` sidecar (or inline profiles in older documents). That pair is
-still read strictly, and the first commit migrates it: readable backup copies
-of the legacy files are preserved first, the single document is written and
-read back, and the legacy files themselves are never deleted.
+still read strictly, and the first commit migrates it: the original shell bytes
+are preserved in `app-state.legacy-backup.json` (and the original sidecar bytes
+in `profiles.legacy-backup.json`, when a sidecar exists), the single document
+is written and read back, and the legacy files themselves — the replaced shell
+and the `profiles.json` still sitting beside it — are never deleted, only no
+longer read as current state.
 
 A reader that cannot tell "nothing is stored" from "the file is damaged" turns
 the second into the first, and the caller then behaves as if the user had

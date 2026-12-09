@@ -464,15 +464,29 @@ impl StateStore {
         write: &StateWriteGuard<'_>,
         expected_revision: u64,
     ) -> Result<CommitOutcome, StateCommitError> {
-        let _flock = platform.lock_state_exclusive().await.map_err(|e| {
-            StateCommitError::PreCommit(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot lock {} for writing: {e}",
-                    platform.paths().state_lock().display()
-                ),
-            ))
-        })?;
+        // The revision check is only as strong as this lock: without a handle,
+        // two writers could both inspect the same revision and both rename.
+        let _flock = match platform.lock_state_exclusive().await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Err(StateCommitError::PreCommit(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "cannot lock {} for writing: parent directory missing",
+                        platform.paths().state_lock().display()
+                    ),
+                )));
+            }
+            Err(e) => {
+                return Err(StateCommitError::PreCommit(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot lock {} for writing: {e}",
+                        platform.paths().state_lock().display()
+                    ),
+                )));
+            }
+        };
         Self::commit_inner(platform, state, write, expected_revision).await
     }
 
@@ -1524,6 +1538,73 @@ mod tests {
         }
         assert_eq!(
             std::fs::read(p1.paths().app_state.clone()).unwrap(),
+            doc_before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_without_a_lock_handle_is_rejected_before_inspecting_the_document() {
+        struct NoLockHandlePlatform {
+            inner: TestPlatform,
+        }
+
+        #[async_trait::async_trait]
+        impl Platform for NoLockHandlePlatform {
+            fn paths(&self) -> &crate::platform::BackendPaths {
+                self.inner.paths()
+            }
+            fn host_traits(&self) -> kasumi_core::data_path_plan::HostTraits {
+                self.inner.host_traits()
+            }
+            async fn start_data_path(
+                &self,
+                plan: &kasumi_core::data_path_plan::DataPathPlan,
+            ) -> anyhow::Result<()> {
+                self.inner.start_data_path(plan).await
+            }
+            async fn stop_data_path(
+                &self,
+                opts: crate::platform::StopDataPath,
+            ) -> anyhow::Result<()> {
+                self.inner.stop_data_path(opts).await
+            }
+            async fn service_state(&self) -> anyhow::Result<kasumi_core::contract::ServiceState> {
+                self.inner.service_state().await
+            }
+            async fn capabilities(&self) -> anyhow::Result<crate::platform::PlatformCapabilities> {
+                self.inner.capabilities().await
+            }
+            fn core_path(&self, engine: crate::platform::Engine) -> std::path::PathBuf {
+                self.inner.core_path(engine)
+            }
+            async fn proxy_status(&self) -> anyhow::Result<crate::net::ProxyStatus> {
+                self.inner.proxy_status().await
+            }
+            async fn lock_state_exclusive(
+                &self,
+            ) -> std::io::Result<Option<crate::platform::StateFileLock>> {
+                Ok(None)
+            }
+        }
+
+        let (inner, _d) = TestPlatform::new();
+        seed_app_state(&inner, &default_app_state()).await.unwrap();
+        let doc_before = std::fs::read(inner.paths().app_state.clone()).unwrap();
+        let platform = NoLockHandlePlatform { inner };
+
+        // Without the lock handle the revision check proves nothing, so the
+        // commit is refused pre-commit and the document stays untouched.
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let err = StateStore::commit_if_revision(&platform, &default_app_state(), &write, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StateCommitError::PreCommit(_)),
+            "writer must fail pre-commit, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(platform.inner.paths().app_state.clone()).unwrap(),
             doc_before
         );
     }
