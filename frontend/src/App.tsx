@@ -11,6 +11,7 @@ import type { NewProfile } from "./features/editor/Editor";
 import Overview from "./features/overview/Overview";
 import { useProfilesView } from "./features/profiles/viewState";
 import { useT } from "./i18n";
+import { isServiceUp } from "./lib/bridge";
 import { configureKsuWebUi, hasKsuNativeApi } from "./lib/ksu-webui";
 import { useSheetOpen } from "./lib/sheetPresence";
 import { quitApp, type StartupProblem, startupProblem, startupProblemText } from "./lib/startup";
@@ -81,6 +82,9 @@ export default function App() {
   const hydrate = useAppStore((s) => s.hydrate);
   const hydrated = useAppStore((s) => s.hydrated);
   const hydrateError = useAppStore((s) => s.hydrateError);
+  const service = useAppStore((s) => s.service);
+  const stopService = useAppStore((s) => s.stopService);
+  const busy = useAppStore((s) => s.busy);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const t = useT();
@@ -220,9 +224,23 @@ export default function App() {
               {t("app.loadError.body")}
             </div>
             <div style={{ color: "var(--on-surface-faint)", fontSize: 12 }}>{hydrateError}</div>
-            <Btn variant="tonal" icon="refresh" onClick={() => void hydrate()}>
-              {t("app.loadError.retry")}
-            </Btn>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <Btn variant="tonal" icon="refresh" onClick={() => void hydrate()}>
+                {t("app.loadError.retry")}
+              </Btn>
+              {/* The core can be running while the document is unreadable; its
+                  controls come from process truth, not from loaded settings. */}
+              {isServiceUp(service.state) && (
+                <Btn
+                  variant="tonal"
+                  icon="stop_circle"
+                  disabled={busy}
+                  onClick={() => void stopService()}
+                >
+                  {t("app.loadError.stop")}
+                </Btn>
+              )}
+            </div>
           </div>
         ) : !hydrated ? (
           loadingScreen

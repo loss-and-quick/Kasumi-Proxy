@@ -316,6 +316,7 @@ interface Store extends AppState {
   setActive: (id: string) => Promise<void>;
   toggleService: () => Promise<void>;
   restart: () => Promise<void>;
+  stopService: () => Promise<void>;
   refreshStatus: () => Promise<void>;
 
   // profiles
@@ -668,9 +669,10 @@ export const useAppStore = create<Store>((set, get) => {
     pushActivity("cloud_sync", translateCurrent("activity.subUpdated", { name: sub.remarks }));
   };
   let lastTrafficSample: { uploadBytes: number; downloadBytes: number; at: number } | null = null;
-  // hydrate() can run more than once (tests, dev StrictMode) — register the
-  // background watchers a single time.
+  // hydrate() can run more than once (tests, dev StrictMode, a retry after a
+  // failed read) — register the background watchers a single time.
   let daemonPushWatchStarted = false;
+  let statusWatchStarted = false;
   let readinessSeq = 0;
   const syncService = (service: ServiceStatus) => {
     const now = Date.now();
@@ -706,8 +708,10 @@ export const useAppStore = create<Store>((set, get) => {
     // than the stored measurement; a cached verdict keeps the original age.
     const { activeId, latencyMs, latencyCheckedAtMs } = service;
     const activeTest = activeId ? get().testResults[activeId] : undefined;
+    // Before hydration the stored results are not loaded yet: merging one ping
+    // into an empty map would overwrite them on disk with that single entry.
     const freshPing =
-      activeId && latencyMs != null
+      get().hydrated && activeId && latencyMs != null
         ? (() => {
             if (!activeTest) {
               return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
@@ -843,11 +847,19 @@ export const useAppStore = create<Store>((set, get) => {
 
     async hydrate() {
       set({ hydrateError: null });
+      // Process truth does not depend on the saved document, and it is subscribed
+      // before the read: a strict read failure must not hide a running core from the
+      // load-error screen (Stop stays reachable). Nothing here loads default settings.
+      if (!statusWatchStarted) {
+        statusWatchStarted = true;
+        bridge.onStatus((service) => syncService(service));
+      }
       let state: AppState;
       try {
         state = await bridge.readState();
       } catch (e: unknown) {
         set({ hydrateError: e instanceof Error ? e.message : String(e) });
+        await get().refreshStatus();
         return;
       }
       const needsMigration = !state.version;
@@ -880,12 +892,7 @@ export const useAppStore = create<Store>((set, get) => {
       refreshCoreResolutions(state.profiles);
       get().refreshReadiness();
       // Status/caps first — fast and needed for UI responsiveness.
-      bridge.onStatus((service) => syncService(service));
-      try {
-        syncService(await bridge.status());
-      } catch (e: unknown) {
-        logWarn("status unavailable at startup", {}, errorStack(e));
-      }
+      await get().refreshStatus();
       try {
         set({ caps: await bridge.capabilities() });
       } catch (e: unknown) {
@@ -982,6 +989,19 @@ export const useAppStore = create<Store>((set, get) => {
         syncService(await bridge.status());
       } catch {
         /* ignore */
+      }
+    },
+
+    // Stop without any saved state: the load-error screen offers it when the
+    // document cannot be read, since `toggleService` needs an active profile.
+    async stopService() {
+      set({ busy: true });
+      try {
+        syncService(await bridge.stop());
+      } catch (e: unknown) {
+        get().notify(translateCurrent("store.service.error", { error: errorMessage(e) }));
+      } finally {
+        set({ busy: false });
       }
     },
 

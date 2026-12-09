@@ -11,6 +11,7 @@ const zh = {
   "app.loadError.title": "无法加载状态",
   "app.loadError.body": "无法加载已保存的应用状态。请查看下方的错误详情后重试。未加载默认状态。",
   "app.loadError.retry": "重试",
+  "app.loadError.stop": "停止服务",
   "startup.helperOutdated.title": "后台助手来自其他版本",
   "startup.helperOutdated.body":
     "Kasumi Proxy 通过后台助手运行隧道，但找到的助手属于另一个版本的应用。请重新启动 Kasumi Proxy。如果此消息再次出现，请重新安装应用，使应用与助手的版本一致。",
@@ -36,6 +37,7 @@ const zh = {
   "overview.addProfile": "去添加",
   "overview.openResources": "资源",
   "overview.needsAssets": "使用此路由模式前请先下载地理资源文件。",
+  "overview.stateUnreadable": "无法读取已保存的状态——当前配置文件和设置可能不正确。",
   "overview.download": "下载",
   "overview.upload": "上传",
   "overview.uptime": "运行时长",

@@ -20,7 +20,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 use kasumi_backend::Service;
-use kasumi_backend::commands::{Command, Response as CmdResponse};
+use kasumi_backend::commands::{Command, CommandError, CommandErrorCode, Response as CmdResponse};
 use kasumi_backend::fsjson::os::write_json_atomic;
 use kasumi_core::contract::{PushFrame, WS_HEARTBEAT_MS, WsInfo};
 use kasumi_log::{ks_info, ks_warn};
@@ -35,13 +35,40 @@ struct WsRequest {
     command: Command,
 }
 
+/// One WS reply, correlated by `id`. `value` carries the typed response on success;
+/// `error` carries the coded failure, so a client branches on the code instead of
+/// reading the message.
+#[derive(Serialize)]
+struct WsReply {
+    id: i64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<CmdResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<CommandError>,
+}
+
 /// A request frame the daemon could not read.
 struct Unreadable {
     /// The request's `id`, if it could be read: the client gives a request no
     /// timeout of its own, so that request gets the error as its reply. A frame
     /// with no readable `id` is not a request the client is waiting on.
     id: Option<i64>,
-    error: String,
+    error: CommandError,
+}
+
+impl Unreadable {
+    /// The reply this failure owes a waiting client. Nothing to answer when the `id`
+    /// itself was unreadable: no request is waiting on it.
+    fn reply(self) -> Option<WsReply> {
+        let id = self.id?;
+        Some(WsReply {
+            id,
+            ok: false,
+            value: None,
+            error: Some(self.error),
+        })
+    }
 }
 
 fn read_request(text: &str) -> Result<WsRequest, Unreadable> {
@@ -51,20 +78,19 @@ fn read_request(text: &str) -> Result<WsRequest, Unreadable> {
     }
     serde_json::from_str::<WsRequest>(text).map_err(|e| Unreadable {
         id: serde_json::from_str::<Id>(text).ok().map(|i| i.id),
-        error: format!("the daemon could not read this request: {e}"),
+        error: CommandError {
+            code: CommandErrorCode::OutcomeUnknown,
+            // Not the serde text as-is: a shape error quotes the offending value, and a
+            // request carries subscription URLs, passwords and profile UUIDs. The
+            // value is redacted; a command *name* (the unknown-variant case) is schema,
+            // not stored data, so a stale page still learns which command this daemon
+            // does not have.
+            message: format!(
+                "the daemon could not read this request: {}",
+                kasumi_backend::fsjson::describe_serde_error(&e)
+            ),
+        },
     })
-}
-
-/// One WS reply, correlated by `id`. `value` carries the typed response on success;
-/// `error` carries the message on failure.
-#[derive(Serialize)]
-struct WsReply {
-    id: i64,
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<CmdResponse>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -197,7 +223,7 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
             Ok(Message::Text(text)) => {
                 let req = match read_request(text.as_str()) {
                     Ok(req) => req,
-                    Err(Unreadable { id, error }) => {
+                    Err(unreadable) => {
                         // A protocol mismatch (a stale page against a newer daemon)
                         // must not become a mystery, nor a request that waits forever.
                         ks_warn!(
@@ -205,13 +231,7 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
                             "could not read a request ({bytes} bytes)",
                             bytes = text.len()
                         );
-                        if let Some(id) = id {
-                            let reply = WsReply {
-                                id,
-                                ok: false,
-                                value: None,
-                                error: Some(error),
-                            };
+                        if let Some(reply) = unreadable.reply() {
                             let _ = tx.send(frame(&reply));
                         }
                         continue;
@@ -232,12 +252,12 @@ async fn handle_socket(socket: WebSocket, service: Arc<Service>) {
                             // The reply carries the message the UI shows, but the log
                             // is where "which command" survives: the client that sent
                             // it may be gone by the time anyone reads this.
-                            ks_warn!(AREA, "{name} failed: {}", e.0);
+                            ks_warn!(AREA, "{name} failed: {}", e.message);
                             WsReply {
                                 id: req.id,
                                 ok: false,
                                 value: None,
-                                error: Some(e.0),
+                                error: Some(e),
                             }
                         }
                     };
@@ -270,11 +290,88 @@ mod tests {
             panic!("an unknown command was read");
         };
         assert_eq!(e.id, Some(7));
-        assert!(e.error.contains("noSuchCommand"), "{}", e.error);
+        assert_eq!(e.error.code, CommandErrorCode::OutcomeUnknown);
+        // The tag is the client's own text and cannot be told apart from a token, so it
+        // is not repeated; the accepted list identifies which protocol this daemon
+        // speaks, which is the diagnosis a stale page needs.
+        assert!(!e.error.message.contains("noSuchCommand"));
+        assert!(
+            e.error.message.contains("could not read this request"),
+            "{}",
+            e.error.message
+        );
+        assert!(e.error.message.contains("readState"), "{}", e.error.message);
 
         // Nothing waits on a frame without an id.
         let id = |text| read_request(text).err().and_then(|e| e.id);
         assert_eq!(id(r#"{"cmd":"status"}"#), None);
         assert_eq!(id("not json"), None);
+    }
+
+    #[test]
+    fn an_unreadable_request_never_echoes_its_payload() {
+        // A request carries a subscription URL, a password, a profile UUID. A shape
+        // error quotes the offending value, so the reply must not repeat serde's text.
+        let text = r#"{"id":4,"cmd":"fetchSubscription","url":7}"#;
+        let Err(e) = read_request(text) else {
+            panic!("a wrongly typed request was read");
+        };
+        assert_eq!(e.id, Some(4));
+        assert!(!e.error.message.contains('7'), "{}", e.error.message);
+        assert!(
+            e.error.message.contains("could not read this request"),
+            "{}",
+            e.error.message
+        );
+
+        let text = r#"{"id":5,"cmd":"mutate","intent":{"kind":"noSuchIntent","url":"https://sub.example/secret"}}"#;
+        let Err(e) = read_request(text) else {
+            panic!("an unknown intent was read");
+        };
+        for secret in ["sub.example", "noSuchIntent"] {
+            assert!(!e.error.message.contains(secret), "{}", e.error.message);
+        }
+        assert!(
+            e.error.message.contains("upsertProfile"),
+            "{}",
+            e.error.message
+        );
+    }
+
+    #[test]
+    fn an_unreadable_request_without_an_id_gets_no_reply() {
+        let Err(e) = read_request("not json") else {
+            panic!("garbage was read as a request");
+        };
+        assert!(e.reply().is_none());
+
+        // With an id, the waiting client gets the coded failure instead of hanging.
+        let Err(e) = read_request(r#"{"id":9,"cmd":"noSuchCommand"}"#) else {
+            panic!("an unknown command was read");
+        };
+        let reply = e.reply().expect("a request with an id owes a reply");
+        assert_eq!(reply.id, 9);
+        assert!(!reply.ok);
+        assert_eq!(
+            reply.error.map(|e| e.code),
+            Some(CommandErrorCode::OutcomeUnknown)
+        );
+    }
+
+    #[test]
+    fn a_failed_reply_carries_the_code_not_just_the_text() {
+        let reply = WsReply {
+            id: 3,
+            ok: false,
+            value: None,
+            error: Some(CommandError::state_schema_too_new(
+                "app-state.json is newer",
+            )),
+        };
+        // The page branches on `error.code`; the message is only what it shows.
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert_eq!(wire["ok"], false);
+        assert_eq!(wire["error"]["code"], "stateSchemaTooNew");
+        assert_eq!(wire["error"]["message"], "app-state.json is newer");
     }
 }

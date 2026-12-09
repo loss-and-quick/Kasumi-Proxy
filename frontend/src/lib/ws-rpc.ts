@@ -8,8 +8,14 @@
 // token query when the daemon serves the page itself (browser via action.sh).
 // ============================================================
 
-import type { Command_Deserialize, Response_Serialize, WsInfo } from "../generated/bindings";
+import type {
+  Command_Deserialize,
+  CommandError,
+  Response_Serialize,
+  WsInfo,
+} from "../generated/bindings";
 import { WS_HEARTBEAT_MS } from "../generated/defaults";
+import { commandFailure, errorMessage, isCommandError } from "../store/errors";
 import { execNative, getModuleId, hasKsuNativeApi } from "./ksu-webui";
 import { logDebug, logWarn } from "./logger";
 
@@ -18,7 +24,7 @@ interface ReplyFrame {
   id?: number;
   ok?: boolean;
   value?: Response_Serialize;
-  error?: string;
+  error?: CommandError;
   event?: string;
 }
 
@@ -109,7 +115,8 @@ function handleMessage(ws: WebSocket, ev: MessageEvent): void {
   if (!waiter) return;
   pending.delete(msg.id);
   if (msg.ok && msg.value) waiter.resolve(msg.value);
-  else waiter.reject(new Error(msg.error ?? "rpc failed"));
+  else if (isCommandError(msg.error)) waiter.reject(commandFailure(msg.error));
+  else waiter.reject(new Error(errorMessage(msg.error ?? "rpc failed")));
 }
 
 const RECONNECT_FIRST_MS = 1000;

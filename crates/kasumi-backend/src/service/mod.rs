@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, broadcast};
 use kasumi_core::contract::PushFrame;
 use kasumi_core::mutate::{Backup, MutationIntent};
 
-use crate::commands::{self, BackupRestored, Command, CommandError, Response};
+use crate::commands::{self, BackupRestored, Command, CommandError, Response, err};
 use crate::platform::Platform;
 use crate::state::StateWriteLock;
 use crate::sub_cookies::SubCookies;
@@ -96,6 +96,10 @@ pub struct Service {
     pending_live_proxy: Mutex<Option<LiveProxyApply>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
+    /// Whether the unreadable-state warning was already logged for the current
+    /// outage. The status push runs every second, so a corrupt document would
+    /// otherwise repeat the same line for as long as it stays broken.
+    state_error_reported: AtomicBool,
 }
 
 impl Service {
@@ -129,6 +133,7 @@ impl Service {
             os_proxy_valid: AtomicBool::new(true),
             pending_live_proxy: Mutex::new(None),
             sub_cookies: Arc::default(),
+            state_error_reported: AtomicBool::new(false),
         })
     }
 
@@ -191,8 +196,7 @@ impl Service {
                     &self.sub_cookies,
                     &sub_id,
                 )
-                .await
-                .map_err(CommandError)?;
+                .await?;
                 self.emit_status().await;
                 Ok(Response::State(Box::new(state)))
             }
@@ -203,13 +207,13 @@ impl Service {
             } => {
                 let body = asset_update::fetch_asset(&*self.platform, &filename, &url, mode)
                     .await
-                    .map_err(CommandError)?;
+                    .map_err(err)?;
                 // As on the background update: the running core keeps the old data
                 // until its next start, decided under the lifecycle lock with the write.
                 let _g = self.serialize.lock().await;
                 let changed = asset_update::apply_asset(&*self.platform, &filename, &body)
                     .await
-                    .map_err(CommandError)?;
+                    .map_err(err)?;
                 if changed && asset_update::core_running(&*self.platform).await {
                     self.note_assets_changed().await;
                 }
@@ -218,12 +222,12 @@ impl Service {
             Command::Status => Ok(Response::Status(Box::new(
                 self.current_status()
                     .await
-                    .ok_or_else(|| CommandError("service state unavailable".into()))?,
+                    .ok_or_else(|| err("service state unavailable"))?,
             ))),
             Command::ProbeConnection => {
                 // An explicit check through the running core — also when the
                 // background check is off.
-                let (verdict, changed) = self.probe_and_store().await;
+                let (verdict, changed) = self.probe_and_store(status::ProbeOrigin::Explicit).await;
                 if changed {
                     self.emit_status().await;
                 }
@@ -250,7 +254,7 @@ impl Service {
     pub fn spawn_background(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            if let Some(state) = crate::state::read_app_state(&*this.platform).await {
+            if let Some(state) = crate::state::read_app_state_or_skip(&*this.platform).await {
                 crate::jobs::sweep_orphan_test_logs(&*this.platform, &state).await;
             }
         });

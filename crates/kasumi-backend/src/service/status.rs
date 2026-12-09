@@ -13,6 +13,7 @@ use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
 use kasumi_log::{Area, ks_debug, ks_warn};
 
 const PLATFORM_AREA: Area = Area::new("kasumi::platform");
+const STATE_AREA: Area = Area::new("kasumi::state");
 const NET_AREA: Area = Area::new("kasumi::net");
 
 use super::Service;
@@ -38,6 +39,17 @@ pub(super) enum Connectivity {
 pub(super) struct ProbeVerdict {
     profile_id: Option<String>,
     connectivity: Connectivity,
+}
+
+/// Who asked for a connectivity probe. It decides what an unreadable document
+/// means: the watchdog's periodic probe pauses, while a check the user asked for
+/// runs with the documented defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeOrigin {
+    /// The watchdog's periodic probe.
+    Background,
+    /// An explicit `ProbeConnection` request.
+    Explicit,
 }
 
 impl From<ProbeVerdict> for ConnectionProbe {
@@ -71,8 +83,30 @@ impl Service {
                 return None;
             }
         };
-        let state = crate::state::read_state_shell_on(&*self.platform).await;
-        let check = state.as_ref().is_none_or(|s| s.settings.connectivity_check);
+        // Status is answered from process truth, so an unreadable saved state does not
+        // stop it: the state-derived parts fall away and the failure itself is reported
+        // in `state_error`, so a client can tell "nothing selected" from "cannot read".
+        let (state, state_error) =
+            match crate::state::try_read_state_shell_on(&*self.platform).await {
+                Ok(state) => {
+                    self.state_error_reported.store(false, Ordering::Relaxed);
+                    (state, None)
+                }
+                Err(e) => {
+                    // One warning per outage: clients poll this frame every second,
+                    // and the repeated line would push other diagnostics out.
+                    if !self.state_error_reported.swap(true, Ordering::Relaxed) {
+                        ks_warn!(STATE_AREA, "status without the saved state: {e}");
+                    }
+                    (None, Some(e))
+                }
+            };
+        // The check is unknown when the document cannot be read. Assume it is on, so a
+        // running core is not called Connected without a probe that actually landed.
+        let check = state
+            .as_ref()
+            .map(|s| s.settings.connectivity_check)
+            .unwrap_or(true);
         let active_id = state.and_then(|s| s.active_id);
         // A core that outlived the process which started it leaves no in-memory
         // baseline here: what it dials is then whatever the data-path record says it
@@ -135,6 +169,7 @@ impl Service {
                 || self.assets_stale.load(Ordering::SeqCst),
             latency_ms,
             latency_checked_at_ms,
+            state_error,
         })
     }
 
@@ -147,12 +182,29 @@ impl Service {
     /// One end-to-end connectivity probe through the active core's SOCKS — the same
     /// fetch a real client would do, so it tells whether the proxy actually reaches
     /// the internet (Connected) or only looks up (NoInternet). Engine-agnostic.
-    pub(super) async fn probe_connectivity(&self) -> Connectivity {
+    ///
+    /// `None` means the probe did not run: a background probe whose settings could not
+    /// be read sends nothing, because an unreadable document does not say whether the
+    /// check is on. An explicit request still runs with the default URL and timeout.
+    pub(super) async fn probe_connectivity(&self, origin: ProbeOrigin) -> Option<Connectivity> {
         let proxy = match self.platform.proxy_status().await {
             Ok(p) if p.running => p,
-            _ => return Connectivity::Unknown,
+            _ => return Some(Connectivity::Unknown),
         };
-        let state = crate::state::read_state_shell_on(&*self.platform).await;
+        let state = match crate::state::try_read_state_shell_on(&*self.platform).await {
+            Ok(state) => state,
+            Err(e) => {
+                if origin == ProbeOrigin::Background {
+                    ks_debug!(STATE_AREA, "background probe paused: {e}");
+                    return None;
+                }
+                // The user asked for this check: measuring with the defaults beats
+                // silently measuring nothing. Only settings are involved — no probe
+                // runs "because the read failed".
+                ks_debug!(STATE_AREA, "probing with default URL and timeout: {e}");
+                None
+            }
+        };
         let url = state
             .as_ref()
             .and_then(|s| s.settings.delay_test_url.clone())
@@ -179,10 +231,10 @@ impl Service {
         )
         .await
         {
-            Ok(_) => Connectivity::Reachable {
+            Ok(_) => Some(Connectivity::Reachable {
                 latency_ms: t0.elapsed().as_millis() as u64,
                 checked_at_ms: crate::updater::now_ms() as u64,
-            },
+            }),
             Err(e) => {
                 // The UI shows only the capped reason; the chain says why the probe
                 // itself could not run, which is the part that needs the log.
@@ -190,7 +242,7 @@ impl Service {
                 // Root cause, capped — e.g. "connection timed out", "connection refused".
                 let reason = e.to_string();
                 let reason = reason.chars().take(120).collect::<String>();
-                Connectivity::Unreachable(reason)
+                Some(Connectivity::Unreachable(reason))
             }
         }
     }
@@ -199,13 +251,20 @@ impl Service {
     /// restarted while the probe ran (its answer would describe the old core), or a
     /// probe that started later already stored its answer (this one is older news).
     /// Returns the verdict and whether the stored one changed, so a caller only
-    /// re-emits status when there's something new.
-    pub(super) async fn probe_and_store(&self) -> (ProbeVerdict, bool) {
+    /// re-emits status when there's something new. A probe that did not run (see
+    /// [`Self::probe_connectivity`]) stores nothing.
+    pub(super) async fn probe_and_store(&self, origin: ProbeOrigin) -> (ProbeVerdict, bool) {
         let generation = self.data_path_generation.load(Ordering::SeqCst);
         let seq = self.probe_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // The measured profile is captured before the probe: a switch during the
+        // fetch must not relabel this verdict with the profile that started later.
+        let profile_id = self.probed_profile().await;
+        let Some(connectivity) = self.probe_connectivity(origin).await else {
+            return (ProbeVerdict::default(), false);
+        };
         let verdict = ProbeVerdict {
-            profile_id: self.probed_profile().await,
-            connectivity: self.probe_connectivity().await,
+            profile_id,
+            connectivity,
         };
         // Both checks and the store happen under the verdict lock, so two probes
         // finishing together can't interleave between the check and the write.
@@ -229,9 +288,15 @@ impl Service {
     async fn probed_profile(&self) -> Option<String> {
         match self.running_profile_id() {
             Some(id) => Some(id),
-            None => crate::state::read_state_shell_on(&*self.platform)
-                .await
-                .and_then(|s| s.active_id),
+            // The verdict then names no profile, which status reads as "says nothing
+            // about the active one" — the conservative answer, not a guessed profile.
+            None => match crate::state::try_read_state_shell_on(&*self.platform).await {
+                Ok(state) => state.and_then(|s| s.active_id),
+                Err(e) => {
+                    ks_debug!(STATE_AREA, "probe verdict names no profile: {e}");
+                    None
+                }
+            },
         }
     }
 

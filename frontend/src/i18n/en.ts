@@ -14,6 +14,7 @@ const en = {
   "app.loadError.body":
     "The saved app state could not be loaded. Check the error details below and try again. No default state was loaded.",
   "app.loadError.retry": "Retry",
+  "app.loadError.stop": "Stop the service",
   "startup.helperOutdated.title": "The helper is from another version",
   "startup.helperOutdated.body":
     "Kasumi Proxy runs the tunnel through a background helper, and the one it found belongs to a different version of the app. Restart Kasumi Proxy. If this message comes back, reinstall the app so that the app and its helper match.",
@@ -39,6 +40,8 @@ const en = {
   "overview.addProfile": "Add one",
   "overview.openResources": "Resources",
   "overview.needsAssets": "Download geo resource files before using this routing mode.",
+  "overview.stateUnreadable":
+    "Saved settings could not be read — the active profile and settings may be wrong.",
   "overview.download": "Download",
   "overview.upload": "Upload",
   "overview.uptime": "Uptime",

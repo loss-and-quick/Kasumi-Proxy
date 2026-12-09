@@ -3,15 +3,16 @@
 //! [`AppState`] so the daemon and the UI see the same shape.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel};
+use kasumi_core::state::{AppState, DEFAULT_LOCAL_HTTP_PORT, LogLevel, StateReadError};
 use kasumi_log::{ks_debug, ks_warn};
 
 use crate::targets::STATE as AREA;
 use log::LevelFilter;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::fsjson::read_json;
 use crate::platform::Platform;
 
 /// Serializes every persisted-state writer (and split-file reader) so concurrent
@@ -47,17 +48,56 @@ impl StateWriteLock {
 async fn read_raw(
     platform: &dyn Platform,
     path: &std::path::Path,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, StateReadError> {
     platform
         .read_file(path)
         .await
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+        .map_err(|e| StateReadError::unreadable(path, e.to_string()))
 }
 
-/// Read the split app-state + profiles pair as one [`AppState`], returning
-/// `Ok(None)` only when neither file exists on disk, and `Err` when either file
-/// cannot be read, is invalid JSON, or fails schema migration/deserialization.
-pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppState>, String> {
+/// Type stored bytes, keeping "this is not JSON at all" apart from "this is JSON of
+/// the wrong shape": the first means a damaged file, the second a document written by
+/// something that disagrees with this build's schema.
+fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, StateReadError> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        if e.is_syntax() || e.is_eof() {
+            // Syntax errors report a position, not a value; the redactor is a no-op here
+            // and keeps that true if serde ever starts quoting what it choked on.
+            StateReadError::not_json(path, crate::fsjson::describe_serde_error(&e))
+        } else {
+            StateReadError::wrong_shape(path, crate::fsjson::describe_serde_error(&e))
+        }
+    })
+}
+
+/// Refuse a stamp this build cannot read *before* the migration ladder runs: a newer
+/// writer's document must not be rewritten into a shape this build understands, and a
+/// stamp that is not an integer is a damaged file, not a legacy one. A document with no
+/// stamp at all predates the field and is migrated normally.
+fn validate_schema_stamp(path: &Path, doc: &Value) -> Result<(), StateReadError> {
+    let Some(stamp) = doc.get("schemaVersion") else {
+        return Ok(());
+    };
+    let current = u64::from(kasumi_core::migrate::SCHEMA_VERSION);
+    match stamp.as_u64() {
+        Some(stamp) if stamp > current => Err(StateReadError::schema_too_new(
+            path,
+            format!("{stamp} is newer than this build's {current}"),
+        )),
+        Some(_) => Ok(()),
+        None => Err(StateReadError::schema_malformed(
+            path,
+            "schemaVersion is not a non-negative integer",
+        )),
+    }
+}
+
+/// A state read that can fail for a known reason. The code is the contract; callers
+/// match on it, never on message text. `Ok(None)` means nothing is stored yet; every
+/// other outcome that is not a usable state is an `Err`.
+pub async fn try_read_app_state(
+    platform: &dyn Platform,
+) -> Result<Option<AppState>, StateReadError> {
     let _flock = match platform.lock_state_shared().await {
         Ok(lock) => lock,
         Err(e) => {
@@ -66,6 +106,8 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
         }
     };
     let paths = platform.paths();
+    // The pair is written by two renames, so a read can catch one file updated and the
+    // other not. Re-read both and retry while either changed underneath us.
     let mut attempt = 0usize;
     let (app_state_bytes, profiles_bytes) = loop {
         let app_state_before = read_raw(platform, &paths.app_state).await?;
@@ -76,40 +118,39 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
             break (app_state_after, profiles_after);
         }
         if attempt >= 5 {
-            return Err("app-state changed during read; please retry".to_owned());
+            return Err(StateReadError::unreadable(
+                &paths.app_state,
+                "changed during read; please retry",
+            ));
         }
         attempt += 1;
         ks_debug!(AREA, "app-state changed during read; retrying");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     };
 
-    let profiles = match profiles_bytes {
-        Some(bytes) => Some(
-            serde_json::from_slice::<Value>(&bytes)
-                .map_err(|e| format!("{} is not valid JSON: {e}", paths.profiles.display()))?,
-        ),
-        None => None,
-    };
-
     let Some(app_state_bytes) = app_state_bytes else {
-        if profiles.is_some() {
-            return Err(format!(
-                "{} is missing while {} exists",
-                paths.app_state.display(),
-                paths.profiles.display()
+        if profiles_bytes.is_some() {
+            return Err(StateReadError::missing_companion(
+                &paths.app_state,
+                &paths.profiles,
+                "profiles.json exists without app-state.json",
             ));
         }
         return Ok(None);
     };
-    let mut doc: Value = serde_json::from_slice(&app_state_bytes)
-        .map_err(|e| format!("{} is not valid JSON: {e}", paths.app_state.display()))?;
-    // Profiles live in their own file; fold them into the one document the
-    // migration ladder operates on. The legacy layout kept them inline in
-    // app-state.json, so only override when profiles.json actually has some.
-    if let Some(profiles) = profiles {
+    let mut doc: Value = parse_json(&paths.app_state, &app_state_bytes)?;
+    validate_schema_stamp(&paths.app_state, &doc)?;
+    if let Some(bytes) = &profiles_bytes {
+        let profiles: Value = parse_json(&paths.profiles, bytes)?;
         let Some(arr) = profiles.as_array() else {
-            return Err(format!("{} must be a JSON array", paths.profiles.display()));
+            return Err(StateReadError::wrong_shape(
+                &paths.profiles,
+                "profiles.json must hold a JSON array",
+            ));
         };
+        // Profiles live in their own file; fold them into the one document the
+        // migration ladder operates on. The legacy layout kept them inline in
+        // app-state.json, so only override when profiles.json actually has some.
         if !arr.is_empty()
             && let Some(obj) = doc.as_object_mut()
         {
@@ -117,8 +158,9 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
         }
     }
     kasumi_core::migrate::migrate_app_state(&mut doc);
-    let mut state: AppState =
-        serde_json::from_value(doc).map_err(|e| format!("invalid app-state: {e}"))?;
+    let mut state: AppState = serde_json::from_value(doc).map_err(|e| {
+        StateReadError::wrong_shape(&paths.app_state, crate::fsjson::describe_serde_error(&e))
+    })?;
     // Typed read-side normalization (g-main, legacy assets, dangling active_id) — the
     // load-time counterpart to the write-side chain, so callers get canonical state.
     kasumi_core::normalize::normalize_app_state(&mut state);
@@ -126,60 +168,108 @@ pub async fn try_read_app_state(platform: &dyn Platform) -> Result<Option<AppSta
 }
 
 /// Read the split app-state + profiles pair as one [`AppState`], or `None` when no
-/// app-state file exists or cannot be read. Old on-disk data is upgraded by
-/// [`kasumi_core::migrate`] before it is deserialized.
-pub async fn read_app_state(platform: &dyn Platform) -> Option<AppState> {
+/// app-state file exists or cannot be read. This is the skip-the-action projection: a
+/// read failure skips whatever the caller was about to do and its schedule tries again
+/// later, exactly as absence of state does. It is named for that policy on purpose —
+/// there is no plain `read_app_state()` a new caller could reach for by accident. Never
+/// substitute an empty security/routing policy from a `None` here; use
+/// [`try_read_app_state`] when the failure has to be reported.
+pub async fn read_app_state_or_skip(platform: &dyn Platform) -> Option<AppState> {
     match try_read_app_state(platform).await {
-        Ok(state) => state,
+        Ok(state) => {
+            READ_FAILURE_REPORTED.clear();
+            state
+        }
         Err(e) => {
-            ks_warn!(AREA, "{e}");
+            // One warning per outage: background ticks call this every few seconds,
+            // and a corrupt document would otherwise repeat the same line for as long
+            // as it stays broken. A successful read re-arms it.
+            if READ_FAILURE_REPORTED.report() {
+                ks_warn!(AREA, "{e}");
+            }
             None
         }
     }
 }
 
+/// Whether a repeated failure still has to be reported: true for the first one of an
+/// outage, false while it continues. [`Self::clear`] re-arms it after a success.
+#[derive(Default)]
+pub(crate) struct OutageWarn(AtomicBool);
+
+impl OutageWarn {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// True when this is the first report since the last [`Self::clear`].
+    pub(crate) fn report(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+static READ_FAILURE_REPORTED: OutageWarn = OutageWarn::new();
+
 /// Like [`try_read_app_state`], but serialized in-process with state writers.
 pub(crate) async fn try_read_app_state_locked(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
-) -> Result<Option<AppState>, String> {
+) -> Result<Option<AppState>, StateReadError> {
     let _guard = state_write.lock().await;
     try_read_app_state(platform).await
 }
 
-/// Like [`read_app_state`], but serialized in-process with state writers.
-pub(crate) async fn read_app_state_locked(
+/// Like [`read_app_state_or_skip`], but serialized in-process with state writers.
+pub(crate) async fn read_app_state_locked_or_skip(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
 ) -> Option<AppState> {
     let _guard = state_write.lock().await;
-    read_app_state(platform).await
+    read_app_state_or_skip(platform).await
 }
 
 /// `app-state.json` alone, upgraded the same way, for readers that want the
 /// settings or the active id without loading every profile. Not normalized: that
 /// needs the profiles (a dangling `active_id` is judged against them).
-pub async fn read_state_shell_on(platform: &dyn Platform) -> Option<AppState> {
-    migrated(read_json(platform, &platform.paths().app_state).await?)
-}
-
-/// Like [`read_state_shell_on`], but surfaces corrupt/unreadable files as `Err`
-/// instead of collapsing them to `None`.
-pub async fn try_read_state_shell_on(platform: &dyn Platform) -> Result<Option<AppState>, String> {
-    let Some(mut doc) =
-        crate::fsjson::try_read_json::<Value>(platform, &platform.paths().app_state).await?
-    else {
+///
+/// Strict like the full read: absence is `Ok(None)`, damage is `Err`. A caller that can
+/// live without the answer matches on it and states its own fallback — a default port or
+/// delay URL, an unknown profile, a skipped tick — because that fallback is the policy,
+/// and this module does not pick one for it.
+pub async fn try_read_state_shell_on(
+    platform: &dyn Platform,
+) -> Result<Option<AppState>, StateReadError> {
+    let path = &platform.paths().app_state;
+    let Some(mut doc) = crate::fsjson::try_read_json::<Value>(platform, path).await? else {
         return Ok(None);
     };
+    validate_schema_stamp(path, &doc)?;
     kasumi_core::migrate::migrate_app_state(&mut doc);
-    let state: AppState =
-        serde_json::from_value(doc).map_err(|e| format!("invalid app-state: {e}"))?;
+    let state: AppState = serde_json::from_value(doc)
+        .map_err(|e| StateReadError::wrong_shape(path, crate::fsjson::describe_serde_error(&e)))?;
     Ok(Some(state))
 }
 
-/// [`read_state_shell_on`] over a raw path for callers without a [`Platform`].
-pub async fn read_state_shell(app_state: &Path) -> Option<AppState> {
-    migrated(crate::fsjson::os::read_json(app_state).await?)
+/// [`try_read_state_shell_on`] over a raw path, for callers without a [`Platform`].
+/// Same contract: absence is `Ok(None)`, a damaged or too-new document is a coded error.
+pub async fn try_read_state_shell(app_state: &Path) -> Result<Option<AppState>, StateReadError> {
+    let Some(bytes) = crate::fs::os::read_file(app_state)
+        .await
+        .map_err(|e| StateReadError::unreadable(app_state, e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let mut doc: Value = parse_json(app_state, &bytes)?;
+    validate_schema_stamp(app_state, &doc)?;
+    kasumi_core::migrate::migrate_app_state(&mut doc);
+    let state: AppState = serde_json::from_value(doc).map_err(|e| {
+        StateReadError::wrong_shape(app_state, crate::fsjson::describe_serde_error(&e))
+    })?;
+    Ok(Some(state))
 }
 
 /// The local HTTP proxy port `settings` asks for, falling back to the default.
@@ -190,26 +280,32 @@ pub fn http_port_or_default(settings: Option<&kasumi_core::state::AdvancedSettin
 }
 
 /// The local HTTP proxy port the current app-state asks for, falling back to the
-/// default when the state is missing or has no explicit port.
+/// default when the state is missing or has no explicit port. Settings-only: a corrupt
+/// profiles document does not disable logging behavior.
 pub async fn read_http_port(platform: &dyn Platform) -> u16 {
-    let shell = read_state_shell_on(platform).await;
+    let shell = match try_read_state_shell_on(platform).await {
+        Ok(state) => state,
+        Err(e) => {
+            ks_debug!(AREA, "app-state unavailable ({e}); using default HTTP port");
+            None
+        }
+    };
     http_port_or_default(shell.as_ref().map(|s| &s.settings))
-}
-
-/// Run the migration ladder over a stored document, then type it.
-fn migrated(mut doc: Value) -> Option<AppState> {
-    kasumi_core::migrate::migrate_app_state(&mut doc);
-    serde_json::from_value(doc).ok()
 }
 
 /// Read the app-state + profiles pair just far enough to find the log level, so a
 /// process can adopt the user's verbosity before it has said anything. `None` when
 /// the state is unreadable or the user never chose one — the facade's own default
-/// then stands.
+/// then stands. Settings-only: a corrupt profiles document does not disable logging.
 pub async fn read_app_log_level(platform: &dyn Platform) -> Option<LevelFilter> {
-    read_state_shell_on(platform)
-        .await
-        .and_then(|state| level_filter(state.settings.app_log_level))
+    let state = match try_read_state_shell_on(platform).await {
+        Ok(state) => state,
+        Err(e) => {
+            ks_warn!(AREA, "{e}");
+            None
+        }
+    };
+    state.and_then(|state| level_filter(state.settings.app_log_level))
 }
 
 /// The one place the stored level is translated, so the settings enum and the
@@ -327,15 +423,15 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
-    use crate::fsjson::write_json_atomic;
+    use crate::fsjson::{read_json, write_json_atomic};
     use crate::testutil::{TestPlatform, sample_vless};
     use kasumi_core::profile::Profile;
-    use kasumi_core::state::default_app_state;
+    use kasumi_core::state::{StateReadErrorCode, default_app_state};
 
     #[tokio::test]
     async fn none_without_app_state_file() {
         let (p, _d) = TestPlatform::new();
-        assert!(read_app_state(&p).await.is_none());
+        assert!(read_app_state_or_skip(&p).await.is_none());
     }
 
     #[tokio::test]
@@ -353,7 +449,7 @@ mod tests {
         assert_eq!(profs.len(), 1);
 
         // Reading merges them back.
-        let merged = read_app_state(&p).await.unwrap();
+        let merged = read_app_state_or_skip(&p).await.unwrap();
         assert_eq!(merged.profiles.len(), 1);
         assert_eq!(merged.active_id, state.active_id);
     }
@@ -403,18 +499,196 @@ mod tests {
                 .await
                 .is_none()
         );
-        let state = read_state_shell_on(&p).await.unwrap();
+        let state = try_read_state_shell_on(&p).await.unwrap().unwrap();
         assert_eq!(state.active_id.as_deref(), Some("t1"));
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.schema_version, kasumi_core::migrate::SCHEMA_VERSION);
         assert_eq!(
-            read_state_shell(&p.paths().app_state)
+            try_read_state_shell(&p.paths().app_state)
                 .await
+                .unwrap()
                 .unwrap()
                 .active_id
                 .as_deref(),
             Some("t1")
         );
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_rejects_a_schema_from_the_future() {
+        let (p, _d) = TestPlatform::new();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc["schemaVersion"] = serde_json::json!(kasumi_core::migrate::SCHEMA_VERSION + 1);
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+
+        // Rejected before the migration ladder, which would otherwise clamp the stamp
+        // and hand back a document this build only half understands.
+        let err = try_read_app_state(&p).await.unwrap_err();
+        assert_eq!(err.code, StateReadErrorCode::SchemaTooNew);
+        assert!(err.message.contains("app-state.json"), "{err}");
+
+        // The skip-the-action projection collapses it to "nothing usable" instead.
+        assert!(read_app_state_or_skip(&p).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_rejects_a_malformed_schema_stamp() {
+        let (p, _d) = TestPlatform::new();
+        for stamp in [
+            serde_json::json!("5"),
+            serde_json::json!(null),
+            serde_json::json!(-1.5),
+        ] {
+            let mut doc = serde_json::to_value(default_app_state()).unwrap();
+            doc["schemaVersion"] = stamp.clone();
+            write_json_atomic(&p, &p.paths().app_state, &doc)
+                .await
+                .unwrap();
+            let err = try_read_app_state(&p).await.unwrap_err();
+            assert_eq!(
+                err.code,
+                StateReadErrorCode::SchemaMalformed,
+                "stamp {stamp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_migrates_an_absent_schema_stamp() {
+        let (p, _d) = TestPlatform::new();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc.as_object_mut().unwrap().remove("schemaVersion");
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+        let state = try_read_app_state(&p).await.unwrap().unwrap();
+        assert_eq!(state.schema_version, kasumi_core::migrate::SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_separates_bad_json_from_a_wrong_shape() {
+        let (p, _d) = TestPlatform::new();
+        crate::fs::write_text(&p, &p.paths().app_state, "{ not valid json")
+            .await
+            .unwrap();
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::NotJson
+        );
+
+        // Valid JSON of the wrong shape is a different failure: the caller can retry a
+        // truncated write but nothing will make an array into an app-state document.
+        crate::fs::write_text(&p, &p.paths().app_state, "[]")
+            .await
+            .unwrap();
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::WrongShape
+        );
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_reports_profiles_without_an_app_state() {
+        let (p, _d) = TestPlatform::new();
+        write_json_atomic(&p, &p.paths().profiles, &vec![sample_vless()])
+            .await
+            .unwrap();
+        // Half of the pair: the settings and the policy are gone, so the profiles alone
+        // are not a state. Silently starting fresh would drop them.
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::MissingCompanion
+        );
+    }
+
+    #[tokio::test]
+    async fn try_read_app_state_requires_profiles_to_be_an_array() {
+        let (p, _d) = TestPlatform::new();
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{}")
+            .await
+            .unwrap();
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::WrongShape
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_profiles_file_does_not_disable_settings_only_reads() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.profiles = vec![sample_vless()];
+        state.settings.app_log_level = Some(kasumi_core::state::LogLevel::Debug);
+        seed_app_state(&p, &state).await.unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+
+        // Loading every profile fails...
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::NotJson
+        );
+        // ...but the settings-only projection still answers, so logging keeps its level.
+        let shell = try_read_state_shell_on(&p).await.unwrap().unwrap();
+        assert_eq!(
+            shell.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+    }
+
+    #[tokio::test]
+    async fn state_read_errors_never_echo_stored_credentials() {
+        let (p, _d) = TestPlatform::new();
+        let mut state = default_app_state();
+        state.settings.socks_username = Some("alice".into());
+        state.settings.socks_password = Some("s3cret-pw".into());
+        state.subscriptions = vec![kasumi_core::state::Subscription {
+            url: "https://sub.example/secret-token".into(),
+            ..Default::default()
+        }];
+        seed_app_state(&p, &state).await.unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+
+        let err = try_read_app_state(&p).await.unwrap_err();
+        let shown = err.to_string();
+        for secret in ["s3cret-pw", "alice", "secret-token", "sub.example"] {
+            assert!(!shown.contains(secret), "leaked {secret:?} in {shown}");
+        }
+        // The diagnostic still names the file and the failure, so it is actionable.
+        assert!(shown.contains("profiles.json"), "{shown}");
+        assert!(shown.contains("not valid JSON"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_wrongly_typed_field_does_not_echo_its_value() {
+        let (p, _d) = TestPlatform::new();
+        // Valid JSON of the right document shape except one field: serde quotes the
+        // offending value in its own message, and that value is stored data.
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc["settings"]["localSocksPort"] = serde_json::json!("s3cret-pw");
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+
+        let err = try_read_app_state(&p).await.unwrap_err();
+        assert_eq!(err.code, StateReadErrorCode::WrongShape);
+        let shown = err.to_string();
+        assert!(!shown.contains("s3cret-pw"), "leaked the value in {shown}");
+        // What survives is the diagnosis: which file, what was expected.
+        assert!(shown.contains("app-state.json"), "{shown}");
+        assert!(shown.contains("expected u16"), "{shown}");
+
+        // The same redaction on the settings-only projection, which logs the error.
+        let shown = try_read_state_shell_on(&p).await.unwrap_err().to_string();
+        assert!(!shown.contains("s3cret-pw"), "leaked the value in {shown}");
     }
 
     #[tokio::test]
@@ -426,7 +700,7 @@ mod tests {
         write_json_atomic(&p, &p.paths().app_state, &state)
             .await
             .unwrap();
-        let merged = read_app_state(&p).await.unwrap();
+        let merged = read_app_state_or_skip(&p).await.unwrap();
         assert_eq!(merged.profiles.len(), 1);
     }
 
@@ -440,12 +714,13 @@ mod tests {
 
         p.fail_read_on("app-state.json", ErrorKind::PermissionDenied);
         let err = try_read_app_state(&p).await.unwrap_err();
-        assert!(err.contains("cannot read"), "{err}");
-        assert!(read_app_state(&p).await.is_none());
+        assert_eq!(err.code, kasumi_core::state::StateReadErrorCode::Unreadable);
+        assert!(err.message.contains("cannot read"), "{err}");
+        assert!(read_app_state_or_skip(&p).await.is_none());
 
         p.fail_read_on("profiles.json", ErrorKind::PermissionDenied);
         let err = try_read_app_state(&p).await.unwrap_err();
-        assert!(err.contains("cannot read"), "{err}");
+        assert!(err.message.contains("cannot read"), "{err}");
     }
 
     #[tokio::test]
@@ -541,7 +816,7 @@ mod tests {
         // Profiles are committed; the shell is not.
         let profs: Vec<Profile> = read_json(&p, &p.paths().profiles).await.unwrap();
         assert_eq!(profs.len(), 2);
-        let shell = read_state_shell_on(&p).await.unwrap();
+        let shell = try_read_state_shell_on(&p).await.unwrap().unwrap();
         assert_eq!(shell.active_id.as_deref(), Some("p1"));
 
         let leftovers: Vec<_> = std::fs::read_dir(&p.paths().data_dir)

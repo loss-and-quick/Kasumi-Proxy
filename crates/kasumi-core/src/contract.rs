@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
-use crate::state::{AppState, Group, PortCollision};
+use crate::state::{AppState, Group, PortCollision, StateReadError};
 pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
 /// Canonical log-file identifiers (backend log paths ↔ UI log picker).
@@ -260,6 +260,12 @@ pub struct ServiceStatus {
     /// verdict or for an older daemon.
     #[serde(default)]
     pub latency_checked_at_ms: Option<u64>,
+    /// Why the saved state could not be read, when it could not be. Status is answered
+    /// from process truth, so it survives a corrupt document; this field is how a client
+    /// tells "the user picked nothing" from "the pick is unreadable" instead of showing
+    /// both as `activeId: null`.
+    #[serde(default)]
+    pub state_error: Option<StateReadError>,
 }
 
 /// Reply to the on-demand connectivity probe. It names the profile whose core
@@ -404,6 +410,7 @@ pub struct ReadinessReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::StateReadErrorCode;
 
     #[test]
     fn service_status_json_shape() {
@@ -423,6 +430,7 @@ mod tests {
             pending_restart: true,
             latency_ms: Some(42),
             latency_checked_at_ms: Some(1_700_000_000_000),
+            state_error: None,
         };
         let v: serde_json::Value = serde_json::to_value(&status).unwrap();
         // Flattened ServiceState fields + camelCase keys, error omitted when None.
@@ -439,8 +447,32 @@ mod tests {
         assert_eq!(v["pendingRestart"], true);
         assert_eq!(v["latencyMs"], 42);
         assert!(v.get("error").is_none());
+        assert!(v["stateError"].is_null());
         // Round-trips.
         assert_eq!(serde_json::from_value::<ServiceStatus>(v).unwrap(), status);
+    }
+
+    #[test]
+    fn an_unreadable_saved_state_is_reported_beside_a_null_active_id() {
+        // A client must be able to tell "nothing selected" from "the selection could
+        // not be read"; the code is what it branches on, never the text.
+        let v = serde_json::json!({
+            "state": "connected",
+            "uploadBytes": 0,
+            "downloadBytes": 0,
+            "uptimeSec": 0,
+            "engine": "xray",
+            "activeId": null,
+            "core": "Xray 25.5.16",
+            "stateError": {
+                "code": "schemaTooNew",
+                "message": "/data/adb/kasumi-proxy/app-state.json: has a too-new schema version: 9",
+            },
+        });
+        let status = serde_json::from_value::<ServiceStatus>(v).unwrap();
+        assert!(status.active_id.is_none());
+        let error = status.state_error.expect("the failure is carried");
+        assert_eq!(error.code, StateReadErrorCode::SchemaTooNew);
     }
 
     #[test]
@@ -459,6 +491,7 @@ mod tests {
         assert!(!status.pending_restart);
         assert!(status.latency_ms.is_none());
         assert!(status.running_id.is_none());
+        assert!(status.state_error.is_none());
     }
 
     #[test]

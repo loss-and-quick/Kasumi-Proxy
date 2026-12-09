@@ -370,6 +370,36 @@ describe("useAppStore", () => {
     expect(bridge.onStatus).toHaveBeenCalledTimes(1);
   });
 
+  it("registers the status listener once across a retry", async () => {
+    bridge.readState.mockRejectedValueOnce(new Error("app-state.json: newer schema"));
+    await useAppStore.getState().hydrate();
+    bridge.readState.mockResolvedValue(makeState());
+    await useAppStore.getState().hydrate();
+
+    // A second listener would make every push run syncService twice, and the
+    // second run compares identical byte totals and zeroes the traffic rates.
+    expect(bridge.onStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("hydrate keeps process status when the saved state cannot be read", async () => {
+    // A strict read failure must not hide a running core: the load-error screen
+    // offers Stop from process truth alone.
+    bridge.readState.mockRejectedValueOnce(new Error("app-state.json: newer schema"));
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", runningId: "p1" });
+
+    await useAppStore.getState().hydrate();
+
+    const state = useAppStore.getState();
+    expect(state.hydrated).toBe(false);
+    expect(state.hydrateError).toBe("app-state.json: newer schema");
+    expect(bridge.onStatus).toHaveBeenCalledTimes(1);
+    expect(bridge.status).toHaveBeenCalled();
+    expect(state.service.state).toBe("connected");
+    expect(state.service.runningId).toBe("p1");
+    // Nothing was invented from a document that could not be read.
+    expect(state.profiles).toEqual([]);
+  });
+
   it("computes upload and download rates from successive service samples", async () => {
     let statusListener: ((status: ServiceStatus) => void) | undefined;
     bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
@@ -2931,6 +2961,41 @@ describe("useAppStore", () => {
       await useAppStore.getState().hydrate();
 
       expect(useAppStore.getState().testResults).toEqual({});
+    });
+
+    it("does not persist a status ping before the stored results are restored", async () => {
+      let statusListener: ((status: ServiceStatus) => void) | undefined;
+      bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+        statusListener = cb;
+        return () => {};
+      });
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const p2 = makeVless({ meta: { id: "p2" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: { p2: { ping: 90, speed: null, pingMeasuredAt: 1, speedMeasuredAt: null } },
+        }),
+      );
+      let release: (() => void) | undefined;
+      bridge.readState.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(makeState({ profiles: [p1, p2], activeId: "p1" }));
+          }),
+      );
+
+      const hydrating = useAppStore.getState().hydrate();
+      // The daemon's first push arrives while the document is still loading: merging
+      // it into the not-yet-restored map would overwrite p2's stored result.
+      statusListener?.({ ...DEFAULT_STATUS, state: "connected", activeId: "p1", latencyMs: 42 });
+      release?.();
+      await hydrating;
+
+      expect(useAppStore.getState().testResults.p2?.ping).toBe(90);
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
+      expect(stored.results?.p2?.ping).toBe(90);
     });
 
     it("storage failure keeps the in-session results working", async () => {

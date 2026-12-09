@@ -3,6 +3,7 @@
 //! persisted `app-state.json` shape so old data round-trips on read.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,133 @@ use serde::{Deserialize, Serialize};
 use crate::contract::FetchMode;
 use crate::enums::{CoreEngine, TunEngine};
 use crate::profile::{Profile, Protocol};
+
+/// Machine-readable codes for persisted-state read failures. Serialized as their
+/// camelCase name so a client can branch on the code; never carry stored credentials or
+/// raw decoder detail into the wire format. The backend maps these onto
+/// [`CommandErrorCode`]. No caller classifies an error by substring — it matches the
+/// code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum StateReadErrorCode {
+    /// A state file could not be read (IO error, permission, etc.).
+    Unreadable,
+    /// A state file is not valid JSON.
+    NotJson,
+    /// A state file is not the expected app-state shape.
+    WrongShape,
+    /// The `schemaVersion` stamp is present but not a usable integer.
+    SchemaMalformed,
+    /// The `schemaVersion` stamp is newer than this build reads.
+    SchemaTooNew,
+    /// A required companion state file is missing (legacy migration only).
+    MissingCompanion,
+}
+
+/// A fail-closed persisted-state read failure. Carry the code; the Display contains
+/// only the file/category, never the stored values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StateReadError {
+    pub code: StateReadErrorCode,
+    pub message: String,
+}
+
+impl StateReadError {
+    pub fn unreadable<P: AsRef<Path>>(path: P, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let path = path.as_ref();
+        Self {
+            code: StateReadErrorCode::Unreadable,
+            message: format!("cannot read {}: {}", path.display(), source),
+        }
+    }
+    pub fn not_json<P: AsRef<Path>>(path: P, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let path = path.as_ref();
+        Self {
+            code: StateReadErrorCode::NotJson,
+            message: format!("{}: is not valid JSON: {}", path.display(), source),
+        }
+    }
+    pub fn wrong_shape<P: AsRef<Path>>(path: P, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let path = path.as_ref();
+        Self {
+            code: StateReadErrorCode::WrongShape,
+            message: format!(
+                "{}: is not the expected app-state shape: {}",
+                path.display(),
+                source
+            ),
+        }
+    }
+    pub fn schema_too_new<P: AsRef<Path>>(path: P, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let path = path.as_ref();
+        Self {
+            code: StateReadErrorCode::SchemaTooNew,
+            message: format!(
+                "{}: has a too-new schema version: {}",
+                path.display(),
+                source
+            ),
+        }
+    }
+    pub fn schema_malformed<P: AsRef<Path>>(path: P, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let path = path.as_ref();
+        Self {
+            code: StateReadErrorCode::SchemaMalformed,
+            message: format!(
+                "{}: has a malformed schema version: {}",
+                path.display(),
+                source
+            ),
+        }
+    }
+    pub fn missing_companion<P: AsRef<Path>>(
+        primary: P,
+        companion: P,
+        source: impl Into<String>,
+    ) -> Self {
+        let source = source.into();
+        let primary = primary.as_ref();
+        let companion = companion.as_ref();
+        Self {
+            code: StateReadErrorCode::MissingCompanion,
+            message: format!(
+                "{}: is missing while {} exists: {}",
+                primary.display(),
+                companion.display(),
+                source
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for StateReadErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            StateReadErrorCode::Unreadable => "unreadable",
+            StateReadErrorCode::NotJson => "not-json",
+            StateReadErrorCode::WrongShape => "wrong-shape",
+            StateReadErrorCode::SchemaMalformed => "schema-malformed",
+            StateReadErrorCode::SchemaTooNew => "schema-too-new",
+            StateReadErrorCode::MissingCompanion => "missing-companion",
+        };
+        f.write_str(name)
+    }
+}
+
+impl std::fmt::Display for StateReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for StateReadError {}
+
 pub use crate::request_identity::{RequestClient, RequestIdentityDefaults, SubRequestOverrides};
 use crate::route::{Route, RuleBlock};
 pub use crate::sub_meta_types::{

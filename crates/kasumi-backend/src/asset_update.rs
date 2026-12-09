@@ -19,7 +19,7 @@ use crate::fs::{read_bytes, try_remove_file};
 use crate::fsjson::write_bytes_atomic;
 use crate::net::{FetchUrlOptions, fetch_url};
 use crate::platform::Platform;
-use crate::state::{StateWriteLock, read_app_state};
+use crate::state::{StateWriteLock, read_app_state_or_skip};
 use crate::updater::{self, LifecycleControl, now_ms};
 use kasumi_log::{ks_info, ks_warn};
 
@@ -144,7 +144,8 @@ pub(crate) async fn tick(
     last_attempt: &mut HashMap<String, i64>,
     on_updated: &(dyn Fn(AssetsUpdatedEvent) + Send + Sync),
 ) {
-    let Some(state) = crate::state::read_app_state_locked(platform, state_write).await else {
+    let Some(state) = crate::state::read_app_state_locked_or_skip(platform, state_write).await
+    else {
         return;
     };
     if !state.settings.asset_auto_update {
@@ -264,7 +265,7 @@ pub(crate) async fn mark_updated(
     now: i64,
 ) {
     let write = state_write.lock().await;
-    let Some(prev) = read_app_state(platform).await else {
+    let Some(prev) = read_app_state_or_skip(platform).await else {
         return;
     };
     #[cfg(test)]
@@ -459,7 +460,7 @@ mod tests {
         )
         .await;
 
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_none());
         assert!(lc.calls().is_empty());
         // The attempt is still recorded for backoff.
@@ -494,7 +495,7 @@ mod tests {
         // First download of a file that wasn't there is a change; the running core
         // keeps its connections and picks the data up on its next start.
         assert_eq!(lc.calls(), vec!["assets-changed".to_string()]);
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_some());
         let events = seen.lock().unwrap().clone();
         assert_eq!(events.len(), 1);
@@ -527,7 +528,7 @@ mod tests {
 
         // Re-fetching identical data must not churn the user's connection.
         assert!(lc.calls().is_empty());
-        let after = read_app_state(&p).await.unwrap();
+        let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_some());
         let events = seen.lock().unwrap().clone();
         assert_eq!(events.len(), 1);
@@ -560,7 +561,7 @@ mod tests {
             "a failed conversion must roll the dat back"
         );
         assert!(
-            read_app_state(&p).await.unwrap().asset_files[0]
+            read_app_state_or_skip(&p).await.unwrap().asset_files[0]
                 .last_updated
                 .is_none()
         );
@@ -578,7 +579,7 @@ mod tests {
         assert_eq!(on_disk, b"geo-v1");
         assert_eq!(lc.calls(), vec!["assets-changed".to_string()]);
         assert!(
-            read_app_state(&p).await.unwrap().asset_files[0]
+            read_app_state_or_skip(&p).await.unwrap().asset_files[0]
                 .last_updated
                 .is_some()
         );

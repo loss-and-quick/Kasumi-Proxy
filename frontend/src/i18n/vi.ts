@@ -12,6 +12,7 @@ const vi = {
   "app.loadError.body":
     "Không thể tải trạng thái đã lưu của ứng dụng. Hãy kiểm tra chi tiết lỗi bên dưới rồi thử lại. Trạng thái mặc định chưa được tải.",
   "app.loadError.retry": "Thử lại",
+  "app.loadError.stop": "Dừng dịch vụ",
   "startup.helperOutdated.title": "Trình trợ giúp thuộc phiên bản khác",
   "startup.helperOutdated.body":
     "Kasumi Proxy vận hành đường hầm qua một trình trợ giúp chạy nền, nhưng trình trợ giúp hiện có thuộc một phiên bản khác của ứng dụng. Hãy khởi động lại Kasumi Proxy. Nếu thông báo này vẫn xuất hiện, hãy cài đặt lại ứng dụng để hai phiên bản khớp nhau.",
@@ -38,6 +39,8 @@ const vi = {
   "overview.openResources": "Tài nguyên",
   "overview.needsAssets":
     "Tải xuống các tệp tài nguyên địa lý trước khi sử dụng chế độ định tuyến này.",
+  "overview.stateUnreadable":
+    "Không đọc được trạng thái đã lưu — hồ sơ đang dùng và cài đặt có thể không đúng.",
   "overview.download": "Tải xuống",
   "overview.upload": "Tải lên",
   "overview.uptime": "Thời gian hoạt động",

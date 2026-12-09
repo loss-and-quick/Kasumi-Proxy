@@ -29,6 +29,10 @@ The repository layout, build instructions and requirements are in
   `println!` (`crates/kasumi-log/tests/hygiene.rs` enforces it outside test modules). Subscription URLs,
   profile passwords and UUIDs are credentials: log the id, never the value. The rules are in
   [docs/logging.md](docs/logging.md).
+- **Saved state reads are strict by default**: `try_read_app_state` / `try_read_state_shell_on`
+  return a typed `StateReadError`; a lenient reader is named for its policy and a damaged
+  document never becomes a default or an empty policy. The rules are in
+  [docs/state-read-policy.md](docs/state-read-policy.md).
 
 ## Checks before finishing
 

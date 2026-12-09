@@ -12,6 +12,7 @@ const ar = {
   "app.loadError.body":
     "تعذر تحميل حالة التطبيق المحفوظة. تحقّق من تفاصيل الخطأ أدناه ثم أعد المحاولة. لم يتم تحميل أي قيم افتراضية.",
   "app.loadError.retry": "إعادة المحاولة",
+  "app.loadError.stop": "إيقاف الخدمة",
   "startup.helperOutdated.title": "المساعد من إصدار آخر",
   "startup.helperOutdated.body":
     "يشغّل Kasumi Proxy النفق عبر مساعد يعمل في الخلفية، لكن المساعد الذي وجده ينتمي إلى إصدار آخر من التطبيق. أعد تشغيل Kasumi Proxy. إذا ظهرت هذه الرسالة مرة أخرى، فأعد تثبيت التطبيق حتى يتطابق إصداره مع إصدار المساعد.",
@@ -37,6 +38,8 @@ const ar = {
   "overview.addProfile": "إضافة",
   "overview.openResources": "الموارد",
   "overview.needsAssets": "قم بتنزيل ملفات الموارد الجغرافية قبل استخدام هذا وضع التوجيه.",
+  "overview.stateUnreadable":
+    "تعذّرت قراءة الإعدادات المحفوظة — قد يكون الملف النشط والإعدادات غير صحيحة.",
   "overview.download": "التنزيل",
   "overview.upload": "الرفع",
   "overview.uptime": "مدة التشغيل",

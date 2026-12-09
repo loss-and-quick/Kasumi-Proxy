@@ -189,13 +189,12 @@ impl DesktopPlatform {
     }
 
     /// The user's TUN-exclude CIDRs (e.g. docker bridge networks) from the saved
-    /// settings, parsed into a list. Empty when unset — the proxy-server bypass
-    /// still applies on its own.
-    async fn tun_exclude_cidrs(&self) -> Vec<String> {
-        kasumi_backend::state::read_state_shell_on(self)
-            .await
-            .map(|s| s.settings.tun_exclude_cidrs())
-            .unwrap_or_default()
+    /// settings, parsed into a list. Empty when unset — the proxy-server bypass still
+    /// applies on its own. An unreadable state is an error, not an empty list: those
+    /// CIDRs are the user's routing policy, and dropping them sends that traffic
+    /// through the proxy.
+    async fn tun_exclude_cidrs(&self) -> anyhow::Result<Vec<String>> {
+        tun_exclude_cidrs_of(kasumi_backend::state::try_read_state_shell_on(self).await)
     }
 
     async fn core_version(&self, engine: CoreEngine) -> Option<String> {
@@ -292,7 +291,7 @@ impl DesktopPlatform {
         if let Err(e) =
             kasumi_backend::lifecycle::validate_geo_assets(self, engine, &cfg_text).await
         {
-            return self.fail(&e.0).await;
+            return self.fail(&e.message).await;
         }
         if is_singbox {
             self.singbox_geo_prep(&cfg_text).await?;
@@ -353,7 +352,7 @@ impl DesktopPlatform {
         let escapes = can_escape_tun();
         let capture_dns = escapes && engine == CoreEngine::Xray;
         let bypass =
-            routing::bypass_cidrs(&servers, &self.tun_exclude_cidrs().await, !capture_dns).await;
+            routing::bypass_cidrs(&servers, &self.tun_exclude_cidrs().await?, !capture_dns).await;
 
         // Every outbound the core dials the network with (servers + direct) must
         // escape the tun instead of looping back through the external tun helper.
@@ -907,6 +906,21 @@ fn rebuild_on_uplink_change(plan: Option<&DataPathPlan>) -> bool {
     plan.is_none_or(|p| matches!(p.tun, TunPlan::External(_)) && !routing::CORE_ESCAPES_BY_MARK)
 }
 
+/// The user's TUN-exclude CIDRs from a settings read. Absent state means nothing is
+/// saved yet, so there is no policy to honour; a failed read is an error, because an
+/// empty list would route the traffic the user excluded through the proxy.
+fn tun_exclude_cidrs_of(
+    read: Result<Option<kasumi_core::state::AppState>, kasumi_core::state::StateReadError>,
+) -> anyhow::Result<Vec<String>> {
+    match read {
+        Ok(Some(state)) => Ok(state.settings.tun_exclude_cidrs()),
+        Ok(None) => Ok(Vec::new()),
+        // Typed, not formatted: the lifecycle maps a StateReadError to its coded
+        // command error, so a repaired document can auto-start on the next trigger.
+        Err(e) => Err(anyhow::Error::new(e).context("cannot read the saved TUN exclusions")),
+    }
+}
+
 /// Whether the main bridged core can escape the tun: by mark where the core
 /// escapes that way (`SO_MARK` needs `CAP_NET_ADMIN`, the privileged data-path
 /// owner's), by binding elsewhere (see [`can_bind_uplink`]).
@@ -1045,6 +1059,33 @@ mod tests {
             exec_trust_for(false) == kasumi_backend::proc::ExecTrust::Privileged,
             crate::desktop::capabilities::is_privileged_data_path()
         );
+    }
+
+    /// An unreadable state must not become an empty exclusion list: that routes the
+    /// user's excluded networks through the proxy instead of out of it.
+    #[test]
+    fn tun_exclusions_fail_closed_when_the_state_is_unreadable() {
+        use kasumi_core::state::StateReadError;
+
+        assert!(tun_exclude_cidrs_of(Ok(None)).unwrap().is_empty());
+
+        let mut state = kasumi_core::state::default_app_state();
+        state.settings.tun_exclude_addresses = Some("10.42.0.0/16, 192.168.99.0/24".into());
+        assert_eq!(
+            tun_exclude_cidrs_of(Ok(Some(state))).unwrap(),
+            ["10.42.0.0/16", "192.168.99.0/24"]
+        );
+
+        let err = tun_exclude_cidrs_of(Err(StateReadError {
+            code: kasumi_core::state::StateReadErrorCode::NotJson,
+            message: "app-state.json is not valid JSON".into(),
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("TUN exclusions"), "{err}");
+        // The typed cause survives the platform boundary, so the lifecycle can
+        // answer with the state code instead of an unknown outcome.
+        let cause = err.downcast_ref::<StateReadError>().expect("typed cause");
+        assert_eq!(cause.code, kasumi_core::state::StateReadErrorCode::NotJson);
     }
 
     /// A start must not go on with a core it could not mark (it would loop).

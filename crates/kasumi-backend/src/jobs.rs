@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use kasumi_core::chain::chain_hops;
+
+use crate::commands::{CommandError, err, state_error};
+
 use kasumi_core::contract::{FetchMode, TEST_PORT_BASE, TEST_PORT_SPAN, TestKind};
 use kasumi_core::core::resolve_core;
 use kasumi_core::enums::CoreEngine;
@@ -82,16 +85,17 @@ async fn load_profile(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Loaded, String> {
+) -> Result<Loaded, CommandError> {
     let state = crate::state::try_read_app_state_locked(platform, state_write)
-        .await?
-        .ok_or_else(|| "app-state not found".to_string())?;
+        .await
+        .map_err(state_error)?
+        .ok_or_else(|| err("app-state not found"))?;
     let profiles = state.profiles.clone();
     let profile = profiles
         .iter()
         .find(|p| p.meta().id == profile_id)
         .cloned()
-        .ok_or_else(|| "profile not found".to_string())?;
+        .ok_or_else(|| err("profile not found"))?;
     Ok(Loaded {
         profile,
         state,
@@ -107,7 +111,7 @@ pub async fn run_ping(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
     let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
         return Ok(None);
@@ -421,7 +425,7 @@ pub async fn run_real_ping(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
@@ -438,7 +442,7 @@ pub async fn run_real_ping(
     let result = real_ping(platform, state_write, profile_id).await;
     if let Err(e) = &result {
         platform
-            .note_test_failure(profile_id, TestKind::RealPing, e)
+            .note_test_failure(profile_id, TestKind::RealPing, &e.message)
             .await;
     }
     result
@@ -448,10 +452,10 @@ async fn real_ping(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err(e.to_string()))?;
     // Hold a concurrency permit for the whole test (released on drop).
     let _permit = ping_limiter(loaded.state.settings.ping_concurrency as usize)
         .acquire_owned()
@@ -460,7 +464,9 @@ async fn real_ping(
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
-    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir).await?;
+    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)
+        .await
+        .map_err(err)?;
     let url = loaded
         .state
         .settings
@@ -504,6 +510,7 @@ async fn real_ping(
         Some((profile_id, TestKind::RealPing)),
     )
     .await
+    .map_err(err)
     .inspect(|r| {
         ks_info!(
             AREA,
@@ -522,7 +529,7 @@ pub async fn run_speed_test(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
@@ -535,7 +542,7 @@ pub async fn run_speed_test(
     let result = speed_test(platform, state_write, profile_id).await;
     if let Err(e) = &result {
         platform
-            .note_test_failure(profile_id, TestKind::Speed, e)
+            .note_test_failure(profile_id, TestKind::Speed, &e.message)
             .await;
     }
     result
@@ -545,10 +552,10 @@ async fn speed_test(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err(e.to_string()))?;
     let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
         .acquire_owned()
         .await
@@ -556,7 +563,9 @@ async fn speed_test(
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
-    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir).await?;
+    let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)
+        .await
+        .map_err(err)?;
     let url = loaded
         .state
         .settings
@@ -607,6 +616,7 @@ async fn speed_test(
         Some((profile_id, TestKind::Speed)),
     )
     .await
+    .map_err(err)
     .inspect(|r| {
         ks_info!(
             AREA,
@@ -637,7 +647,7 @@ mod tests {
         let err = run_ping(&p, &crate::state::StateWriteLock::new(), "missing")
             .await
             .unwrap_err();
-        assert!(err.contains("profile not found"), "{err}");
+        assert!(err.message.contains("profile not found"), "{err}");
     }
 
     #[tokio::test]
@@ -753,8 +763,8 @@ mod tests {
         let err = run_real_ping(&p, &crate::state::StateWriteLock::new(), "any")
             .await
             .unwrap_err();
-        assert!(err.contains("not valid JSON"), "{err}");
-        assert!(!err.contains("profile not found"), "{err}");
+        assert!(err.message.contains("not valid JSON"), "{err}");
+        assert!(!err.message.contains("profile not found"), "{err}");
     }
 
     /// A state whose routing rules reference geosite/geoip, the way a fresh user

@@ -1,11 +1,13 @@
+use super::status::ProbeOrigin;
 use super::*;
+use crate::commands::CommandErrorCode;
 use crate::fs::read_text;
 use crate::platform::{BackendPaths, Engine, InstalledCores, PlatformCapabilities, StopDataPath};
 use crate::testutil::sample_vless;
 use kasumi_core::contract::{ConnectionProbe, RunState, ServiceState};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
 use kasumi_core::enums::CoreEngine;
-use kasumi_core::state::{ProxyMode, default_app_state};
+use kasumi_core::state::{ProxyMode, StateReadError, StateReadErrorCode, default_app_state};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -47,6 +49,8 @@ struct RecordingPlatform {
     core_dead: AtomicBool,
     /// The profile the recorded data path names, as a fresh process would read it.
     recorded_profile: StdMutex<Option<String>>,
+    /// When set, `start_data_path` fails with this typed cause instead of starting.
+    start_state_error: StdMutex<Option<kasumi_core::state::StateReadError>>,
 }
 
 impl RecordingPlatform {
@@ -86,6 +90,7 @@ impl RecordingPlatform {
                 fail_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
+                start_state_error: StdMutex::new(None),
             }),
             dir,
         )
@@ -120,6 +125,9 @@ impl Platform for RecordingPlatform {
     }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
+        if let Some(e) = self.start_state_error.lock().unwrap().take() {
+            return Err(anyhow::Error::new(e).context("cannot read the policy"));
+        }
         *self.started.lock().unwrap() = Some(plan.clone());
         if self.hold_start.load(Ordering::SeqCst) {
             self.entered.notify_one();
@@ -875,7 +883,9 @@ async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
     // newer mutation before applying the stale action.
     let stale_action = {
         let _write = svc.state_write.lock().await;
-        let mut state = crate::state::read_app_state(&*platform).await.unwrap();
+        let mut state = crate::state::read_app_state_or_skip(&*platform)
+            .await
+            .unwrap();
         state.settings.proxy_mode = ProxyMode::System;
         svc.refresh_pending_restart(&state)
             .await
@@ -908,7 +918,7 @@ async fn restoring_the_active_profile_after_a_mode_only_change_clears_pending_re
         .await
         .unwrap();
     assert!(!pending_restart(&svc).await);
-    let active_id = crate::state::read_app_state(&*platform)
+    let active_id = crate::state::read_app_state_or_skip(&*platform)
         .await
         .unwrap()
         .active_id
@@ -1290,7 +1300,9 @@ async fn a_running_profile_recreated_under_a_new_id_keeps_its_verdict() {
 
     // A subscription refresh re-creates the running profile under a new id and
     // moves the selection to it, without a restart: the build is the same.
-    let mut state = crate::state::read_app_state(svc.platform()).await.unwrap();
+    let mut state = crate::state::read_app_state_or_skip(svc.platform())
+        .await
+        .unwrap();
     state.profiles[0].meta_mut().id = "a2".into();
     state.active_id = Some("a2".into());
     crate::state::seed_app_state(svc.platform(), &state)
@@ -1337,7 +1349,7 @@ async fn a_probe_that_started_first_cannot_overwrite_a_later_verdict() {
     core.hold.store(true, Ordering::SeqCst);
     let older = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { svc.probe_and_store().await }
+        async move { svc.probe_and_store(ProbeOrigin::Explicit).await }
     });
     tokio::time::timeout(Duration::from_secs(5), core.entered.notified())
         .await
@@ -1641,7 +1653,9 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
     marking.await.unwrap();
     assert!(mutating.await.unwrap().is_ok());
 
-    let final_state = crate::state::read_app_state(&*platform).await.unwrap();
+    let final_state = crate::state::read_app_state_or_skip(&*platform)
+        .await
+        .unwrap();
     assert_eq!(final_state.asset_files[0].last_updated, Some(123456789));
     assert!(
         final_state
@@ -1768,7 +1782,9 @@ async fn a_revocation_cannot_land_inside_an_apply_and_be_overwritten() {
     assert!(revoking.await.unwrap().is_ok());
 
     // The apply's write did not resurrect what the revocation removed.
-    let after = crate::state::read_app_state(&*platform).await.unwrap();
+    let after = crate::state::read_app_state_or_skip(&*platform)
+        .await
+        .unwrap();
     assert!(!after.subscriptions[0].allow_provider_configs);
     assert!(
         after.profiles.iter().all(|p| p.meta().id != "c1"),
@@ -1947,4 +1963,172 @@ async fn trim_logs_once_uses_shell_state_when_profiles_json_is_corrupt() {
 
     let after = crate::fs::read_text(&p, &path).await.unwrap();
     assert!(after.len() < big.len(), "log should be trimmed");
+}
+
+/// Break the saved document the way a torn write or a newer daemon leaves it.
+async fn corrupt_app_state(platform: &dyn Platform) {
+    crate::fs::write_text(platform, &platform.paths().app_state, "{ not json")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn status_reports_an_unreadable_state_beside_process_liveness() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    corrupt_app_state(&*platform).await;
+
+    let Response::Status(status) = svc.dispatch(Command::Status).await.unwrap() else {
+        panic!("expected a status reply");
+    };
+    // Liveness is process truth and does not depend on the document.
+    assert_eq!(status.service.engine, Some(CoreEngine::Xray));
+    // The saved selection is not "none": it could not be read, and the code says so
+    // instead of leaving a client to guess from a null active id.
+    assert!(status.active_id.is_none());
+    let error = status.state_error.expect("the read failure is reported");
+    assert_eq!(error.code, StateReadErrorCode::NotJson);
+    assert!(error.message.contains("app-state.json"), "{error}");
+}
+
+#[tokio::test]
+async fn stop_still_works_while_the_state_is_unreadable() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    corrupt_app_state(&*platform).await;
+
+    // Nothing to read is no reason to keep a core running.
+    let r = svc.dispatch(Command::Stop).await.unwrap();
+    assert!(matches!(r, Response::Ok));
+    assert!(!platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn auto_start_retries_a_state_it_could_not_read() {
+    let (platform, _d) = RecordingPlatform::new();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    corrupt_app_state(&*platform).await;
+
+    // The one boot attempt must not be spent on a document unreadable right now.
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(!svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "nothing starts from an unreadable document"
+    );
+
+    // Readable again: the next trigger starts the saved profile.
+    seed_active(&platform).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:"))
+    );
+}
+
+#[tokio::test]
+async fn a_start_failure_on_an_unreadable_document_keeps_its_code() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    *platform.start_state_error.lock().unwrap() = Some(StateReadError {
+        code: StateReadErrorCode::SchemaTooNew,
+        message: "app-state.json: newer schema".into(),
+    });
+
+    // The platform lost the exclusion/capture policy to a damaged document: the
+    // code must reach the client, or it reads as an unknown outcome and never
+    // retries.
+    let e = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, CommandErrorCode::StateSchemaTooNew);
+    assert!(!platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // profiles.json is damaged while the settings shell still reads: the boot read
+    // succeeds, and the failure only shows up when the start loads the pair.
+    crate::fs::write_text(&*platform, &platform.paths().profiles, "{ not json")
+        .await
+        .unwrap();
+
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    // A document that cannot be read is not a failed start: the claim goes back so a
+    // later trigger retries.
+    assert!(!svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "nothing starts from an unreadable document"
+    );
+
+    // Readable again: the next trigger starts the saved profile.
+    seed_active(&platform).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:"))
+    );
+}
+
+#[tokio::test]
+async fn the_connectivity_check_pauses_while_the_state_is_unreadable() {
+    let (platform, _d) = RecordingPlatform::new();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // Absent state: the documented default stands, so a fresh install probes.
+    assert!(svc.connectivity_check_enabled().await.unwrap());
+
+    seed_active(&platform).await;
+    set_settings(&svc, |s| s.connectivity_check = false).await;
+    assert!(!svc.connectivity_check_enabled().await.unwrap());
+
+    corrupt_app_state(&*platform).await;
+    // Unknown, not "enabled": a probe is a request through the user's server, so the
+    // watchdog skips the tick instead of sending one on a guessed setting.
+    assert!(svc.connectivity_check_enabled().await.is_err());
 }

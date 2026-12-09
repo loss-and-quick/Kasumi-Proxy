@@ -18,7 +18,7 @@ use tauri::Manager;
 use tauri_specta::{Builder, Event, collect_commands, collect_events};
 
 use kasumi_backend::platform::Platform;
-use kasumi_backend::{Command, Response, Service};
+use kasumi_backend::{Command, CommandError, Response, Service};
 use kasumi_core::contract::{
     AssetsUpdatedEvent, PushFrame, RunState, ServiceStatus, SubAppliedEvent,
 };
@@ -215,14 +215,16 @@ fn update_policy() -> desktop::install::UpdatePolicy {
 /// The single entry every UI action funnels through: run one typed [`Command`] and
 /// return its typed [`Response`]. Lifecycle commands serialize inside the Service;
 /// everything else is the stateless dispatch. Mirrors the daemon's WS envelope, so
-/// the desktop and Android frontends share one command list.
+/// the desktop and Android frontends share one command list. The error travels as
+/// `{ code, message }`, the same shape the WS reply carries, so the UI branches on
+/// the code on both platforms.
 #[tauri::command]
 #[specta::specta]
 async fn dispatch(
     cmd: Command,
     service: tauri::State<'_, ServiceHandle>,
-) -> Result<Response, String> {
-    service.get().await.dispatch(cmd).await.map_err(|e| e.0)
+) -> Result<Response, CommandError> {
+    service.get().await.dispatch(cmd).await
 }
 
 /// Why the app came up without a usable data-path, for the UI to explain in the

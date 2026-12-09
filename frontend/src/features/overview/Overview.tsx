@@ -357,6 +357,14 @@ export default function Overview({
                 </Btn>
               </div>
             )}
+            {service?.stateError && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
+                  {/* The code, not the text, is what support and the log share. */}
+                  {t("overview.stateUnreadable")} ({service.stateError.code})
+                </span>
+              </div>
+            )}
             {coreConflict && !up && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>

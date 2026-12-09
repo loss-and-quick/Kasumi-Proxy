@@ -12,6 +12,7 @@ const hi = {
   "app.loadError.body":
     "सहेजी गई ऐप स्थिति लोड नहीं हो सकी। नीचे दी गई त्रुटि का विवरण देखें और फिर से प्रयास करें। कोई डिफ़ॉल्ट स्थिति लोड नहीं की गई।",
   "app.loadError.retry": "पुनः प्रयास करें",
+  "app.loadError.stop": "सेवा रोकें",
   "startup.helperOutdated.title": "हेल्पर किसी दूसरे संस्करण का है",
   "startup.helperOutdated.body":
     "Kasumi Proxy टनल को एक बैकग्राउंड हेल्पर के ज़रिए चलाता है, लेकिन जो हेल्पर मिला वह ऐप के किसी दूसरे संस्करण का है। Kasumi Proxy को फिर से शुरू करें। अगर यह संदेश फिर दिखे, तो ऐप को दोबारा इंस्टॉल करें ताकि ऐप और हेल्पर के संस्करण मेल खाएँ।",
@@ -37,6 +38,8 @@ const hi = {
   "overview.addProfile": "जोड़ें",
   "overview.openResources": "संसाधन",
   "overview.needsAssets": "इस रूटिंग मोड का उपयोग करने से पहले जियो संसाधन फ़ाइलें डाउनलोड करें।",
+  "overview.stateUnreadable":
+    "सहेजी गई सेटिंग्स पढ़ी नहीं जा सकीं — सक्रिय प्रोफ़ाइल और सेटिंग्स गलत हो सकती हैं।",
   "overview.download": "डाउनलोड",
   "overview.upload": "अपलोड",
   "overview.uptime": "अपटाइम",

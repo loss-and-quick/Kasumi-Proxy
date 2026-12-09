@@ -11,7 +11,7 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
-use crate::commands::CommandError;
+use crate::commands::{CommandError, CommandErrorCode};
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -86,16 +86,16 @@ pub async fn probe_with(
     dial: impl Future<Output = std::io::Result<tokio::net::TcpStream>>,
 ) -> Result<TlsCertInfo, CommandError> {
     tokio::time::timeout(Duration::from_secs(5), async move {
-        let stream = dial
-            .await
-            .map_err(|e| CommandError(format!("failed to connect to {host}:{port}: {e}")))?;
+        let stream = dial.await.map_err(|e| CommandError {
+            code: CommandErrorCode::OutcomeUnknown,
+            message: format!("failed to connect to {host}:{port}: {e}"),
+        })?;
         probe_over_stream(stream, host, port, sni, alpn, insecure, disable_sni).await
     })
     .await
-    .map_err(|_| {
-        CommandError(format!(
-            "TLS probe timed out after 5s connecting to {host}:{port}"
-        ))
+    .map_err(|_| CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: format!("TLS probe timed out after 5s connecting to {host}:{port}"),
     })?
 }
 
@@ -111,13 +111,18 @@ pub async fn probe_over_stream(
 ) -> Result<TlsCertInfo, CommandError> {
     let target_name = sni.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(host);
 
-    let server_name = ServerName::try_from(target_name.to_string())
-        .map_err(|e| CommandError(format!("invalid server name '{target_name}': {e}")))?;
+    let server_name = ServerName::try_from(target_name.to_string()).map_err(|e| CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: format!("invalid server name '{target_name}': {e}"),
+    })?;
 
     let mut config = if insecure {
         ClientConfig::builder_with_provider(ring::default_provider().into())
             .with_safe_default_protocol_versions()
-            .map_err(|e| CommandError(format!("TLS config error: {e}")))?
+            .map_err(|e| CommandError {
+                code: CommandErrorCode::OutcomeUnknown,
+                message: format!("TLS config error: {e}"),
+            })?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
@@ -126,7 +131,10 @@ pub async fn probe_over_stream(
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         ClientConfig::builder_with_provider(ring::default_provider().into())
             .with_safe_default_protocol_versions()
-            .map_err(|e| CommandError(format!("TLS config error: {e}")))?
+            .map_err(|e| CommandError {
+                code: CommandErrorCode::OutcomeUnknown,
+                message: format!("TLS config error: {e}"),
+            })?
             .with_root_certificates(root_store)
             .with_no_client_auth()
     };
@@ -139,7 +147,10 @@ pub async fn probe_over_stream(
         .iter()
         .any(|protocol| protocol.is_empty() || protocol.len() > 255)
     {
-        return Err(CommandError("invalid ALPN protocol length".into()));
+        return Err(CommandError {
+            code: CommandErrorCode::OutcomeUnknown,
+            message: "invalid ALPN protocol length".into(),
+        });
     }
     config.alpn_protocols = alpn
         .iter()
@@ -150,24 +161,31 @@ pub async fn probe_over_stream(
     let tls_stream = connector
         .connect(server_name, tcp_stream)
         .await
-        .map_err(|e| CommandError(format!("TLS handshake failed with {host}:{port}: {e}")))?;
+        .map_err(|e| CommandError {
+            code: CommandErrorCode::OutcomeUnknown,
+            message: format!("TLS handshake failed with {host}:{port}: {e}"),
+        })?;
 
     let (_, conn) = tls_stream.get_ref();
-    let certs = conn
-        .peer_certificates()
-        .ok_or_else(|| CommandError("no peer certificates presented by server".into()))?;
+    let certs = conn.peer_certificates().ok_or_else(|| CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: "no peer certificates presented by server".into(),
+    })?;
 
-    let leaf = certs
-        .first()
-        .ok_or_else(|| CommandError("empty peer certificate chain".into()))?;
+    let leaf = certs.first().ok_or_else(|| CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: "empty peer certificate chain".into(),
+    })?;
 
     let leaf_der = leaf.as_ref();
     let hash = Sha256::digest(leaf_der);
     let sha256_hex = hex::encode(hash);
     let sha256_base64 = BASE64_STANDARD.encode(hash);
 
-    let (_, parsed) = x509_parser::parse_x509_certificate(leaf_der)
-        .map_err(|e| CommandError(format!("failed to parse X.509 certificate: {e}")))?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(leaf_der).map_err(|e| CommandError {
+        code: CommandErrorCode::OutcomeUnknown,
+        message: format!("failed to parse X.509 certificate: {e}"),
+    })?;
 
     let subject = parsed.subject().to_string();
     let issuer = parsed.issuer().to_string();

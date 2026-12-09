@@ -2258,6 +2258,17 @@ export const SubOwnershipInfo_SerializeSchema = z.object({
 export type SubOwnershipInfo_Serialize = z.infer<typeof SubOwnershipInfo_SerializeSchema>;
 
 
+export const StateReadErrorCodeSchema = z.union([z.literal("missingCompanion"), z.literal("notJson"), z.literal("schemaMalformed"), z.literal("schemaTooNew"), z.literal("unreadable"), z.literal("wrongShape")]);
+export type StateReadErrorCode = z.infer<typeof StateReadErrorCodeSchema>;
+
+
+export const StateReadErrorSchema = z.object({
+	code: StateReadErrorCodeSchema,
+	message: z.string(),
+});
+export type StateReadError = z.infer<typeof StateReadErrorSchema>;
+
+
 export const RunStateSchema = z.union([z.literal("connected"), z.literal("connecting"), z.literal("failed"), z.literal("noInternet"), z.literal("stopped")]);
 export type RunState = z.infer<typeof RunStateSchema>;
 
@@ -2281,6 +2292,7 @@ export const ServiceStatus_SerializeSchema = z.object({
 	pendingRestart: z.boolean(),
 	latencyMs: z.number().nullable(),
 	latencyCheckedAtMs: z.number().nullable(),
+	stateError: StateReadErrorSchema.nullable(),
 }).and(ServiceState_SerializeSchema);
 export type ServiceStatus_Serialize = z.infer<typeof ServiceStatus_SerializeSchema>;
 
@@ -2435,6 +2447,7 @@ export const ServiceStatus_DeserializeSchema = z.object({
 	pendingRestart: z.boolean().optional(),
 	latencyMs: z.number().nullable().optional(),
 	latencyCheckedAtMs: z.number().nullable().optional(),
+	stateError: StateReadErrorSchema.nullable().optional(),
 }).and(ServiceState_DeserializeSchema);
 export type ServiceStatus_Deserialize = z.infer<typeof ServiceStatus_DeserializeSchema>;
 

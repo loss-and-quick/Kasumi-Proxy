@@ -15,6 +15,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use kasumi_backend::commands::CommandError;
+#[cfg(unix)]
+use kasumi_backend::commands::err;
 use kasumi_backend::net::ProxyStatus;
 use kasumi_backend::platform::{
     AppFilterCapability, BackendPaths, Engine, Platform, PlatformCapabilities, StopDataPath,
@@ -366,7 +369,7 @@ impl Platform for RemotePlatform {
         alpn: &[String],
         insecure: bool,
         disable_sni: bool,
-    ) -> Result<kasumi_backend::commands::TlsCertInfo, kasumi_backend::commands::CommandError> {
+    ) -> Result<kasumi_backend::commands::TlsCertInfo, CommandError> {
         // Linux binds the uplink with `SO_BINDTODEVICE` (`CAP_NET_RAW`), so the probe
         // runs where the capability is, the same reason `tcp_ping` goes through the
         // helper. The helper probe fails closed: unexpected reply, helper error, or
@@ -387,19 +390,19 @@ impl Platform for RemotePlatform {
             match tokio::time::timeout(HELPER_PROBE_TIMEOUT, self.client.call_oneshot(req)).await {
                 Ok(Ok(PrivReply::TlsCert { cert: Some(cert) })) => return Ok(*cert),
                 Ok(Ok(PrivReply::TlsCert { cert: None })) => {
-                    return Err(kasumi_backend::commands::CommandError(format!(
+                    return Err(err(format!(
                         "TLS probe of {host}:{port} failed in the privileged helper"
                     )));
                 }
                 Ok(Ok(other)) => {
                     ks_warn!(AREA, "unexpected reply to ProbeTlsCert: {other:?}");
-                    return Err(kasumi_backend::commands::CommandError(format!(
+                    return Err(err(format!(
                         "TLS probe through helper returned unexpected reply: {other:?}"
                     )));
                 }
                 Ok(Err(e)) => {
                     ks_warn!(AREA, "TLS probe through the helper failed: {e}");
-                    return Err(kasumi_backend::commands::CommandError(format!(
+                    return Err(err(format!(
                         "TLS probe through privileged helper failed: {e}"
                     )));
                 }
@@ -409,7 +412,7 @@ impl Platform for RemotePlatform {
                         "TLS probe: the helper did not answer in {}s",
                         HELPER_PROBE_TIMEOUT.as_secs()
                     );
-                    return Err(kasumi_backend::commands::CommandError(format!(
+                    return Err(err(format!(
                         "TLS probe timed out waiting for privileged helper after {}s",
                         HELPER_PROBE_TIMEOUT.as_secs()
                     )));
@@ -580,7 +583,7 @@ mod tests {
             .probe_tls_cert("127.0.0.1", 443, None, &[], true, false)
             .await;
         assert!(res.is_err());
-        let err = res.unwrap_err().0;
+        let err = res.unwrap_err().message;
         assert!(
             err.contains("privileged helper"),
             "expected helper error message, got: {err}"

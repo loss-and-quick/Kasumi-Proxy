@@ -50,6 +50,9 @@ class FakeSocket {
   reply(id: number, value: unknown) {
     this.emit("message", { data: JSON.stringify({ id, ok: true, value }) });
   }
+  failReply(id: number, error: { code: string; message: string }) {
+    this.emit("message", { data: JSON.stringify({ id, ok: false, error }) });
+  }
 }
 
 const last = () => FakeSocket.instances[FakeSocket.instances.length - 1];
@@ -169,6 +172,26 @@ describe("ws-rpc push stream", () => {
     await failed;
     await vi.advanceTimersByTimeAsync(1_000);
     expect(FakeSocket.instances).toHaveLength(2);
+  });
+
+  it("a failed reply keeps the code the daemon sent", async () => {
+    const { subscribeStatus, wsDispatch } = await import("../ws-rpc");
+    const { errorCode } = await import("../../store/errors");
+    subscribeStatus(() => {});
+    await settle();
+    const ws = last();
+    ws.open();
+    await settle();
+
+    const reply = wsDispatch({ cmd: "readState" } as never);
+    await settle();
+    ws.failReply(ws.sent[0].id, {
+      code: "stateSchemaTooNew",
+      message: "app-state.json is newer",
+    });
+    // The UI tells "update the app" from "the file is broken" by the code, so it has
+    // to survive the transport rather than being flattened into the message.
+    await expect(reply).rejects.toSatisfy((e: unknown) => errorCode(e) === "stateSchemaTooNew");
   });
 
   it("reconnects after a drop, back on the short delay", async () => {

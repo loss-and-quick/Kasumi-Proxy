@@ -184,6 +184,7 @@ fn status_with(state: RunState) -> ServiceStatus {
         pending_restart: false,
         latency_ms: None,
         latency_checked_at_ms: None,
+        state_error: None,
     }
 }
 

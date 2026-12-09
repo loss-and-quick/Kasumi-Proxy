@@ -564,8 +564,14 @@ async fn watch(path: TetherPath) {
     let table = path.table();
     let mut applied: Vec<TetherIface> = Vec::new();
     let mut held: Vec<(String, BpfHold)> = Vec::new();
+    // The last policy the settings actually stated. A read that fails says nothing
+    // about whether the user wants tethering proxied, so it keeps this value instead
+    // of tearing the rules down as if the option had been turned off.
+    let mut enabled = false;
     loop {
-        let enabled = read_settings().await.is_some_and(|s| s.proxy_tethering);
+        if let Some(settings) = read_settings().await {
+            enabled = settings.proxy_tethering;
+        }
         let tun = read_iface(TUN_IFACE_FILE).await;
         let tun = tun.as_deref().filter(|_| enabled);
         let rules = match tun {

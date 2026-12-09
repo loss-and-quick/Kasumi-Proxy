@@ -15,6 +15,7 @@ pub async fn read_all(platform: &dyn Platform) -> Result<BTreeMap<String, Stored
     try_read_json(platform, platform.paths().sub_meta())
         .await
         .map(|v| v.unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 /// Write one entry (`None` = remove) and drop entries whose sub id is no longer live.

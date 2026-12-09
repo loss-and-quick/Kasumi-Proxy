@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Profile, ResolvedIdentity, Response_Serialize } from "../../generated/bindings";
 import { DEFAULT_ADVANCED_SETTINGS } from "../../generated/defaults";
-import type { AppState } from "../bridge";
+import { type AppState, parseServiceStatus } from "../bridge";
 import { createBridge, type Dispatch, type PushStreams } from "../dispatch-bridge";
 
 const noPush: PushStreams = {
@@ -235,6 +235,21 @@ describe("dispatch-bridge status stream", () => {
     const status = await bridge.status();
     expect(status.runningId).toBe("fresh");
     expect(status.activeId).toBe("fresh");
+  });
+
+  it("keeps the saved-state failure beside process truth", () => {
+    // The overview banner reads this: dropping it shows an unreadable state as
+    // "no profile selected".
+    expect(
+      parseServiceStatus({
+        state: "connected",
+        stateError: { code: "schemaTooNew", message: "app-state.json: newer schema" },
+      }).stateError,
+    ).toEqual({ code: "schemaTooNew", message: "app-state.json: newer schema" });
+
+    // Absent or malformed on a healthy frame: no error, never a throw.
+    expect(parseServiceStatus({ state: "connected" }).stateError).toBeNull();
+    expect(parseServiceStatus({ state: "connected", stateError: "oops" }).stateError).toBeNull();
   });
 
   it("keeps reading the whole status from the reply when a push agrees", async () => {
