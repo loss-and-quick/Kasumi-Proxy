@@ -41,6 +41,17 @@ pub(super) struct ProbeVerdict {
     connectivity: Connectivity,
 }
 
+/// Who asked for a connectivity probe. It decides what an unreadable document
+/// means: the watchdog's periodic probe pauses, while a check the user asked for
+/// runs with the documented defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeOrigin {
+    /// The watchdog's periodic probe.
+    Background,
+    /// An explicit `ProbeConnection` request.
+    Explicit,
+}
+
 impl From<ProbeVerdict> for ConnectionProbe {
     fn from(v: ProbeVerdict) -> Self {
         Self {
@@ -164,18 +175,25 @@ impl Service {
     /// One end-to-end connectivity probe through the active core's SOCKS — the same
     /// fetch a real client would do, so it tells whether the proxy actually reaches
     /// the internet (Connected) or only looks up (NoInternet). Engine-agnostic.
-    pub(super) async fn probe_connectivity(&self) -> Connectivity {
+    ///
+    /// `None` means the probe did not run: a background probe whose settings could not
+    /// be read sends nothing, because an unreadable document does not say whether the
+    /// check is on. An explicit request still runs with the default URL and timeout.
+    pub(super) async fn probe_connectivity(&self, origin: ProbeOrigin) -> Option<Connectivity> {
         let proxy = match self.platform.proxy_status().await {
             Ok(p) if p.running => p,
-            _ => return Connectivity::Unknown,
+            _ => return Some(Connectivity::Unknown),
         };
-        // The probe itself is user-visible either way (the ping tap, or the watchdog
-        // gating it), so an unreadable document falls back to the default delay URL and
-        // timeout instead of silently measuring nothing. Only settings are involved —
-        // no probe runs "because the read failed".
         let state = match crate::state::try_read_state_shell_on(&*self.platform).await {
             Ok(state) => state,
             Err(e) => {
+                if origin == ProbeOrigin::Background {
+                    ks_debug!(STATE_AREA, "background probe paused: {e}");
+                    return None;
+                }
+                // The user asked for this check: measuring with the defaults beats
+                // silently measuring nothing. Only settings are involved — no probe
+                // runs "because the read failed".
                 ks_debug!(STATE_AREA, "probing with default URL and timeout: {e}");
                 None
             }
@@ -206,10 +224,10 @@ impl Service {
         )
         .await
         {
-            Ok(_) => Connectivity::Reachable {
+            Ok(_) => Some(Connectivity::Reachable {
                 latency_ms: t0.elapsed().as_millis() as u64,
                 checked_at_ms: crate::updater::now_ms() as u64,
-            },
+            }),
             Err(e) => {
                 // The UI shows only the capped reason; the chain says why the probe
                 // itself could not run, which is the part that needs the log.
@@ -217,7 +235,7 @@ impl Service {
                 // Root cause, capped — e.g. "connection timed out", "connection refused".
                 let reason = e.to_string();
                 let reason = reason.chars().take(120).collect::<String>();
-                Connectivity::Unreachable(reason)
+                Some(Connectivity::Unreachable(reason))
             }
         }
     }
@@ -226,13 +244,17 @@ impl Service {
     /// restarted while the probe ran (its answer would describe the old core), or a
     /// probe that started later already stored its answer (this one is older news).
     /// Returns the verdict and whether the stored one changed, so a caller only
-    /// re-emits status when there's something new.
-    pub(super) async fn probe_and_store(&self) -> (ProbeVerdict, bool) {
+    /// re-emits status when there's something new. A probe that did not run (see
+    /// [`Self::probe_connectivity`]) stores nothing.
+    pub(super) async fn probe_and_store(&self, origin: ProbeOrigin) -> (ProbeVerdict, bool) {
         let generation = self.data_path_generation.load(Ordering::SeqCst);
         let seq = self.probe_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(connectivity) = self.probe_connectivity(origin).await else {
+            return (ProbeVerdict::default(), false);
+        };
         let verdict = ProbeVerdict {
             profile_id: self.probed_profile().await,
-            connectivity: self.probe_connectivity().await,
+            connectivity,
         };
         // Both checks and the store happen under the verdict lock, so two probes
         // finishing together can't interleave between the check and the write.

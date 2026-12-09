@@ -210,11 +210,12 @@ async fn set_failed(reason: &str) {
 /// start fails, and the tethering watcher keeps the last policy it could read.
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
     let path = backend_paths().app_state;
+    let mut failure: Option<kasumi_core::state::StateReadError> = None;
     let settings = match kasumi_backend::state::try_read_state_shell(&path).await {
         Ok(state) => state.map(|s| s.settings),
         Err(e) => {
             // A coded failure, not a guess: the caller decides what to do without it.
-            ks_warn!(AREA, "app-state is unreadable: {e}");
+            failure = Some(e);
             None
         }
     };
@@ -229,11 +230,10 @@ pub(super) async fn read_settings() -> Option<AdvancedSettings> {
         // it into "missing".
         let missing = matches!(file_metadata(&path).await, Ok(None));
         if !missing && !WARNED_UNREADABLE.swap(true, Ordering::Relaxed) {
-            ks_warn!(
-                AREA,
-                "app-state is unreadable, defaults are in effect: {}",
-                path.display()
-            );
+            match &failure {
+                Some(e) => ks_warn!(AREA, "app-state is unreadable: {e}"),
+                None => ks_warn!(AREA, "app-state is unreadable: {}", path.display()),
+            }
         }
     }
     settings

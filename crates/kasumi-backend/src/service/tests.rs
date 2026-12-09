@@ -1,3 +1,4 @@
+use super::status::ProbeOrigin;
 use super::*;
 use crate::fs::read_text;
 use crate::platform::{BackendPaths, Engine, InstalledCores, PlatformCapabilities, StopDataPath};
@@ -1341,7 +1342,7 @@ async fn a_probe_that_started_first_cannot_overwrite_a_later_verdict() {
     core.hold.store(true, Ordering::SeqCst);
     let older = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { svc.probe_and_store().await }
+        async move { svc.probe_and_store(ProbeOrigin::Explicit).await }
     });
     tokio::time::timeout(Duration::from_secs(5), core.entered.notified())
         .await
@@ -2014,6 +2015,51 @@ async fn auto_start_retries_a_state_it_could_not_read() {
         let _g = svc.serialize.lock().await;
         svc.maybe_auto_start().await;
     }
+    assert!(!svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "nothing starts from an unreadable document"
+    );
+
+    // Readable again: the next trigger starts the saved profile.
+    seed_active(&platform).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    assert!(svc.auto_started.load(Ordering::SeqCst));
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:"))
+    );
+}
+
+#[tokio::test]
+async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // profiles.json is damaged while the settings shell still reads: the boot read
+    // succeeds, and the failure only shows up when the start loads the pair.
+    crate::fs::write_text(&*platform, &platform.paths().profiles, "{ not json")
+        .await
+        .unwrap();
+
+    {
+        let _g = svc.serialize.lock().await;
+        svc.maybe_auto_start().await;
+    }
+    // A document that cannot be read is not a failed start: the claim goes back so a
+    // later trigger retries.
     assert!(!svc.auto_started.load(Ordering::SeqCst));
     assert!(
         !platform

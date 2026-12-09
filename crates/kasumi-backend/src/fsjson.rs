@@ -345,20 +345,43 @@ pub fn describe_serde_error(e: &serde_json::Error) -> String {
             && (out.contains("invalid type: ")
                 || out.contains("invalid value: ")
                 || out.contains("unknown variant "));
+        if redact {
+            value_taken = true;
+            // serde ends the value and opens the accepted-variant list with this
+            // separator. The value itself can contain the quote character (a mode or
+            // tag string with a backtick), so a bare closing quote is not a boundary:
+            // for `unknown variant` the last separator is the real one, since the
+            // expected list follows it.
+            let sep: &str = if quote == b'`' {
+                "`, expected "
+            } else {
+                "\", expected "
+            };
+            let boundary = if out.contains("unknown variant ") {
+                after.rfind(sep)
+            } else {
+                after.find(sep)
+            };
+            let Some(at) = boundary else {
+                // No trustworthy boundary: keep the category and drop the rest rather
+                // than guess where the value ends.
+                out.push(quote as char);
+                out.push('\u{2026}');
+                return out;
+            };
+            out.push(quote as char);
+            out.push('\u{2026}');
+            out.push_str(&after[at..at + sep.len()]);
+            rest = &after[at + sep.len()..];
+            continue;
+        }
         let Some(end) = closing_quote(after, quote) else {
             // A span this message never closes is the value itself, cut short.
             out.push(quote as char);
             out.push('\u{2026}');
             return out;
         };
-        if redact {
-            value_taken = true;
-            out.push(quote as char);
-            out.push('\u{2026}');
-            out.push(quote as char);
-        } else {
-            out.push_str(&tail[..end + 2]);
-        }
+        out.push_str(&tail[..end + 2]);
         rest = &after[end + 1..];
     }
     out.push_str(rest);
@@ -528,6 +551,10 @@ mod tests {
             "https://sub.example/secret-token",
             "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
             "s3cret pw",
+            // The value may contain the delimiter serde uses around it: the span must
+            // not end at the inner backtick and leave its tail outside the redaction.
+            "sm`art",
+            "sm`art`-tail",
         ] {
             let unknown =
                 serde_json::from_str::<Tag>(&serde_json::to_string(value).unwrap()).unwrap_err();

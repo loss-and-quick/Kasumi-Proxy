@@ -15,12 +15,13 @@ use crate::targets::{
     LIFECYCLE as LIFECYCLE_AREA, SERVICE as SERVICE_AREA, STATE as STATE_AREA, SYS as SYS_AREA,
 };
 
+use crate::commands::CommandErrorCode;
 use crate::platform::{Platform, StopDataPath};
 use crate::{asset_update, sub_update, updater};
 
 use super::Service;
 use super::lifecycle::LifecycleCmd;
-use super::status::Connectivity;
+use super::status::{Connectivity, ProbeOrigin};
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a healthy connection is re-checked over the network. The local
@@ -131,6 +132,14 @@ impl Service {
         // A boot-time start that fails is invisible otherwise: nothing else runs at
         // this point, and the UI only ever sees "stopped".
         if let Err(e) = self.run_lifecycle(LifecycleCmd::Start(None)).await {
+            // A document that cannot be read is not a failed start: hand the single
+            // attempt back so a later trigger (an uplink change) can try again.
+            if matches!(
+                e.code,
+                CommandErrorCode::StateUnreadable | CommandErrorCode::StateSchemaTooNew
+            ) {
+                self.auto_started.store(false, Ordering::SeqCst);
+            }
             ks_warn!(SERVICE_AREA, "auto-start failed: {e}");
         }
     }
@@ -341,7 +350,7 @@ impl Service {
                 let probe = Arc::clone(&this);
                 tokio::spawn(async move {
                     let _slot = slot;
-                    if probe.probe_and_store().await.1 {
+                    if probe.probe_and_store(ProbeOrigin::Background).await.1 {
                         probe.emit_status().await;
                     }
                 });

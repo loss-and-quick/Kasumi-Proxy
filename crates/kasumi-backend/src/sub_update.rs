@@ -175,7 +175,9 @@ pub(crate) async fn tick(
             Err(e) => {
                 ks_warn!(AREA, "sub-update {}: failed: {}", sub.remarks, e.message);
                 let _g = serialize.lock().await;
-                record_error(platform, state_write, &sub.id, &e).await;
+                if let Err(err) = record_error(platform, state_write, &sub.id, &e).await {
+                    ks_warn!(AREA, "sub-update {}: {}", sub.remarks, err.message);
+                }
             }
         }
     }
@@ -258,7 +260,7 @@ async fn record_and_reload(
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &e).await
+        record_error(platform, state_write, sub_id, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -768,22 +770,25 @@ async fn record_error(
     state_write: &StateWriteLock,
     sub_id: &str,
     e: &SubFetchError,
-) -> Option<AppState> {
+) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
     let write = state_write.lock().await;
     let prev = match try_read_app_state(platform).await {
         Ok(Some(state)) => state,
-        Ok(None) => return None,
+        Ok(None) => return Ok(None),
         Err(read_err) => {
             ks_warn!(
                 AREA,
                 "sub-update: could not read state to record error: {read_err}"
             );
-            return None;
+            // The unreadable document outranks the fetch failure: it is the reason the
+            // error could not be recorded, and the caller must not mistake it for "no
+            // state yet".
+            return Err(state_error(read_err));
         }
     };
     if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return Some(prev);
+        return Ok(Some(prev));
     }
     let mut next = prev.clone();
     for x in next.subscriptions.iter_mut() {
@@ -800,15 +805,15 @@ async fn record_error(
         }
     }
     match crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
-        Ok(()) => Some(next),
+        Ok(()) => Ok(Some(next)),
         Err(_) => match try_read_app_state(platform).await {
-            Ok(state) => state,
+            Ok(state) => Ok(state),
             Err(read_err) => {
                 ks_warn!(
                     AREA,
                     "sub-update: could not reload state after record error: {read_err}"
                 );
-                None
+                Err(state_error(read_err))
             }
         },
     }
