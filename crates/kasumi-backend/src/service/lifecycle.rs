@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
 use kasumi_core::data_path_plan::DataPathPlan;
-use kasumi_core::state::{AppState, ProxyMode};
+use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
 use crate::lifecycle::resolve_and_write_config;
@@ -130,7 +130,12 @@ impl Service {
                     }
                     drop(blocked);
                     self.note_data_path_stopped();
-                    return Err(err(e.to_string()));
+                    // A typed cause survives the platform boundary: the code is what
+                    // tells a retrying caller this was the document, not the start.
+                    return Err(match e.downcast::<StateReadError>() {
+                        Ok(state_err) => crate::commands::state_error(state_err),
+                        Err(other) => err(other.to_string()),
+                    });
                 }
                 // With the data-path up, align the OS proxy with the mode (set for
                 // system/pac, cleared otherwise — covers mode switches).

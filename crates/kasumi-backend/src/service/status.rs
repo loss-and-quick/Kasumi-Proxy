@@ -88,9 +88,16 @@ impl Service {
         // in `state_error`, so a client can tell "nothing selected" from "cannot read".
         let (state, state_error) =
             match crate::state::try_read_state_shell_on(&*self.platform).await {
-                Ok(state) => (state, None),
+                Ok(state) => {
+                    self.state_error_reported.store(false, Ordering::Relaxed);
+                    (state, None)
+                }
                 Err(e) => {
-                    ks_warn!(STATE_AREA, "status without the saved state: {e}");
+                    // One warning per outage: clients poll this frame every second,
+                    // and the repeated line would push other diagnostics out.
+                    if !self.state_error_reported.swap(true, Ordering::Relaxed) {
+                        ks_warn!(STATE_AREA, "status without the saved state: {e}");
+                    }
                     (None, Some(e))
                 }
             };
@@ -249,11 +256,14 @@ impl Service {
     pub(super) async fn probe_and_store(&self, origin: ProbeOrigin) -> (ProbeVerdict, bool) {
         let generation = self.data_path_generation.load(Ordering::SeqCst);
         let seq = self.probe_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // The measured profile is captured before the probe: a switch during the
+        // fetch must not relabel this verdict with the profile that started later.
+        let profile_id = self.probed_profile().await;
         let Some(connectivity) = self.probe_connectivity(origin).await else {
             return (ProbeVerdict::default(), false);
         };
         let verdict = ProbeVerdict {
-            profile_id: self.probed_profile().await,
+            profile_id,
             connectivity,
         };
         // Both checks and the store happen under the verdict lock, so two probes

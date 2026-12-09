@@ -357,11 +357,7 @@ pub fn describe_serde_error(e: &serde_json::Error) -> String {
             } else {
                 "\", expected "
             };
-            let boundary = if out.contains("unknown variant ") {
-                after.rfind(sep)
-            } else {
-                after.find(sep)
-            };
+            let boundary = unescaped_separator(after, sep, out.contains("unknown variant "));
             let Some(at) = boundary else {
                 // No trustworthy boundary: keep the category and drop the rest rather
                 // than guess where the value ends.
@@ -386,6 +382,33 @@ pub fn describe_serde_error(e: &serde_json::Error) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where `sep` starts in `body`, ignoring an occurrence whose leading quote is
+/// escaped by a backslash: serde prints a value with its escapes intact, so a value
+/// containing `\", expected ` must not be cut there and leak its tail. `last` picks
+/// the final occurrence, which is the real boundary when the value may contain the
+/// separator itself.
+fn unescaped_separator(body: &str, sep: &str, last: bool) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut found = None;
+    let mut from = 0;
+    while let Some(i) = body[from..].find(sep) {
+        let at = from + i;
+        let backslashes = bytes[..at]
+            .iter()
+            .rev()
+            .take_while(|b| **b == b'\\')
+            .count();
+        if backslashes % 2 == 0 {
+            if !last {
+                return Some(at);
+            }
+            found = Some(at);
+        }
+        from = at + 1;
+    }
+    found
 }
 
 /// Where the quoted span opened at `body` closes. serde prints a value with its escapes
@@ -517,6 +540,13 @@ mod tests {
 
         // A value containing a quote is printed with its escape intact; the span must
         // not end at that inner quote and leave the rest of the value outside it.
+        let value = serde_json::from_str::<std::collections::BTreeMap<String, u16>>(
+            r#"{"localSocksPort":"x\", expected SECRET-TAIL"}"#,
+        )
+        .unwrap_err();
+        let shown = describe_serde_error(&value);
+        assert!(!shown.contains("SECRET-TAIL"), "leaked the tail in {shown}");
+        assert!(shown.contains("expected u16"), "{shown}");
         let value = serde_json::from_str::<std::collections::BTreeMap<String, u16>>(
             r#"{"localSocksPort":"s\"ecret-tail"}"#,
         )

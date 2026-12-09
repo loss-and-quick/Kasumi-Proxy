@@ -96,6 +96,10 @@ pub struct Service {
     pending_live_proxy: Mutex<Option<LiveProxyApply>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
+    /// Whether the unreadable-state warning was already logged for the current
+    /// outage. The status push runs every second, so a corrupt document would
+    /// otherwise repeat the same line for as long as it stays broken.
+    state_error_reported: AtomicBool,
 }
 
 impl Service {
@@ -129,6 +133,7 @@ impl Service {
             os_proxy_valid: AtomicBool::new(true),
             pending_live_proxy: Mutex::new(None),
             sub_cookies: Arc::default(),
+            state_error_reported: AtomicBool::new(false),
         })
     }
 

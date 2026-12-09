@@ -915,7 +915,9 @@ fn tun_exclude_cidrs_of(
     match read {
         Ok(Some(state)) => Ok(state.settings.tun_exclude_cidrs()),
         Ok(None) => Ok(Vec::new()),
-        Err(e) => Err(anyhow::anyhow!("cannot read the saved TUN exclusions: {e}")),
+        // Typed, not formatted: the lifecycle maps a StateReadError to its coded
+        // command error, so a repaired document can auto-start on the next trigger.
+        Err(e) => Err(anyhow::Error::new(e).context("cannot read the saved TUN exclusions")),
     }
 }
 
@@ -1077,10 +1079,13 @@ mod tests {
         let err = tun_exclude_cidrs_of(Err(StateReadError {
             code: kasumi_core::state::StateReadErrorCode::NotJson,
             message: "app-state.json is not valid JSON".into(),
-        }));
-        let err = err.unwrap_err().to_string();
-        assert!(err.contains("TUN exclusions"), "{err}");
-        assert!(err.contains("not valid JSON"), "{err}");
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("TUN exclusions"), "{err}");
+        // The typed cause survives the platform boundary, so the lifecycle can
+        // answer with the state code instead of an unknown outcome.
+        let cause = err.downcast_ref::<StateReadError>().expect("typed cause");
+        assert_eq!(cause.code, kasumi_core::state::StateReadErrorCode::NotJson);
     }
 
     /// A start must not go on with a core it could not mark (it would loop).

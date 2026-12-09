@@ -205,19 +205,26 @@ async fn set_failed(reason: &str) {
     mark_data_path_failed(DATA_PATH_STATE_FILE, reason).await;
 }
 
+/// The saved advanced settings: `Ok(None)` when nothing is saved yet, `Err` when the
+/// document is damaged. The start path takes this form, because the code is what
+/// tells it (and the caller retrying later) that the failure was the document.
+async fn try_read_settings() -> Result<Option<AdvancedSettings>, kasumi_core::state::StateReadError>
+{
+    let path = backend_paths().app_state;
+    Ok(kasumi_backend::state::try_read_state_shell(&path)
+        .await?
+        .map(|s| s.settings))
+}
+
 /// The saved advanced settings, or `None` when they are absent or unreadable. This is
 /// the fail-visible projection: no caller substitutes a default policy for `None` — a
 /// start fails, and the tethering watcher keeps the last policy it could read.
 pub(super) async fn read_settings() -> Option<AdvancedSettings> {
     let path = backend_paths().app_state;
-    let mut failure: Option<kasumi_core::state::StateReadError> = None;
-    let settings = match kasumi_backend::state::try_read_state_shell(&path).await {
-        Ok(state) => state.map(|s| s.settings),
-        Err(e) => {
-            // A coded failure, not a guess: the caller decides what to do without it.
-            failure = Some(e);
-            None
-        }
+    let read = try_read_settings().await;
+    let settings = match &read {
+        Ok(settings) => settings.clone(),
+        Err(_) => None,
     };
     // The tethering watcher polls this every few seconds: warn once per
     // corruption, not once per poll. A successful read re-arms the warning.
@@ -230,22 +237,30 @@ pub(super) async fn read_settings() -> Option<AdvancedSettings> {
         // it into "missing".
         let missing = matches!(file_metadata(&path).await, Ok(None));
         if !missing && !WARNED_UNREADABLE.swap(true, Ordering::Relaxed) {
-            match &failure {
-                Some(e) => ks_warn!(AREA, "app-state is unreadable: {e}"),
-                None => ks_warn!(AREA, "app-state is unreadable: {}", path.display()),
+            match &read {
+                Err(e) => ks_warn!(AREA, "app-state is unreadable: {e}"),
+                Ok(_) => ks_warn!(AREA, "app-state is unreadable: {}", path.display()),
             }
         }
     }
     settings
 }
 
-async fn read_app_filter() -> Option<AppFilter> {
-    let settings = read_settings().await?;
-    Some(AppFilter {
+fn app_filter_of(settings: AdvancedSettings) -> AppFilter {
+    AppFilter {
         capture_mode: settings.app_capture_mode,
         entries: settings.app_filter,
         strict: settings.strict_route,
-    })
+    }
+}
+
+async fn read_app_filter() -> Option<AppFilter> {
+    Some(app_filter_of(read_settings().await?))
+}
+
+/// [`read_app_filter`] with the read failure kept, for the start path.
+async fn try_read_app_filter() -> Result<Option<AppFilter>, kasumi_core::state::StateReadError> {
+    Ok(try_read_settings().await?.map(app_filter_of))
 }
 
 pub(super) async fn read_iface(file: &str) -> Option<String> {
@@ -460,6 +475,13 @@ async fn fail(reason: &str) -> anyhow::Result<()> {
     fail_data_path(DATA_PATH_STATE_FILE, reason).await
 }
 
+/// [`fail`] that keeps the typed cause in the error chain, so the lifecycle can
+/// answer with the state code instead of an unknown outcome.
+async fn fail_with(reason: &str, e: kasumi_core::state::StateReadError) -> anyhow::Result<()> {
+    mark_data_path_failed(DATA_PATH_STATE_FILE, reason).await;
+    Err(anyhow::Error::new(e).context(reason.to_owned()))
+}
+
 async fn start_inner(
     platform: &AndroidPlatform,
     plan: &DataPathPlan,
@@ -482,8 +504,12 @@ async fn start_inner(
     // routing both name the bypassed/forced uids from it. Without it there is no
     // honest guard set to install — rebuilding from an empty filter would silently
     // drop the user's carve-outs — so the start fails closed instead.
-    let Some(filter) = read_app_filter().await else {
-        return fail("cannot read the per-app capture policy").await;
+    let filter = match try_read_app_filter().await {
+        Ok(Some(filter)) => filter,
+        Ok(None) => return fail("cannot read the per-app capture policy").await,
+        // Keep the code: the caller maps it to a state command error and the boot
+        // auto-start claim goes back for a later trigger.
+        Err(e) => return fail_with("cannot read the per-app capture policy", e).await,
     };
 
     let cfg_text = read_text(cfg).await.unwrap_or_default();

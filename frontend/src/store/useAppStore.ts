@@ -669,9 +669,10 @@ export const useAppStore = create<Store>((set, get) => {
     pushActivity("cloud_sync", translateCurrent("activity.subUpdated", { name: sub.remarks }));
   };
   let lastTrafficSample: { uploadBytes: number; downloadBytes: number; at: number } | null = null;
-  // hydrate() can run more than once (tests, dev StrictMode) — register the
-  // background watchers a single time.
+  // hydrate() can run more than once (tests, dev StrictMode, a retry after a
+  // failed read) — register the background watchers a single time.
   let daemonPushWatchStarted = false;
+  let statusWatchStarted = false;
   let readinessSeq = 0;
   const syncService = (service: ServiceStatus) => {
     const now = Date.now();
@@ -707,8 +708,10 @@ export const useAppStore = create<Store>((set, get) => {
     // than the stored measurement; a cached verdict keeps the original age.
     const { activeId, latencyMs, latencyCheckedAtMs } = service;
     const activeTest = activeId ? get().testResults[activeId] : undefined;
+    // Before hydration the stored results are not loaded yet: merging one ping
+    // into an empty map would overwrite them on disk with that single entry.
     const freshPing =
-      activeId && latencyMs != null
+      get().hydrated && activeId && latencyMs != null
         ? (() => {
             if (!activeTest) {
               return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
@@ -847,7 +850,10 @@ export const useAppStore = create<Store>((set, get) => {
       // Process truth does not depend on the saved document, and it is subscribed
       // before the read: a strict read failure must not hide a running core from the
       // load-error screen (Stop stays reachable). Nothing here loads default settings.
-      bridge.onStatus((service) => syncService(service));
+      if (!statusWatchStarted) {
+        statusWatchStarted = true;
+        bridge.onStatus((service) => syncService(service));
+      }
       let state: AppState;
       try {
         state = await bridge.readState();

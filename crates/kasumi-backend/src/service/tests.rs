@@ -1,12 +1,13 @@
 use super::status::ProbeOrigin;
 use super::*;
+use crate::commands::CommandErrorCode;
 use crate::fs::read_text;
 use crate::platform::{BackendPaths, Engine, InstalledCores, PlatformCapabilities, StopDataPath};
 use crate::testutil::sample_vless;
 use kasumi_core::contract::{ConnectionProbe, RunState, ServiceState};
 use kasumi_core::data_path_plan::{AppRouting, DataPathPlan, HostTraits};
 use kasumi_core::enums::CoreEngine;
-use kasumi_core::state::{ProxyMode, StateReadErrorCode, default_app_state};
+use kasumi_core::state::{ProxyMode, StateReadError, StateReadErrorCode, default_app_state};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -48,6 +49,8 @@ struct RecordingPlatform {
     core_dead: AtomicBool,
     /// The profile the recorded data path names, as a fresh process would read it.
     recorded_profile: StdMutex<Option<String>>,
+    /// When set, `start_data_path` fails with this typed cause instead of starting.
+    start_state_error: StdMutex<Option<kasumi_core::state::StateReadError>>,
 }
 
 impl RecordingPlatform {
@@ -87,6 +90,7 @@ impl RecordingPlatform {
                 fail_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
+                start_state_error: StdMutex::new(None),
             }),
             dir,
         )
@@ -121,6 +125,9 @@ impl Platform for RecordingPlatform {
     }
     async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
         self.log(&format!("start:{:?}", plan.engine));
+        if let Some(e) = self.start_state_error.lock().unwrap().take() {
+            return Err(anyhow::Error::new(e).context("cannot read the policy"));
+        }
         *self.started.lock().unwrap() = Some(plan.clone());
         if self.hold_start.load(Ordering::SeqCst) {
             self.entered.notify_one();
@@ -2041,6 +2048,27 @@ async fn auto_start_retries_a_state_it_could_not_read() {
             .iter()
             .any(|c| c.starts_with("start:"))
     );
+}
+
+#[tokio::test]
+async fn a_start_failure_on_an_unreadable_document_keeps_its_code() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    *platform.start_state_error.lock().unwrap() = Some(StateReadError {
+        code: StateReadErrorCode::SchemaTooNew,
+        message: "app-state.json: newer schema".into(),
+    });
+
+    // The platform lost the exclusion/capture policy to a damaged document: the
+    // code must reach the client, or it reads as an unknown outcome and never
+    // retries.
+    let e = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, CommandErrorCode::StateSchemaTooNew);
+    assert!(!platform.running.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
