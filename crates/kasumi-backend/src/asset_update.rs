@@ -610,22 +610,22 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let p = std::sync::Arc::new(p);
         let mut state = default_app_state();
-        state.asset_files = vec![asset("geoip", "", None)];
+        state.asset_files = vec![asset("pause-geoip", "", None)];
         seed_app_state(&*p, &state).await.unwrap();
 
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *MARK_UPDATED_PAUSE.lock().unwrap() = Some(MarkUpdatedPause {
-            asset_id: "geoip".into(),
+            asset_id: "pause-geoip".into(),
             reached,
             release: release_rx,
         });
 
         let stamping = {
             let p = p.clone();
-            tokio::spawn(
-                async move { mark_updated(&*p, &StateWriteLock::new(), "geoip", 4242).await },
-            )
+            tokio::spawn(async move {
+                mark_updated(&*p, &StateWriteLock::new(), "pause-geoip", 4242).await
+            })
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
             .await

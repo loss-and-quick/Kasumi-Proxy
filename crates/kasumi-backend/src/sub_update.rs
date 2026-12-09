@@ -2756,7 +2756,9 @@ mod tests {
         let _seam = APPLY_PAUSE_TESTS.lock().await;
         let (p, _d) = TestPlatform::new();
         let p = std::sync::Arc::new(p);
-        let stored = sub("s1", "u");
+        // A subscription id no other test applies: the pause seam is global
+        // and keyed by id, so a shared id would let a stranger consume it.
+        let stored = sub("pause-apply-sub", "u");
         let mut state = default_app_state();
         state.subscriptions = vec![stored.clone()];
         seed_app_state(&*p, &state).await.unwrap();
@@ -2764,7 +2766,7 @@ mod tests {
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
-            sub_id: "s1".into(),
+            sub_id: "pause-apply-sub".into(),
             reached,
             release: release_rx,
         });
@@ -2823,13 +2825,13 @@ mod tests {
         let (p, _d) = TestPlatform::new();
         let p = std::sync::Arc::new(p);
         let mut state = default_app_state();
-        state.subscriptions = vec![sub("s1", "u")];
+        state.subscriptions = vec![sub("pause-record-sub", "u")];
         seed_app_state(&*p, &state).await.unwrap();
 
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
-            sub_id: "s1".into(),
+            sub_id: "pause-record-sub".into(),
             reached,
             release: release_rx,
         });
@@ -2840,7 +2842,7 @@ mod tests {
                 record_error(
                     &*p,
                     &StateWriteLock::new(),
-                    "s1",
+                    "pause-record-sub",
                     &SubFetchError::plain("boom"),
                 )
                 .await
@@ -2863,7 +2865,7 @@ mod tests {
         let sub = recorded
             .subscriptions
             .iter()
-            .find(|s| s.id == "s1")
+            .find(|s| s.id == "pause-record-sub")
             .expect("subscription still stored");
         assert_eq!(sub.last_error.as_deref(), Some("boom"));
     }
