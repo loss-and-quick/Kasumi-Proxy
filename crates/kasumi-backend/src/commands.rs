@@ -985,9 +985,7 @@ pub(crate) async fn run_mutation(
             platform.supports_proxy_modes(),
         )
         .map_err(err)?;
-        match persist_with_chain_at_revision(platform, &prev, &mut next, write, expected_revision)
-            .await
-        {
+        match persist_with_chain(platform, &prev, &mut next, write, expected_revision).await {
             Ok(_) => return Ok(next),
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
             Err(crate::state::StateCommitError::PreCommit(e)) => return Err(err(e.to_string())),
@@ -998,57 +996,25 @@ pub(crate) async fn run_mutation(
     ))
 }
 
-/// Run the write-side middleware chain over `prev` → `next`, then persist `next`.
-/// The single tail every persisted state change shares — the intent path
-/// ([`run_mutation`]) and the headless fetch paths ([`crate::sub_update`],
-/// [`crate::asset_update`]) — so the chain is the one place invariants are
-/// enforced, on every write.
+/// Run the write-side middleware chain over `prev` -> `next`, then persist
+/// `next` at the revision `prev` was read at. The single tail every persisted
+/// state change shares — the intent path ([`run_mutation`]) and the headless
+/// fetch paths ([`crate::sub_update`], [`crate::asset_update`]) — so the chain
+/// is the one place invariants are enforced, on every write, and no writer
+/// can overwrite a generation another process committed since its read. A
+/// stale outcome means the caller re-reads and re-derives its local change
+/// from the newer state.
 pub(crate) async fn persist_with_chain(
-    platform: &dyn Platform,
-    prev: &AppState,
-    next: &mut AppState,
-    write: &crate::state::StateWriteGuard<'_>,
-) -> std::io::Result<()> {
-    persist_with_chain_inner(platform, prev, next, write, None)
-        .await
-        .map(|_| ())
-        .map_err(|e| match e {
-            crate::state::StateCommitError::PreCommit(io) => io,
-            crate::state::StateCommitError::StaleRevision { .. } => std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "state changed concurrently; please retry",
-            ),
-        })
-}
-
-/// [`persist_with_chain`] at a known revision: the commit lands only if the
-/// visible document is still the generation the caller read.
-async fn persist_with_chain_at_revision(
     platform: &dyn Platform,
     prev: &AppState,
     next: &mut AppState,
     write: &crate::state::StateWriteGuard<'_>,
     expected_revision: u64,
 ) -> Result<crate::state::CommitOutcome, crate::state::StateCommitError> {
-    persist_with_chain_inner(platform, prev, next, write, Some(expected_revision)).await
-}
-
-async fn persist_with_chain_inner(
-    platform: &dyn Platform,
-    prev: &AppState,
-    next: &mut AppState,
-    write: &crate::state::StateWriteGuard<'_>,
-    expected_revision: Option<u64>,
-) -> Result<crate::state::CommitOutcome, crate::state::StateCommitError> {
     crate::state_mw::default_chain().run(prev, next);
-    let outcome = match expected_revision {
-        Some(revision) => {
-            crate::state::StateStore::commit_if_revision(platform, next, write, revision).await?
-        }
-        None => crate::state::write_app_state(platform, next, write)
-            .await
-            .map_err(crate::state::StateCommitError::PreCommit)?,
-    };
+    let outcome =
+        crate::state::StateStore::commit_if_revision(platform, next, write, expected_revision)
+            .await?;
     // Every write carries the settings, so this is where a changed log level
     // reaches the running process — the UI's setting must not need a restart.
     crate::state::apply_app_log_level(platform).await;

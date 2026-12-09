@@ -2074,41 +2074,35 @@ async fn a_start_failure_on_an_unreadable_document_keeps_its_code() {
 }
 
 #[tokio::test]
-async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
+async fn auto_start_hands_its_attempt_back_when_the_start_cannot_read_the_state() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    // The single document is damaged: no read of it can succeed.
-    crate::fs::write_text(&*platform, &platform.paths().app_state, "{ not json")
-        .await
-        .unwrap();
+    // The boot shell read succeeds (the document on disk is valid), but the
+    // start itself hits an unreadable-state failure — the platform seam
+    // stands in for the document turning unreadable between the two reads.
+    *platform.start_state_error.lock().unwrap() = Some(StateReadError {
+        code: StateReadErrorCode::SchemaTooNew,
+        message: "app-state.json: newer schema".into(),
+    });
 
     {
         let _g = svc.serialize.lock().await;
         svc.maybe_auto_start().await;
     }
-    // A document that cannot be read is not a failed start: the claim goes back so a
-    // later trigger retries.
+    // A start that failed on the state is not a spent attempt: the claim goes
+    // back so a later trigger retries, exactly as a boot-time unreadable
+    // document does — but through the start-failure branch, not the read loop.
     assert!(!svc.auto_started.load(Ordering::SeqCst));
-    assert!(
-        !platform
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with("start:")),
-        "nothing starts from an unreadable document"
-    );
+    assert!(!platform.running.load(Ordering::SeqCst));
 
-    // Readable again (the damaged bytes are gone): the next trigger starts the
-    // saved profile.
-    std::fs::remove_file(&platform.paths().app_state).unwrap();
-    seed_active(&platform).await;
+    // The injected failure is consumed: the next trigger starts the profile.
     {
         let _g = svc.serialize.lock().await;
         svc.maybe_auto_start().await;
     }
     assert!(svc.auto_started.load(Ordering::SeqCst));
+    assert!(platform.running.load(Ordering::SeqCst));
     assert!(
         platform
             .calls

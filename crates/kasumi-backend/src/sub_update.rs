@@ -596,93 +596,118 @@ async fn apply(
     // write and be silently overwritten. `serialize` is already held: the same
     // lifecycle-first order `run_lifecycle` takes them in.
     let write = state_write.lock().await;
-    let current = match try_read_app_state(platform).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(state_error(e)),
-    };
-    #[cfg(test)]
-    pause_after_state_read(&sub.id).await;
-    let Some(cur_sub) = current
-        .subscriptions
-        .iter()
-        .find(|x| x.id == sub.id)
-        .cloned()
-    else {
-        return Ok(None);
-    };
-    if require_enabled && !cur_sub.enabled {
-        return Ok(None);
-    }
+    // The commit is checked against the revision read here: a writer in
+    // another process may commit while the already-fetched update is being
+    // applied. On a stale revision the pipeline re-runs on the newer state
+    // with the same fetched profiles — nothing is downloaded again.
+    let mut committed = None;
+    for _ in 0..16 {
+        let snapshot = match crate::state::try_read_state_snapshot(platform).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(state_error(e)),
+        };
+        #[cfg(test)]
+        pause_after_state_read(&sub.id).await;
+        let crate::state::StateSnapshot {
+            revision,
+            state: current,
+        } = snapshot;
+        let Some(cur_sub) = current
+            .subscriptions
+            .iter()
+            .find(|x| x.id == sub.id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if require_enabled && !cur_sub.enabled {
+            return Ok(None);
+        }
 
-    let outcome_ref = outcome.as_ref();
-    let out = run_subscription_apply_pipeline(
-        &current,
-        &sub.id,
-        &mapped,
-        &now_iso(),
-        SubApplyOptions {
-            dedup_scope: DedupScope::for_subscription_group(cur_sub.group_id.as_deref()),
-            unavailable_protocols: platform.unavailable_protocols(),
-            withhold_unavailable: true,
-            allow_provider_configs: cur_sub.allow_provider_configs,
-            dedup_on_update: current.settings.dedup_on_update,
-        },
-        |next, _changed_sub| {
-            if let Some(o) = outcome_ref
-                && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
-            {
-                let mut updated = next.subscriptions[i].clone();
-                // Only a subscription's very first fetch may switch auto-update on, not
-                // the first one after an upgrade or a lost sub-meta.json.
-                let first_import = o.imported && cur_sub.last_updated.is_empty();
-                let disposition = o.record.content_disposition.as_deref();
-                apply_auto(&mut updated, &o.record.meta, disposition, first_import);
-                updated.warnings.clone_from(&o.warnings);
-                updated.body_encrypted = o.record.encrypted;
-                let now = now_iso();
-                let offers = offer_changes(
-                    next,
-                    &updated,
-                    o.previous.as_ref(),
-                    &o.record.meta,
-                    &o.routing,
-                    &now,
-                );
-                updated.pending_changes = offers.pending;
-                push_audit(&mut updated, offers.audit);
-                rename_owned_group(next, &updated);
-                next.subscriptions[i] = updated;
-                // `happ://routing/off` needs no consent: it only switches off what this
-                // subscription's own routing turned on.
-                if o.routing.contains(&RoutingAction::Off) && routing_off(next, &sub.id) {
-                    let entry = AuditEntry {
-                        at: now,
-                        key: "routing".into(),
-                        outcome: AuditOutcome::AutoApplied,
-                        summary: "happ://routing/off".into(),
-                    };
-                    push_audit(&mut next.subscriptions[i], vec![entry]);
+        let outcome_ref = outcome.as_ref();
+        let out = run_subscription_apply_pipeline(
+            &current,
+            &sub.id,
+            &mapped,
+            &now_iso(),
+            SubApplyOptions {
+                dedup_scope: DedupScope::for_subscription_group(cur_sub.group_id.as_deref()),
+                unavailable_protocols: platform.unavailable_protocols(),
+                withhold_unavailable: true,
+                allow_provider_configs: cur_sub.allow_provider_configs,
+                dedup_on_update: current.settings.dedup_on_update,
+            },
+            |next, _changed_sub| {
+                if let Some(o) = outcome_ref
+                    && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
+                {
+                    let mut updated = next.subscriptions[i].clone();
+                    // Only a subscription's very first fetch may switch auto-update on, not
+                    // the first one after an upgrade or a lost sub-meta.json.
+                    let first_import = o.imported && cur_sub.last_updated.is_empty();
+                    let disposition = o.record.content_disposition.as_deref();
+                    apply_auto(&mut updated, &o.record.meta, disposition, first_import);
+                    updated.warnings.clone_from(&o.warnings);
+                    updated.body_encrypted = o.record.encrypted;
+                    let now = now_iso();
+                    let offers = offer_changes(
+                        next,
+                        &updated,
+                        o.previous.as_ref(),
+                        &o.record.meta,
+                        &o.routing,
+                        &now,
+                    );
+                    updated.pending_changes = offers.pending;
+                    push_audit(&mut updated, offers.audit);
+                    rename_owned_group(next, &updated);
+                    next.subscriptions[i] = updated;
+                    // `happ://routing/off` needs no consent: it only switches off what this
+                    // subscription's own routing turned on.
+                    if o.routing.contains(&RoutingAction::Off) && routing_off(next, &sub.id) {
+                        let entry = AuditEntry {
+                            at: now,
+                            key: "routing".into(),
+                            outcome: AuditOutcome::AutoApplied,
+                            summary: "happ://routing/off".into(),
+                        };
+                        push_audit(&mut next.subscriptions[i], vec![entry]);
+                    }
                 }
-            }
-        },
-    );
-    let Some(out) = out.ok() else {
-        return Ok(None);
-    };
-    let mut next = out.state;
-    let refreshed = out.refreshed_ids;
-    // Same write tail as the intent path: run the write-side chain (invariants) then
-    // persist. Keeps the chain the single enforcement point across save and fetch.
-    if let Err(e) = crate::commands::persist_with_chain(platform, &current, &mut next, &write).await
-    {
-        ks_warn!(
-            AREA,
-            "sub-update {}: persisting state failed: {e}",
-            sub.remarks
+            },
         );
-        return Err(err(format!("persisting subscription state failed: {e}")));
+        let Some(out) = out.ok() else {
+            return Ok(None);
+        };
+        let mut next = out.state;
+        let refreshed = out.refreshed_ids;
+        // Same write tail as the intent path: run the write-side chain (invariants) then
+        // persist at the revision read above, so a concurrent generation is
+        // re-derived from instead of overwritten.
+        match crate::commands::persist_with_chain(platform, &current, &mut next, &write, revision)
+            .await
+        {
+            Ok(_) => {
+                committed = Some((current, next, refreshed));
+                break;
+            }
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(e)) => {
+                ks_warn!(
+                    AREA,
+                    "sub-update {}: persisting state failed: {e}",
+                    sub.remarks
+                );
+                return Err(err(format!("persisting subscription state failed: {e}")));
+            }
+        }
     }
+    let Some((current, next, refreshed)) = committed else {
+        return Err(err(
+            "state changed concurrently too many times; please retry",
+        ));
+    };
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
         if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live, &write).await
@@ -782,51 +807,69 @@ async fn record_error(
     e: &SubFetchError,
 ) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
+    // The error fields are re-applied to a fresh snapshot on every attempt, so a
+    // stale revision only costs a re-read — the fetch itself already happened.
     let write = state_write.lock().await;
-    let prev = match try_read_app_state(platform).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return Ok(None),
-        Err(read_err) => {
-            ks_warn!(
-                AREA,
-                "sub-update: could not read state to record error: {read_err}"
-            );
-            // The unreadable document outranks the fetch failure: it is the reason the
-            // error could not be recorded, and the caller must not mistake it for "no
-            // state yet".
-            return Err(state_error(read_err));
-        }
-    };
-    if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return Ok(Some(prev));
-    }
-    let mut next = prev.clone();
-    for x in next.subscriptions.iter_mut() {
-        if x.id == sub_id {
-            x.last_error = Some(e.message.clone());
-            x.last_error_kind.clone_from(&e.kind);
-            if e.needs_consent && offer_provider_configs(x, &now_iso()) {
-                ks_info!(
-                    AREA,
-                    "subscription {}: asked to allow its Xray configs",
-                    x.remarks
-                );
-            }
-        }
-    }
-    match crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
-        Ok(()) => Ok(Some(next)),
-        Err(_) => match try_read_app_state(platform).await {
-            Ok(state) => Ok(state),
+    for _ in 0..16 {
+        let snapshot = match crate::state::try_read_state_snapshot(platform).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
             Err(read_err) => {
                 ks_warn!(
                     AREA,
-                    "sub-update: could not reload state after record error: {read_err}"
+                    "sub-update: could not read state to record error: {read_err}"
                 );
-                Err(state_error(read_err))
+                // The unreadable document outranks the fetch failure: it is the reason the
+                // error could not be recorded, and the caller must not mistake it for "no
+                // state yet".
+                return Err(state_error(read_err));
             }
-        },
+        };
+        let crate::state::StateSnapshot {
+            revision,
+            state: prev,
+        } = snapshot;
+        #[cfg(test)]
+        pause_after_state_read(sub_id).await;
+        if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
+            return Ok(Some(prev));
+        }
+        let mut next = prev.clone();
+        for x in next.subscriptions.iter_mut() {
+            if x.id == sub_id {
+                x.last_error = Some(e.message.clone());
+                x.last_error_kind.clone_from(&e.kind);
+                if e.needs_consent && offer_provider_configs(x, &now_iso()) {
+                    ks_info!(
+                        AREA,
+                        "subscription {}: asked to allow its Xray configs",
+                        x.remarks
+                    );
+                }
+            }
+        }
+        match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
+            .await
+        {
+            Ok(_) => return Ok(Some(next)),
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(_)) => {
+                return match try_read_app_state(platform).await {
+                    Ok(state) => Ok(state),
+                    Err(read_err) => {
+                        ks_warn!(
+                            AREA,
+                            "sub-update: could not reload state after record error: {read_err}"
+                        );
+                        Err(state_error(read_err))
+                    }
+                };
+            }
+        }
     }
+    Err(err(
+        "state changed concurrently too many times; please retry",
+    ))
 }
 
 #[cfg(test)]
@@ -2688,6 +2731,141 @@ mod tests {
         };
         let (applied, ()) = tokio::join!(applying, releasing);
         assert!(applied.unwrap().is_some());
+    }
+
+    /// Commit a disjoint edit from a sibling platform — its own in-process
+    /// lock, so only the file lock and the revision check serialize it with
+    /// the writer under test, as another process would.
+    async fn sibling_edit(platform: &TestPlatform) {
+        let sibling = platform.sibling();
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let snapshot = crate::state::try_read_state_snapshot(&sibling)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut edited = snapshot.state.clone();
+        edited.settings.app_log_level = Some(kasumi_core::state::LogLevel::Debug);
+        crate::state::StateStore::commit_if_revision(&sibling, &edited, &write, snapshot.revision)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_rederives_onto_a_newer_generation_without_losing_it() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let stored = sub("s1", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "s1".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let mut node = sample_vless();
+        node.meta_mut().id = "node-1".into();
+        let mapped = map_fetched_subscription_profiles(&[node], &stored, &profile_filter_regex(""));
+        let applying = {
+            let p = p.clone();
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let lc = RecordingLifecycle::new();
+                apply(
+                    &*p,
+                    &lc,
+                    &StateWriteLock::new(),
+                    &stored,
+                    mapped,
+                    None,
+                    false,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("apply reaches the seam")
+            .unwrap();
+
+        // Another process commits a disjoint edit while apply is paused
+        // between its read and its write: apply must re-derive onto the newer
+        // generation (without fetching again), not overwrite it.
+        sibling_edit(&p).await;
+        drop(release);
+
+        let applied = applying.await.unwrap().unwrap().expect("apply succeeds");
+        assert_eq!(
+            applied.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug),
+            "the concurrent edit survives the apply"
+        );
+        assert!(
+            applied.profiles.iter().any(|pr| pr.meta().id == "node-1"),
+            "the fetched profiles still land"
+        );
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(
+            stored_after.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+    }
+
+    #[tokio::test]
+    async fn record_error_reapplies_onto_a_newer_generation() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "s1".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let recording = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                record_error(
+                    &*p,
+                    &StateWriteLock::new(),
+                    "s1",
+                    &SubFetchError::plain("boom"),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("record_error reaches the seam")
+            .unwrap();
+
+        sibling_edit(&p).await;
+        drop(release);
+
+        let recorded = recording.await.unwrap().unwrap().expect("record succeeds");
+        assert_eq!(
+            recorded.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug),
+            "the concurrent edit survives the error recording"
+        );
+        let sub = recorded
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "s1")
+            .expect("subscription still stored");
+        assert_eq!(sub.last_error.as_deref(), Some("boom"));
     }
 
     #[tokio::test]

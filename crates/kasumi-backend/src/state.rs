@@ -329,13 +329,22 @@ async fn inspect_current(platform: &dyn Platform) -> Result<CurrentDocument, Sta
     if let Some(revision) = envelope_revision(&paths.app_state, &doc)
         .map_err(|e| StateCommitError::PreCommit(read_error_to_io(&e)))?
     {
+        // The revision is only trusted once the inner state parses strictly
+        // (stamp included): a future-schema or corrupt envelope must never be
+        // paved over by a commit that merely read its revision number.
+        let inner = doc.get("state").cloned().unwrap_or(Value::Null);
+        parse_state_doc(&paths.app_state, inner)
+            .map_err(|e| StateCommitError::PreCommit(read_error_to_io(&e)))?;
         return Ok(CurrentDocument {
             revision,
             legacy: None,
         });
     }
-    // Legacy bare document (inline profiles, or the split pair): validate the
-    // whole pair exactly as a strict read would, then preserve its bytes.
+    // Legacy bare document (inline profiles, or the split pair): the shell
+    // stamp is judged before the sidecar is read, then validate the whole
+    // pair exactly as a strict read would and preserve its bytes.
+    validate_schema_stamp(&paths.app_state, &doc)
+        .map_err(|e| StateCommitError::PreCommit(read_error_to_io(&e)))?;
     let profiles_bytes = platform
         .read_file(&paths.profiles)
         .await
@@ -405,14 +414,13 @@ impl StateStore {
     pub async fn snapshot(
         platform: &dyn Platform,
     ) -> Result<Option<StateSnapshot>, StateReadError> {
-        let _flock = match platform.lock_state_shared().await {
-            Ok(lock) => lock,
-            Err(e) => {
-                ks_debug!(AREA, "app-state lock: {e}");
-                None
-            }
-        };
         let paths = platform.paths();
+        // `Ok(None)` is the legitimate no-lock-file-yet case. A failed
+        // acquisition is a damaged read, never a licence to read unlocked:
+        // a writer may hold the lock on a file we could not open.
+        let _flock = platform.lock_state_shared().await.map_err(|e| {
+            StateReadError::unreadable(paths.state_lock(), format!("cannot lock for reading: {e}"))
+        })?;
         let app_bytes = read_raw(platform, &paths.app_state).await?;
         let Some(app_bytes) = app_bytes else {
             if read_raw(platform, &paths.profiles).await?.is_some() {
@@ -433,6 +441,9 @@ impl StateStore {
             kasumi_core::normalize::normalize_app_state(&mut state);
             return Ok(Some(StateSnapshot { revision, state }));
         }
+        // The shell's stamp is judged before the sidecar is even read: a
+        // too-new or malformed shell outranks any sidecar failure.
+        validate_schema_stamp(&paths.app_state, &doc)?;
         let profiles_bytes = read_raw(platform, &paths.profiles).await?;
         fold_legacy_profiles(&paths.profiles, &mut doc, profiles_bytes.as_deref())?;
         let mut state = parse_state_doc(&paths.app_state, doc)?;
@@ -440,15 +451,6 @@ impl StateStore {
         // load-time counterpart to the write-side chain, so callers get canonical state.
         kasumi_core::normalize::normalize_app_state(&mut state);
         Ok(Some(StateSnapshot { revision: 0, state }))
-    }
-
-    /// Commit `state` as the next generation, unconditionally.
-    pub async fn commit(
-        platform: &dyn Platform,
-        state: &AppState,
-        write: &StateWriteGuard<'_>,
-    ) -> Result<CommitOutcome, StateCommitError> {
-        Self::commit_inner(platform, state, write, None).await
     }
 
     /// Commit `state` only if the visible document is still at
@@ -462,29 +464,29 @@ impl StateStore {
         write: &StateWriteGuard<'_>,
         expected_revision: u64,
     ) -> Result<CommitOutcome, StateCommitError> {
-        Self::commit_inner(platform, state, write, Some(expected_revision)).await
+        let _flock = platform.lock_state_exclusive().await.map_err(|e| {
+            StateCommitError::PreCommit(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot lock {} for writing: {e}",
+                    platform.paths().state_lock().display()
+                ),
+            ))
+        })?;
+        Self::commit_inner(platform, state, write, expected_revision).await
     }
 
     async fn commit_inner(
         platform: &dyn Platform,
         state: &AppState,
         _write: &StateWriteGuard<'_>,
-        expected_revision: Option<u64>,
+        expected_revision: u64,
     ) -> Result<CommitOutcome, StateCommitError> {
-        let _flock = match platform.lock_state_exclusive().await {
-            Ok(lock) => lock,
-            Err(e) => {
-                ks_debug!(AREA, "app-state lock: {e}");
-                None
-            }
-        };
         let paths = platform.paths();
         let current = inspect_current(platform).await?;
-        if let Some(expected) = expected_revision
-            && expected != current.revision
-        {
+        if expected_revision != current.revision {
             return Err(StateCommitError::StaleRevision {
-                expected,
+                expected: expected_revision,
                 actual: current.revision,
             });
         }
@@ -532,32 +534,32 @@ impl StateStore {
         }
 
         // The rename is the commit point. Everything after it can only qualify
-        // durability, never uncommit the mutation.
-        let mut warning: Option<String> = None;
+        // durability, never uncommit the mutation. The directory sync and the
+        // migration read-back are independent post-commit checks: a sync
+        // warning never suppresses the read-back, and both diagnostics are
+        // reported together when both fail.
+        let mut warnings: Vec<String> = Vec::new();
         if let Some(parent) = paths
             .app_state
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             && let Err(e) = platform.sync_dir(parent).await
         {
-            warning = Some(format!("directory sync failed: {e}"));
+            warnings.push(format!("directory sync failed: {e}"));
         }
-        if migrating
-            && warning.is_none()
-            && let Err(detail) = verify_read_back(platform, revision, &to_store).await
-        {
-            warning = Some(format!("post-migration read-back failed: {detail}"));
+        if migrating && let Err(detail) = verify_read_back(platform, revision, &to_store).await {
+            warnings.push(format!("post-migration read-back failed: {detail}"));
         }
 
-        Ok(match warning {
-            Some(warning) => {
-                ks_warn!(
-                    AREA,
-                    "app-state committed at revision {revision} but {warning}"
-                );
-                CommitOutcome::CommittedWithDurabilityWarning { revision, warning }
-            }
-            None => CommitOutcome::Committed { revision },
+        Ok(if warnings.is_empty() {
+            CommitOutcome::Committed { revision }
+        } else {
+            let warning = warnings.join("; ");
+            ks_warn!(
+                AREA,
+                "app-state committed at revision {revision} but {warning}"
+            );
+            CommitOutcome::CommittedWithDurabilityWarning { revision, warning }
         })
     }
 }
@@ -741,24 +743,34 @@ pub async fn apply_app_log_level(platform: &dyn Platform) {
     }
 }
 
-/// Persist an [`AppState`] as the next generation of the single document.
-/// Pre-commit failures are `Err` with the old generation untouched; a failure
-/// after the atomic replacement comes back as a committed outcome carrying a
-/// durability warning, never as an error.
+/// Persist an [`AppState`] as the next generation of the single document,
+/// test seeding only: production writers commit against the revision they
+/// read (see [`StateStore::commit_if_revision`]). Pre-commit failures are
+/// `Err` with the old generation untouched; a failure after the atomic
+/// replacement comes back as a committed outcome carrying a durability
+/// warning, never as an error.
+#[cfg(test)]
 pub(crate) async fn write_app_state(
     platform: &dyn Platform,
     state: &AppState,
     write: &StateWriteGuard<'_>,
 ) -> Result<CommitOutcome, std::io::Error> {
-    StateStore::commit(platform, state, write)
-        .await
-        .map_err(|e| match e {
-            StateCommitError::PreCommit(io) => io,
-            StateCommitError::StaleRevision { .. } => std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "state changed concurrently; please retry",
-            ),
-        })
+    for _ in 0..16 {
+        let expected = StateStore::snapshot(platform)
+            .await
+            .map_err(|e| read_error_to_io(&e))?
+            .map(|s| s.revision)
+            .unwrap_or(0);
+        match StateStore::commit_if_revision(platform, state, write, expected).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(StateCommitError::StaleRevision { .. }) => continue,
+            Err(StateCommitError::PreCommit(io)) => return Err(io),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "state changed concurrently; please retry",
+    ))
 }
 
 /// Seeds persisted app state for tests.
@@ -1482,5 +1494,310 @@ mod tests {
                 "{doc}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_unopenable_lock_fails_reads_and_writes_instead_of_continuing_unlocked() {
+        let (p1, _d) = TestPlatform::new();
+        let p2 = p1.sibling();
+        seed_app_state(&p1, &default_app_state()).await.unwrap();
+        let snapshot = try_read_state_snapshot(&p1).await.unwrap().unwrap();
+        assert_eq!(snapshot.revision, 1);
+        let doc_before = std::fs::read(p1.paths().app_state.clone()).unwrap();
+
+        // The lock path becomes a directory: it can no longer be opened.
+        std::fs::remove_file(p1.paths().state_lock()).unwrap();
+        std::fs::create_dir(p1.paths().state_lock()).unwrap();
+
+        // Two writers (separate in-process locks, as in two processes) both
+        // fail pre-commit: neither lands an unlocked overwrite.
+        for platform in [&p1, &p2] {
+            let lock = StateWriteLock::new();
+            let write = lock.lock().await;
+            let err = StateStore::commit_if_revision(platform, &default_app_state(), &write, 1)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, StateCommitError::PreCommit(_)),
+                "writer must fail pre-commit, got {err:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(p1.paths().app_state.clone()).unwrap(),
+            doc_before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_shared_lock_acquisition_fails_the_read() {
+        struct SharedLockFailPlatform {
+            inner: TestPlatform,
+        }
+
+        #[async_trait::async_trait]
+        impl Platform for SharedLockFailPlatform {
+            fn paths(&self) -> &crate::platform::BackendPaths {
+                self.inner.paths()
+            }
+            fn host_traits(&self) -> kasumi_core::data_path_plan::HostTraits {
+                self.inner.host_traits()
+            }
+            async fn start_data_path(
+                &self,
+                plan: &kasumi_core::data_path_plan::DataPathPlan,
+            ) -> anyhow::Result<()> {
+                self.inner.start_data_path(plan).await
+            }
+            async fn stop_data_path(
+                &self,
+                opts: crate::platform::StopDataPath,
+            ) -> anyhow::Result<()> {
+                self.inner.stop_data_path(opts).await
+            }
+            async fn service_state(&self) -> anyhow::Result<kasumi_core::contract::ServiceState> {
+                self.inner.service_state().await
+            }
+            async fn capabilities(&self) -> anyhow::Result<crate::platform::PlatformCapabilities> {
+                self.inner.capabilities().await
+            }
+            fn core_path(&self, engine: crate::platform::Engine) -> std::path::PathBuf {
+                self.inner.core_path(engine)
+            }
+            async fn proxy_status(&self) -> anyhow::Result<crate::net::ProxyStatus> {
+                self.inner.proxy_status().await
+            }
+            async fn lock_state_shared(
+                &self,
+            ) -> std::io::Result<Option<crate::platform::StateFileLock>> {
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected shared-lock failure",
+                ))
+            }
+        }
+
+        let (inner, _d) = TestPlatform::new();
+        seed_app_state(&inner, &default_app_state()).await.unwrap();
+        let platform = SharedLockFailPlatform { inner };
+        let err = try_read_app_state(&platform).await.unwrap_err();
+        assert_eq!(err.code, StateReadErrorCode::Unreadable);
+        assert!(err.message.contains("app-state.lock"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn commit_refuses_to_pave_over_a_future_or_corrupt_envelope() {
+        // Inner state from a newer domain schema: the envelope revision alone
+        // must not authorize replacing it.
+        let (p, _d) = TestPlatform::new();
+        let mut inner = serde_json::to_value(default_app_state()).unwrap();
+        inner["schemaVersion"] = serde_json::json!(kasumi_core::migrate::SCHEMA_VERSION + 1);
+        let doc = serde_json::json!({"storageVersion": 1, "revision": 7, "state": inner});
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+        let before = std::fs::read(p.paths().app_state.clone()).unwrap();
+
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let err = StateStore::commit_if_revision(&p, &default_app_state(), &write, 7)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, StateCommitError::PreCommit(e) if e.kind() == ErrorKind::InvalidData),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("too-new"), "{err}");
+        assert_eq!(std::fs::read(p.paths().app_state.clone()).unwrap(), before);
+
+        // Inner state of the wrong shape fails the same way.
+        let (p, _d) = TestPlatform::new();
+        let mut inner = serde_json::to_value(default_app_state()).unwrap();
+        inner["settings"]["localSocksPort"] = serde_json::json!("not-a-port");
+        let doc = serde_json::json!({"storageVersion": 1, "revision": 3, "state": inner});
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+        let before = std::fs::read(p.paths().app_state.clone()).unwrap();
+
+        let err = StateStore::commit_if_revision(&p, &default_app_state(), &write, 3)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, StateCommitError::PreCommit(e) if e.kind() == ErrorKind::InvalidData),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(p.paths().app_state.clone()).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_too_new_legacy_shell_stamp_outranks_a_corrupt_profiles_sidecar() {
+        let (p, _d) = TestPlatform::new();
+        let mut doc = serde_json::to_value(default_app_state()).unwrap();
+        doc["schemaVersion"] = serde_json::json!(kasumi_core::migrate::SCHEMA_VERSION + 1);
+        write_json_atomic(&p, &p.paths().app_state, &doc)
+            .await
+            .unwrap();
+        crate::fs::write_text(&p, &p.paths().profiles, "{ not valid json")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            try_read_app_state(&p).await.unwrap_err().code,
+            StateReadErrorCode::SchemaTooNew
+        );
+    }
+
+    /// A platform whose reads of the document start failing once a commit has
+    /// renamed the new generation into place — the read-back window.
+    struct ReadBackFailPlatform {
+        inner: TestPlatform,
+        committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fail_sync_dir: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::platform::Platform for ReadBackFailPlatform {
+        fn paths(&self) -> &crate::platform::BackendPaths {
+            self.inner.paths()
+        }
+        fn host_traits(&self) -> kasumi_core::data_path_plan::HostTraits {
+            self.inner.host_traits()
+        }
+        async fn start_data_path(
+            &self,
+            plan: &kasumi_core::data_path_plan::DataPathPlan,
+        ) -> anyhow::Result<()> {
+            self.inner.start_data_path(plan).await
+        }
+        async fn stop_data_path(&self, opts: crate::platform::StopDataPath) -> anyhow::Result<()> {
+            self.inner.stop_data_path(opts).await
+        }
+        async fn service_state(&self) -> anyhow::Result<kasumi_core::contract::ServiceState> {
+            self.inner.service_state().await
+        }
+        async fn capabilities(&self) -> anyhow::Result<crate::platform::PlatformCapabilities> {
+            self.inner.capabilities().await
+        }
+        fn core_path(&self, engine: crate::platform::Engine) -> std::path::PathBuf {
+            self.inner.core_path(engine)
+        }
+        async fn proxy_status(&self) -> anyhow::Result<crate::net::ProxyStatus> {
+            self.inner.proxy_status().await
+        }
+        async fn read_file(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+            if self.committed.load(Ordering::SeqCst) && path == self.inner.paths().app_state {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected read-back failure",
+                ));
+            }
+            self.inner.read_file(path).await
+        }
+        async fn commit_staged_file(
+            &self,
+            tmp: &std::path::Path,
+            path: &std::path::Path,
+        ) -> std::io::Result<()> {
+            let result = self.inner.commit_staged_file(tmp, path).await;
+            if result.is_ok() {
+                self.committed.store(true, Ordering::SeqCst);
+            }
+            result
+        }
+        async fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+            if self.fail_sync_dir {
+                return Err(std::io::Error::other("injected sync_dir failure"));
+            }
+            self.inner.sync_dir(dir).await
+        }
+        async fn write_file_atomic(
+            &self,
+            path: &std::path::Path,
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            self.inner.write_file_atomic(path, bytes).await
+        }
+        async fn stage_file_atomic(
+            &self,
+            path: &std::path::Path,
+            bytes: &[u8],
+        ) -> std::io::Result<std::path::PathBuf> {
+            self.inner.stage_file_atomic(path, bytes).await
+        }
+    }
+
+    fn legacy_pair(platform: &dyn Platform) -> (Vec<u8>, Vec<u8>) {
+        let mut shell = default_app_state();
+        shell.profiles = Vec::new();
+        let mut prof = sample_vless();
+        prof.meta_mut().id = "p1".into();
+        shell.active_id = Some("p1".into());
+        let shell_bytes = serde_json::to_vec(&shell).unwrap();
+        let profiles_bytes = serde_json::to_vec(&vec![prof]).unwrap();
+        std::fs::write(&platform.paths().app_state, &shell_bytes).unwrap();
+        std::fs::write(&platform.paths().profiles, &profiles_bytes).unwrap();
+        (shell_bytes, profiles_bytes)
+    }
+
+    #[tokio::test]
+    async fn post_migration_read_back_failure_is_a_committed_warning() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (inner, _d) = TestPlatform::new();
+        legacy_pair(&inner);
+        let committed = Arc::new(AtomicBool::new(false));
+        let platform = ReadBackFailPlatform {
+            inner,
+            committed: committed.clone(),
+            fail_sync_dir: false,
+        };
+
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let outcome = StateStore::commit_if_revision(&platform, &default_app_state(), &write, 0)
+            .await
+            .unwrap();
+        // The rename committed the migration; the failed read-back is a
+        // durability-style warning on a committed outcome, not an error.
+        assert_eq!(outcome.revision(), 1);
+        let warning = outcome.durability_warning().unwrap_or_default();
+        assert!(warning.contains("read-back"), "{warning}");
+
+        committed.store(false, Ordering::SeqCst);
+        let snapshot = try_read_state_snapshot(&platform).await.unwrap().unwrap();
+        assert_eq!(snapshot.revision, 1);
+    }
+
+    #[tokio::test]
+    async fn dir_sync_and_read_back_warnings_are_reported_together() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (inner, _d) = TestPlatform::new();
+        legacy_pair(&inner);
+        let committed = Arc::new(AtomicBool::new(false));
+        let platform = ReadBackFailPlatform {
+            inner,
+            committed: committed.clone(),
+            fail_sync_dir: true,
+        };
+
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let outcome = StateStore::commit_if_revision(&platform, &default_app_state(), &write, 0)
+            .await
+            .unwrap();
+        assert_eq!(outcome.revision(), 1);
+        let warning = outcome.durability_warning().unwrap_or_default();
+        assert!(warning.contains("directory sync failed"), "{warning}");
+        assert!(
+            warning.contains("read-back"),
+            "read-back must run despite the sync warning: {warning}"
+        );
+
+        committed.store(false, Ordering::SeqCst);
+        let snapshot = try_read_state_snapshot(&platform).await.unwrap().unwrap();
+        assert_eq!(snapshot.revision, 1);
     }
 }

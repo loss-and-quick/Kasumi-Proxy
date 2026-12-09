@@ -1,18 +1,24 @@
 # Reading the saved state
 
-`app-state.json` is the only copy of what the user configured: one document
-holding a backend-private storage envelope (storage version, a monotonic local
-revision, and the full state — profiles included) around the settings,
-subscriptions, routing rules and capture policy. It is atomically replaced on
-every commit, so a reader only ever observes one complete generation. A
-pre-envelope install keeps its state in that file plus a legacy `profiles.json`
-sidecar (or inline profiles in older documents); that pair is still read
-strictly and migrated by the first commit, which preserves readable backup
-copies of the legacy files first and never deletes them:
-profiles, subscriptions, routing rules, app capture policy, settings. A reader that
-cannot tell "nothing is stored" from "the file is damaged" turns the second into the
-first, and the caller then behaves as if the user had chosen an empty policy. That is
-the failure mode this page exists to prevent.
+`app-state.json` is the authoritative copy of what the user configured —
+profiles, subscriptions, routing rules, app capture policy, settings — held in
+one document: a backend-private storage envelope (storage version, a monotonic
+local revision, and the full state, profiles included). It is atomically
+replaced on every commit, so a reader only ever observes one complete
+generation. Copies of it also exist outside the read path: a backup the user
+exports, and, for a pre-envelope install being migrated, the preserved legacy
+files described below. Those copies are never consulted as current state; only
+the document above is.
+
+A pre-envelope install keeps its state in that file plus a legacy
+`profiles.json` sidecar (or inline profiles in older documents). That pair is
+still read strictly, and the first commit migrates it: readable backup copies
+of the legacy files are preserved first, the single document is written and
+read back, and the legacy files themselves are never deleted.
+
+A reader that cannot tell "nothing is stored" from "the file is damaged" turns
+the second into the first, and the caller then behaves as if the user had
+chosen an empty policy. That is the failure mode this page exists to prevent.
 
 ## The two outcomes
 

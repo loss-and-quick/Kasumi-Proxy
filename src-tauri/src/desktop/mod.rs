@@ -123,11 +123,24 @@ fn proxy_mode_from_state(text: &str) -> ProxyMode {
     let extract = || -> Option<ProxyMode> {
         let mut doc: serde_json::Value = serde_json::from_str(text).ok()?;
         // The single document wraps the state in a storage envelope; a legacy
-        // bare document is the state itself.
-        if doc.get("storageVersion").is_some()
-            && let Some(state) = doc.get("state").cloned()
-        {
-            doc = state;
+        // bare document is the state itself. Only a supported envelope (this
+        // build's storage version, a valid revision, an object state) is
+        // unwrapped — anything else keeps the safe Tun fallback rather than
+        // trusting half a document this build does not understand.
+        if doc.get("storageVersion").is_some() {
+            if doc
+                .get("storageVersion")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+                || doc
+                    .get("revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none()
+                || !doc.get("state").is_some_and(serde_json::Value::is_object)
+            {
+                return None;
+            }
+            doc = doc.get("state")?.clone();
         }
         kasumi_core::migrate::migrate_app_state(&mut doc);
         let field = doc.get("settings")?.get("proxyMode")?.clone();
@@ -224,6 +237,23 @@ mod tests {
     fn proxy_mode_reads_through_the_storage_envelope() {
         let doc = r#"{"storageVersion":1,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#;
         assert_eq!(proxy_mode_from_state(doc), ProxyMode::Pac);
+    }
+
+    #[test]
+    fn proxy_mode_falls_back_to_tun_for_an_unsupported_envelope() {
+        for doc in [
+            // A storage version this build does not understand.
+            r#"{"storageVersion":99,"revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#,
+            // Missing or malformed revision.
+            r#"{"storageVersion":1,"state":{"settings":{"proxyMode":"pac"}}}"#,
+            r#"{"storageVersion":1,"revision":"4","state":{"settings":{"proxyMode":"pac"}}}"#,
+            // State is not an object.
+            r#"{"storageVersion":1,"revision":4,"state":"pac"}"#,
+            // storageVersion itself malformed.
+            r#"{"storageVersion":"1","revision":4,"state":{"settings":{"proxyMode":"pac"}}}"#,
+        ] {
+            assert_eq!(proxy_mode_from_state(doc), ProxyMode::Tun, "{doc}");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::fs::{read_bytes, try_remove_file};
 use crate::fsjson::write_bytes_atomic;
 use crate::net::{FetchUrlOptions, fetch_url};
 use crate::platform::Platform;
-use crate::state::{StateWriteLock, read_app_state_or_skip};
+use crate::state::StateWriteLock;
 use crate::updater::{self, LifecycleControl, now_ms};
 use kasumi_log::{ks_info, ks_warn};
 
@@ -257,7 +257,6 @@ async fn pause_after_state_read(asset_id: &str) {
     let _ = pause.release.await;
 }
 
-/// Stamp the asset's `last_updated` (epoch-ms) in the persisted state.
 pub(crate) async fn mark_updated(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
@@ -265,27 +264,47 @@ pub(crate) async fn mark_updated(
     now: i64,
 ) {
     let write = state_write.lock().await;
-    let Some(prev) = read_app_state_or_skip(platform).await else {
-        return;
-    };
-    #[cfg(test)]
-    pause_after_state_read(asset_id).await;
-    if !prev.asset_files.iter().any(|a| a.id == asset_id) {
-        return;
-    }
-    let mut next = prev.clone();
-    for a in next.asset_files.iter_mut() {
-        if a.id == asset_id {
-            a.last_updated = Some(now);
+    // The stamp lands at the revision read here; on a stale revision it is
+    // re-applied to the newer state (the download already happened).
+    for _ in 0..16 {
+        let snapshot = match crate::state::try_read_state_snapshot(platform).await {
+            Ok(Some(snapshot)) => snapshot,
+            _ => return,
+        };
+        #[cfg(test)]
+        pause_after_state_read(asset_id).await;
+        let crate::state::StateSnapshot {
+            revision,
+            state: prev,
+        } = snapshot;
+        if !prev.asset_files.iter().any(|a| a.id == asset_id) {
+            return;
+        }
+        let mut next = prev.clone();
+        for a in next.asset_files.iter_mut() {
+            if a.id == asset_id {
+                a.last_updated = Some(now);
+            }
+        }
+        // Same write tail as the intent path: run the write-side chain (invariants)
+        // then persist, so the chain stays the one enforcement point across every write.
+        match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
+            .await
+        {
+            Ok(_) => return,
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(e)) => {
+                // Without the stamp the asset is fetched again next tick; nothing else says
+                // why the conversion is being redone.
+                ks_warn!(AREA, "could not record the update of {asset_id}: {e}");
+                return;
+            }
         }
     }
-    // Same write tail as the intent path: run the write-side chain (invariants)
-    // then persist, so the chain stays the one enforcement point across every write.
-    if let Err(e) = crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
-        // Without the stamp the asset is fetched again next tick; nothing else says
-        // why the conversion is being redone.
-        ks_warn!(AREA, "could not record the update of {asset_id}: {e}");
-    }
+    ks_warn!(
+        AREA,
+        "could not record the update of {asset_id}: state changed concurrently"
+    );
 }
 
 #[cfg(test)]
@@ -297,7 +316,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::state::seed_app_state;
+    use crate::state::{read_app_state_or_skip, seed_app_state};
     use crate::testutil::{TestPlatform, sample_vless};
 
     fn asset(id: &str, url: &str, last_updated: Option<i64>) -> AssetFile {
@@ -582,6 +601,67 @@ mod tests {
             read_app_state_or_skip(&p).await.unwrap().asset_files[0]
                 .last_updated
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_updated_reapplies_the_stamp_onto_a_newer_generation() {
+        let _seam = MARK_UPDATED_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut state = default_app_state();
+        state.asset_files = vec![asset("geoip", "", None)];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *MARK_UPDATED_PAUSE.lock().unwrap() = Some(MarkUpdatedPause {
+            asset_id: "geoip".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let stamping = {
+            let p = p.clone();
+            tokio::spawn(
+                async move { mark_updated(&*p, &StateWriteLock::new(), "geoip", 4242).await },
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("mark_updated reaches the seam")
+            .unwrap();
+
+        // Another process commits a disjoint edit in the read-write window:
+        // the stamp must re-apply onto the newer generation, not overwrite it.
+        {
+            let sibling = p.sibling();
+            let lock = StateWriteLock::new();
+            let write = lock.lock().await;
+            let snapshot = crate::state::try_read_state_snapshot(&sibling)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut edited = snapshot.state.clone();
+            edited.settings.app_log_level = Some(kasumi_core::state::LogLevel::Debug);
+            crate::state::StateStore::commit_if_revision(
+                &sibling,
+                &edited,
+                &write,
+                snapshot.revision,
+            )
+            .await
+            .unwrap();
+        }
+        drop(release);
+        stamping.await.unwrap();
+
+        let after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(after.asset_files[0].last_updated, Some(4242));
+        assert_eq!(
+            after.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug),
+            "the concurrent edit survives the stamp"
         );
     }
 
