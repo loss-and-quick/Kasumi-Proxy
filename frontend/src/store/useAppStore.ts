@@ -948,11 +948,18 @@ export const useAppStore = create<Store>((set, get) => {
         // this delayed read): keep its slice, only mark hydration done and
         // restore stored diagnostics for the profiles it carries.
         const currentIds = new Set(get().profiles.map((p) => p.meta.id));
+        // Filter the unfiltered stored map (not restoredTestResults, already
+        // pruned to the superseded snapshot's profiles) so diagnostics for
+        // profiles only the newer generation carries are restored too.
+        let kept = Object.entries(storedTestResults).filter(([id]) => currentIds.has(id));
+        if (kept.length > MAX_PERSISTED_TEST_RESULTS) {
+          kept = kept
+            .sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]))
+            .slice(0, MAX_PERSISTED_TEST_RESULTS);
+        }
         set({
           hydrated: true,
-          testResults: Object.fromEntries(
-            Object.entries(restoredTestResults).filter(([id]) => currentIds.has(id)),
-          ),
+          testResults: Object.fromEntries(kept),
         });
       } else {
         appliedRevision = snapshot.revision;

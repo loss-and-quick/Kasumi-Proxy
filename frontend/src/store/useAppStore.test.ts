@@ -1409,6 +1409,7 @@ describe("useAppStore", () => {
         await hydrating;
 
         expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["new1"]);
+        expect(useAppStore.getState().testResults.new1?.ping).toBe(42);
         const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
           results: Record<string, unknown>;
         };

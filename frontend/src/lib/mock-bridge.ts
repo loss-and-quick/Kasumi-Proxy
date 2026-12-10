@@ -405,6 +405,9 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       // the refresh itself uses, so a re-created hop is restarted rather than stopped.
       const refreshed = runningId ? await wasm.refreshedProfileIds(state, subId, fresh) : {};
       state = await wasm.applySubscriptionProfiles(state, subId, fresh, new Date().toISOString());
+      // Pair the new state with its revision immediately: reads landing during
+      // the restart below must not observe new profiles at the old revision.
+      revision += 1;
       if (serviceState.state !== "stopped" && runningId) {
         const replacement = refreshed[runningId] === undefined ? runningId : refreshed[runningId];
         if (!replacement) {
@@ -421,7 +424,6 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
           }
         }
       }
-      revision += 1;
       return snapshotReply();
     });
   },
