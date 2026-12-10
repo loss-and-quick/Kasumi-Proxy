@@ -1419,6 +1419,21 @@ fn matched_ids<T>(
     id: impl Fn(&T) -> &String,
     exact_reserves: bool,
 ) -> std::collections::HashMap<String, String> {
+    if !exact_reserves {
+        // Identity-keyed categories (subscription/asset URLs, profile
+        // identity): independent first-match per incoming item, many-to-one
+        // dedup as before — equivalent incoming rows are discarded, not added.
+        return incoming
+            .iter()
+            .filter_map(|new| {
+                let kept = current
+                    .iter()
+                    .find(|old| id(old) == id(new))
+                    .or_else(|| current.iter().find(|old| same(old, new)))?;
+                Some((id(new).clone(), id(kept).clone()))
+            })
+            .collect();
+    }
     let mut exact_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut fallback_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut matched: std::collections::HashMap<String, String> = std::collections::HashMap::new();

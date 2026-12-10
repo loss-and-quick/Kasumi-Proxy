@@ -223,20 +223,17 @@ fn migrate_v5_to_v6(v: &mut Value) {
         })
         .unwrap_or_default();
     // The typed target JSON for a legacy tag, or `None` to leave the legacy
-    // string authoritative: profile-id matches first, then the group prefix.
+    // string authoritative. A v5 document predates proxy groups, so a
+    // `group:`-prefixed tag could only ever have named a profile literally;
+    // the prefix alone is not a group reference here. Materialize it (and an
+    // `active` naming a stored profile) as the typed Profile it always was.
     let typed_for_tag = |tag: &str| -> Option<Value> {
-        if profile_ids.contains(tag)
-            && (tag == "active"
-                || tag
-                    .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
-                    .is_some())
+        if (tag == "active" && profile_ids.contains(tag))
+            || tag
+                .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
+                .is_some_and(|id| !id.is_empty())
         {
             Some(json!({ "kind": "profile", "id": tag }))
-        } else if tag
-            .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
-            .is_some_and(|id| !id.is_empty())
-        {
-            Some(legacy_tag_to_target_json(tag))
         } else {
             None
         }
@@ -296,20 +293,6 @@ fn migrate_v5_to_v6(v: &mut Value) {
                 route.insert("finalTarget".into(), target);
             }
         }
-    }
-}
-
-/// The typed `RouteTarget` JSON for a legacy outbound string. Mirrors
-/// `RouteTarget::from_legacy_tag` on the raw document, before typing.
-fn legacy_tag_to_target_json(tag: &str) -> Value {
-    match tag {
-        "" | "proxy" | "active" => json!({ "kind": "active" }),
-        "direct" => json!({ "kind": "direct" }),
-        "block" => json!({ "kind": "block" }),
-        other => match other.strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX) {
-            Some(id) if !id.is_empty() => json!({ "kind": "proxyGroup", "id": id }),
-            _ => json!({ "kind": "profile", "id": other }),
-        },
     }
 }
 
@@ -1010,14 +993,15 @@ mod tests {
             doc["activeTarget"],
             json!({ "kind": "profile", "id": "p1" })
         );
+        // v5 had no proxy groups: a `group:` tag named a profile literally.
         assert_eq!(
             doc["routingRules"][0]["target"],
-            json!({ "kind": "proxyGroup", "id": "pg1" })
+            json!({ "kind": "profile", "id": "group:pg1" })
         );
         assert!(doc["routingRules"][1].get("target").is_none());
         assert_eq!(
             doc["routes"][0]["finalTarget"],
-            json!({ "kind": "proxyGroup", "id": "pg2" })
+            json!({ "kind": "profile", "id": "group:pg2" })
         );
         assert!(doc["routes"][1].get("finalTarget").is_none());
 
@@ -1028,7 +1012,7 @@ mod tests {
         );
         assert_eq!(
             state.routing_rules[0].route_target(),
-            crate::proxy_group::RouteTarget::proxy_group("pg1")
+            crate::proxy_group::RouteTarget::profile("group:pg1")
         );
         assert_eq!(
             state.routing_rules[1].route_target(),

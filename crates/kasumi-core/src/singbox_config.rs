@@ -1620,9 +1620,9 @@ pub fn build_singbox_config(
     profiles: &[Profile],
     opts: SingboxBuildOpts,
 ) -> Result<Value, String> {
-    // Structured rules are only consumed outside Global mode (see
-    // core_config.rs); guard exactly where they are used.
-    if s.routing_mode != crate::state::RoutingMode::Global {
+    // Structured rules are only consumed in Rules mode (see core_config.rs);
+    // guard exactly where they are used.
+    if s.routing_mode == crate::state::RoutingMode::Rules {
         crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     }
     if matches!(p, Profile::Custom(_)) {

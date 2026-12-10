@@ -534,15 +534,18 @@ fn resolve_dynamic(
             .then_with(|| a.meta().id.cmp(&b.meta().id))
     });
     let truncated = candidates.len() > MAX_PROXY_GROUP_MEMBERS;
-    // Keys belonging to still-surviving profile ids are reserved for them:
-    // identity twins share an identity snapshot, and an identity fallback
-    // must not hand a surviving profile the key of a deleted twin.
+    // Keys belonging to profile ids that still exist anywhere in the state
+    // stay reserved for them, even when the current source no longer lists
+    // that profile: identity twins share a snapshot, and the fallback must
+    // not hand a surviving profile the key of a still-live twin (the
+    // selection then stays unresolved instead of silently moving).
     let reserved_keys: HashMap<&str, &str> = group
         .members
         .iter()
         .filter_map(|m| {
             let id = m.profile_id.as_deref()?;
-            candidates
+            state
+                .profiles
                 .iter()
                 .any(|p| p.meta().id == id)
                 .then_some((id, m.key.as_str()))
@@ -1050,13 +1053,23 @@ pub fn sync_typed_targets(state: &mut AppState) {
         .flat_map(|b| b.rules.iter_mut())
         .chain(state.routing_rules.iter_mut())
     {
-        let legacy = rule.outbound_tag.trim().to_string();
+        let raw = rule.outbound_tag.clone();
+        let legacy = raw.trim().to_string();
         let derived = derived_target(&profile_ids, &legacy);
         match &rule.target {
+            // An exact raw projection match is preserved as-is: trimming it
+            // could silently retarget a group id that legitimately carries
+            // surrounding whitespace.
+            Some(target) if target.legacy_tag() == raw => {}
             Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
                 rule.target = Some(derived);
             }
-            None if derived.is_group() => rule.target = Some(derived),
+            // Also materialize when profile precedence changed the reading
+            // versus context-free decoding, so the accepted interpretation
+            // is the one that persists.
+            None if derived.is_group() || derived != RouteTarget::from_legacy_tag(&legacy) => {
+                rule.target = Some(derived);
+            }
             _ => {}
         }
         if let Some(target) = &rule.target {
@@ -1064,13 +1077,17 @@ pub fn sync_typed_targets(state: &mut AppState) {
         }
     }
     for route in &mut state.routes {
-        let legacy = route.final_outbound.trim().to_string();
+        let raw = route.final_outbound.clone();
+        let legacy = raw.trim().to_string();
         let derived = derived_target(&profile_ids, &legacy);
         match &route.final_target {
+            Some(target) if target.legacy_tag() == raw => {}
             Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
                 route.final_target = Some(derived);
             }
-            None if derived.is_group() => route.final_target = Some(derived),
+            None if derived.is_group() || derived != RouteTarget::from_legacy_tag(&legacy) => {
+                route.final_target = Some(derived);
+            }
             _ => {}
         }
         if let Some(target) = &route.final_target {
@@ -1101,7 +1118,24 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
         }
         {
             match resolve_proxy_group_members(state, &group) {
-                Ok(outcome) => group.members = outcome.members,
+                Ok(outcome) => {
+                    // A subscription source with no profiles in state yet (a
+                    // fresh restore before its first refresh) must not wipe
+                    // the saved members: their keys/identities stay as
+                    // unresolved restore data until the resolver can match
+                    // them (a Manual selection naming a suffixed twin key
+                    // would otherwise dangle once the profile returns alone).
+                    let preserve_unfetched = matches!(
+                        &group.membership,
+                        ProxyGroupMembership::Subscription { sub_id, .. }
+                        if !group.members.is_empty()
+                            && outcome.members.is_empty()
+                            && !state.profiles.iter().any(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
+                    );
+                    if !preserve_unfetched {
+                        group.members = outcome.members;
+                    }
+                }
                 Err(_) => {
                     // Explicit members still re-resolve by identity even when a
                     // dynamic source is missing; stored members stay otherwise.

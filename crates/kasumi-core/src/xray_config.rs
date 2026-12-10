@@ -885,9 +885,9 @@ pub fn build_xray_config(
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
 ) -> Result<Value, String> {
-    // Structured rules are only consumed outside Global mode (see
-    // core_config.rs); guard exactly where they are used.
-    if s.routing_mode != crate::state::RoutingMode::Global {
+    // Structured rules are only consumed in Rules mode (see core_config.rs);
+    // the Custom-profile raw path returns its config without reading them.
+    if s.routing_mode == crate::state::RoutingMode::Rules && !matches!(p, Profile::Custom(_)) {
         crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     }
     build_config(p, s, routing_rules, profiles, BuildKind::Runtime).map(|(config, _)| config)

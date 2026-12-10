@@ -46,9 +46,12 @@ pub fn build_core_config(
     srs_dir: &str,
     host: HostTraits,
 ) -> Result<CoreConfig, String> {
-    // Structured rules are only consumed outside Global mode; a group rule
-    // saved in the list must not fail a Global build that never reads it.
-    if settings.routing_mode != crate::state::RoutingMode::Global {
+    // Structured rules are only consumed in Rules mode; saved group rules
+    // must not fail Global/Custom builds that never read them, nor the
+    // Custom-profile raw path (which returns its config untouched).
+    if settings.routing_mode == crate::state::RoutingMode::Rules
+        && !matches!(profile, Profile::Custom(_))
+    {
         crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     }
     let engine = resolve_core(profile, settings, profiles).map_err(|e| e.to_string())?;

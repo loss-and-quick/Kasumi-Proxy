@@ -571,6 +571,18 @@ pub fn is_special_outbound(tag: &str) -> bool {
     SPECIAL_OUTBOUNDS.contains(&tag)
 }
 
+/// The portable form of a typed destination, by variant: only Direct and
+/// Block survive sharing; every profile/group target flattens to the proxy —
+/// including a profile literally named `direct`, whose legacy tag would
+/// otherwise be mistaken for the special outbound.
+fn portable_target(target: &crate::proxy_group::RouteTarget) -> String {
+    match target {
+        crate::proxy_group::RouteTarget::Direct => "direct".into(),
+        crate::proxy_group::RouteTarget::Block => "block".into(),
+        _ => PROXY_OUTBOUND.into(),
+    }
+}
+
 pub fn portable_outbound(tag: &str) -> String {
     if is_special_outbound(tag) {
         tag.to_string()
@@ -622,7 +634,7 @@ struct SerializedRoutePackage {
 /// never carries a typed group target next to a `proxy` string for a later
 /// legacy-wins sync to flip.
 fn portable_rule(r: &mut RoutingRule) {
-    r.outbound_tag = portable_outbound(&r.route_target().legacy_tag());
+    r.outbound_tag = portable_target(&r.route_target());
     r.target = None;
 }
 
@@ -654,7 +666,7 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
         version: PACKAGE_VERSION,
         name: route.name.clone(),
         // The effective (typed) destination, not the legacy projection.
-        final_outbound: portable_outbound(&route.final_target_value().legacy_tag()),
+        final_outbound: portable_target(&route.final_target_value()),
         blocks: package_blocks,
     };
 
@@ -679,7 +691,7 @@ pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
     // flatten to the proxy catch-all the portable form already ends with;
     // only Direct/Block need an explicit final rule.
     let target = route.final_target_value();
-    if portable_outbound(&target.legacy_tag()) != PROXY_OUTBOUND {
+    if portable_target(&target) != PROXY_OUTBOUND {
         rules.push(catch_all_rule(&target));
     }
 
@@ -774,20 +786,37 @@ pub fn set_profile_route(state: &mut AppState, profile_id: &str, route_id: Optio
 /// refresh gave its profiles new ids. `refreshed` maps an old id to its new one
 /// (or `None` when the profile is gone); ids it doesn't know are kept.
 pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Option<String>) {
+    use crate::proxy_group::RouteTarget;
     for route in &mut state.routes {
         route.profiles = route
             .profiles
             .iter()
             .filter_map(|id| refreshed(id))
             .collect();
-        if let Some(next) = refreshed(&route.final_outbound) {
-            route.final_outbound = next;
-        } else {
-            route.final_outbound = PROXY_OUTBOUND.into();
-        }
-        let derived = crate::proxy_group::RouteTarget::from_legacy_tag(&route.final_outbound);
-        if route.final_target.is_some() || derived.is_group() {
-            route.final_target = Some(derived);
+        // Only a typed Profile destination is remapped (both fields written
+        // from the result); decoding other typed destinations again could
+        // turn a Profile named `active`/`group:x` into Active/ProxyGroup or
+        // vice versa. Direct/Block/Active/ProxyGroup pass through unchanged,
+        // and a removed profile falls back to the proxy.
+        match &route.final_target {
+            Some(RouteTarget::Profile { id }) => {
+                let next = refreshed(id)
+                    .map(RouteTarget::profile)
+                    .unwrap_or(RouteTarget::Active);
+                route.set_final_target(next);
+            }
+            Some(_) => {}
+            None => {
+                if let Some(next) = refreshed(&route.final_outbound) {
+                    route.final_outbound = next;
+                } else {
+                    route.final_outbound = PROXY_OUTBOUND.into();
+                }
+                let derived = RouteTarget::from_legacy_tag(&route.final_outbound);
+                if derived.is_group() {
+                    route.final_target = Some(derived);
+                }
+            }
         }
     }
     for rule in state
@@ -795,12 +824,25 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
         .iter_mut()
         .flat_map(|b| b.rules.iter_mut())
     {
-        // A rule whose profile is gone falls back to the proxy, as the builders
-        // already treat a missing profile.
-        rule.outbound_tag = refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
-        let derived = crate::proxy_group::RouteTarget::from_legacy_tag(&rule.outbound_tag);
-        if rule.target.is_some() || derived.is_group() {
-            rule.target = Some(derived);
+        match &rule.target {
+            Some(RouteTarget::Profile { id }) => {
+                let next = refreshed(id)
+                    .map(RouteTarget::profile)
+                    .unwrap_or(RouteTarget::Active);
+                rule.outbound_tag = next.legacy_tag();
+                rule.target = Some(next);
+            }
+            Some(_) => {}
+            None => {
+                // A rule whose profile is gone falls back to the proxy, as the
+                // builders already treat a missing profile.
+                rule.outbound_tag =
+                    refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                let derived = RouteTarget::from_legacy_tag(&rule.outbound_tag);
+                if derived.is_group() {
+                    rule.target = Some(derived);
+                }
+            }
         }
     }
 }

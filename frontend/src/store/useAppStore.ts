@@ -975,6 +975,10 @@ export const useAppStore = create<Store>((set, get) => {
         appliedRevision = snapshot.revision;
         set({
           ...state,
+          // Omitted on the wire after removal: clear the previous values
+          // instead of letting the shallow merge keep them.
+          proxyGroups: state.proxyGroups ?? [],
+          activeTarget: state.activeTarget ?? null,
           assetFiles: assetFiles0,
           settings,
           version: __MODULE_VERSION__,
