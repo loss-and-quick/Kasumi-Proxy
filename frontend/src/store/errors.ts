@@ -50,6 +50,11 @@ export const isStateUnreadable = (error: unknown): boolean => {
  *  recorded against the replacement subscription, and no success may be reported. */
 export const isSuperseded = (error: unknown): boolean => errorCode(error) === "superseded";
 
+/** Whether saving the fetch error itself failed. The fetch failure is still shown,
+ *  but it must not be recorded against the subscription by id. */
+export const isErrorSaveFailed = (error: unknown): boolean =>
+  errorCode(error) === "errorSaveFailed";
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

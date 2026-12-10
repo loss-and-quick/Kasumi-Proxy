@@ -5,6 +5,7 @@ import {
   errorCode,
   errorMessage,
   isCommandError,
+  isErrorSaveFailed,
   isStateSchemaTooNew,
   isStateUnreadable,
   isSuperseded,
@@ -38,6 +39,14 @@ describe("isSuperseded", () => {
     expect(isSuperseded(new CommandFailure("superseded", "source changed"))).toBe(true);
     expect(isSuperseded(new CommandFailure("stateUnreadable", "corrupt"))).toBe(false);
     expect(isSuperseded(new Error("other"))).toBe(false);
+  });
+});
+
+describe("isErrorSaveFailed", () => {
+  it("is true only for the error-save-failed code", () => {
+    expect(isErrorSaveFailed(new CommandFailure("errorSaveFailed", "could not save"))).toBe(true);
+    expect(isErrorSaveFailed(new CommandFailure("superseded", "source changed"))).toBe(false);
+    expect(isErrorSaveFailed(new Error("other"))).toBe(false);
   });
 });
 

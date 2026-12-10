@@ -37,7 +37,7 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorMessage, isSuperseded, ReportedError } from "./errors";
+import { errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -647,9 +647,10 @@ export const useAppStore = create<Store>((set, get) => {
       // active data-path when affected; we just reflect the result.
       next = await bridge.applySubscription(id);
     } catch (e: unknown) {
-      // A superseded update fetched the old source: recording its error on the
-      // replacement subscription would blame a source that was never fetched.
-      if (!isSuperseded(e)) {
+      // A superseded update fetched the old source, and a failed error-save
+      // must not come back through setSubError by id either (the source may have
+      // changed since). Both still surface the failure below.
+      if (!isSuperseded(e) && !isErrorSaveFailed(e)) {
         await mutate({ kind: "setSubError", id, message: errorMessage(e) });
       }
       get().notify(translateCurrent("store.sub.updateFailed", { name: sub.remarks }));

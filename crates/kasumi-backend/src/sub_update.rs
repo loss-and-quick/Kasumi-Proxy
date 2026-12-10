@@ -189,8 +189,11 @@ pub(crate) async fn tick(
                     platform,
                     state_write,
                     &sub.id,
-                    &sub.url,
-                    sub.fallback_url.as_deref(),
+                    &FetchSource {
+                        url: &sub.url,
+                        fallback_url: sub.fallback_url.as_deref(),
+                        rejected_filter: None,
+                    },
                     &e,
                 )
                 .await
@@ -232,8 +235,11 @@ pub(crate) async fn update_subscription(
             serialize,
             state_write,
             sub_id,
-            &sub.url,
-            sub.fallback_url.as_deref(),
+            FetchSource {
+                url: &sub.url,
+                fallback_url: sub.fallback_url.as_deref(),
+                rejected_filter: None,
+            },
             e,
         )
         .await;
@@ -247,8 +253,11 @@ pub(crate) async fn update_subscription(
                 serialize,
                 state_write,
                 sub_id,
-                &sub.url,
-                sub.fallback_url.as_deref(),
+                FetchSource {
+                    url: &sub.url,
+                    fallback_url: sub.fallback_url.as_deref(),
+                    rejected_filter: Some(sub.filter.as_str()),
+                },
                 e,
             )
             .await;
@@ -289,13 +298,25 @@ pub(crate) async fn update_subscription(
                 serialize,
                 state_write,
                 sub_id,
-                &sub.url,
-                sub.fallback_url.as_deref(),
+                FetchSource {
+                    url: &sub.url,
+                    fallback_url: sub.fallback_url.as_deref(),
+                    rejected_filter: None,
+                },
                 e,
             )
             .await
         }
     }
+}
+
+/// The source a fetch was made from: what a recorded error may be attached to, and
+/// nothing else. `rejected_filter` is set only when the error is the filter that
+/// failed to compile.
+struct FetchSource<'a> {
+    url: &'a str,
+    fallback_url: Option<&'a str>,
+    rejected_filter: Option<&'a str>,
 }
 
 /// Record a soft failure on the subscription and return the persisted state.
@@ -304,13 +325,12 @@ async fn record_and_reload(
     serialize: &Mutex<()>,
     state_write: &StateWriteLock,
     sub_id: &str,
-    source_url: &str,
-    fallback_url: Option<&str>,
+    source: FetchSource<'_>,
     e: SubFetchError,
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, source_url, fallback_url, &e).await?
+        record_error(platform, state_write, sub_id, &source, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -635,6 +655,8 @@ fn same_fetch_source(current: &Subscription, fetched: &Subscription) -> bool {
         && current.allow_insecure == fetched.allow_insecure
         && current.update_mode == fetched.update_mode
         && current.client == fetched.client
+        && current.user_agent == fetched.user_agent
+        && current.request == fetched.request
         && current.allow_provider_configs == fetched.allow_provider_configs
 }
 
@@ -682,7 +704,13 @@ async fn apply(
             .find(|x| x.id == sub.id)
             .cloned()
         else {
-            return Ok(None);
+            // Deleted mid-fetch: a manual refresh must not report a completed
+            // update; the background path stays silent.
+            return if require_enabled {
+                Ok(None)
+            } else {
+                Err(superseded_err())
+            };
         };
         if require_enabled && !cur_sub.enabled {
             return Ok(None);
@@ -874,8 +902,7 @@ async fn record_error(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
     sub_id: &str,
-    source_url: &str,
-    fallback_url: Option<&str>,
+    source: &FetchSource<'_>,
     e: &SubFetchError,
 ) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
@@ -904,14 +931,19 @@ async fn record_error(
         #[cfg(test)]
         pause_after_state_read(sub_id).await;
         let Some(cur) = prev.subscriptions.iter().find(|x| x.id == sub_id) else {
-            return Ok(Some(prev));
+            // Deleted mid-fetch: the manual caller must not report a completed
+            // refresh (the background tick ignores the error either way).
+            return Err(superseded_err());
         };
-        // The error belongs to the request this caller made: if the source (URL
-        // or fallback) was since saved differently, attaching it would blame (and
-        // offer provider configs for) a subscription that never produced it. The
-        // distinct superseded outcome keeps a manual refresh from reporting the
-        // replacement's unchanged state as a successful update.
-        if cur.url != source_url || cur.fallback_url.as_deref() != fallback_url {
+        // The error belongs to the request this caller made: if the source (URL,
+        // fallback or the rejected filter) was since saved differently, attaching
+        // it would blame (and offer provider configs for) a subscription that
+        // never produced it. The distinct superseded outcome keeps a manual
+        // refresh from reporting the replacement's unchanged state as a success.
+        if cur.url != source.url
+            || cur.fallback_url.as_deref() != source.fallback_url
+            || source.rejected_filter.is_some_and(|f| cur.filter != f)
+        {
             return Err(superseded_err());
         }
         let mut next = prev.clone();
@@ -919,13 +951,17 @@ async fn record_error(
         // side effect of the committed outcome only: a stale retry must not
         // repeat it, and an uncommitted attempt must not claim it happened.
         let mut offered: Option<String> = None;
-        for x in next.subscriptions.iter_mut() {
-            if x.id == sub_id {
-                x.last_error = Some(e.message.clone());
-                x.last_error_kind.clone_from(&e.kind);
-                if e.needs_consent && offer_provider_configs(x, &now_iso()) {
-                    offered = Some(x.remarks.clone());
-                }
+        // Only the exact row whose URL/fallback passed the source check above:
+        // a whole-state replacement can hold another row with the same id.
+        if let Some(x) = next
+            .subscriptions
+            .iter_mut()
+            .find(|x| x.id == sub_id && x.url == cur.url && x.fallback_url == cur.fallback_url)
+        {
+            x.last_error = Some(e.message.clone());
+            x.last_error_kind.clone_from(&e.kind);
+            if e.needs_consent && offer_provider_configs(x, &now_iso()) {
+                offered = Some(x.remarks.clone());
             }
         }
         match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
@@ -945,13 +981,16 @@ async fn record_error(
             Err(crate::state::StateCommitError::PreCommit(e)) => {
                 // The error could not be saved: reloading the unchanged state and
                 // returning it as success would announce an update that never
-                // recorded the failure (and, with no previous lastError, look
-                // exactly like a successful refresh).
+                // recorded the failure. Distinct from Superseded: the fetch did
+                // fail, the caller shows that — but must not record it by id.
                 ks_warn!(
                     AREA,
                     "sub-update: could not save the subscription error: {e}"
                 );
-                return Err(err(format!("could not save the subscription error: {e}")));
+                return Err(CommandError {
+                    code: CommandErrorCode::ErrorSaveFailed,
+                    message: format!("could not save the subscription error: {e}"),
+                });
             }
         }
     }
@@ -2973,6 +3012,7 @@ mod tests {
         drop(release);
 
         let err = applying.await.unwrap().unwrap_err();
+        assert_eq!(err.code, CommandErrorCode::Superseded, "{err}");
         assert!(
             err.message.contains("changed while it was being updated"),
             "{err}"
@@ -3009,8 +3049,11 @@ mod tests {
                     &*p,
                     &StateWriteLock::new(),
                     "pause-record-sub",
-                    "u",
-                    None,
+                    &FetchSource {
+                        url: "u",
+                        fallback_url: None,
+                        rejected_filter: None,
+                    },
                     &SubFetchError::plain("boom"),
                 )
                 .await

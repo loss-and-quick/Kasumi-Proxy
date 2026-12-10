@@ -88,6 +88,10 @@ pub enum CommandErrorCode {
     /// batch (or its error) belongs to the old source, so nothing was applied.
     /// Callers must not record it against the replacement subscription.
     Superseded,
+    /// The fetch failed and its error could not be saved either. Distinct from
+    /// Superseded: the caller shows the fetch failure but must not record it
+    /// against the subscription by id.
+    ErrorSaveFailed,
     OutcomeUnknown,
 }
 
@@ -98,6 +102,7 @@ impl fmt::Display for CommandErrorCode {
             CommandErrorCode::StateSchemaTooNew => "state-schema-too-new",
             CommandErrorCode::RevisionConflict => "revision-conflict",
             CommandErrorCode::Superseded => "superseded",
+            CommandErrorCode::ErrorSaveFailed => "error-save-failed",
             CommandErrorCode::OutcomeUnknown => "outcome-unknown",
         };
         write!(f, "{name}")
