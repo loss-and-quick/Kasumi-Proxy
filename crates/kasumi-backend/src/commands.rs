@@ -980,11 +980,31 @@ pub async fn dispatch(
 /// `AppState`. Read current → run the pure mutation pipeline → persist the result.
 /// The caller holds [`crate::state::StateWriteLock`] so concurrent mutations don't
 /// lose each other's update.
+#[cfg(test)]
 pub(crate) async fn run_mutation(
     platform: &dyn Platform,
     intent: &MutationIntent,
     write: &crate::state::StateWriteGuard<'_>,
 ) -> Result<AppState, CommandError> {
+    Ok(run_mutation_committed(
+        platform,
+        intent,
+        write,
+        crate::state::CommitOrigin::UiMutation,
+    )
+    .await?
+    .state)
+}
+
+/// Like [`run_mutation`], keeping the commit outcome so the caller can hand the
+/// committed generation to the one post-commit reconciliation path instead of
+/// re-deriving a state to reconcile from a reread.
+pub(crate) async fn run_mutation_committed(
+    platform: &dyn Platform,
+    intent: &MutationIntent,
+    write: &crate::state::StateWriteGuard<'_>,
+    origin: crate::state::CommitOrigin,
+) -> Result<crate::state::CommittedState, CommandError> {
     // A writer in another process may commit between our read and our write
     // (the in-process guard cannot serialize across processes). The commit is
     // checked against the revision we read; on a mismatch the pure mutation
@@ -1004,7 +1024,11 @@ pub(crate) async fn run_mutation(
         )
         .map_err(err)?;
         match persist_with_chain(platform, &prev, &mut next, write, expected_revision).await {
-            Ok(_) => return Ok(next),
+            Ok(outcome) => {
+                return Ok(crate::state::CommittedState::from_outcome(
+                    &outcome, next, origin,
+                ));
+            }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
             Err(crate::state::StateCommitError::PreCommit(e)) => return Err(err(e.to_string())),
         }
@@ -1035,8 +1059,8 @@ pub(crate) async fn persist_with_chain(
         crate::state::StateStore::commit_if_revision(platform, next, write, expected_revision)
             .await?;
     // Every write carries the settings, so this is where a changed log level
-    // reaches the running process — the UI's setting must not need a restart.
-    crate::state::apply_app_log_level(platform).await;
+    // reaches the running process — from the committed state itself, no reread.
+    crate::state::apply_log_level(next.settings.app_log_level);
     // Whichever path dropped a profile (UI delete, provider refresh, backup
     // replace), its retained test logs go with it.
     crate::jobs::remove_dropped_test_logs(platform, prev, next).await;

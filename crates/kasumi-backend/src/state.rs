@@ -134,6 +134,42 @@ pub enum CommitOutcome {
     CommittedWithDurabilityWarning { revision: u64, warning: String },
 }
 
+/// Which persisted-state writer produced a commit. The origin is diagnostic:
+/// reconciliation itself is origin-independent, so a writer cannot leave a
+/// different runtime decision behind by taking a different path here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOrigin {
+    UiMutation,
+    BackupImport,
+    SubscriptionApply,
+    SubscriptionError,
+    AssetUpdate,
+}
+
+/// The value one post-commit coordination path consumes: the state exactly as
+/// committed, its revision, the writer that produced it, and the safe
+/// durability diagnostic when the rename landed but a later sync did not.
+/// Built from the actual [`CommitOutcome`], so a durability warning still
+/// carries committed state and never invites replaying the mutation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedState {
+    pub revision: u64,
+    pub state: AppState,
+    pub origin: CommitOrigin,
+    pub durability_warning: Option<String>,
+}
+
+impl CommittedState {
+    pub fn from_outcome(outcome: &CommitOutcome, state: AppState, origin: CommitOrigin) -> Self {
+        Self {
+            revision: outcome.revision(),
+            state,
+            origin,
+            durability_warning: outcome.durability_warning().map(str::to_owned),
+        }
+    }
+}
+
 impl CommitOutcome {
     pub fn revision(&self) -> u64 {
         match self {
@@ -785,10 +821,16 @@ pub fn level_filter(level: Option<LogLevel>) -> Option<LevelFilter> {
 /// takes effect without a restart — the filter is consulted per record, which is the
 /// only reason the level can move at all.
 pub async fn apply_app_log_level(platform: &dyn Platform) {
-    if let Some(level) = read_app_log_level(platform).await {
-        kasumi_log::set_level(level);
-    } else {
-        kasumi_log::reset_level();
+    let stored = try_read_state_shell_on(platform).await.ok().flatten();
+    apply_log_level(stored.and_then(|s| s.settings.app_log_level));
+}
+
+/// Apply a log level taken from an already-committed state, so the write tail
+/// needs no reread to learn what it just committed.
+pub(crate) fn apply_log_level(level: Option<LogLevel>) {
+    match level_filter(level) {
+        Some(level) => kasumi_log::set_level(level),
+        None => kasumi_log::reset_level(),
     }
 }
 

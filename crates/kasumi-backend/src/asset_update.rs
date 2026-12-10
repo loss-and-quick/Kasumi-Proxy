@@ -190,7 +190,7 @@ pub(crate) async fn tick(
         match apply_asset(platform, &asset.remarks, &body).await {
             Ok(changed) => {
                 refreshed.push(asset.remarks.clone());
-                mark_updated(
+                if let Some(committed) = mark_updated(
                     platform,
                     state_write,
                     &asset.id,
@@ -198,7 +198,10 @@ pub(crate) async fn tick(
                     &asset.remarks,
                     now,
                 )
-                .await;
+                .await
+                {
+                    lifecycle.reconcile_committed(&committed).await;
+                }
                 if changed && core_running(platform).await {
                     ks_info!(
                         AREA,
@@ -276,7 +279,7 @@ pub(crate) async fn mark_updated(
     url: &str,
     filename: &str,
     now: i64,
-) {
+) -> Option<crate::state::CommittedState> {
     let write = state_write.lock().await;
     // The stamp lands at the revision read here; on a stale revision it is
     // re-applied to the newer state (the download already happened).
@@ -286,7 +289,7 @@ pub(crate) async fn mark_updated(
                 MARK_UPDATED_READ_WARN.clear();
                 snapshot
             }
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(e) => {
                 // Skip the stamp (never commit over an unreadable document),
                 // warned once per outage: this runs again next tick.
@@ -296,7 +299,7 @@ pub(crate) async fn mark_updated(
                         "asset-update: could not read state to stamp {asset_id}: {e}"
                     );
                 }
-                return;
+                return None;
             }
         };
         #[cfg(test)]
@@ -310,13 +313,10 @@ pub(crate) async fn mark_updated(
         // state), and stamp only that entry. If the asset was since repointed,
         // stamping would delay the new source's due fetch; unrelated concurrent
         // edits still retry above.
-        let Some(_) = prev
+        let _ = prev
             .asset_files
             .iter()
-            .find(|a| a.id == asset_id && a.url == url && a.remarks == filename)
-        else {
-            return;
-        };
+            .find(|a| a.id == asset_id && a.url == url && a.remarks == filename)?;
         let mut next = prev.clone();
         for a in next.asset_files.iter_mut() {
             if a.id == asset_id && a.url == url && a.remarks == filename {
@@ -328,13 +328,19 @@ pub(crate) async fn mark_updated(
         match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
             .await
         {
-            Ok(_) => return,
+            Ok(outcome) => {
+                return Some(crate::state::CommittedState::from_outcome(
+                    &outcome,
+                    next,
+                    crate::state::CommitOrigin::AssetUpdate,
+                ));
+            }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
             Err(crate::state::StateCommitError::PreCommit(e)) => {
                 // Without the stamp the asset is fetched again next tick; nothing else says
                 // why the conversion is being redone.
                 ks_warn!(AREA, "could not record the update of {asset_id}: {e}");
-                return;
+                return None;
             }
         }
     }
@@ -342,6 +348,7 @@ pub(crate) async fn mark_updated(
         AREA,
         "could not record the update of {asset_id}: state changed concurrently"
     );
+    None
 }
 
 #[cfg(test)]
@@ -401,6 +408,12 @@ mod tests {
         }
         async fn note_assets_changed(&self) {
             self.calls.lock().unwrap().push("assets-changed".into());
+        }
+        async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("reconciled:{:?}", committed.origin));
         }
     }
 
@@ -550,7 +563,13 @@ mod tests {
         assert_eq!(p.converted(), vec!["geoip.dat".to_string()]);
         // First download of a file that wasn't there is a change; the running core
         // keeps its connections and picks the data up on its next start.
-        assert_eq!(lc.calls(), vec!["assets-changed".to_string()]);
+        assert_eq!(
+            lc.calls(),
+            vec![
+                "reconciled:AssetUpdate".to_string(),
+                "assets-changed".to_string()
+            ]
+        );
         let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_some());
         let events = seen.lock().unwrap().clone();
@@ -582,8 +601,9 @@ mod tests {
         )
         .await;
 
-        // Re-fetching identical data must not churn the user's connection.
-        assert!(lc.calls().is_empty());
+        // Re-fetching identical data must not churn the user's connection: the stamp
+        // reconciles, but no asset restart is marked pending.
+        assert_eq!(lc.calls(), vec!["reconciled:AssetUpdate".to_string()]);
         let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.asset_files[0].last_updated.is_some());
         let events = seen.lock().unwrap().clone();
@@ -633,7 +653,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(on_disk, b"geo-v1");
-        assert_eq!(lc.calls(), vec!["assets-changed".to_string()]);
+        assert_eq!(
+            lc.calls(),
+            vec![
+                "reconciled:AssetUpdate".to_string(),
+                "assets-changed".to_string()
+            ]
+        );
         assert!(
             read_app_state_or_skip(&p).await.unwrap().asset_files[0]
                 .last_updated

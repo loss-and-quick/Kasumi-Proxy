@@ -45,6 +45,21 @@ pub(super) struct LiveProxyApply {
     pub generation: u64,
 }
 
+/// Test seam: hold a reconciliation right after it claimed the watermark, so a
+/// test can start a newer reconciliation and observe it queue behind the lock
+/// instead of deciding in between. Armed only for one revision.
+#[cfg(test)]
+pub(super) struct WatermarkPause {
+    pub revision: u64,
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Serializes the tests that arm a service's watermark pause, as with the
+/// other seams. The pause itself lives on the service being tested.
+#[cfg(test)]
+pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
@@ -247,12 +262,19 @@ impl Service {
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
     async fn settle_pending_restart(&self) {
+        // The reconcile lock is taken before `state_write`, matching the
+        // order the apply path below it uses, so deciding and applying one
+        // generation stays atomic without inverting lock order anywhere.
+        let _reconcile = self.reconcile_lock.lock().await;
         let action = {
             let _g = self.state_write.lock().await;
-            let Some(state) = crate::state::read_app_state_or_skip(&*self.platform).await else {
-                return;
+            let snapshot = match crate::state::try_read_state_snapshot(&*self.platform).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return,
+                Err(_) => return,
             };
-            self.refresh_pending_restart(&state).await
+            self.refresh_pending_restart(&snapshot.state, snapshot.revision)
+                .await
         };
         if let Some(action) = action {
             self.apply_live_proxy_action(action).await;
@@ -265,10 +287,65 @@ impl Service {
     /// flip of `pending_restart`. Emits a status frame when the flag changes so
     /// clients react immediately instead of waiting for the next push tick.
     ///
+    /// The one post-commit coordination entry point: take the runtime decision
+    /// for exactly the committed generation, then apply any live OS-proxy
+    /// re-point it produced. Callers hand over the committed snapshot directly
+    /// and call after releasing `state_write`; a delayed completion carrying an
+    /// older revision never overwrites the decision a newer revision took.
+    pub(super) async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+        // Decision and application run as one serialized unit: holding the
+        // lock across both is what stops an older revision that loaded the
+        // watermark first from deciding (and flipping pending state) after
+        // a newer revision already did. Writers call this only after
+        // releasing `state_write`, so external effects stay outside that lock.
+        let _reconcile = self.reconcile_lock.lock().await;
+        let action = self
+            .refresh_pending_restart(&committed.state, committed.revision)
+            .await;
+        if let Some(action) = action {
+            self.apply_live_proxy_action(action).await;
+        }
+    }
+
     /// Returns a live OS-proxy action when the mode switch can be applied without a
     /// restart. The caller must apply it only after releasing `state_write`, because
-    /// `set_os_proxy` runs external commands.
-    pub(super) async fn refresh_pending_restart(&self, state: &AppState) -> Option<LiveProxyApply> {
+    /// `set_os_proxy` runs external commands. Production callers hold
+    /// `reconcile_lock` across this decision and its application.
+    /// Hold this service's reconciliation at the armed revision, if a test
+    /// armed it on this service. Another service reaching the same revision
+    /// has its own empty pause slot and is unaffected.
+    #[cfg(test)]
+    async fn pause_after_watermark_claim(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.watermark_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
+    pub(super) async fn refresh_pending_restart(
+        &self,
+        state: &AppState,
+        revision: u64,
+    ) -> Option<LiveProxyApply> {
+        // A generation older than the newest one already decided for is stale
+        // news: its decision must not overwrite the newer revision's. The newest
+        // revision itself re-decides freely, because a baseline change (a start
+        // settling) can make the same generation mean something new.
+        if revision < self.last_reconciled_revision.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.last_reconciled_revision
+            .fetch_max(revision, Ordering::SeqCst);
+        #[cfg(test)]
+        self.pause_after_watermark_claim(revision).await;
         // Clone the baseline out so no std lock is held across the build below.
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.
@@ -430,14 +507,7 @@ impl LifecycleControl for Service {
             self.emit_status().await;
         }
     }
-    async fn note_state_saved(&self, state: &AppState) {
-        let action = self.refresh_pending_restart(state).await;
-        *self.pending_live_proxy.lock().await = action;
-    }
-    async fn flush_live_proxy(&self) {
-        let action = self.pending_live_proxy.lock().await.take();
-        if let Some(action) = action {
-            self.apply_live_proxy_action(action).await;
-        }
+    async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+        self.reconcile_committed(committed).await;
     }
 }

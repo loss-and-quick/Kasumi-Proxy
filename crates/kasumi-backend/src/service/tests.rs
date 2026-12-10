@@ -51,6 +51,11 @@ struct RecordingPlatform {
     recorded_profile: StdMutex<Option<String>>,
     /// When set, `start_data_path` fails with this typed cause instead of starting.
     start_state_error: StdMutex<Option<kasumi_core::state::StateReadError>>,
+    /// When set, `set_os_proxy` fails after recording the attempt.
+    fail_os_proxy: AtomicBool,
+    /// When set, the post-rename directory sync fails, so a commit lands as
+    /// committed-with-durability-warning.
+    fail_sync_dir: AtomicBool,
 }
 
 impl RecordingPlatform {
@@ -91,6 +96,8 @@ impl RecordingPlatform {
                 recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
                 start_state_error: StdMutex::new(None),
+                fail_os_proxy: AtomicBool::new(false),
+                fail_sync_dir: AtomicBool::new(false),
             }),
             dir,
         )
@@ -113,11 +120,23 @@ impl Platform for RecordingPlatform {
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
+        if self.fail_os_proxy.load(Ordering::SeqCst) {
+            return Err("set_os_proxy failed".into());
+        }
         if self.hold_os_proxy.load(Ordering::SeqCst) {
             self.os_proxy_entered.notify_one();
             self.os_proxy_release.notified().await;
         }
         Ok(())
+    }
+    async fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.fail_sync_dir.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory sync failed",
+            ));
+        }
+        crate::fs::os::sync_dir(dir).await
     }
     async fn clear_os_proxy(&self) -> Result<(), String> {
         self.log("clear_os_proxy");
@@ -868,6 +887,153 @@ async fn read_state_is_not_blocked_while_set_os_proxy_is_in_flight() {
 }
 
 #[tokio::test]
+async fn delayed_older_reconciliation_cannot_overwrite_the_newer_decision() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    // An older committed generation whose reconciliation completes late: it
+    // would have applied a live System re-point. The newer Tun mutation
+    // reconciles first and demands a restart.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let older = {
+        let mut state = snapshot.state.clone();
+        state.settings.proxy_mode = ProxyMode::System;
+        crate::state::CommittedState {
+            revision: snapshot.revision,
+            state,
+            origin: crate::state::CommitOrigin::UiMutation,
+            durability_warning: None,
+        }
+    };
+
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::Tun).await;
+    assert!(pending_restart(&svc).await);
+
+    svc.reconcile_committed(&older).await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "os_proxy:System"),
+        "a delayed older revision must not apply its live action"
+    );
+    assert!(pending_restart(&svc).await);
+
+    // Reconciling the newest generation again is harmless: same decision.
+    let newest = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    svc.reconcile_committed(&crate::state::CommittedState {
+        revision: newest.revision,
+        state: newest.state,
+        origin: crate::state::CommitOrigin::UiMutation,
+        durability_warning: None,
+    })
+    .await;
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn a_paused_older_reconciliation_cannot_decide_after_a_newer_one() {
+    let _seam = super::lifecycle::WATERMARK_PAUSE_TESTS.lock().await;
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A real committed edit raises pending restart; its revision is the older
+    // generation the paused reconciliation below would clear again.
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+    let committed = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let older = {
+        let mut state = committed.state.clone();
+        state.settings.fragment = false;
+        crate::state::CommittedState {
+            revision: committed.revision,
+            state,
+            origin: crate::state::CommitOrigin::UiMutation,
+            durability_warning: None,
+        }
+    };
+    let newer = crate::state::CommittedState {
+        revision: committed.revision + 1,
+        state: committed.state.clone(),
+        origin: crate::state::CommitOrigin::UiMutation,
+        durability_warning: None,
+    };
+
+    platform.calls.lock().unwrap().clear();
+    // Hold the older reconciliation right after it claimed the watermark —
+    // the exact window where it used to decide last, after the newer one.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *svc.watermark_pause.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+        revision: committed.revision,
+        reached,
+        release: release_rx,
+    });
+    // A parallel service over the same platform reaching the same revision
+    // must not consume this service's pause: it reconciles straight through
+    // (nothing is running under it), leaving the armed pause for `svc`.
+    let other = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    other.reconcile_committed(&older).await;
+    let older_task = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.reconcile_committed(&older).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("older reconciliation reaches the seam")
+        .unwrap();
+
+    let newer_task = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.reconcile_committed(&newer).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !newer_task.is_finished(),
+        "the newer reconciliation must queue behind the paused older one"
+    );
+
+    drop(release);
+    older_task.await.unwrap();
+    newer_task.await.unwrap();
+
+    // The newer generation decided last: restart stays pending, and neither
+    // generation produced a live OS-proxy call.
+    assert!(pending_restart(&svc).await);
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("os_proxy:")),
+        "no stale live OS-proxy action may be applied"
+    );
+}
+
+#[tokio::test]
 async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
@@ -879,15 +1045,17 @@ async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
         .unwrap();
     platform.calls.lock().unwrap().clear();
 
-    // Compute a live-mode action under state_write, then supersede it with a
-    // newer mutation before applying the stale action.
+    // Precompute a live-mode action, then supersede it with a newer mutation
+    // before applying: the generation guard must skip the stale action.
     let stale_action = {
         let _write = svc.state_write.lock().await;
-        let mut state = crate::state::read_app_state_or_skip(&*platform)
+        let snapshot = crate::state::try_read_state_snapshot(&*platform)
             .await
+            .unwrap()
             .unwrap();
+        let mut state = snapshot.state;
         state.settings.proxy_mode = ProxyMode::System;
-        svc.refresh_pending_restart(&state)
+        svc.refresh_pending_restart(&state, snapshot.revision)
             .await
             .expect("live mode switch produces an action")
     };
@@ -906,6 +1074,145 @@ async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
         "stale live-proxy action must not run after a newer mutation"
     );
     assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn ui_and_backup_routes_reconcile_their_actual_committed_revisions() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let before = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The UI mutation route: one commit, and pending restart follows it.
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+    let after_ui = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_ui.revision, before.revision + 1);
+    assert!(after_ui.state.settings.fragment);
+
+    // The backup-import route: replacing with the baseline settings is again
+    // one commit, and reconciliation clears the pending flag from it.
+    let mut backup_state = after_ui.state.clone();
+    backup_state.settings.fragment = false;
+    let restored = svc
+        .dispatch(Command::ImportBackup {
+            backup: Box::new(kasumi_core::mutate::Backup {
+                state: backup_state,
+                skipped_profiles: 0,
+            }),
+            mode: kasumi_core::mutate::ImportMode::Replace,
+        })
+        .await
+        .unwrap();
+    let Response::BackupRestored(restored) = restored else {
+        panic!("expected backupRestored")
+    };
+    assert!(!restored.state.settings.fragment);
+    assert!(!pending_restart(&svc).await);
+    let after_backup = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_backup.revision, after_ui.revision + 1);
+    assert!(!after_backup.state.settings.fragment);
+}
+
+#[tokio::test]
+async fn a_durability_warning_still_reconciles_without_replaying_the_mutation() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    let before = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    // The rename lands but the directory sync fails: the commit is a
+    // durability warning, never an uncommitted error a caller could replay.
+    platform.fail_sync_dir.store(true, Ordering::SeqCst);
+    set_settings(&svc, |s| s.fragment = true).await;
+    platform.fail_sync_dir.store(false, Ordering::SeqCst);
+
+    // Reconciliation ran for the committed state despite the warning...
+    assert!(pending_restart(&svc).await);
+    // ...and the mutation landed exactly once.
+    let after = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert!(after.state.settings.fragment);
+}
+
+#[tokio::test]
+async fn a_failed_live_apply_leaves_the_commit_intact_and_pending() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::ProxyOnly).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // The mode switch commits, then its live re-point fails: the failure is
+    // reconciliation's, not the write's — the state stays committed.
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+    set_settings(&svc, |s| s.proxy_mode = ProxyMode::System).await;
+    platform.fail_os_proxy.store(false, Ordering::SeqCst);
+
+    assert!(pending_restart(&svc).await);
+    let stored = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.settings.proxy_mode, ProxyMode::System);
+}
+
+#[tokio::test]
+async fn every_origin_reconciles_to_the_same_pending_decision() {
+    use crate::state::CommitOrigin;
+    for origin in [
+        CommitOrigin::UiMutation,
+        CommitOrigin::BackupImport,
+        CommitOrigin::SubscriptionApply,
+        CommitOrigin::SubscriptionError,
+        CommitOrigin::AssetUpdate,
+    ] {
+        let (platform, _d) = RecordingPlatform::new();
+        seed_active(&platform).await;
+        let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+        svc.dispatch(Command::Start { profile_id: None })
+            .await
+            .unwrap();
+        assert!(!pending_restart(&svc).await, "{origin:?}");
+
+        let snapshot = crate::state::try_read_state_snapshot(&*platform)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut changed = snapshot.state.clone();
+        changed.settings.fragment = true;
+        svc.reconcile_committed(&crate::state::CommittedState {
+            revision: snapshot.revision + 1,
+            state: changed,
+            origin,
+            durability_warning: None,
+        })
+        .await;
+        assert!(pending_restart(&svc).await, "{origin:?}");
+    }
 }
 
 #[tokio::test]
@@ -1308,7 +1615,18 @@ async fn a_running_profile_recreated_under_a_new_id_keeps_its_verdict() {
     crate::state::seed_app_state(svc.platform(), &state)
         .await
         .unwrap();
-    svc.note_state_saved(&state).await;
+    let snapshot = crate::state::try_read_state_snapshot(svc.platform())
+        .await
+        .unwrap()
+        .unwrap();
+    svc.reconcile_committed(&crate::state::CommittedState::from_outcome(
+        &crate::state::CommitOutcome::Committed {
+            revision: snapshot.revision,
+        },
+        snapshot.state,
+        crate::state::CommitOrigin::SubscriptionApply,
+    ))
+    .await;
 
     let status = svc.current_status().await.unwrap();
     assert_eq!(status.active_id.as_deref(), Some("a2"));
