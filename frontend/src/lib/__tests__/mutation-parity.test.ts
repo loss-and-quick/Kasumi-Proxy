@@ -132,6 +132,7 @@ function normalizeRule(r: RoutingRule): RoutingRule {
     remarks: r.remarks ?? "",
     enabled: r.enabled ?? true,
     outboundTag: r.outboundTag,
+    target: r.target ?? null,
     domain: r.domain ?? null,
     ip: r.ip ?? null,
     port: r.port ?? null,
@@ -161,8 +162,24 @@ function normalizeRoute(r: Route): Route {
     groups: r.groups ?? [],
     blocks: (r.blocks ?? []).map((b) => ({ blockId: b.blockId, enabled: b.enabled ?? true })),
     finalOutbound: r.finalOutbound || "proxy",
+    finalTarget: r.finalTarget ?? null,
     sourceSubId: r.sourceSubId ?? null,
   };
+}
+
+function normalizeProxyGroups(
+  groups: AppState_Serialize["proxyGroups"],
+): AppState_Serialize["proxyGroups"] {
+  return (groups ?? []).map((g) => ({
+    ...g,
+    selectedMemberKey: g.selectedMemberKey ?? null,
+    members: g.members.map((m) => ({
+      key: m.key,
+      profileId: m.profileId ?? null,
+      identity: m.identity,
+      ...(m.sourceTag != null ? { sourceTag: m.sourceTag } : {}),
+    })),
+  }));
 }
 
 async function canonicalState(state: AppState_Serialize): Promise<AppState_Serialize> {
@@ -181,6 +198,8 @@ async function canonicalState(state: AppState_Serialize): Promise<AppState_Seria
     })),
     settings: mergeSettings(state.settings),
     activeId: state.activeId ?? null,
+    activeTarget: state.activeTarget ?? null,
+    proxyGroups: normalizeProxyGroups(state.proxyGroups),
     version: state.version ?? null,
     schemaVersion: state.schemaVersion,
   };

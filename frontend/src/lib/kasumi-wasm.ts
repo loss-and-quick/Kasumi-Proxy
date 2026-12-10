@@ -17,6 +17,7 @@ import type {
   Profile,
   ProfileFieldIssue,
   Protocol,
+  ProxyGroupMember,
   ReadinessReport,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
@@ -265,6 +266,21 @@ export function parseRoutingRules(text: string): Promise<RoutingRule[]> {
 
 export function validateFilterRegex(pattern: string): Promise<boolean> {
   return callWasm<boolean>({ op: "validateFilterRegex", pattern });
+}
+
+export function resolveProxyGroupMembers(
+  state: AppState,
+  groupId: string,
+): Promise<{
+  members: ProxyGroupMember[];
+  excluded: { profileId: string; reason: string }[];
+  truncated: boolean;
+}> {
+  return callWasm({ op: "resolveProxyGroupMembers", state, groupId });
+}
+
+export function validateProxyGroups(state: AppState): Promise<string[]> {
+  return callWasm<string[]>({ op: "validateProxyGroups", state });
 }
 
 export function checkSubscriptionUrlSecurity(url: string): Promise<SubscriptionUrlSecurity> {
