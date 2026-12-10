@@ -13,13 +13,18 @@ a reply has no evidence about which generation the backend now holds.
   implemented for failed/ambiguous Mutate and backup Import (merge/replace)
   dispatches in the store — not unconditionally for every write-like path:
   e.g. a subscription fetch whose update was superseded keeps its own error
-  handling and records nothing against the replacement subscription. A
-  re-read belonging to an older failed dispatch is dropped if a newer
-  Mutate/Import has been dispatched in the meantime, so a delayed reply
-  cannot overwrite the newer result. Daemon-driven refreshes (a headless
-  subscription apply or asset update pushed to the client) invalidate a
-  pending recovery re-read the same way, so the refreshed profiles and
-  stored diagnostics are preserved. If the re-read itself fails (e.g. its
+  handling and records nothing against the replacement subscription. Every
+  snapshot the backend returns (successful Mutate/Import, subscription
+  apply, `readState`) carries the StateStore revision it was committed at,
+  and the store applies only a generation at least as new as the newest one
+  it has applied. A delayed reply therefore cannot overwrite a newer
+  result whatever order completions arrive in on either transport — that
+  one guard covers a failed write's recovery re-read, a delayed hydrate, a
+  daemon-push refresh (headless subscription apply or asset update), and a
+  subscription apply whose fetch finished before a newer edit committed.
+  The guard is per store instance: a page load re-baselines from its hydrate
+  snapshot, and reconnect/reset semantics for a store whose backend was
+  externally cleared are out of scope here. If the re-read itself fails (e.g. its
   connection attempt), the store logs the error and keeps the previous
   in-memory state; reconnecting does not by itself re-read state, so the
   displayed state can remain stale until the user reloads.

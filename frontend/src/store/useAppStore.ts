@@ -24,6 +24,7 @@ import type {
   RoutingImport,
   RoutingRule,
   ServiceStatus,
+  StateSnapshot,
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
@@ -473,7 +474,17 @@ export const useAppStore = create<Store>((set, get) => {
   };
   // Adopt the canonical persisted-state slice the backend returned (the rest of
   // the store — service status, toasts, etc. — is UI-only and left untouched).
-  const applyState = (next: AppState) => {
+  // Ordering contract: every snapshot carries the StateStore revision it was
+  // committed at, and only a generation at least as new as the newest applied
+  // one may become the store slice. Completions arriving out of order on
+  // either transport (a delayed hydrate, a daemon-push read, a failed-write
+  // re-read, a subscription apply that fetched before a newer edit committed)
+  // therefore cannot overwrite newer state, whatever order replies land in.
+  let appliedRevision: number | null = null;
+  const applyState = (snapshot: StateSnapshot): boolean => {
+    if (appliedRevision !== null && snapshot.revision < appliedRevision) return false;
+    appliedRevision = snapshot.revision;
+    const next = snapshot.state;
     refreshCoreResolutions(next.profiles);
     set((s) => {
       // Drop test results for profiles that no longer exist so memory and storage
@@ -498,6 +509,7 @@ export const useAppStore = create<Store>((set, get) => {
       };
     });
     get().refreshReadiness();
+    return true;
   };
   // The single write path: dispatch one domain intent and render the canonical
   // AppState the backend returns. No local invariant logic, no full-state shipping.
@@ -584,22 +596,33 @@ export const useAppStore = create<Store>((set, get) => {
   // the canonical state and render it; the intent itself is never
   // re-dispatched, since re-sending a relative reorder, a clone or a backup
   // import could apply it twice (docs/mutation-outcomes.md). A failed re-read
-  // only logs: it must not mask the original write error.
-  // Each new Mutate/Import dispatch bumps writeEpoch, invalidating any older
-  // failed write's re-read: a delayed read must not overwrite the result of a
-  // newer dispatch that has since landed (its success, or its own re-read).
-  // Daemon-driven refreshes (headless sub apply / asset update pushes) bump it
-  // too, for the same reason.
-  let writeEpoch = 0;
-  const rehydrateAfterFailedWrite = async (epoch: number): Promise<void> => {
-    if (epoch !== writeEpoch) return;
+  // only logs: it must not mask the original write error. The re-read goes
+  // through the same revision guard as every other apply, so when a newer
+  // dispatch (or a daemon-driven refresh) has since landed, this older
+  // snapshot is dropped instead of overwriting it.
+  const rehydrateAfterFailedWrite = async (): Promise<void> => {
     try {
-      const state = await bridge.readState();
-      if (epoch !== writeEpoch) return;
-      applyState(state);
+      applyState(await bridge.readState());
     } catch (e: unknown) {
       logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
     }
+  };
+  // The persisted slice as the store currently holds it — the canonical state
+  // a caller must see after a dispatch attempt, even when that dispatch's own
+  // snapshot was dropped as stale behind a newer generation.
+  const currentAppState = (): AppState => {
+    const s = get();
+    return {
+      profiles: s.profiles,
+      groups: s.groups,
+      subscriptions: s.subscriptions,
+      ruleBlocks: s.ruleBlocks,
+      routes: s.routes,
+      assetFiles: s.assetFiles,
+      settings: s.settings,
+      activeId: s.activeId,
+      version: s.version,
+    };
   };
   const mutateState = (
     intent: MutationIntent,
@@ -607,19 +630,18 @@ export const useAppStore = create<Store>((set, get) => {
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
-    const epoch = ++writeEpoch;
     return bridge
       .mutate(intent)
-      .then(async (next) => {
-        applyState(next);
+      .then(async (snapshot) => {
+        applyState(snapshot);
         if (notifyRouting) {
           await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
         }
-        return next;
+        return currentAppState();
       })
       .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite(epoch);
+        await rehydrateAfterFailedWrite();
         throw new ReportedError(e);
       });
   };
@@ -665,7 +687,7 @@ export const useAppStore = create<Store>((set, get) => {
     }
 
     get().notify(translateCurrent("store.sub.updating", { name: sub.remarks }));
-    let next: AppState;
+    let next: StateSnapshot;
     try {
       // The backend fetches, maps, dedups, applies, persists, and restarts the
       // active data-path when affected; we just reflect the result.
@@ -684,7 +706,9 @@ export const useAppStore = create<Store>((set, get) => {
     applyState(next);
     await get().refreshStatus();
 
-    const updated = next.subscriptions.find((x) => x.id === id);
+    // Read the outcome from the slice the store actually holds: this apply's
+    // snapshot may have been dropped behind a newer generation.
+    const updated = get().subscriptions.find((x) => x.id === id);
     if (updated?.lastError) {
       get().notify(translateCurrent("store.sub.updateFailed", { name: sub.remarks }));
       return;
@@ -765,16 +789,12 @@ export const useAppStore = create<Store>((set, get) => {
   // The daemon fetched & applied a subscription headlessly (it owns the restart
   // decision too) — re-read the persisted state so the UI reflects the new
   // profiles. Safe to overwrite in-memory data: every user mutation writes
-  // through immediately, so at most an in-flight edit races this. Bumping
-  // writeEpoch first also invalidates a failed write's still-pending recovery
-  // re-read, whose older snapshot must not replace this refreshed state.
+  // through immediately, so at most an in-flight edit races this. The revision
+  // guard in applyState drops a still-pending recovery re-read whose older
+  // snapshot would replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
-    const epoch = ++writeEpoch;
     try {
-      const state = await bridge.readState();
-      // A mutation dispatched while this read was pending has newer state on
-      // screen; this snapshot predates it and must not replace it.
-      if (epoch === writeEpoch) applyState(state);
+      applyState(await bridge.readState());
     } catch {
       return;
     }
@@ -784,17 +804,13 @@ export const useAppStore = create<Store>((set, get) => {
   // `lastUpdated` and may have restarted the core, so re-read the persisted state
   // the same way a headless sub-apply does.
   const onDaemonAssetsUpdated = async (info: AssetsUpdatedEvent) => {
-    // As in onDaemonSubApplied: a daemon-driven refresh supersedes any failed
-    // write's pending recovery re-read.
-    const epoch = ++writeEpoch;
     try {
-      const state = await bridge.readState();
       // Apply the full canonical state, as onDaemonSubApplied does: the write
       // whose reply was lost may have committed group/profile changes that
       // only this read carries, and the discarded recovery snapshot must not
-      // be the only source for them. But if a mutation landed while this read
-      // was pending, the snapshot predates it — keep the newer on-screen state.
-      if (epoch === writeEpoch) applyState(state);
+      // be the only source for them. The revision guard in applyState drops
+      // this snapshot if a newer mutation landed while the read was pending.
+      applyState(await bridge.readState());
       get().refreshReadiness();
     } catch {
       return;
@@ -896,14 +912,15 @@ export const useAppStore = create<Store>((set, get) => {
         statusWatchStarted = true;
         bridge.onStatus((service) => syncService(service));
       }
-      let state: AppState;
+      let snapshot: StateSnapshot;
       try {
-        state = await bridge.readState();
+        snapshot = await bridge.readState();
       } catch (e: unknown) {
         set({ hydrateError: e instanceof Error ? e.message : String(e) });
         await get().refreshStatus();
         return;
       }
+      const state = snapshot.state;
       const needsMigration = !state.version;
       // Base group, legacy subscription intervals, default assets and a dangling
       // active_id are normalized by the backend read path; the frontend just renders
@@ -919,20 +936,45 @@ export const useAppStore = create<Store>((set, get) => {
           .slice(0, MAX_PERSISTED_TEST_RESULTS);
       }
       const restoredTestResults = Object.fromEntries(restoredEntries);
-      if (restoredEntries.length !== Object.keys(storedTestResults).length) {
+      const superseded = appliedRevision !== null && snapshot.revision < appliedRevision;
+      // Prune storage only for the snapshot actually applied: a superseded
+      // hydrate's stale profile set must not delete diagnostics belonging to
+      // profiles only the newer generation carries.
+      if (!superseded && restoredEntries.length !== Object.keys(storedTestResults).length) {
         persistTestResults(restoredTestResults);
       }
-      set({
-        ...state,
-        assetFiles: assetFiles0,
-        settings,
-        version: __MODULE_VERSION__,
-        hydrated: true,
-        recentProfileIds: state.activeId ? [state.activeId] : [],
-        testResults: restoredTestResults,
-      });
-      refreshCoreResolutions(state.profiles);
-      get().refreshReadiness();
+      if (superseded) {
+        // A newer generation already landed (a mutation finishing ahead of
+        // this delayed read): keep its slice, only mark hydration done and
+        // restore stored diagnostics for the profiles it carries.
+        const currentIds = new Set(get().profiles.map((p) => p.meta.id));
+        // Filter the unfiltered stored map (not restoredTestResults, already
+        // pruned to the superseded snapshot's profiles) so diagnostics for
+        // profiles only the newer generation carries are restored too.
+        let kept = Object.entries(storedTestResults).filter(([id]) => currentIds.has(id));
+        if (kept.length > MAX_PERSISTED_TEST_RESULTS) {
+          kept = kept
+            .sort((a, b) => latestMeasuredAt(b[1]) - latestMeasuredAt(a[1]))
+            .slice(0, MAX_PERSISTED_TEST_RESULTS);
+        }
+        set({
+          hydrated: true,
+          testResults: Object.fromEntries(kept),
+        });
+      } else {
+        appliedRevision = snapshot.revision;
+        set({
+          ...state,
+          assetFiles: assetFiles0,
+          settings,
+          version: __MODULE_VERSION__,
+          hydrated: true,
+          recentProfileIds: state.activeId ? [state.activeId] : [],
+          testResults: restoredTestResults,
+        });
+        refreshCoreResolutions(state.profiles);
+        get().refreshReadiness();
+      }
       // Status/caps first — fast and needed for UI responsiveness.
       await get().refreshStatus();
       try {
@@ -951,10 +993,12 @@ export const useAppStore = create<Store>((set, get) => {
         logWarn("could not list the asset files on disk", {}, errorStack(e));
       }
       if (
-        needsMigration ||
-        assetFiles.length !== state.assetFiles.length ||
-        assetFiles.some((a, i) => a.lastUpdated !== state.assetFiles[i]?.lastUpdated) ||
-        settings.routingMode !== state.settings.routingMode
+        !superseded &&
+        appliedRevision === snapshot.revision &&
+        (needsMigration ||
+          assetFiles.length !== state.assetFiles.length ||
+          assetFiles.some((a, i) => a.lastUpdated !== state.assetFiles[i]?.lastUpdated) ||
+          settings.routingMode !== state.settings.routingMode)
       ) {
         set({ assetFiles });
         // One-time client migration: persist the corrected state wholesale via the
@@ -1680,15 +1724,14 @@ export const useAppStore = create<Store>((set, get) => {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
       }
       let restored: BackupRestored;
-      const epoch = ++writeEpoch;
       try {
         restored = await bridge.importBackup(incoming, mode);
       } catch (e: unknown) {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite(epoch);
+        await rehydrateAfterFailedWrite();
         throw new ReportedError(e);
       }
-      applyState(restored.state);
+      applyState({ revision: restored.revision, state: restored.state });
       pushActivity("backup", translateCurrent("activity.backupRestored"));
       get().notify(
         restored.skippedProfiles > 0

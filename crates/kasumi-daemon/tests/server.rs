@@ -162,8 +162,13 @@ async fn ws_typed_request_response() {
     };
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["value"]["kind"], "state");
+    // The reply carries the committed StateStore revision beside the state
+    // (0 for the never-written default document).
+    assert_eq!(reply["value"]["value"]["revision"], 0);
     // The default state carries the mandatory base group.
-    let groups = reply["value"]["value"]["groups"].as_array().unwrap();
+    let groups = reply["value"]["value"]["state"]["groups"]
+        .as_array()
+        .unwrap();
     assert!(groups.iter().any(|g| g["id"] == "g-main"));
 }
 

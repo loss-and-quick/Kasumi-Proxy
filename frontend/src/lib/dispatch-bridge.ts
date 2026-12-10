@@ -9,7 +9,13 @@
 // ============================================================
 
 import type { Command_Deserialize, Profile, Response_Serialize } from "../generated/bindings";
-import type { AppEntry, AppState, Bridge, ConnectionProbe, ResourceUpdateMode } from "./bridge";
+import type {
+  AppEntry,
+  Bridge,
+  ConnectionProbe,
+  ResourceUpdateMode,
+  StateSnapshot,
+} from "./bridge";
 import { parseCapabilities, parseServiceStatus } from "./bridge";
 import { profileAddress, profilePort } from "./profile-utils";
 
@@ -33,9 +39,10 @@ export interface PushStreams {
 function wrongKind(r: Response_Serialize, want: string): never {
   throw new Error(`expected ${want} reply, got "${r.kind}"`);
 }
-// `state` carries `AppState_Serialize`; the UI's `AppState` is that minus the
+// `state` carries a `StateReply`: the committed `AppState_Serialize` beside
+// its StateStore revision. The UI's `AppState` is the state minus the
 // backend-owned `schemaVersion`, so the reply is assignable as-is.
-const asState = (r: Response_Serialize): AppState =>
+const asState = (r: Response_Serialize): StateSnapshot =>
   r.kind === "state" ? r.value : wrongKind(r, "state");
 const asProfiles = (r: Response_Serialize): Profile[] =>
   r.kind === "profiles" ? r.value : wrongKind(r, "profiles");
@@ -89,7 +96,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async ping(profileId) {
       // Read fresh: a stale cache here would wrongly report "0" for a profile it no
       // longer knows about (and pingAll fans out through this path).
-      const state = await this.readState();
+      const state = (await this.readState()).state;
       const p = state.profiles.find((x) => x.meta.id === profileId);
       if (!p || !profileAddress(p) || profilePort(p) == null) return 0;
       return asPing(await dispatch({ cmd: "ping", profileId }));
@@ -98,7 +105,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // TCP-ping needs each profile's address/port, so read fresh state rather than
       // trusting a possibly-stale cache — a stale cache would filter out the
       // requested ids and make the batch finish instantly without testing anything.
-      const state = await this.readState();
+      const state = (await this.readState()).state;
       const out: Record<string, number> = {};
       const want = new Set(ids);
       const profiles = state.profiles.filter(
@@ -394,7 +401,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return asText(await dispatch({ cmd: "buildShareLink", profile: p }));
     },
     async exportBackup() {
-      const state = await this.readState();
+      const { state } = await this.readState();
       return new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
     },
     async importBackup(backup, mode) {

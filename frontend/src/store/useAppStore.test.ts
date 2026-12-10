@@ -14,6 +14,7 @@ import type {
   ConnectionProbe,
   LogTarget,
   ServiceStatus,
+  StateSnapshot,
   SubAppliedEvent,
   Subscription,
 } from "../lib/bridge";
@@ -163,6 +164,15 @@ function makeState(overrides: Partial<AppState> = {}): AppState {
   };
 }
 
+/** The emulated backend's committed generation, advanced by every emulated write. */
+let mockRevision = 0;
+
+/** A canonical snapshot at `revision` (the emulated backend's generation). */
+const snap = (state: AppState, revision: number = mockRevision): StateSnapshot => ({
+  state,
+  revision,
+});
+
 function createBridgeMock(): BridgeMock {
   return {
     start: vi.fn(async (profileId: string) => ({
@@ -194,14 +204,14 @@ function createBridgeMock(): BridgeMock {
     })),
     listApps: vi.fn(async () => []),
     reloadAppFilter: vi.fn(async () => ({ ok: true })),
-    readState: vi.fn(async () => makeState()),
+    readState: vi.fn(async () => snap(makeState(), mockRevision)),
     // Wired in beforeEach to run the real applyMutation against the live store
     // state (so tests validate the canonical mutation logic too).
-    mutate: vi.fn(async (_intent) => makeState()),
+    mutate: vi.fn(async (_intent) => snap(makeState(), ++mockRevision)),
     fetchSubscription: vi.fn(
       async (_url: string, _opts?: { userAgent?: string; allowInsecure?: boolean }) => [],
     ),
-    applySubscription: vi.fn(async (_subId: string) => makeState()),
+    applySubscription: vi.fn(async (_subId: string) => snap(makeState(), ++mockRevision)),
     openUrl: vi.fn(async (_url: string) => {}),
     resolveRequestIdentity: vi.fn(async (): Promise<never> => {
       throw new Error("not used by the store");
@@ -280,6 +290,7 @@ function createBridgeMock(): BridgeMock {
     importBackup: vi.fn(async (backup: AppState_Serialize, _mode: "merge" | "replace") => ({
       state: backup,
       skippedProfiles: 0,
+      revision: ++mockRevision,
     })),
   };
 }
@@ -290,6 +301,7 @@ let useAppStore: UseAppStoreModule["useAppStore"];
 beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
+  mockRevision = 0;
 
   bridge = createBridgeMock();
   vi.doMock("../lib/bridge-provider", () => ({ bridge }));
@@ -323,7 +335,7 @@ beforeEach(async () => {
       activeId: s.activeId,
       version: s.version,
     };
-    return applyMutation(prev, intent);
+    return snap(await applyMutation(prev, intent), ++mockRevision);
   };
   bridge.mutate.mockImplementation(emulate);
   bridge.resolveRoutes.mockImplementation(async () => {
@@ -335,28 +347,31 @@ beforeEach(async () => {
     return subOwnership(s.groups, s.profiles, s.subscriptions, subId);
   });
   // The restore command applies the same intent and reports nothing left out.
-  bridge.importBackup.mockImplementation(async (incoming, mode) => ({
-    state: {
-      ...(await emulate({ kind: "importBackup", incoming, mode })),
-      schemaVersion: SCHEMA_VERSION,
-    },
-    skippedProfiles: 0,
-  }));
+  bridge.importBackup.mockImplementation(async (incoming, mode) => {
+    const applied = await emulate({ kind: "importBackup", incoming, mode });
+    return {
+      state: { ...applied.state, schemaVersion: SCHEMA_VERSION },
+      skippedProfiles: 0,
+      revision: applied.revision,
+    };
+  });
 });
 
 describe("useAppStore", () => {
   it("hydrate merges default settings with persisted state", async () => {
     const profile = makeVless({ meta: { id: "p1" } });
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [profile],
-        activeId: profile.meta.id,
-        settings: {
-          ...DEFAULT_SETTINGS,
-          muxXudpConcurrency: undefined,
-          muxXudp443: undefined,
-        },
-      }),
+      snap(
+        makeState({
+          profiles: [profile],
+          activeId: profile.meta.id,
+          settings: {
+            ...DEFAULT_SETTINGS,
+            muxXudpConcurrency: undefined,
+            muxXudp443: undefined,
+          },
+        }),
+      ),
     );
     bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, core: "Xray 25.5.16" });
 
@@ -373,7 +388,7 @@ describe("useAppStore", () => {
   it("registers the status listener once across a retry", async () => {
     bridge.readState.mockRejectedValueOnce(new Error("app-state.json: newer schema"));
     await useAppStore.getState().hydrate();
-    bridge.readState.mockResolvedValue(makeState());
+    bridge.readState.mockResolvedValue(snap(makeState()));
     await useAppStore.getState().hydrate();
 
     // A second listener would make every push run syncService twice, and the
@@ -437,10 +452,12 @@ describe("useAppStore", () => {
 
   it("hydrate migrates the legacy bypass-lan mode to global", async () => {
     bridge.readState.mockResolvedValue(
-      makeState({
-        settings: { ...DEFAULT_SETTINGS, routingMode: "bypass-lan" as never },
-        assetFiles: [],
-      }),
+      snap(
+        makeState({
+          settings: { ...DEFAULT_SETTINGS, routingMode: "bypass-lan" as never },
+          assetFiles: [],
+        }),
+      ),
     );
 
     await useAppStore.getState().hydrate();
@@ -459,7 +476,9 @@ describe("useAppStore", () => {
   it("hydrate does not touch subscription intervals of an unversioned state", async () => {
     // The backend read path owns the hours → minutes step; whatever it returns is final.
     bridge.readState.mockResolvedValue(
-      makeState({ subscriptions: [makeSub({ id: "s1", interval: 6 })] }), // no version
+      snap(
+        makeState({ subscriptions: [makeSub({ id: "s1", interval: 6 })] }), // no version
+      ),
     );
 
     await useAppStore.getState().hydrate();
@@ -475,7 +494,7 @@ describe("useAppStore", () => {
 
   it("hydrate leaves versioned state intact (no re-migration)", async () => {
     bridge.readState.mockResolvedValue(
-      makeState({ subscriptions: [makeSub({ id: "s1", interval: 360 })], version: "v0.3.2" }),
+      snap(makeState({ subscriptions: [makeSub({ id: "s1", interval: 360 })], version: "v0.3.2" })),
     );
 
     await useAppStore.getState().hydrate();
@@ -514,7 +533,7 @@ describe("useAppStore", () => {
     const p1 = makeVless({ meta: { id: "p1", remarks: "One" } });
     const p2 = makeVless({ meta: { id: "p2", remarks: "Two" } });
     const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
-    bridge.readState.mockResolvedValue(makeState({ profiles: [p1, p2], activeId: "p1" }));
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2], activeId: "p1" })));
     bridge.status.mockResolvedValue(running);
     await useAppStore.getState().hydrate();
 
@@ -523,7 +542,10 @@ describe("useAppStore", () => {
     const stale = { ...running, pendingRestart: true };
     bridge.mutate.mockImplementationOnce(async (intent) => {
       statusListener?.(stale);
-      return applyMutation(makeState({ profiles: [p1, p2], activeId: "p1" }), intent);
+      return snap(
+        await applyMutation(makeState({ profiles: [p1, p2], activeId: "p1" }), intent),
+        ++mockRevision,
+      );
     });
     let resolveStart: ((value: ServiceStatus) => void) | undefined;
     bridge.start.mockImplementationOnce(
@@ -754,13 +776,15 @@ describe("useAppStore", () => {
       setUp("c1");
       // The canonical backend state after the failed write is the pre-write state.
       bridge.readState.mockResolvedValue(
-        makeState({
-          profiles: useAppStore.getState().profiles,
-          groups: useAppStore.getState().groups,
-          subscriptions: useAppStore.getState().subscriptions,
-          settings: DEFAULT_SETTINGS,
-          activeId: "c1",
-        }),
+        snap(
+          makeState({
+            profiles: useAppStore.getState().profiles,
+            groups: useAppStore.getState().groups,
+            subscriptions: useAppStore.getState().subscriptions,
+            settings: DEFAULT_SETTINGS,
+            activeId: "c1",
+          }),
+        ),
       );
       bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
       await expect(save(false)).rejects.toThrow();
@@ -842,7 +866,7 @@ describe("useAppStore", () => {
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
       // The backend committed the reorder; only the reply was lost.
       bridge.readState.mockResolvedValue(
-        makeState({ groups: [group("b"), group("c"), group("a")] }),
+        snap(makeState({ groups: [group("b"), group("c"), group("a")] })),
       );
       bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
 
@@ -865,7 +889,7 @@ describe("useAppStore", () => {
     });
 
     it("a reload only hydrates and never replays a mutation or a backup import", async () => {
-      bridge.readState.mockResolvedValue(makeState({ groups: threeGroups(), version: "1" }));
+      bridge.readState.mockResolvedValue(snap(makeState({ groups: threeGroups(), version: "1" })));
       await useAppStore.getState().hydrate();
       expect(bridge.mutate).not.toHaveBeenCalled();
       expect(bridge.importBackup).not.toHaveBeenCalled();
@@ -875,7 +899,7 @@ describe("useAppStore", () => {
     it("an explicit second reorder is a new dispatch, applied to the canonical state", async () => {
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
       bridge.readState.mockResolvedValue(
-        makeState({ groups: [group("b"), group("c"), group("a")] }),
+        snap(makeState({ groups: [group("b"), group("c"), group("a")] })),
       );
       bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
       await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("connection lost");
@@ -900,7 +924,7 @@ describe("useAppStore", () => {
         settings: DEFAULT_SETTINGS,
         activeId: null,
       });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [src] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [src] })));
       bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
       await expect(useAppStore.getState().cloneProfile("p1")).rejects.toThrow("connection lost");
 
@@ -920,7 +944,7 @@ describe("useAppStore", () => {
         ...makeState({ profiles: [p1], activeId: "p1" }),
         service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
       });
-      bridge.readState.mockResolvedValue(makeState({ groups: [group("imported")] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ groups: [group("imported")] })));
       bridge.importBackup.mockRejectedValueOnce(new Error("response lost"));
 
       await expect(
@@ -936,7 +960,7 @@ describe("useAppStore", () => {
 
     it("an ambiguous backup Merge re-reads canonical state and never re-dispatches the import", async () => {
       useAppStore.setState({ ...makeState(), toasts: [] });
-      bridge.readState.mockResolvedValue(makeState({ groups: [group("merged")] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ groups: [group("merged")] })));
       bridge.importBackup.mockRejectedValueOnce(new Error("response lost"));
 
       await expect(
@@ -950,8 +974,8 @@ describe("useAppStore", () => {
 
     it("a delayed re-read from a failed write does not overwrite a newer successful write", async () => {
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
-      let resolveStaleRead!: (state: AppState) => void;
-      const staleRead = new Promise<AppState>((resolve) => {
+      let resolveStaleRead!: (state: StateSnapshot) => void;
+      const staleRead = new Promise<StateSnapshot>((resolve) => {
         resolveStaleRead = resolve;
       });
       bridge.readState.mockImplementationOnce(() => staleRead);
@@ -964,7 +988,7 @@ describe("useAppStore", () => {
       await useAppStore.getState().reorderGroups(0, 2);
       const afterB = useAppStore.getState().groups.map((g) => g.id);
 
-      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      resolveStaleRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 0));
       await aFailure;
 
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(afterB);
@@ -973,13 +997,13 @@ describe("useAppStore", () => {
 
     it("when the newer write also fails, only its own re-read applies, not the older delayed one", async () => {
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
-      let resolveStaleRead!: (state: AppState) => void;
-      const staleRead = new Promise<AppState>((resolve) => {
+      let resolveStaleRead!: (state: StateSnapshot) => void;
+      const staleRead = new Promise<StateSnapshot>((resolve) => {
         resolveStaleRead = resolve;
       });
       bridge.readState.mockImplementationOnce(() => staleRead);
       bridge.readState.mockResolvedValueOnce(
-        makeState({ groups: [group("c"), group("a"), group("b")] }),
+        snap(makeState({ groups: [group("c"), group("a"), group("b")] }), 2),
       );
       bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
       bridge.mutate.mockRejectedValueOnce(new Error("lost B"));
@@ -991,7 +1015,7 @@ describe("useAppStore", () => {
       await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("lost B");
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
 
-      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      resolveStaleRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 1));
       await aFailure;
 
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
@@ -1007,8 +1031,8 @@ describe("useAppStore", () => {
       expect(push).not.toBeNull();
 
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
-      let resolveStaleRead!: (state: AppState) => void;
-      const staleRead = new Promise<AppState>((resolve) => {
+      let resolveStaleRead!: (state: StateSnapshot) => void;
+      const staleRead = new Promise<StateSnapshot>((resolve) => {
         resolveStaleRead = resolve;
       });
       bridge.readState.mockImplementationOnce(() => staleRead);
@@ -1024,7 +1048,7 @@ describe("useAppStore", () => {
       const fresh = makeVless({ meta: { id: "fresh", subId: "s1" } });
       const sub = makeSub({ id: "s1", count: 1 });
       bridge.readState.mockResolvedValueOnce(
-        makeState({ profiles: [fresh], subscriptions: [sub], groups: [group("g-main")] }),
+        snap(makeState({ profiles: [fresh], subscriptions: [sub], groups: [group("g-main")] }), 1),
       );
       (push as unknown as (info: SubAppliedEvent) => void)({
         subId: "s1",
@@ -1037,7 +1061,7 @@ describe("useAppStore", () => {
 
       // The delayed recovery snapshot must not replace the refreshed state,
       // and the original write failure still surfaces to its caller.
-      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      resolveStaleRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 0));
       await aFailure;
 
       expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["fresh"]);
@@ -1056,8 +1080,8 @@ describe("useAppStore", () => {
       // A write whose reply was lost may have committed; its recovery re-read
       // captures the pre-write groups pending while the assets push lands.
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
-      let resolveStaleRead!: (state: AppState) => void;
-      const staleRead = new Promise<AppState>((resolve) => {
+      let resolveStaleRead!: (state: StateSnapshot) => void;
+      const staleRead = new Promise<StateSnapshot>((resolve) => {
         resolveStaleRead = resolve;
       });
       bridge.readState.mockImplementationOnce(() => staleRead);
@@ -1070,7 +1094,7 @@ describe("useAppStore", () => {
       // The assets push re-reads canonical state — including the committed
       // reorder — and must apply all of it, not only assets/settings.
       bridge.readState.mockResolvedValueOnce(
-        makeState({ groups: [group("c"), group("a"), group("b")] }),
+        snap(makeState({ groups: [group("c"), group("a"), group("b")] }), 1),
       );
       (push as unknown as (info: AssetsUpdatedEvent) => void)({
         remarks: ["geoip.dat"],
@@ -1080,7 +1104,7 @@ describe("useAppStore", () => {
         expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
       });
 
-      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      resolveStaleRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 0));
       await aFailure;
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
     });
@@ -1095,8 +1119,8 @@ describe("useAppStore", () => {
       expect(push).not.toBeNull();
 
       useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
-      let resolveRead!: (state: AppState) => void;
-      const pendingRead = new Promise<AppState>((resolve) => {
+      let resolveRead!: (snapshot: StateSnapshot) => void;
+      const pendingRead = new Promise<StateSnapshot>((resolve) => {
         resolveRead = resolve;
       });
       bridge.readState.mockImplementationOnce(() => pendingRead);
@@ -1113,13 +1137,287 @@ describe("useAppStore", () => {
       const afterMutation = useAppStore.getState().groups.map((g) => g.id);
 
       // The stale assets snapshot (pre-mutation groups) must not restore them.
-      resolveRead(makeState({ groups: threeGroups() }));
+      resolveRead(snap(makeState({ groups: threeGroups() }), 0));
       await vi.waitFor(() => {
         expect(
           useAppStore.getState().recentActivity.some((e) => e.text.includes("geoip.dat")),
         ).toBe(true);
       });
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(afterMutation);
+    });
+  });
+
+  describe("snapshot ordering", () => {
+    const group = (id: string) => ({ id, name: id });
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const stateA = () =>
+      makeState({ groups: [group("a-renamed"), group("b"), group("c")], version: "1" });
+    const stateB = () =>
+      makeState({ groups: [group("a-renamed"), group("b-renamed"), group("c")], version: "1" });
+    const groupIds = () => useAppStore.getState().groups.map((g) => g.id);
+
+    it("two successful mutations completing in reverse order keep the newer snapshot", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }) });
+      const dA = deferred<StateSnapshot>();
+      const dB = deferred<StateSnapshot>();
+      bridge.mutate.mockImplementation((intent) =>
+        intent.kind === "renameGroup" && intent.id === "a" ? dA.promise : dB.promise,
+      );
+
+      const a = useAppStore.getState().renameGroup("a", "Alpha");
+      const b = useAppStore.getState().renameGroup("b", "Beta");
+
+      // B committed second on the backend but its reply lands first here.
+      dB.resolve(snap(stateB(), 2));
+      await b;
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+
+      dA.resolve(snap(stateA(), 1));
+      await a;
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+      expect(bridge.mutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("two successful mutations completing in order apply each snapshot", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }) });
+      const dA = deferred<StateSnapshot>();
+      const dB = deferred<StateSnapshot>();
+      bridge.mutate.mockImplementation((intent) =>
+        intent.kind === "renameGroup" && intent.id === "a" ? dA.promise : dB.promise,
+      );
+
+      const a = useAppStore.getState().renameGroup("a", "Alpha");
+      const b = useAppStore.getState().renameGroup("b", "Beta");
+
+      dA.resolve(snap(stateA(), 1));
+      await a;
+      expect(groupIds()).toEqual(["a-renamed", "b", "c"]);
+
+      dB.resolve(snap(stateB(), 2));
+      await b;
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+    });
+
+    it("a delayed hydrate read cannot overwrite a newer mutation snapshot", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }) });
+      const dHydrate = deferred<StateSnapshot>();
+      bridge.readState.mockImplementationOnce(() => dHydrate.promise);
+      const hydrating = useAppStore.getState().hydrate();
+
+      bridge.mutate.mockResolvedValueOnce(snap(stateB(), 2));
+      await useAppStore.getState().renameGroup("b", "Beta");
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+
+      dHydrate.resolve(snap(makeState({ groups: [group("hydrated")], version: "1" }), 1));
+      await hydrating;
+
+      expect(useAppStore.getState().hydrated).toBe(true);
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+      // The stale hydrate snapshot must not drive a wholesale migration write.
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+    });
+
+    it("a delayed daemon-push read cannot overwrite a newer mutation snapshot", async () => {
+      let push: ((info: SubAppliedEvent) => void) | null = null;
+      bridge.onSubApplied.mockImplementation((cb) => {
+        push = cb;
+        return () => {};
+      });
+      bridge.readState.mockResolvedValueOnce(snap(makeState({ version: "1" }), 0));
+      await useAppStore.getState().hydrate();
+      expect(push).not.toBeNull();
+
+      const dPush = deferred<StateSnapshot>();
+      bridge.readState.mockImplementationOnce(() => dPush.promise);
+      (push as unknown as (info: SubAppliedEvent) => void)({
+        subId: "s1",
+        remarks: "Sub",
+        count: 1,
+      });
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(2));
+
+      bridge.mutate.mockResolvedValueOnce(snap(stateB(), 2));
+      await useAppStore.getState().renameGroup("b", "Beta");
+
+      dPush.resolve(snap(stateA(), 1));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+    });
+
+    it("a backup import completing after a newer mutation does not overwrite it", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }), toasts: [] });
+      const dImport = deferred<Awaited<ReturnType<Bridge["importBackup"]>>>();
+      bridge.importBackup.mockImplementationOnce(() => dImport.promise);
+      const importing = useAppStore.getState().importBackup(JSON.stringify(makeState()), "merge");
+
+      bridge.mutate.mockResolvedValueOnce(snap(stateB(), 3));
+      await useAppStore.getState().renameGroup("b", "Beta");
+
+      dImport.resolve({
+        state: stateA(),
+        skippedProfiles: 0,
+        revision: 2,
+      });
+      await importing;
+
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+      expect(bridge.importBackup).toHaveBeenCalledTimes(1);
+    });
+
+    it("a backup import completing last with the newest revision applies", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }), toasts: [] });
+      const dImport = deferred<Awaited<ReturnType<Bridge["importBackup"]>>>();
+      bridge.importBackup.mockImplementationOnce(() => dImport.promise);
+      const importing = useAppStore.getState().importBackup(JSON.stringify(makeState()), "merge");
+
+      bridge.mutate.mockResolvedValueOnce(snap(stateA(), 2));
+      await useAppStore.getState().renameGroup("a", "Alpha");
+      expect(groupIds()).toEqual(["a-renamed", "b", "c"]);
+
+      dImport.resolve({
+        state: stateB(),
+        skippedProfiles: 0,
+        revision: 3,
+      });
+      await importing;
+
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+      expect(bridge.importBackup).toHaveBeenCalledTimes(1);
+    });
+
+    it("failed-write re-read, successful write and hydrate racing keep the newest generation only", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }), toasts: [] });
+      const dReRead = deferred<StateSnapshot>();
+      const dHydrate = deferred<StateSnapshot>();
+      bridge.readState.mockImplementationOnce(() => dReRead.promise);
+      bridge.readState.mockImplementationOnce(() => dHydrate.promise);
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+
+      const a = useAppStore.getState().renameGroup("a", "Alpha");
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
+
+      const hydrating = useAppStore.getState().hydrate();
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(2));
+
+      bridge.mutate.mockResolvedValueOnce(snap(stateB(), 2));
+      await useAppStore.getState().renameGroup("b", "Beta");
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+
+      dReRead.resolve(snap(stateA(), 1));
+      await aFailure;
+      dHydrate.resolve(snap(makeState({ groups: [group("hydrated")], version: "1" }), 1));
+      await hydrating;
+
+      expect(useAppStore.getState().hydrated).toBe(true);
+      expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
+      // A (failed), B (successful): no replay, no hydrate migration write.
+      expect(bridge.mutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("a dropped stale mutate result does not drive resolveGroup's answer", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }) });
+      const dA = deferred<StateSnapshot>();
+      const dB = deferred<StateSnapshot>();
+      bridge.mutate
+        .mockImplementationOnce(() => dA.promise)
+        .mockImplementationOnce(() => dB.promise);
+
+      const a = useAppStore.getState().resolveGroup({ newName: "Alpha" }, "Alpha");
+      const b = useAppStore.getState().resolveGroup({ newName: "Beta" }, "Beta");
+
+      dB.resolve(snap(makeState({ groups: [{ id: "g-b", name: "Beta" }], version: "1" }), 2));
+      await b;
+      dA.resolve(snap(makeState({ groups: [{ id: "g-a", name: "Alpha" }], version: "1" }), 1));
+
+      // The stale snapshot was dropped, so the answer comes from the slice the
+      // store actually holds (Beta's generation), which has no Alpha group.
+      expect(await a).toBe("g-main");
+      expect(groupIds()).toEqual(["g-b"]);
+    });
+
+    it("a stale subscription-apply snapshot does not drive the update toast", async () => {
+      const sub = makeSub({ id: "s1", remarks: "Sub", count: 1 });
+      useAppStore.setState({
+        ...makeState({ subscriptions: [sub], version: "1" }),
+        toasts: [],
+      });
+      const dApply = deferred<StateSnapshot>();
+      bridge.applySubscription.mockImplementationOnce(() => dApply.promise);
+      const updating = useAppStore.getState().updateSub("s1");
+      await vi.waitFor(() => expect(bridge.applySubscription).toHaveBeenCalledTimes(1));
+
+      // A newer mutation (count 7) lands while the fetch-bound apply is out.
+      bridge.mutate.mockResolvedValueOnce(
+        snap(makeState({ subscriptions: [{ ...sub, count: 7 }], version: "1" }), 2),
+      );
+      await useAppStore.getState().renameGroup("a", "Alpha");
+
+      dApply.resolve(snap(makeState({ subscriptions: [{ ...sub, count: 99 }], version: "1" }), 1));
+      await updating;
+
+      expect(useAppStore.getState().subscriptions[0].count).toBe(7);
+      const toasts = useAppStore.getState().toasts.map((t) => t.msg);
+      expect(toasts).toContain("Sub: 7 profiles");
+      expect(toasts).not.toContain("Sub: 99 profiles");
+    });
+
+    it("a superseded hydrate does not prune stored diagnostics of newer profiles", async () => {
+      const storageKey = "kasumi-proxy.test-results.v2";
+      const store = new Map<string, string>();
+      Object.defineProperty(globalThis, "localStorage", {
+        value: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => store.set(k, String(v)),
+          removeItem: (k: string) => store.delete(k),
+          clear: () => store.clear(),
+          key: (i: number) => [...store.keys()][i] ?? null,
+          get length() {
+            return store.size;
+          },
+        } as Storage,
+        configurable: true,
+        writable: true,
+      });
+      const measurement = { ping: 42, speed: null, pingMeasuredAt: 1000, speedMeasuredAt: null };
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({ v: 2, results: { new1: measurement, old1: measurement } }),
+      );
+      try {
+        useAppStore.setState({ ...makeState({ version: "1" }) });
+        const dHydrate = deferred<StateSnapshot>();
+        bridge.readState.mockImplementationOnce(() => dHydrate.promise);
+        const hydrating = useAppStore.getState().hydrate();
+
+        const newProfile = makeVless({ meta: { id: "new1" } });
+        bridge.mutate.mockResolvedValueOnce(
+          snap(makeState({ profiles: [newProfile], version: "1" }), 2),
+        );
+        await useAppStore.getState().renameGroup("a", "Alpha");
+
+        const oldProfile = makeVless({ meta: { id: "old1" } });
+        dHydrate.resolve(snap(makeState({ profiles: [oldProfile], version: "1" }), 1));
+        await hydrating;
+
+        expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["new1"]);
+        expect(useAppStore.getState().testResults.new1?.ping).toBe(42);
+        const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
+          results: Record<string, unknown>;
+        };
+        expect(Object.keys(stored.results).sort()).toEqual(["new1", "old1"]);
+      } finally {
+        localStorage.removeItem(storageKey);
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      }
     });
   });
 
@@ -1169,8 +1467,9 @@ describe("useAppStore", () => {
   it("restoring says how many profiles the backend left out", async () => {
     useAppStore.setState({ ...makeState(), toasts: [] });
     bridge.importBackup.mockResolvedValueOnce({
-      state: { ...makeState(), schemaVersion: SCHEMA_VERSION },
+      state: makeState(),
       skippedProfiles: 2,
+      revision: 1,
     });
     await useAppStore.getState().importBackup(JSON.stringify(makeState()), "merge");
     expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual(["Skipped 2 invalid profiles"]);
@@ -1379,7 +1678,7 @@ describe("useAppStore", () => {
     });
     const p1 = makeVless({ meta: { id: "p1" } });
     const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
-    bridge.readState.mockResolvedValue(makeState({ profiles: [p1], activeId: "p1" }));
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
     bridge.status.mockResolvedValue(running);
     await useAppStore.getState().hydrate();
     expect(useAppStore.getState().testResults.p1?.ping ?? null).toBeNull();
@@ -1403,7 +1702,7 @@ describe("useAppStore", () => {
       });
       const p1 = makeVless({ meta: { id: "p1" } });
       const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1], activeId: "p1" }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
       bridge.status.mockResolvedValue(running);
       await useAppStore.getState().hydrate();
       useAppStore.setState({
@@ -1443,7 +1742,7 @@ describe("useAppStore", () => {
       });
       const p1 = makeVless({ meta: { id: "p1" } });
       const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1], activeId: "p1" }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
       bridge.status.mockResolvedValue(running);
       await useAppStore.getState().hydrate();
       useAppStore.setState({
@@ -1550,7 +1849,7 @@ describe("useAppStore", () => {
       activeId: null,
     });
     bridge.applySubscription.mockResolvedValue(
-      makeState({ subscriptions: [{ ...sub, lastError: "invalid profile filter" }] }),
+      snap(makeState({ subscriptions: [{ ...sub, lastError: "invalid profile filter" }] })),
     );
 
     await useAppStore.getState().updateSub("s1");
@@ -1582,11 +1881,13 @@ describe("useAppStore", () => {
     // The backend returns the post-apply state (it ran fetch + map + dedup + apply
     // and already restarted the active data-path if needed).
     bridge.applySubscription.mockResolvedValue(
-      makeState({
-        profiles: [newActive, newB],
-        subscriptions: [{ ...sub, count: 2, lastError: null }],
-        activeId: "new-active",
-      }),
+      snap(
+        makeState({
+          profiles: [newActive, newB],
+          subscriptions: [{ ...sub, count: 2, lastError: null }],
+          activeId: "new-active",
+        }),
+      ),
     );
 
     await useAppStore.getState().updateSub("s1");
@@ -1613,7 +1914,7 @@ describe("useAppStore", () => {
     const sub = makeSub({ id: "s1", remarks: "Cached sub", count: 1 });
     const fresh = makeVless({ meta: { id: "fresh", remarks: "Fresh", subId: "s1" } });
     bridge.readState.mockResolvedValue(
-      makeState({ profiles: [fresh], subscriptions: [sub], activeId: "fresh" }),
+      snap(makeState({ profiles: [fresh], subscriptions: [sub], activeId: "fresh" })),
     );
 
     (push as unknown as (info: SubAppliedEvent) => void)({
@@ -1642,7 +1943,7 @@ describe("useAppStore", () => {
 
     // The daemon refreshed the geo assets headlessly and stamped lastUpdated.
     const asset = makeAsset({ id: "a1", remarks: "geoip.dat", lastUpdated: 1234 });
-    bridge.readState.mockResolvedValue(makeState({ assetFiles: [asset] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ assetFiles: [asset] })));
 
     (push as unknown as (info: AssetsUpdatedEvent) => void)({
       remarks: ["geoip.dat"],
@@ -1667,7 +1968,7 @@ describe("useAppStore", () => {
     it("toggleService start pushes serviceStarted activity", async () => {
       const profile = makeVless({ meta: { id: "p1", remarks: "MyNode" } });
       bridge.readState.mockResolvedValue(
-        makeState({ profiles: [profile], activeId: profile.meta.id }),
+        snap(makeState({ profiles: [profile], activeId: profile.meta.id })),
       );
       await useAppStore.getState().hydrate();
 
@@ -1684,7 +1985,7 @@ describe("useAppStore", () => {
     it("toggleService stop pushes serviceStopped activity", async () => {
       const profile = makeVless({ meta: { id: "p1", remarks: "MyNode" } });
       bridge.readState.mockResolvedValue(
-        makeState({ profiles: [profile], activeId: profile.meta.id }),
+        snap(makeState({ profiles: [profile], activeId: profile.meta.id })),
       );
       bridge.status.mockResolvedValue({
         ...DEFAULT_STATUS,
@@ -1713,12 +2014,14 @@ describe("useAppStore", () => {
 
     it("updateSub pushes subUpdated activity on success", async () => {
       const sub = makeSub({ id: "s1", remarks: "MySub" });
-      bridge.readState.mockResolvedValue(makeState({ subscriptions: [sub] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
       bridge.applySubscription.mockResolvedValue(
-        makeState({
-          profiles: [makeVless({ meta: { id: "p1", subId: "s1" } })],
-          subscriptions: [{ ...sub, count: 1 }],
-        }),
+        snap(
+          makeState({
+            profiles: [makeVless({ meta: { id: "p1", subId: "s1" } })],
+            subscriptions: [{ ...sub, count: 1 }],
+          }),
+        ),
       );
       await useAppStore.getState().hydrate();
 
@@ -1733,7 +2036,7 @@ describe("useAppStore", () => {
       const best = makeVless({ meta: { id: "p1", remarks: "FastNode" } });
       const slow = makeVless({ meta: { id: "p2", remarks: "SlowNode" } });
       bridge.readState.mockResolvedValue(
-        makeState({ profiles: [best, slow], activeId: best.meta.id }),
+        snap(makeState({ profiles: [best, slow], activeId: best.meta.id })),
       );
       await useAppStore.getState().hydrate();
       useAppStore.setState({
@@ -1775,7 +2078,7 @@ describe("useAppStore", () => {
 
     it("speedTestAll pushes speedTestComplete activity", async () => {
       const profile = makeVless({ meta: { id: "p1" } });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [profile] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [profile] })));
       bridge.speedTestAll = vi.fn(async () => ({ [profile.meta.id]: 5_000_000 }));
       await useAppStore.getState().hydrate();
 
@@ -1788,7 +2091,7 @@ describe("useAppStore", () => {
 
     it("speedTestAll toasts about speed, not ping", async () => {
       const profile = makeVless({ meta: { id: "p1" } });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [profile] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [profile] })));
       bridge.speedTestAll = vi.fn(async () => ({ [profile.meta.id]: 5_000_000 }));
       await useAppStore.getState().hydrate();
       useAppStore.setState({ toasts: [] });
@@ -1802,7 +2105,7 @@ describe("useAppStore", () => {
     it("removeUnreachable pushes unreachableRemoved activity", async () => {
       const dead = makeVless({ meta: { id: "p1" } });
       const alive = makeVless({ meta: { id: "p2" } });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [dead, alive] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [dead, alive] })));
       await useAppStore.getState().hydrate();
       useAppStore.setState({
         testResults: {
@@ -1828,7 +2131,7 @@ describe("useAppStore", () => {
     it("removeUnreachable deletes the -1 ids and keeps survivors' test results", async () => {
       const dead = makeVless({ meta: { id: "p1" } });
       const alive = makeVless({ meta: { id: "p2" } });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [dead, alive] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [dead, alive] })));
       await useAppStore.getState().hydrate();
       useAppStore.setState({
         testResults: {
@@ -1854,7 +2157,7 @@ describe("useAppStore", () => {
       // so the store removes by id; the canonical echo only prunes the dropped id.
       bridge.mutate.mockImplementationOnce(async (intent) => {
         expect(intent).toEqual({ kind: "removeProfiles", ids: ["p1"] });
-        return makeState({ profiles: [makeVless({ meta: { id: "p2" } })] });
+        return snap(makeState({ profiles: [makeVless({ meta: { id: "p2" } })] }), ++mockRevision);
       });
 
       await useAppStore.getState().removeUnreachable();
@@ -1874,7 +2177,7 @@ describe("useAppStore", () => {
         meta: { id: "p2", remarks: "Node" },
         endpoint: { address: "1.2.3.4", port: 443 },
       });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [a, b] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [a, b] })));
       await useAppStore.getState().hydrate();
 
       await useAppStore.getState().removeDuplicates();
@@ -1886,7 +2189,7 @@ describe("useAppStore", () => {
 
     it("downloadAsset pushes assetDownloaded activity on success", async () => {
       const asset = makeAsset({ id: "a1", remarks: "geoip.dat" });
-      bridge.readState.mockResolvedValue(makeState({ assetFiles: [asset] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ assetFiles: [asset] })));
       bridge.downloadAsset.mockResolvedValue({ ok: true });
       await useAppStore.getState().hydrate();
 
@@ -1920,7 +2223,7 @@ describe("useAppStore", () => {
       seenAt: "2026-10-13T00:00:00Z",
     };
     bridge.readState.mockResolvedValue(
-      makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [pending] })] }),
+      snap(makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [pending] })] })),
     );
     await useAppStore.getState().hydrate();
 
@@ -1941,7 +2244,7 @@ describe("useAppStore", () => {
   });
 
   it("importRoutingLink sends the intent and adds the group route", async () => {
-    bridge.readState.mockResolvedValue(makeState());
+    bridge.readState.mockResolvedValue(snap(makeState()));
     await useAppStore.getState().hydrate();
     const routing = {
       name: "Pasted",
@@ -1967,7 +2270,7 @@ describe("useAppStore", () => {
   });
 
   it("a Happ routing profile comes in as a route package and reuses an identical block", async () => {
-    bridge.readState.mockResolvedValue(makeState());
+    bridge.readState.mockResolvedValue(snap(makeState()));
     await useAppStore.getState().hydrate();
     const pkg = await routingPackage(SCANNED);
 
@@ -2000,7 +2303,7 @@ describe("useAppStore", () => {
       rules: pkg.blocks[0].rules.map((r, i) => ({ ...r, id: `p${i}` })),
       sourceSubId: "s1",
     };
-    bridge.readState.mockResolvedValue(makeState({ ruleBlocks: [provider] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ ruleBlocks: [provider] })));
     await useAppStore.getState().hydrate();
 
     const id = await useAppStore.getState().importRoutePackage(pkg);
@@ -2021,7 +2324,7 @@ describe("useAppStore", () => {
       seenAt: "2026-10-13T00:00:00Z",
     };
     bridge.readState.mockResolvedValue(
-      makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [ask] })] }),
+      snap(makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [ask] })] })),
     );
     await useAppStore.getState().hydrate();
 
@@ -2040,21 +2343,21 @@ describe("useAppStore", () => {
       seenAt: "2026-10-13T00:00:00Z",
     };
     bridge.readState.mockResolvedValue(
-      makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [ask] })] }),
+      snap(makeState({ subscriptions: [makeSub({ id: "s1", pendingChanges: [ask] })] })),
     );
     await useAppStore.getState().hydrate();
 
     await useAppStore.getState().resolveSubChange("s1", ["d-configs"], true);
     const i = bridge.mutate.mock.calls.findIndex(([x]) => x.kind === "resolveSubChange");
     const written = await bridge.mutate.mock.results[i].value;
-    expect(written.subscriptions[0].allowProviderConfigs).toBe(true);
+    expect(written.state.subscriptions[0].allowProviderConfigs).toBe(true);
     await vi.waitFor(() => expect(bridge.applySubscription).toHaveBeenCalledWith("s1"));
   });
 
   it("an edit saves only what the user changed since the sheet opened", async () => {
     const opened = makeSub({ id: "s1", remarks: "Old Title", autoUpdate: false });
     const fetched = { ...opened, remarks: "New Title", autoUpdate: true };
-    bridge.readState.mockResolvedValue(makeState({ subscriptions: [fetched] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [fetched] })));
     await useAppStore.getState().hydrate();
 
     await useAppStore
@@ -2085,7 +2388,7 @@ describe("useAppStore", () => {
       warnings: [{ kind: "legacyParser" as const }],
       pendingChanges: [ask],
     };
-    bridge.readState.mockResolvedValue(makeState({ subscriptions: [fetched] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [fetched] })));
     await useAppStore.getState().hydrate();
 
     await useAppStore.getState().upsertSub({ ...before, filter: "DE" });
@@ -2104,7 +2407,7 @@ describe("useAppStore", () => {
       ...makeSub({ id: "s1", lastError: "HTTP 404" }),
       lastErrorKind: { kind: "http" as const, status: 404 },
     };
-    bridge.readState.mockResolvedValue(makeState({ subscriptions: [sub] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
     await useAppStore.getState().hydrate();
     bridge.applySubscription.mockRejectedValue(new Error("socket closed"));
 
@@ -2124,7 +2427,7 @@ describe("useAppStore", () => {
     ["errorSaveFailed", "could not save the subscription error"],
   ] as const)("updateSub does not record a %s failure against the subscription", async (code, message) => {
     const sub = makeSub({ id: "s1", remarks: "QuietSub", lastError: "HTTP 404" });
-    bridge.readState.mockResolvedValue(makeState({ subscriptions: [sub] }));
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
     await useAppStore.getState().hydrate();
     useAppStore.setState({ toasts: [], recentActivity: [] });
     bridge.mutate.mockClear();
@@ -2150,13 +2453,15 @@ describe("useAppStore", () => {
 
   it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
     bridge.readState.mockResolvedValue(
-      makeState({
-        groups: [
-          { id: "g-main", name: "Main" },
-          { id: "g-prov", name: "Provider" },
-        ],
-        subscriptions: [makeSub({ id: "s1" })],
-      }),
+      snap(
+        makeState({
+          groups: [
+            { id: "g-main", name: "Main" },
+            { id: "g-prov", name: "Provider" },
+          ],
+          subscriptions: [makeSub({ id: "s1" })],
+        }),
+      ),
     );
     await useAppStore.getState().hydrate();
 
@@ -2221,12 +2526,14 @@ describe("useAppStore", () => {
       blocks: [{ blockId: "b-other", enabled: true }],
     };
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [p1],
-        activeId: "p1",
-        ruleBlocks: [bUsed, bOther],
-        routes: [rDefault, rWork],
-      }),
+      snap(
+        makeState({
+          profiles: [p1],
+          activeId: "p1",
+          ruleBlocks: [bUsed, bOther],
+          routes: [rDefault, rWork],
+        }),
+      ),
     );
     bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
     await useAppStore.getState().hydrate();
@@ -2301,11 +2608,13 @@ describe("useAppStore", () => {
     const ownedGroup = { id: "gs", name: "Sub", subId: "s1" };
     const p1 = makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } });
     bridge.readState.mockResolvedValue(
-      makeState({
-        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
-        subscriptions: [sub],
-        profiles: [p1],
-      }),
+      snap(
+        makeState({
+          groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+          subscriptions: [sub],
+          profiles: [p1],
+        }),
+      ),
     );
     await useAppStore.getState().hydrate();
     expect(await bridge.subOwnership("s1")).toEqual({
@@ -2319,11 +2628,13 @@ describe("useAppStore", () => {
 
     // Re-hydrate and delete with deleteGroup: true.
     bridge.readState.mockResolvedValue(
-      makeState({
-        groups: [{ id: "g-main", name: "Main" }, ownedGroup],
-        subscriptions: [sub],
-        profiles: [p1],
-      }),
+      snap(
+        makeState({
+          groups: [{ id: "g-main", name: "Main" }, ownedGroup],
+          subscriptions: [sub],
+          profiles: [p1],
+        }),
+      ),
     );
     await useAppStore.getState().hydrate();
     await useAppStore.getState().removeSub("s1", true);
@@ -2339,14 +2650,16 @@ describe("useAppStore", () => {
       meta: { id: "c1", remarks: "Prov", groupId: "gs", subId: "s1", coreType: null, via: null },
     };
     bridge.readState.mockResolvedValue(
-      makeState({
-        groups: [
-          { id: "g-main", name: "Main" },
-          { id: "gs", name: "Sub", subId: "s1" },
-        ],
-        subscriptions: [sub],
-        profiles: [prov],
-      }),
+      snap(
+        makeState({
+          groups: [
+            { id: "g-main", name: "Main" },
+            { id: "gs", name: "Sub", subId: "s1" },
+          ],
+          subscriptions: [sub],
+          profiles: [prov],
+        }),
+      ),
     );
     await useAppStore.getState().hydrate();
     expect(await bridge.subOwnership("s1")).toMatchObject({ providerConfigCount: 1 });
@@ -2391,12 +2704,14 @@ describe("useAppStore", () => {
     };
 
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [p1],
-        ruleBlocks: [bOther],
-        routes: [rDefault, rOther],
-        activeId: "p1",
-      }),
+      snap(
+        makeState({
+          profiles: [p1],
+          ruleBlocks: [bOther],
+          routes: [rDefault, rOther],
+          activeId: "p1",
+        }),
+      ),
     );
     bridge.status.mockResolvedValue({
       ...DEFAULT_STATUS,
@@ -2482,12 +2797,14 @@ describe("useAppStore", () => {
     };
 
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [p1],
-        ruleBlocks: [bOther, bWork],
-        routes: [rDefault, rOther, rWork],
-        activeId: "p1",
-      }),
+      snap(
+        makeState({
+          profiles: [p1],
+          ruleBlocks: [bOther, bWork],
+          routes: [rDefault, rOther, rWork],
+          activeId: "p1",
+        }),
+      ),
     );
     bridge.status.mockResolvedValue({
       ...DEFAULT_STATUS,
@@ -2651,7 +2968,7 @@ describe("useAppStore", () => {
       service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
     });
     // The save returns the state it produced: p1 is still there, still running.
-    bridge.mutate.mockResolvedValue(makeState({ profiles: [p1], activeId: null }));
+    bridge.mutate.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: null })));
     bridge.start.mockClear();
     bridge.stop.mockClear();
 
@@ -2685,12 +3002,14 @@ describe("useAppStore", () => {
     };
 
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [p1],
-        ruleBlocks: [bWork],
-        routes: [rDefault],
-        activeId: "p1",
-      }),
+      snap(
+        makeState({
+          profiles: [p1],
+          ruleBlocks: [bWork],
+          routes: [rDefault],
+          activeId: "p1",
+        }),
+      ),
     );
     bridge.status.mockResolvedValue({
       ...DEFAULT_STATUS,
@@ -2753,22 +3072,24 @@ describe("useAppStore", () => {
     const p8 = makeVless({ meta: { id: "p8", groupId: "g-main", subId: "s-missing" } });
     const p9 = makeVless({ meta: { id: "p9", groupId: "g-main", subId: null } });
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [p1, p2, p3, p4, p5, p6, p7, p8, p9],
-        groups: [
-          { id: "g-main", name: "Main" },
-          { id: "g2", name: "Manual" },
-          { id: "gs1", name: "Sub 1", subId: "s1" },
-          { id: "gs1-alt", name: "Sub 1 Alt", subId: "s1" },
-          { id: "gs2", name: "Sub 2", subId: "s2" },
-        ],
-        subscriptions: [
-          makeSub({ id: "s1", groupId: "gs1" }),
-          makeSub({ id: "s2", groupId: "gs2" }),
-          makeSub({ id: "s-none", groupId: null }),
-          makeSub({ id: "s-manual", groupId: "g2" }),
-        ],
-      }),
+      snap(
+        makeState({
+          profiles: [p1, p2, p3, p4, p5, p6, p7, p8, p9],
+          groups: [
+            { id: "g-main", name: "Main" },
+            { id: "g2", name: "Manual" },
+            { id: "gs1", name: "Sub 1", subId: "s1" },
+            { id: "gs1-alt", name: "Sub 1 Alt", subId: "s1" },
+            { id: "gs2", name: "Sub 2", subId: "s2" },
+          ],
+          subscriptions: [
+            makeSub({ id: "s1", groupId: "gs1" }),
+            makeSub({ id: "s2", groupId: "gs2" }),
+            makeSub({ id: "s-none", groupId: null }),
+            makeSub({ id: "s-manual", groupId: "g2" }),
+          ],
+        }),
+      ),
     );
     await useAppStore.getState().hydrate();
 
@@ -3086,16 +3407,18 @@ describe("useAppStore", () => {
     bridge.status.mockResolvedValue(runningStatus("p1"));
     // The canonical backend state after the failed write is the pre-write state.
     bridge.readState.mockResolvedValue(
-      makeState({
-        profiles: [runningOwned],
-        groups: [
-          { id: "g-main", name: "Main" },
-          { id: "gs1", name: "Sub 1", subId: "s1" },
-        ],
-        subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
-        settings: DEFAULT_SETTINGS,
-        activeId: "p1",
-      }),
+      snap(
+        makeState({
+          profiles: [runningOwned],
+          groups: [
+            { id: "g-main", name: "Main" },
+            { id: "gs1", name: "Sub 1", subId: "s1" },
+          ],
+          subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+          settings: DEFAULT_SETTINGS,
+          activeId: "p1",
+        }),
+      ),
     );
     bridge.mutate.mockRejectedValueOnce(new Error("write failed"));
 
@@ -3147,15 +3470,17 @@ describe("useAppStore", () => {
     });
     bridge.status.mockResolvedValue(runningStatus("p1"));
     bridge.mutate.mockResolvedValueOnce(
-      makeState({
-        profiles: [],
-        groups: [
-          { id: "g-main", name: "Main" },
-          { id: "gs1", name: "Sub 1" },
-        ],
-        subscriptions: [],
-        activeId: null,
-      }),
+      snap(
+        makeState({
+          profiles: [],
+          groups: [
+            { id: "g-main", name: "Main" },
+            { id: "gs1", name: "Sub 1" },
+          ],
+          subscriptions: [],
+          activeId: null,
+        }),
+      ),
     );
 
     await useAppStore.getState().removeSub("s1");
@@ -3218,7 +3543,7 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       await useAppStore.getState().hydrate();
 
@@ -3254,7 +3579,7 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       await useAppStore.getState().hydrate();
 
@@ -3268,7 +3593,7 @@ describe("useAppStore", () => {
     it("a corrupt value restores nothing and does not throw", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       localStorage.setItem(STORAGE_KEY, "{not json");
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       await expect(useAppStore.getState().hydrate()).resolves.toBeUndefined();
 
@@ -3297,7 +3622,7 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       await useAppStore.getState().hydrate();
 
@@ -3323,7 +3648,7 @@ describe("useAppStore", () => {
       bridge.readState.mockImplementation(
         () =>
           new Promise((resolve) => {
-            release = () => resolve(makeState({ profiles: [p1, p2], activeId: "p1" }));
+            release = () => resolve(snap(makeState({ profiles: [p1, p2], activeId: "p1" })));
           }),
       );
 
@@ -3341,7 +3666,7 @@ describe("useAppStore", () => {
 
     it("storage failure keeps the in-session results working", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       const originalSetItem = localStorage.setItem;
       localStorage.setItem = () => {
         throw new Error("quota exceeded");
@@ -3371,7 +3696,7 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       await useAppStore.getState().hydrate();
 
       bridge.speedTest.mockResolvedValueOnce(5_000_000);
@@ -3385,7 +3710,7 @@ describe("useAppStore", () => {
       expect(afterSpeed?.speedRestored).toBe(false);
       expect(afterSpeed?.speedMeasuredAt).toEqual(expect.any(Number));
 
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       await useAppStore.getState().hydrate();
       const reloaded = useAppStore.getState().testResults.p1;
       expect(reloaded?.pingMeasuredAt).toBe(pingMeasuredAt);
@@ -3406,7 +3731,7 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       await useAppStore.getState().hydrate();
 
@@ -3443,7 +3768,7 @@ describe("useAppStore", () => {
         },
       });
       localStorage.setItem(v1Key, v1Payload);
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
 
       const originalSetItem = localStorage.setItem;
       localStorage.setItem = (key: string, value: string) => {
@@ -3468,7 +3793,7 @@ describe("useAppStore", () => {
         localStorage.setItem = originalSetItem;
       }
 
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       await useAppStore.getState().hydrate();
 
       expect(localStorage.getItem(v1Key)).toBeNull();
@@ -3499,13 +3824,13 @@ describe("useAppStore", () => {
           },
         }),
       );
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1, p2] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2] })));
       await useAppStore.getState().hydrate();
 
       bridge.ping.mockResolvedValueOnce(0);
       await useAppStore.getState().testProfile("p1", "tcpPing");
 
-      bridge.readState.mockResolvedValue(makeState({ profiles: [p1, p2] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2] })));
       await useAppStore.getState().hydrate();
 
       expect(useAppStore.getState().testResults.p2).toEqual({
@@ -3548,11 +3873,11 @@ describe("useAppStore", () => {
         };
       }
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, results }));
-      bridge.readState.mockResolvedValue(makeState({ profiles: allProfiles }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: allProfiles })));
       await useAppStore.getState().hydrate();
       expect(useAppStore.getState().testResults.q?.ping).toBe(10);
 
-      bridge.readState.mockResolvedValue(makeState({ profiles: [q, n] }));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [q, n] })));
       (push as unknown as (info: SubAppliedEvent) => void)({
         subId: "s1",
         remarks: "Sub",

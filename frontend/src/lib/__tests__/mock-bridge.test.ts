@@ -12,34 +12,51 @@ import {
   resolveRouteAssignments,
 } from "../kasumi-wasm";
 import { mockBridge } from "../mock-bridge";
+
+const mutateState = async (intent: Parameters<typeof mockBridge.mutate>[0]) =>
+  (await mockBridge.mutate(intent)).state;
+
 import { emptyProfile, type ProfileOf } from "../profile-utils";
 
 const flat = { protocol: "trojan", id: "t1", remarks: "Home", address: "ex.com", port: 443 };
 
 /** The mock's state as a backup, with `profiles` in their place. */
 async function backupWith(profiles: unknown[]): Promise<AppState_Serialize> {
-  return { ...(await mockBridge.readState()), profiles: profiles as Profile[], schemaVersion: 0 };
+  return {
+    ...(await mockBridge.readState()).state,
+    profiles: profiles as Profile[],
+    schemaVersion: 0,
+  };
 }
 
 describe("mockBridge", () => {
+  it("advances the snapshot revision on every write", async () => {
+    const first = await mockBridge.readState();
+    await mockBridge.mutate({ kind: "ensureGroup", id: "g-rev", name: "Rev", subId: null });
+    const second = await mockBridge.readState();
+    expect(second.revision).toBe(first.revision + 1);
+    const restored = await mockBridge.importBackup(await backupWith([]), "merge");
+    expect(restored.revision).toBe(second.revision + 1);
+  });
+
   it("reads back a backup exported from it", async () => {
     const text = await (await mockBridge.exportBackup()).text();
     const parsed = AppStateSchema.safeParse(JSON.parse(text));
     expect(parsed.success).toBe(true);
-    const backup = await backupWith((await mockBridge.readState()).profiles);
+    const backup = await backupWith((await mockBridge.readState()).state.profiles);
     const restored = await mockBridge.importBackup(backup, "merge");
     expect(restored.skippedProfiles).toBe(0);
   });
 
   it("leaves out and counts a profile it would have to migrate", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     const restored = await mockBridge.importBackup(await backupWith([flat]), "merge");
     expect(restored.skippedProfiles).toBe(1);
     expect(restored.state.profiles).toEqual(before.profiles);
   });
 
   it("applies an import intent the way the backend does, dropping a stale profile", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
       const validNew: ProfileOf<"vless"> = {
@@ -49,12 +66,12 @@ describe("mockBridge", () => {
         uuid: "u-valid-new",
       };
       const incoming = await backupWith([flat, validNew]);
-      const next = await mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" });
+      const next = await mutateState({ kind: "importBackup", incoming, mode: "merge" });
       expect(next.profiles.some((p) => p.meta.id === "valid-new")).toBe(true);
       expect(next.profiles.some((p) => p.meta.id === "t1")).toBe(false);
       expect(next.profiles).toHaveLength(before.profiles.length + 1);
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -62,30 +79,30 @@ describe("mockBridge", () => {
   });
 
   it("refuses a backup written by a newer schema", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     const incoming = { ...(await backupWith([])), schemaVersion: SCHEMA_VERSION + 1 };
-    await expect(
-      mockBridge.mutate({ kind: "importBackup", incoming, mode: "merge" }),
-    ).rejects.toThrow("newer app version");
-    expect((await mockBridge.readState()).profiles).toEqual(before.profiles);
+    await expect(mutateState({ kind: "importBackup", incoming, mode: "merge" })).rejects.toThrow(
+      "newer app version",
+    );
+    expect((await mockBridge.readState()).state.profiles).toEqual(before.profiles);
   });
 
   it("lets two overlapping mutations both land", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const [first, second] = await Promise.all([
-        mockBridge.mutate({ kind: "ensureGroup", id: "g-one", name: "One", subId: null }),
-        mockBridge.mutate({ kind: "ensureGroup", id: "g-two", name: "Two", subId: null }),
+        mutateState({ kind: "ensureGroup", id: "g-one", name: "One", subId: null }),
+        mutateState({ kind: "ensureGroup", id: "g-two", name: "Two", subId: null }),
       ]);
       // The first intent's reply cannot know about the second; the second runs on top
       // of it, and the state keeps both.
       expect(first.groups.some((g) => g.id === "g-one")).toBe(true);
       expect(first.groups.some((g) => g.id === "g-two")).toBe(false);
       expect(second.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
-      const after = await mockBridge.readState();
+      const after = (await mockBridge.readState()).state;
       expect(after.groups.map((g) => g.id)).toEqual(expect.arrayContaining(["g-one", "g-two"]));
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -184,9 +201,9 @@ describe("mockBridge", () => {
   });
 
   it("resolves route assignments and subscription ownership from mock state", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
-      const next = await mockBridge.mutate({
+      const next = await mutateState({
         kind: "ensureGroup",
         id: "g-prov",
         name: "  Provider  ",
@@ -194,7 +211,7 @@ describe("mockBridge", () => {
       });
       expect(next.groups.some((g) => g.id === "g-prov" && g.name === "Provider")).toBe(true);
 
-      const reused = await mockBridge.mutate({
+      const reused = await mutateState({
         kind: "ensureGroup",
         id: "g-dup",
         name: "provider",
@@ -210,7 +227,7 @@ describe("mockBridge", () => {
       const ownership = await mockBridge.subOwnership("missing-sub");
       expect(ownership).toEqual({ emptyOwnedGroup: null, providerConfigCount: 0 });
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -218,7 +235,7 @@ describe("mockBridge", () => {
   });
 
   it("handles __proto__ profile IDs, Rust whitespace trimming, empty sourceSubId, immutable legacy routes, and duplicate profile IDs", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
       const protoProfile: ProfileOf<"vless"> = {
@@ -343,7 +360,7 @@ describe("mockBridge", () => {
         }),
       ).rejects.toThrow("duplicate profile id: dup-1");
       await expect(
-        mockBridge.mutate({
+        mutateState({
           kind: "cloneProfile",
           id: before.profiles[0].meta.id,
           newId: before.profiles[0].meta.id,
@@ -489,7 +506,7 @@ describe("mockBridge", () => {
         }),
       ).rejects.toThrow("duplicate profile id: dup-after-identity");
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -497,11 +514,11 @@ describe("mockBridge", () => {
   });
 
   it("preserves state.activeId on stop and rejects port collisions in mutate and importBackup", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const targetId = before.profiles[0].meta.id;
       await mockBridge.start(targetId);
-      await mockBridge.mutate({
+      await mutateState({
         kind: "setSettings",
         settings: { ...before.settings, localSocksPort: 10808, localHttpPort: 10809 },
       });
@@ -511,7 +528,7 @@ describe("mockBridge", () => {
       expect(stopped.state).toBe("stopped");
       expect(stopped.activeId).toBeNull();
       expect(stopped.pendingRestart).toBe(false);
-      expect((await mockBridge.readState()).activeId).toBe(targetId);
+      expect((await mockBridge.readState()).state.activeId).toBe(targetId);
 
       const restarted = await mockBridge.restart();
       expect(restarted.state).toBe("connected");
@@ -523,7 +540,7 @@ describe("mockBridge", () => {
         localHttpPort: 10808,
       };
       await expect(
-        mockBridge.mutate({ kind: "setSettings", settings: collidingSettings }),
+        mutateState({ kind: "setSettings", settings: collidingSettings }),
       ).rejects.toThrow("SOCKS and HTTP ports are both 10808");
 
       const collidingBackup = {
@@ -580,7 +597,7 @@ describe("mockBridge", () => {
       ).rejects.toThrow("SOCKS and HTTP ports are both 10809");
     } finally {
       await mockBridge.stop();
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -588,7 +605,7 @@ describe("mockBridge", () => {
   });
 
   it("reconciles serviceState.activeId across applySubscription replacement, disappearance, via change, and unrelated profiles", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
     const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
     const subUrl = "https://sub.example/test";
@@ -675,7 +692,7 @@ describe("mockBridge", () => {
 
     try {
       // 1. Replaced active subscription profile restarts on the replacement id.
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -686,7 +703,7 @@ describe("mockBridge", () => {
         } as AppState_Serialize,
       });
       await mockBridge.start(oldSubProfile.meta.id);
-      const afterReplace = await mockBridge.applySubscription(sub.id);
+      const afterReplace = (await mockBridge.applySubscription(sub.id)).state;
       expect(afterReplace.activeId).toBeTruthy();
       expect(afterReplace.activeId).not.toBe(oldSubProfile.meta.id);
       expect(await mockBridge.status()).toMatchObject({
@@ -695,7 +712,7 @@ describe("mockBridge", () => {
       });
 
       // 2. Disappeared running subscription profile stops the service.
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -706,7 +723,7 @@ describe("mockBridge", () => {
         } as AppState_Serialize,
       });
       await mockBridge.start(goneSubProfile.meta.id);
-      const afterGone = await mockBridge.applySubscription(sub.id);
+      const afterGone = (await mockBridge.applySubscription(sub.id)).state;
       expect(afterGone.activeId).toBeNull();
       expect(await mockBridge.status()).toMatchObject({
         state: "stopped",
@@ -714,7 +731,7 @@ describe("mockBridge", () => {
       });
 
       // 3. Unrelated running profile stays connected without interruption or clearing pendingRestart.
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -725,12 +742,12 @@ describe("mockBridge", () => {
         } as AppState_Serialize,
       });
       await mockBridge.start(manualProfile.meta.id);
-      await mockBridge.mutate({
+      await mutateState({
         kind: "setSettings",
         settings: { ...before.settings, fragment: !before.settings.fragment },
       });
       expect((await mockBridge.status()).pendingRestart).toBe(true);
-      await mockBridge.applySubscription(sub.id);
+      (await mockBridge.applySubscription(sub.id)).state;
       expect(await mockBridge.status()).toMatchObject({
         state: "connected",
         activeId: manualProfile.meta.id,
@@ -739,7 +756,7 @@ describe("mockBridge", () => {
 
       // 4. Running profile whose via hop was replaced restarts on itself, clears pendingRestart,
       // and preserves a distinct saved state.activeId.
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -750,13 +767,13 @@ describe("mockBridge", () => {
         } as AppState_Serialize,
       });
       await mockBridge.start(chainedManual.meta.id);
-      await mockBridge.mutate({
+      await mutateState({
         kind: "setSettings",
         settings: { ...before.settings, fragment: !before.settings.fragment },
       });
-      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
+      await mutateState({ kind: "setActive", id: manualProfile.meta.id });
       expect((await mockBridge.status()).pendingRestart).toBe(true);
-      const afterVia = await mockBridge.applySubscription(sub.id);
+      const afterVia = (await mockBridge.applySubscription(sub.id)).state;
       const updatedChained = afterVia.profiles.find((p) => p.meta.id === chainedManual.meta.id);
       expect(updatedChained?.meta.via).toBeTruthy();
       expect(updatedChained?.meta.via).not.toBe(oldSubProfile.meta.id);
@@ -769,7 +786,7 @@ describe("mockBridge", () => {
 
       // 5. A running subscription profile that is not the saved selection restarts on its
       // own replacement, and the saved selection stays what the WASM refresh made it.
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -781,8 +798,8 @@ describe("mockBridge", () => {
       });
       await mockBridge.start(oldSubProfile.meta.id);
       // The saved selection moves elsewhere while the subscription profile keeps running.
-      await mockBridge.mutate({ kind: "setActive", id: manualProfile.meta.id });
-      const afterRunningReplace = await mockBridge.applySubscription(sub.id);
+      await mutateState({ kind: "setActive", id: manualProfile.meta.id });
+      const afterRunningReplace = (await mockBridge.applySubscription(sub.id)).state;
       const runningReplacement = afterRunningReplace.profiles.find((p) =>
         p.meta.remarks.startsWith("Fetched #1"),
       );
@@ -794,7 +811,7 @@ describe("mockBridge", () => {
       });
     } finally {
       await mockBridge.stop();
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -802,15 +819,15 @@ describe("mockBridge", () => {
   }, 15_000);
 
   it("writes the intent it was handed, even if the caller mutates it afterwards", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const ids = [before.profiles[0].meta.id];
-      const pending = mockBridge.mutate({ kind: "removeProfiles", ids });
+      const pending = mutateState({ kind: "removeProfiles", ids });
       ids[0] = "someone-else";
       const next = await pending;
       expect(next.profiles.some((p) => p.meta.id === before.profiles[0].meta.id)).toBe(false);
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -818,10 +835,10 @@ describe("mockBridge", () => {
   });
 
   it("imports the backup it was handed, even if the caller mutates it while queued", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       // The import queues behind this edit, so the caller has time to change the backup.
-      const blocker = mockBridge.mutate({
+      const blocker = mutateState({
         kind: "ensureGroup",
         id: "g-blocker",
         name: "Blocker",
@@ -845,7 +862,7 @@ describe("mockBridge", () => {
       expect(restored.state.groups.map((g) => g.id)).toContain("g-imported");
       expect(restored.state.profiles).toHaveLength(before.profiles.length);
     } finally {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -853,7 +870,7 @@ describe("mockBridge", () => {
   });
 
   it("returns a detached state from importBackup", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     try {
       const backup = {
         ...before,
@@ -868,7 +885,7 @@ describe("mockBridge", () => {
       restored.state.profiles[0].meta.remarks = "Mutated By Caller";
       restored.state.settings.localSocksPort = 19999;
 
-      const internalAfterCallerEdit = await mockBridge.readState();
+      const internalAfterCallerEdit = (await mockBridge.readState()).state;
       expect(internalAfterCallerEdit.activeId).toBe(before.profiles[0].meta.id);
       expect(internalAfterCallerEdit.profiles[0].meta.remarks).toBe(originalRemarks);
       expect(internalAfterCallerEdit.settings.localSocksPort).toBe(originalPort);
@@ -878,7 +895,7 @@ describe("mockBridge", () => {
       expect(restored.state.activeId).toBe("mutated-by-caller");
     } finally {
       await mockBridge.stop();
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
@@ -920,7 +937,7 @@ describe("mockBridge", () => {
   });
 
   it("honors dedupOnUpdate in applySubscriptionProfiles", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
     const sub = {
       id: "s-dedup",
@@ -993,7 +1010,7 @@ describe("mockBridge", () => {
   });
 
   it("rejects a queued start when an overlapping subscription refresh removes the profile", async () => {
-    const before = await mockBridge.readState();
+    const before = (await mockBridge.readState()).state;
     const vlessBase = emptyProfile("vless") as ProfileOf<"vless">;
     const trojanBase = emptyProfile("trojan") as ProfileOf<"trojan">;
     const sub = {
@@ -1056,7 +1073,7 @@ describe("mockBridge", () => {
     };
 
     try {
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: {
           ...before,
@@ -1073,14 +1090,14 @@ describe("mockBridge", () => {
       await expect(refreshPromise).resolves.toBeDefined();
       await expect(startPromise).rejects.toThrow(`profile not found: ${goneSubProfile.meta.id}`);
 
-      expect((await mockBridge.readState()).activeId).toBe(manualProfile.meta.id);
+      expect((await mockBridge.readState()).state.activeId).toBe(manualProfile.meta.id);
       expect(await mockBridge.status()).toMatchObject({
         state: "connected",
         activeId: manualProfile.meta.id,
       });
     } finally {
       await mockBridge.stop();
-      await mockBridge.mutate({
+      await mutateState({
         kind: "replaceState",
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });

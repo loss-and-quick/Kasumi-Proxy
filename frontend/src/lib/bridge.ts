@@ -11,7 +11,6 @@ import type {
   AssetDraftInput,
   AssetDraftIssue,
   AssetsUpdatedEvent,
-  BackupRestored_Serialize as BackupRestored,
   BlockCatchAllReport,
   Capabilities,
   ConnectionProbe,
@@ -51,7 +50,6 @@ export type {
   AssetsUpdatedEvent,
   AuditEntry,
   AuditOutcome,
-  BackupRestored_Serialize as BackupRestored,
   Capabilities,
   ChangeAction_Serialize as ChangeAction,
   ConnectionProbe,
@@ -102,6 +100,25 @@ import { PROTOCOL_OPTS } from "../generated/defaults";
 // migration detail owned by the Rust read path, so the frontend neither tracks
 // nor writes it (the backend stamps it).
 export type AppState = Omit<AppState_Serialize, "schemaVersion">;
+
+/** One canonical persisted-state generation as committed by the backend: the
+ *  state plus the StateStore revision it was committed at. The revision is
+ *  monotonic per store (it survives restarts and backup restores), so the
+ *  store can drop a snapshot that completes after a newer generation instead
+ *  of letting an older one overwrite it on either transport. */
+export interface StateSnapshot {
+  revision: number;
+  state: AppState;
+}
+
+/** A backup restore as a Bridge reports it: the pure restore result beside
+ *  the StateStore revision it was committed at, added once by the backend
+ *  (or the mock) at its boundary — the pure core/wasm result carries none. */
+export interface BackupRestored {
+  state: AppState;
+  skippedProfiles: number;
+  revision: number;
+}
 
 /** The five truthful run states the UI renders (see Rust `RunState`):
  *  stopped · connecting · connected · noInternet · failed. */
@@ -179,13 +196,13 @@ export interface Bridge {
   clearLogs(): Promise<{ ok: boolean; error?: string }>;
 
   // persistence (source of truth lives in module files, not localStorage)
-  readState(): Promise<AppState>;
+  readState(): Promise<StateSnapshot>;
   // The single write path: dispatch one domain intent; the backend applies it,
   // enforces invariants, persists, and returns the new canonical state the UI
   // renders. No full-state shipping, no local invariant logic. Bulk replaces
   // (one-time client migration on hydrate, file backup restore) use the
   // `replaceState` / `importBackup` intents — there is no separate writeState.
-  mutate(intent: MutationIntent_Serialize): Promise<AppState>;
+  mutate(intent: MutationIntent_Serialize): Promise<StateSnapshot>;
 
   // subscriptions
   fetchSubscription(
@@ -197,7 +214,7 @@ export interface Bridge {
   // restarting the active data-path when affected), returning the new persisted
   // state. Soft failures are recorded as the subscription's `lastError` in the
   // returned state; the UI reloads from it instead of running the apply locally.
-  applySubscription(subId: string): Promise<AppState>;
+  applySubscription(subId: string): Promise<StateSnapshot>;
 
   // The daemon fetches & applies auto-update subscriptions itself; this stream
   // tells the UI to reload the persisted state. Returns an unsubscribe.

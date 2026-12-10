@@ -520,19 +520,36 @@ export type AuditEntry = {
 
 export type AuditOutcome = "autoApplied" | "offered" | "accepted" | "rejected" | "ignored";
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored = BackupRestored_Serialize | BackupRestored_Deserialize;
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply = BackupRestoredReply_Serialize | BackupRestoredReply_Deserialize;
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored_Deserialize = {
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply_Deserialize = {
 	state: AppState_Deserialize,
 	skippedProfiles: number,
+	revision: number,
 };
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored_Serialize = {
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply_Serialize = {
 	state: AppState_Serialize,
 	skippedProfiles: number,
+	revision: number,
 };
 
 /**  Analysis of a rule block's catch-all rules and whether the primary catch-all is redundant. */
@@ -1672,7 +1689,7 @@ export type ResolvedImport_Serialize = {
 export type Response = Response_Serialize | Response_Deserialize;
 
 /**  One reply. The tag `kind` selects the payload shape under `value`. */
-export type Response_Deserialize = { kind: "state"; value: AppState_Deserialize } | { kind: "profiles"; value: Profile[] } | { kind: "text"; value: string } | { kind: "ports"; value: number[] } | { kind: "assets"; value: string[] } | { kind: "capabilities"; value: Capabilities } | { kind: "apps"; value: AppInfo_Deserialize[] } |
+export type Response_Deserialize = { kind: "state"; value: StateReply_Deserialize } | { kind: "profiles"; value: Profile[] } | { kind: "text"; value: string } | { kind: "ports"; value: number[] } | { kind: "assets"; value: string[] } | { kind: "capabilities"; value: Capabilities } | { kind: "apps"; value: AppInfo_Deserialize[] } |
 /**
  *  The same full frame a status push carries, so a client never has to stitch the
  *  running profile, the selection and the core label out of two sources.
@@ -1693,10 +1710,10 @@ export type Response_Deserialize = { kind: "state"; value: AppState_Deserialize 
 /**  Throughput in bytes/sec; `null` when there is no result. */
 { kind: "speed"; value: number | null } |
 /**  A bare acknowledgement (`{ok: true}` / no body in the old protocol). */
-({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Deserialize } | { kind: "importInput"; value: ResolvedImport_Deserialize } | { kind: "backupRestored"; value: BackupRestored_Deserialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Deserialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Deserialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Deserialize };
+({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Deserialize } | { kind: "importInput"; value: ResolvedImport_Deserialize } | { kind: "backupRestored"; value: BackupRestoredReply_Deserialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Deserialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Deserialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Deserialize };
 
 /**  One reply. The tag `kind` selects the payload shape under `value`. */
-export type Response_Serialize = { kind: "state"; value: AppState_Serialize } | { kind: "profiles"; value: Profile[] } | { kind: "text"; value: string } | { kind: "ports"; value: number[] } | { kind: "assets"; value: string[] } | { kind: "capabilities"; value: Capabilities } | { kind: "apps"; value: AppInfo_Serialize[] } |
+export type Response_Serialize = { kind: "state"; value: StateReply_Serialize } | { kind: "profiles"; value: Profile[] } | { kind: "text"; value: string } | { kind: "ports"; value: number[] } | { kind: "assets"; value: string[] } | { kind: "capabilities"; value: Capabilities } | { kind: "apps"; value: AppInfo_Serialize[] } |
 /**
  *  The same full frame a status push carries, so a client never has to stitch the
  *  running profile, the selection and the core label out of two sources.
@@ -1717,7 +1734,7 @@ export type Response_Serialize = { kind: "state"; value: AppState_Serialize } | 
 /**  Throughput in bytes/sec; `null` when there is no result. */
 { kind: "speed"; value: number | null } |
 /**  A bare acknowledgement (`{ok: true}` / no body in the old protocol). */
-({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Serialize } | { kind: "importInput"; value: ResolvedImport_Serialize } | { kind: "backupRestored"; value: BackupRestored_Serialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Serialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Serialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Serialize };
+({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Serialize } | { kind: "importInput"; value: ResolvedImport_Serialize } | { kind: "backupRestored"; value: BackupRestoredReply_Serialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Serialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Serialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Serialize };
 
 /**  Which blocks, in what order, a set of profiles runs with. */
 export type Route = {
@@ -2159,6 +2176,39 @@ export type StateReadErrorCode =
 "schemaTooNew" |
 /**  A required companion state file is missing (legacy migration only). */
 "missingCompanion";
+
+/**
+ *  One canonical persisted-state generation on the wire: the state exactly as
+ *  committed, plus the StateStore revision it was committed at. The revision
+ *  is monotonic per store (it survives restarts and backup restores), so a
+ *  client can drop a snapshot that completes after a newer one instead of
+ *  letting an older generation overwrite the newest.
+ */
+export type StateReply = StateReply_Serialize | StateReply_Deserialize;
+
+/**
+ *  One canonical persisted-state generation on the wire: the state exactly as
+ *  committed, plus the StateStore revision it was committed at. The revision
+ *  is monotonic per store (it survives restarts and backup restores), so a
+ *  client can drop a snapshot that completes after a newer one instead of
+ *  letting an older generation overwrite the newest.
+ */
+export type StateReply_Deserialize = {
+	revision: number,
+	state: AppState_Deserialize,
+};
+
+/**
+ *  One canonical persisted-state generation on the wire: the state exactly as
+ *  committed, plus the StateStore revision it was committed at. The revision
+ *  is monotonic per store (it survives restarts and backup restores), so a
+ *  client can drop a snapshot that completes after a newer one instead of
+ *  letting an older generation overwrite the newest.
+ */
+export type StateReply_Serialize = {
+	revision: number,
+	state: AppState_Serialize,
+};
 
 /**  Live service status pushed to the UI (the 1 Hz + on-change stream). */
 export type StatusChanged = StatusChanged_Serialize | StatusChanged_Deserialize;
