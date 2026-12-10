@@ -16,7 +16,13 @@ a reply has no evidence about which generation the backend now holds.
   handling and records nothing against the replacement subscription. A
   re-read belonging to an older failed dispatch is dropped if a newer
   Mutate/Import has been dispatched in the meantime, so a delayed reply
-  cannot overwrite the newer result.
+  cannot overwrite the newer result. Daemon-driven refreshes (a headless
+  subscription apply or asset update pushed to the client) invalidate a
+  pending recovery re-read the same way, so the refreshed profiles and
+  stored diagnostics are preserved. If the re-read itself fails (e.g. its
+  connection attempt), the store logs the error and keeps the previous
+  in-memory state; reconnecting does not by itself re-read state, so the
+  displayed state can remain stale until the user reloads.
 - A non-idempotent intent — a relative reorder, a clone with a freshly
   generated id, a backup merge or replace — is **never automatically replayed**.
   Re-sending it after a lost response could apply it twice. There are no

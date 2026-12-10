@@ -588,6 +588,8 @@ export const useAppStore = create<Store>((set, get) => {
   // Each new Mutate/Import dispatch bumps writeEpoch, invalidating any older
   // failed write's re-read: a delayed read must not overwrite the result of a
   // newer dispatch that has since landed (its success, or its own re-read).
+  // Daemon-driven refreshes (headless sub apply / asset update pushes) bump it
+  // too, for the same reason.
   let writeEpoch = 0;
   const rehydrateAfterFailedWrite = async (epoch: number): Promise<void> => {
     if (epoch !== writeEpoch) return;
@@ -763,8 +765,11 @@ export const useAppStore = create<Store>((set, get) => {
   // The daemon fetched & applied a subscription headlessly (it owns the restart
   // decision too) — re-read the persisted state so the UI reflects the new
   // profiles. Safe to overwrite in-memory data: every user mutation writes
-  // through immediately, so at most an in-flight edit races this.
+  // through immediately, so at most an in-flight edit races this. Bumping
+  // writeEpoch first also invalidates a failed write's still-pending recovery
+  // re-read, whose older snapshot must not replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
+    writeEpoch += 1;
     try {
       const state = await bridge.readState();
       applyState(state);
@@ -777,6 +782,9 @@ export const useAppStore = create<Store>((set, get) => {
   // `lastUpdated` and may have restarted the core, so re-read the persisted state
   // the same way a headless sub-apply does.
   const onDaemonAssetsUpdated = async (info: AssetsUpdatedEvent) => {
+    // As in onDaemonSubApplied: a daemon-driven refresh supersedes any failed
+    // write's pending recovery re-read.
+    writeEpoch += 1;
     try {
       const state = await bridge.readState();
       set({ assetFiles: state.assetFiles, settings: mergeSettings(state.settings) });

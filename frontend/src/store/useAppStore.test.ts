@@ -996,6 +996,53 @@ describe("useAppStore", () => {
 
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
     });
+
+    it("a daemon subApplied refresh invalidates a pending failed-write re-read", async () => {
+      let push: ((info: SubAppliedEvent) => void) | null = null;
+      bridge.onSubApplied.mockImplementation((cb) => {
+        push = cb;
+        return () => {};
+      });
+      await useAppStore.getState().hydrate();
+      expect(push).not.toBeNull();
+
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      let resolveStaleRead!: (state: AppState) => void;
+      const staleRead = new Promise<AppState>((resolve) => {
+        resolveStaleRead = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => staleRead);
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+
+      const readsBefore = bridge.readState.mock.calls.length;
+      const a = useAppStore.getState().reorderGroups(0, 2);
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      await vi.waitFor(() => expect(bridge.readState.mock.calls.length).toBe(readsBefore + 1));
+
+      // The daemon applies a subscription headlessly and pushes the refresh
+      // while the failed write's recovery re-read is still in flight.
+      const fresh = makeVless({ meta: { id: "fresh", subId: "s1" } });
+      const sub = makeSub({ id: "s1", count: 1 });
+      bridge.readState.mockResolvedValueOnce(
+        makeState({ profiles: [fresh], subscriptions: [sub], groups: [group("g-main")] }),
+      );
+      (push as unknown as (info: SubAppliedEvent) => void)({
+        subId: "s1",
+        remarks: "Sub",
+        count: 1,
+      });
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["fresh"]);
+      });
+
+      // The delayed recovery snapshot must not replace the refreshed state,
+      // and the original write failure still surfaces to its caller.
+      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      await aFailure;
+
+      expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["fresh"]);
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main"]);
+    });
   });
 
   /** One block "b1" with `rules`, run by the default route. */
