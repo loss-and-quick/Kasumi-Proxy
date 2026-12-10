@@ -445,6 +445,27 @@ fn validate_new_group_id(state: &AppState, id: &str, name: &str) -> Result<(), S
     Ok(())
 }
 
+/// The destination write fixup will actually persist for a typed/legacy pair,
+/// mirroring `sync_typed_targets`: a non-empty legacy projection that disagrees
+/// with the typed target wins (it is the later edit), an empty one leaves the
+/// typed target authoritative, and with no typed target the legacy string
+/// derives (with stored-profile precedence over the reserved encodings).
+fn effective_saved_target(
+    state: &AppState,
+    typed: &Option<crate::proxy_group::RouteTarget>,
+    legacy: &str,
+) -> crate::proxy_group::RouteTarget {
+    let legacy = legacy.trim();
+    let profile_ids: std::collections::HashSet<String> =
+        state.profiles.iter().map(|p| p.meta().id.clone()).collect();
+    let derived = crate::proxy_group::derived_target(&profile_ids, legacy);
+    match typed {
+        Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => derived,
+        Some(target) => target.clone(),
+        None => derived,
+    }
+}
+
 /// Validate invariants that must reject an invalid [`MutationIntent`] before
 /// applying or persisting it.
 pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
@@ -476,6 +497,9 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                 || new_id.chars().count() > crate::proxy_group::MAX_PROXY_GROUP_KEY_LEN
             {
                 return Err("proxy group id is empty or too long".into());
+            }
+            if new_id != new_id.trim() {
+                return Err("proxy group id cannot have surrounding whitespace".into());
             }
             if name.trim().is_empty() {
                 return Err("proxy group name cannot be empty".into());
@@ -550,23 +574,46 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             }
             validate_route_target(state, target)
         }
-        MutationIntent::UpsertRoutingRule { rule, .. } => {
-            if let Some(target) = &rule.target
-                && target.is_group()
-            {
-                validate_route_target(state, target)
-            } else {
-                Ok(())
+        MutationIntent::UpsertRoutingRule { block_id, rule } => {
+            // Validate the destination fixup will save, not just the typed
+            // field: a legacy `group:<missing>` with no typed target is saved
+            // as that group, and a typed group a conflicting legacy string
+            // replaces must not be validated in its place. A rule already
+            // stored with the same unresolved destination stays editable.
+            let effective = effective_saved_target(state, &rule.target, &rule.outbound_tag);
+            if effective.is_group() {
+                let unchanged = state
+                    .rule_blocks
+                    .iter()
+                    .find(|b| b.id == *block_id)
+                    .and_then(|b| b.rules.iter().find(|r| r.id == rule.id))
+                    .is_some_and(|prev| {
+                        effective_saved_target(state, &prev.target, &prev.outbound_tag) == effective
+                    });
+                if !unchanged {
+                    return validate_route_target(state, &effective);
+                }
             }
+            Ok(())
         }
         MutationIntent::UpsertRoute { route } => {
-            if let Some(target) = &route.final_target
-                && target.is_group()
-            {
-                validate_route_target(state, target)
-            } else {
-                Ok(())
+            let effective =
+                effective_saved_target(state, &route.final_target, &route.final_outbound);
+            if effective.is_group() {
+                let unchanged =
+                    state
+                        .routes
+                        .iter()
+                        .find(|r| r.id == route.id)
+                        .is_some_and(|prev| {
+                            effective_saved_target(state, &prev.final_target, &prev.final_outbound)
+                                == effective
+                        });
+                if !unchanged {
+                    return validate_route_target(state, &effective);
+                }
             }
+            Ok(())
         }
         MutationIntent::CloneProfile { new_id, .. } => {
             if state.profiles.iter().any(|p| p.meta().id == *new_id) {
@@ -639,17 +686,20 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     resolved.insert(id, kept);
                 }
                 validate_proxy_group_limits(&incoming.proxy_groups)?;
-                // The merged total must also fit: incoming groups that match
-                // a kept one (by id, or by name+engine as `merge_backup`
-                // matches them) are not added on top of it.
+                // The merged total must also fit: incoming groups matched to a
+                // kept one (the same `matched_ids` mapping `merge_backup`
+                // inserts with) are not added on top of it.
+                let proxy_groups = matched_ids(
+                    &state.proxy_groups,
+                    &incoming.proxy_groups,
+                    |a, b| a.id == b.id || (a.name == b.name && a.engine == b.engine),
+                    |g| &g.id,
+                    true,
+                );
                 let unmatched = incoming
                     .proxy_groups
                     .iter()
-                    .filter(|g| {
-                        !state.proxy_groups.iter().any(|old| {
-                            old.id == g.id || (old.name == g.name && old.engine == g.engine)
-                        })
-                    })
+                    .filter(|g| !proxy_groups.contains_key(&g.id))
                     .count();
                 if state.proxy_groups.len() + unmatched > crate::proxy_group::MAX_PROXY_GROUPS {
                     return Err(format!(
@@ -1163,30 +1213,37 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         &incoming.groups,
         |a, b| a.id == b.id || a.name == b.name,
         |g| &g.id,
+        false,
     );
     let subs = matched_ids(
         &state.subscriptions,
         &incoming.subscriptions,
         |a, b| a.id == b.id || (!a.url.is_empty() && a.url == b.url),
         |s| &s.id,
+        false,
     );
     let assets = matched_ids(
         &state.asset_files,
         &incoming.asset_files,
         |a, b| a.id == b.id || (!a.url.is_empty() && a.url == b.url),
         |a| &a.id,
+        false,
     );
     let profiles = matched_ids(
         &state.profiles,
         &incoming.profiles,
         |a, b| a.meta().id == b.meta().id || crate::sub_apply::same_profile_identity(a, b),
         |p| &p.meta().id,
+        false,
     );
+    // Name+engine is not an identity (distinct groups can share both), so
+    // exact-id matches reserve their group against the fallback.
     let proxy_groups = matched_ids(
         &state.proxy_groups,
         &incoming.proxy_groups,
         |a, b| a.id == b.id || (a.name == b.name && a.engine == b.engine),
         |g| &g.id,
+        true,
     );
     let follow = |map: &std::collections::HashMap<String, String>, id: &mut String| {
         if let Some(kept) = map.get(id.as_str()) {
@@ -1347,23 +1404,48 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
 }
 
 /// Each incoming item that matches a current one, keyed by its id, mapped to the
-/// id of the current item it matches.
+/// id of the current item it matches. Exact-id matches are resolved first; the
+/// `same` fallback then only claims a still-unclaimed item, and only when it is
+/// the unambiguous one. With `exact_reserves`, an exact-id match also removes
+/// its item from fallback eligibility: two distinct incoming items must never
+/// be merged into (or redirected to) the same kept item. That matters where
+/// the fallback key is not an identity (a proxy group's name+engine, which
+/// distinct groups can share); where it is one (a subscription/asset URL, a
+/// profile identity), many-to-one fallback dedup is the merge contract.
 fn matched_ids<T>(
     current: &[T],
     incoming: &[T],
     same: impl Fn(&T, &T) -> bool,
     id: impl Fn(&T) -> &String,
+    exact_reserves: bool,
 ) -> std::collections::HashMap<String, String> {
-    incoming
-        .iter()
-        .filter_map(|new| {
-            let kept = current
-                .iter()
-                .find(|old| id(old) == id(new))
-                .or_else(|| current.iter().find(|old| same(old, new)))?;
-            Some((id(new).clone(), id(kept).clone()))
-        })
-        .collect()
+    let mut exact_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut fallback_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut matched: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for new in incoming {
+        if let Some(pos) = current.iter().position(|old| id(old) == id(new))
+            && exact_claimed.insert(pos)
+        {
+            matched.insert(id(new).clone(), id(&current[pos]).clone());
+        }
+    }
+    for new in incoming {
+        if matched.contains_key(id(new)) {
+            continue;
+        }
+        let mut candidates = current.iter().enumerate().filter(|(pos, old)| {
+            !fallback_claimed.contains(pos)
+                && (!exact_reserves || !exact_claimed.contains(pos))
+                && same(old, new)
+        });
+        if let Some((pos, kept)) = candidates.next()
+            && candidates.next().is_none()
+        {
+            fallback_claimed.insert(pos);
+            matched.insert(id(new).clone(), id(kept).clone());
+        }
+    }
+    matched
 }
 
 /// Add a backup's blocks and routes to the current ones. Its default route's
@@ -2873,20 +2955,29 @@ mod tests {
     #[test]
     fn importing_a_current_backup_changes_nothing() {
         let stamped = current_backup();
-        // The Backup screen has never written `schemaVersion`.
-        let mut unstamped = stamped.clone();
+        // A stamped current-schema backup deserializes directly: the
+        // expectation must not be derived through migration, or a migration
+        // that wrongly rewrites a current field would stay invisible here.
+        let expected: AppState = serde_json::from_value(stamped.clone()).unwrap();
+        let MutationIntent::ImportBackup { incoming, .. } =
+            import_intent(&stamped, "replace").unwrap()
+        else {
+            panic!("not an import");
+        };
+        assert_eq!(*incoming, expected);
+
+        // The Backup screen has never written `schemaVersion`: the unstamped
+        // document is expected to gain only the current schema stamp.
+        let mut unstamped = stamped;
         unstamped.as_object_mut().unwrap().remove("schemaVersion");
-        for backup in [stamped, unstamped] {
-            let mut expected_doc = backup.clone();
-            crate::migrate::migrate_backup(&mut expected_doc).unwrap();
-            let expected: AppState = serde_json::from_value(expected_doc).unwrap();
-            let MutationIntent::ImportBackup { incoming, .. } =
-                import_intent(&backup, "replace").unwrap()
-            else {
-                panic!("not an import");
-            };
-            assert_eq!(*incoming, expected);
-        }
+        let mut unstamped_expected: AppState = serde_json::from_value(unstamped.clone()).unwrap();
+        unstamped_expected.schema_version = crate::migrate::SCHEMA_VERSION;
+        let MutationIntent::ImportBackup { incoming, .. } =
+            import_intent(&unstamped, "replace").unwrap()
+        else {
+            panic!("not an import");
+        };
+        assert_eq!(*incoming, unstamped_expected);
     }
 
     #[test]

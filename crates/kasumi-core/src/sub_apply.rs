@@ -497,26 +497,36 @@ pub fn repoint_dropped_profile_refs(state: &mut AppState, replaced: &HashMap<Str
         route.profiles = next;
     }
 
+    // Repoint only destinations that resolve to a dropped profile: a legacy
+    // tag naming a proxy group must survive even when a dropped profile id
+    // equals the tag, and a repointed profile updates its typed target and
+    // legacy projection together so write fixup cannot resurrect the drop.
     for route in &mut state.routes {
-        if let Some(kept) = replaced.get(&route.final_outbound) {
-            route.final_outbound = kept.clone();
+        if let crate::proxy_group::RouteTarget::Profile { id } = route.final_target_value()
+            && let Some(kept) = replaced.get(&id)
+        {
+            route.set_final_target(crate::proxy_group::RouteTarget::profile(kept.clone()));
         }
     }
 
+    let repoint_rule = |rule: &mut crate::state::RoutingRule| {
+        if let crate::proxy_group::RouteTarget::Profile { id } = rule.route_target()
+            && let Some(kept) = replaced.get(&id)
+        {
+            rule.outbound_tag = kept.clone();
+            rule.target = Some(crate::proxy_group::RouteTarget::profile(kept.clone()));
+        }
+    };
     for rule in state
         .rule_blocks
         .iter_mut()
         .flat_map(|b| b.rules.iter_mut())
     {
-        if let Some(kept) = replaced.get(&rule.outbound_tag) {
-            rule.outbound_tag = kept.clone();
-        }
+        repoint_rule(rule);
     }
 
     for rule in &mut state.routing_rules {
-        if let Some(kept) = replaced.get(&rule.outbound_tag) {
-            rule.outbound_tag = kept.clone();
-        }
+        repoint_rule(rule);
     }
 
     crate::proxy_group::repoint_members_after_dedup(

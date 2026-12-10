@@ -937,12 +937,14 @@ pub fn fixup_dangling_groups(state: &mut AppState) {
 }
 
 /// Run every write-side state invariant in dependency order:
-/// dangling groups -> dangling active_id -> dangling via -> route normalization.
+/// dangling groups -> dangling active_id -> dangling via -> proxy groups ->
+/// route normalization. Proxy-group membership resolves after chains are
+/// repaired, so stored members reflect the repaired profiles.
 pub fn apply_write_fixups(state: &mut AppState) {
     fixup_dangling_groups(state);
     fixup_active_id(state);
-    crate::proxy_group::fixup_proxy_groups(state);
     crate::chain::fixup_dangling_via(state);
+    crate::proxy_group::fixup_proxy_groups(state);
     crate::route::normalize_routes(state);
     crate::proxy_group::sync_typed_targets(state);
 }

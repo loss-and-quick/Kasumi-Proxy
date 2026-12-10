@@ -6,6 +6,7 @@ import type {
   Group,
   Profile,
   Route,
+  Route_Serialize,
   RouteAssignment,
   RoutingRule,
   RuleBlock_Serialize,
@@ -153,7 +154,7 @@ function normalizeBlock(b: RuleBlock_Serialize): RuleBlock_Serialize {
   };
 }
 
-function normalizeRoute(r: Route): Route {
+function normalizeRoute(r: Route): Route_Serialize {
   return {
     id: r.id,
     name: r.name,

@@ -230,12 +230,17 @@ pub struct Route {
     #[serde(default)]
     pub blocks: Vec<RouteBlockRef>,
     /// Where traffic no rule matched goes: `proxy`, `direct`, `block` or a
-    /// profile id. Legacy string projection of `final_target`.
-    #[serde(default = "proxy_outbound")]
+    /// profile id. Legacy string projection of `final_target`. Empty when
+    /// omitted on the wire: deserialization must not invent a `proxy` legacy
+    /// edit over a supplied typed target (see [`Route::final_target_value`]);
+    /// sync derives the projection from the typed target, and with neither
+    /// field present the destination is the active proxy.
+    #[serde(default)]
     pub final_outbound: String,
     /// Typed form of `final_outbound`; domain logic reads this (see
-    /// [`Route::final_target_value`]).
-    #[serde(default)]
+    /// [`Route::final_target_value`]). Omitted from the persisted shape
+    /// when absent, as `RoutingRule::target` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_target: Option<crate::proxy_group::RouteTarget>,
     /// The subscription whose provider routing this route was imported from.
     #[serde(default)]
@@ -370,19 +375,22 @@ pub fn resolve_route(state: &AppState, profile: &Profile) -> Vec<RoutingRule> {
         .collect();
     let target = route.final_target_value();
     if target != crate::proxy_group::RouteTarget::Active {
-        rules.push(catch_all_rule(&target.legacy_tag()));
+        rules.push(catch_all_rule(&target));
     }
     rules
 }
 
 /// A rule that every connection matches: both transports, no other condition.
-fn catch_all_rule(outbound: &str) -> RoutingRule {
+/// Takes the typed target directly: its legacy tag alone is ambiguous (a
+/// profile can be named `group:<id>` or `active`), and re-decoding it would
+/// retarget the catch-all.
+fn catch_all_rule(target: &crate::proxy_group::RouteTarget) -> RoutingRule {
     RoutingRule {
         id: FINAL_RULE_ID.into(),
         remarks: String::new(),
         enabled: true,
-        outbound_tag: outbound.into(),
-        target: Some(crate::proxy_group::RouteTarget::from_legacy_tag(outbound)),
+        outbound_tag: target.legacy_tag(),
+        target: Some(target.clone()),
         domain: None,
         ip: None,
         port: None,
@@ -645,7 +653,8 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
     let export = SerializedRoutePackage {
         version: PACKAGE_VERSION,
         name: route.name.clone(),
-        final_outbound: portable_outbound(&route.final_outbound),
+        // The effective (typed) destination, not the legacy projection.
+        final_outbound: portable_outbound(&route.final_target_value().legacy_tag()),
         blocks: package_blocks,
     };
 
@@ -666,9 +675,12 @@ pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
         })
         .collect();
 
-    let last = portable_outbound(&route.final_outbound);
-    if last != PROXY_OUTBOUND {
-        rules.push(catch_all_rule(&last));
+    // The effective (typed) final destination: profile/group destinations
+    // flatten to the proxy catch-all the portable form already ends with;
+    // only Direct/Block need an explicit final rule.
+    let target = route.final_target_value();
+    if portable_outbound(&target.legacy_tag()) != PROXY_OUTBOUND {
+        rules.push(catch_all_rule(&target));
     }
 
     serde_json::to_string_pretty(&rules).unwrap_or_default()

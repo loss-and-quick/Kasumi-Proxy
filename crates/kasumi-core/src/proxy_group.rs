@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::rule_target_fallback;
+use crate::core::rule_target_fallback_indexed;
 use crate::enums::CoreEngine;
 use crate::profile::{Profile, Protocol};
 use crate::state::AppState;
@@ -352,6 +352,17 @@ pub fn member_incompatibility_reason(
     profiles: &[Profile],
     engine: CoreEngine,
 ) -> Option<String> {
+    let by_id = crate::chain::index_profiles(profiles.iter());
+    member_incompatibility_reason_indexed(profile, &by_id, engine)
+}
+
+/// [`member_incompatibility_reason`] over a caller-built profile index, so
+/// resolving/validating many members builds the index once per pass.
+fn member_incompatibility_reason_indexed(
+    profile: &Profile,
+    by_id: &HashMap<&str, &Profile>,
+    engine: CoreEngine,
+) -> Option<String> {
     if matches!(profile, Profile::Custom(_)) {
         return Some(format!(
             "custom profile \"{}\" can't be a proxy group member",
@@ -371,7 +382,7 @@ pub fn member_incompatibility_reason(
     // Every hop of the member's chain becomes an outbound of the same
     // config, so a hop locked to the other engine (or a broken chain) makes
     // the member unbuildable on this engine too.
-    match crate::chain::chain_hops(profile, profiles) {
+    match crate::chain::hops_indexed(profile, by_id) {
         Err(e) => {
             return Some(format!(
                 "profile \"{}\" can't be built on {:?}: {e}",
@@ -394,7 +405,7 @@ pub fn member_incompatibility_reason(
             }
         }
     }
-    match crate::core::chain_forced_core(profile, profiles) {
+    match crate::core::chain_forced_core_indexed(profile, by_id) {
         Err(conflict) => {
             return Some(format!(
                 "profile \"{}\" can't be built on {:?}: {conflict}",
@@ -412,7 +423,7 @@ pub fn member_incompatibility_reason(
         }
         _ => {}
     }
-    rule_target_fallback(profile, engine, profiles).map(|fallback| {
+    rule_target_fallback_indexed(profile, engine, by_id).map(|fallback| {
         format!(
             "profile \"{}\" can't be built on {:?}: {fallback:?}",
             profile.meta().id,
@@ -462,6 +473,7 @@ pub fn resolve_proxy_group_members(
 }
 
 fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupMembers {
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut members = Vec::with_capacity(group.members.len());
     let mut excluded = Vec::new();
     for member in &group.members {
@@ -471,7 +483,7 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
                 member.profile_id = Some(profile.meta().id.clone());
                 member.identity = ProfileIdentity::from_profile(profile);
                 if let Some(reason) =
-                    member_incompatibility_reason(profile, &state.profiles, group.engine)
+                    member_incompatibility_reason_indexed(profile, &by_id, group.engine)
                 {
                     excluded.push(ExcludedProxyGroupMember {
                         profile_id: profile.meta().id.clone(),
@@ -522,12 +534,26 @@ fn resolve_dynamic(
             .then_with(|| a.meta().id.cmp(&b.meta().id))
     });
     let truncated = candidates.len() > MAX_PROXY_GROUP_MEMBERS;
+    // Keys belonging to still-surviving profile ids are reserved for them:
+    // identity twins share an identity snapshot, and an identity fallback
+    // must not hand a surviving profile the key of a deleted twin.
+    let reserved_keys: HashMap<&str, &str> = group
+        .members
+        .iter()
+        .filter_map(|m| {
+            let id = m.profile_id.as_deref()?;
+            candidates
+                .iter()
+                .any(|p| p.meta().id == id)
+                .then_some((id, m.key.as_str()))
+        })
+        .collect();
     let mut members = Vec::new();
     let mut excluded = Vec::new();
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<String> = HashSet::new();
     for profile in candidates.into_iter().take(MAX_PROXY_GROUP_MEMBERS) {
-        if let Some(reason) = member_incompatibility_reason(profile, &state.profiles, group.engine)
-        {
+        if let Some(reason) = member_incompatibility_reason_indexed(profile, &by_id, group.engine) {
             excluded.push(ExcludedProxyGroupMember {
                 profile_id: profile.meta().id.clone(),
                 reason,
@@ -537,11 +563,26 @@ fn resolve_dynamic(
         let identity = ProfileIdentity::from_profile(profile);
         // A previously stored member with the same identity keeps its key, so
         // a Manual selection survives a refresh that reorders or re-creates.
-        let stored_key = group
-            .members
-            .iter()
-            .find(|m| m.identity == identity && !seen_keys.contains(&m.key))
-            .map(|m| m.key.clone());
+        // Identity fallback only serves recreated ids: never a key reserved
+        // for a surviving profile.
+        let stored_key = reserved_keys
+            .get(profile.meta().id.as_str())
+            .filter(|k| !seen_keys.contains(**k))
+            .map(|k| (*k).to_string())
+            .or_else(|| {
+                group
+                    .members
+                    .iter()
+                    .find(|m| {
+                        m.identity == identity
+                            && !seen_keys.contains(&m.key)
+                            && !m
+                                .profile_id
+                                .as_ref()
+                                .is_some_and(|id| reserved_keys.contains_key(id.as_str()))
+                    })
+                    .map(|m| m.key.clone())
+            });
         let mut key = stored_key.unwrap_or_else(|| identity.deterministic_key());
         // Identity twins (same endpoint and name) still get distinct keys by
         // occurrence order, which is deterministic after the sort above.
@@ -610,6 +651,11 @@ pub fn validate_proxy_group(
     if group.id.trim().is_empty() {
         return Err("proxy group id cannot be empty".into());
     }
+    // Surrounding whitespace would be trimmed by legacy-tag projection and
+    // reconciliation, silently retargeting references to a different id.
+    if group.id != group.id.trim() {
+        return Err("proxy group id cannot have surrounding whitespace".into());
+    }
     if group.id.chars().count() > MAX_PROXY_GROUP_KEY_LEN {
         return Err(format!(
             "proxy group id exceeds {MAX_PROXY_GROUP_KEY_LEN} characters"
@@ -674,6 +720,7 @@ pub fn validate_proxy_group(
     if group.mode == ProxyGroupMode::AutoLatency && group.selected_member_key.is_some() {
         return Err("auto-latency proxy group cannot have a selected member".into());
     }
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<&str> = HashSet::new();
     for member in &group.members {
         validate_member_key(&member.key)?;
@@ -684,21 +731,28 @@ pub fn validate_proxy_group(
             let Some(profile) = state.profiles.iter().find(|p| p.meta().id == *profile_id) else {
                 return Err(format!("member profile not found: {profile_id}"));
             };
-            if !member.identity.matches_profile(profile)
-                && resolve_member_profile(state, member).map(|p| p.meta().id.as_str())
-                    != Some(profile_id.as_str())
-            {
-                // The stored id names a profile this member's identity does not
-                // describe; resolution would drop it, so reject it here instead
-                // of persisting a member that silently re-points.
-                return Err(format!(
-                    "member profile {profile_id} does not match the member identity"
-                ));
-            }
+            // A stored id that still resolves is authoritative even if the
+            // identity snapshot drifted (resolution refreshes it); there is no
+            // identity-mismatch rejection here.
             if let Some(reason) =
-                member_incompatibility_reason(profile, &state.profiles, group.engine)
+                member_incompatibility_reason_indexed(profile, &by_id, group.engine)
             {
-                return Err(reason);
+                // An incompatible member the previous version of this group
+                // already carried unchanged (fixup deliberately retains it)
+                // must not block unrelated edits like a rename: report it via
+                // proxy_group_target_errors instead. Newly added members, and
+                // members made incompatible by an engine change, still fail.
+                let unchanged = previous.is_some_and(|p| {
+                    p.engine == group.engine
+                        && p.members.iter().any(|pm| {
+                            pm.key == member.key
+                                && pm.profile_id == member.profile_id
+                                && pm.identity == member.identity
+                        })
+                });
+                if !unchanged {
+                    return Err(reason);
+                }
             }
         }
     }
@@ -761,6 +815,7 @@ pub fn validate_route_target(state: &AppState, target: &RouteTarget) -> Result<(
 /// unavailable or unbuildable, and Auto groups carrying a selection. Pure;
 /// used by readiness-facing checks.
 pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut errors = Vec::new();
     if let Some(target) = &state.active_target
         && let Err(e) = validate_active_target(state, target)
@@ -779,6 +834,17 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                 "proxy group \"{}\" has {} members, over the limit of {MAX_PROXY_GROUP_MEMBERS}",
                 group.id,
                 group.members.len()
+            ));
+        }
+        // The origin is validated separately from the membership source: an
+        // Explicit (or empty) group with a subscription origin still names a
+        // subscription that must exist.
+        if let ProxyGroupOrigin::Subscription { sub_id, .. } = &group.origin
+            && !state.subscriptions.iter().any(|s| s.id == *sub_id)
+        {
+            errors.push(format!(
+                "proxy group \"{}\" origin subscription not found: {sub_id}",
+                group.id
             ));
         }
         match &group.membership {
@@ -819,7 +885,7 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                 )),
                 Some(profile) => {
                     if let Some(reason) =
-                        member_incompatibility_reason(profile, &state.profiles, group.engine)
+                        member_incompatibility_reason_indexed(profile, &by_id, group.engine)
                     {
                         errors.push(format!("proxy group \"{}\": {reason}", group.id));
                     }
@@ -828,12 +894,32 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         }
         if let (ProxyGroupMode::Manual, Some(key)) =
             (group.mode, group.selected_member_key.as_deref())
-            && group.member_by_key(key).is_none()
         {
-            errors.push(format!(
-                "proxy group \"{}\" selected member \"{key}\" is not listed",
-                group.id
-            ));
+            // Two compatible members sharing the selected key (possible via a
+            // hand-edited/restored state, which bypasses duplicate-key
+            // validation) make the selection ambiguous: resolution would
+            // silently keep whichever comes first.
+            let compatible = group
+                .members
+                .iter()
+                .filter(|m| m.key == key)
+                .filter(|m| {
+                    resolve_member_profile(state, m).is_some_and(|p| {
+                        member_incompatibility_reason_indexed(p, &by_id, group.engine).is_none()
+                    })
+                })
+                .count();
+            if compatible > 1 {
+                errors.push(format!(
+                    "proxy group \"{}\" selected member \"{key}\" is ambiguous",
+                    group.id
+                ));
+            } else if group.member_by_key(key).is_none() {
+                errors.push(format!(
+                    "proxy group \"{}\" selected member \"{key}\" is not listed",
+                    group.id
+                ));
+            }
         }
     }
     for rule in state
@@ -842,6 +928,11 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         .flat_map(|b| b.rules.iter())
         .chain(state.routing_rules.iter())
     {
+        // Disabled rules never reach a builder (they are skipped there too),
+        // so they must not fail readiness either.
+        if !rule.enabled {
+            continue;
+        }
         if let RouteTarget::ProxyGroup { id } = rule.route_target()
             && !state.proxy_groups.iter().any(|g| g.id == *id)
         {
@@ -868,7 +959,11 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
 /// groups is a later stage; until then a group target is an explicit build
 /// error, never a silent direct/block/proxy fallback.
 pub fn ensure_no_group_targets(rules: &[crate::state::RoutingRule]) -> Result<(), String> {
-    if let Some(rule) = rules.iter().find(|r| r.route_target().is_group()) {
+    // Only enabled rules reach a builder; a disabled group rule is inert.
+    if let Some(rule) = rules
+        .iter()
+        .find(|r| r.enabled && r.route_target().is_group())
+    {
         let target = rule.route_target();
         return Err(format!(
             "routing rule \"{}\" targets proxy group \"{}\", which can't be built yet",
@@ -913,6 +1008,21 @@ pub fn repoint_members_after_dedup(
 /// a legacy writer (the frontend payloads, the subscription pipeline, dedup
 /// repointing), and the legacy side wins that mismatch. A proxy-group active
 /// target has no profile id, so its legacy projection is `None`.
+/// The typed target a legacy tag derives to when `profile_ids` are the stored
+/// profile ids: a tag that names a stored profile keeps that meaning even
+/// when it collides with the reserved `group:<id>` encoding or the special
+/// `active`, matching the v5 builders (which looked the tag up as a profile
+/// first).
+pub(crate) fn derived_target(profile_ids: &HashSet<String>, legacy: &str) -> RouteTarget {
+    let tag = legacy.trim();
+    if profile_ids.contains(tag)
+        && (tag == "active" || tag.strip_prefix(PROXY_GROUP_TAG_PREFIX).is_some())
+    {
+        return RouteTarget::Profile { id: tag.into() };
+    }
+    RouteTarget::from_legacy_tag(tag)
+}
+
 pub fn sync_typed_targets(state: &mut AppState) {
     match &state.active_target {
         Some(ActiveTarget::ProxyGroup { .. }) => state.active_id = None,
@@ -933,6 +1043,7 @@ pub fn sync_typed_targets(state: &mut AppState) {
     // stored or the target is a proxy group: a legacy profile/special target
     // stays represented by its string until a typed mutation writes it, so
     // configurations without groups keep their previous persisted shape.
+    let profile_ids: HashSet<String> = state.profiles.iter().map(|p| p.meta().id.clone()).collect();
     for rule in state
         .rule_blocks
         .iter_mut()
@@ -940,7 +1051,7 @@ pub fn sync_typed_targets(state: &mut AppState) {
         .chain(state.routing_rules.iter_mut())
     {
         let legacy = rule.outbound_tag.trim().to_string();
-        let derived = RouteTarget::from_legacy_tag(&legacy);
+        let derived = derived_target(&profile_ids, &legacy);
         match &rule.target {
             Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
                 rule.target = Some(derived);
@@ -954,7 +1065,7 @@ pub fn sync_typed_targets(state: &mut AppState) {
     }
     for route in &mut state.routes {
         let legacy = route.final_outbound.trim().to_string();
-        let derived = RouteTarget::from_legacy_tag(&legacy);
+        let derived = derived_target(&profile_ids, &legacy);
         match &route.final_target {
             Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
                 route.final_target = Some(derived);
@@ -1251,6 +1362,8 @@ mod tests {
     #[test]
     fn builder_rejects_a_rule_targeting_a_proxy_group() {
         let mut state = default_app_state();
+        // The guard applies where structured rules are consumed (not Global).
+        state.settings.routing_mode = crate::state::RoutingMode::Rules;
         let a = profile("a", "trojan://pw@a.example:443#A");
         state.profiles = vec![a.clone()];
         let mut rule = crate::state::RoutingRule {

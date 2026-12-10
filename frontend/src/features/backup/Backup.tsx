@@ -36,6 +36,8 @@ export default function Backup({ onClose }: { onClose: () => void }) {
   const profiles = useMemo(() => allProfiles.filter((p) => !p.meta.subId), [allProfiles]);
   const settings = useAppStore((s) => s.settings);
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups);
   const importBackup = useAppStore((s) => s.importBackup);
   const notify = useAppStore((s) => s.notify);
   const t = useT();
@@ -53,11 +55,24 @@ export default function Backup({ onClose }: { onClose: () => void }) {
           assetFiles,
           settings,
           activeId,
+          activeTarget,
+          proxyGroups,
         },
         null,
         2,
       ),
-    [profiles, groups, subscriptions, ruleBlocks, routes, assetFiles, settings, activeId],
+    [
+      profiles,
+      groups,
+      subscriptions,
+      ruleBlocks,
+      routes,
+      assetFiles,
+      settings,
+      activeId,
+      activeTarget,
+      proxyGroups,
+    ],
   );
   const [importText, setImportText] = useState("");
   const [qrOpen, setQrOpen] = useState(false);

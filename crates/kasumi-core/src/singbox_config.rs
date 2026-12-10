@@ -1620,7 +1620,11 @@ pub fn build_singbox_config(
     profiles: &[Profile],
     opts: SingboxBuildOpts,
 ) -> Result<Value, String> {
-    crate::proxy_group::ensure_no_group_targets(routing_rules)?;
+    // Structured rules are only consumed outside Global mode (see
+    // core_config.rs); guard exactly where they are used.
+    if s.routing_mode != crate::state::RoutingMode::Global {
+        crate::proxy_group::ensure_no_group_targets(routing_rules)?;
+    }
     if matches!(p, Profile::Custom(_)) {
         return Err("custom profiles run on Xray, not sing-box".to_string());
     }

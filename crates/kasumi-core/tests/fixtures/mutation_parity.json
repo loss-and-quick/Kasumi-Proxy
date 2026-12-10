@@ -476,7 +476,6 @@
       "intent": {
         "kind": "deduplicateProfiles",
         "activeId": "p2",
-        "activeTarget": { "kind": "profile", "id": "p2" },
         "groupId": "g-main"
       },
       "expected": {
@@ -631,6 +630,7 @@
                 "remarks": "use hop",
                 "enabled": true,
                 "outboundTag": "survivor",
+                "target": { "kind": "profile", "id": "survivor" },
                 "domain": [
                   "example.com"
                 ]
@@ -667,7 +667,8 @@
                 "enabled": true
               }
             ],
-            "finalOutbound": "survivor"
+            "finalOutbound": "survivor",
+            "finalTarget": { "kind": "profile", "id": "survivor" }
           }
         ]
       }
@@ -811,7 +812,8 @@
             "profiles": [],
             "groups": [],
             "blocks": [],
-            "finalOutbound": "survivor"
+            "finalOutbound": "survivor",
+            "finalTarget": { "kind": "profile", "id": "survivor" }
           }
         ]
       }

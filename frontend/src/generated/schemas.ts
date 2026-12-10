@@ -668,18 +668,18 @@ export const RouteBlockRefSchema = z.object({
 export type RouteBlockRef = z.infer<typeof RouteBlockRefSchema>;
 
 
-export const RouteSchema = z.object({
+export const Route_SerializeSchema = z.object({
 	id: z.string(),
 	name: z.string(),
-	enabled: z.boolean().optional(),
-	profiles: z.array(z.string()).optional(),
-	groups: z.array(z.string()).optional(),
-	blocks: z.array(RouteBlockRefSchema).optional(),
-	finalOutbound: z.string().optional(),
+	enabled: z.boolean(),
+	profiles: z.array(z.string()),
+	groups: z.array(z.string()),
+	blocks: z.array(RouteBlockRefSchema),
+	finalOutbound: z.string(),
 	finalTarget: RouteTargetSchema.nullable().optional(),
-	sourceSubId: z.string().nullable().optional(),
+	sourceSubId: z.string().nullable(),
 });
-export type Route = z.infer<typeof RouteSchema>;
+export type Route_Serialize = z.infer<typeof Route_SerializeSchema>;
 
 
 export const ProxyGroupOrigin_SerializeSchema = z.union([z.object({
@@ -1078,7 +1078,7 @@ export const AppState_SerializeSchema = z.object({
 	subscriptions: z.array(Subscription_SerializeSchema),
 	routingRules: z.array(RoutingRule_SerializeSchema).optional(),
 	ruleBlocks: z.array(RuleBlock_SerializeSchema),
-	routes: z.array(RouteSchema),
+	routes: z.array(Route_SerializeSchema),
 	assetFiles: z.array(AssetFileSchema),
 	settings: AdvancedSettings_SerializeSchema,
 	activeId: z.string().nullable(),
@@ -1266,6 +1266,20 @@ export const RuleBlock_DeserializeSchema = z.object({
 export type RuleBlock_Deserialize = z.infer<typeof RuleBlock_DeserializeSchema>;
 
 
+export const Route_DeserializeSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	enabled: z.boolean().optional(),
+	profiles: z.array(z.string()).optional(),
+	groups: z.array(z.string()).optional(),
+	blocks: z.array(RouteBlockRefSchema).optional(),
+	finalOutbound: z.string().optional(),
+	finalTarget: RouteTargetSchema.nullable().optional(),
+	sourceSubId: z.string().nullable().optional(),
+});
+export type Route_Deserialize = z.infer<typeof Route_DeserializeSchema>;
+
+
 export const ProxyGroupOrigin_DeserializeSchema = z.union([z.object({
 	kind: z.literal("subscription"),
 	subId: z.string(),
@@ -1335,7 +1349,7 @@ export const AppState_DeserializeSchema = z.object({
 	subscriptions: z.array(Subscription_DeserializeSchema),
 	routingRules: z.array(RoutingRule_DeserializeSchema).optional(),
 	ruleBlocks: z.array(RuleBlock_DeserializeSchema).optional(),
-	routes: z.array(RouteSchema).optional(),
+	routes: z.array(Route_DeserializeSchema).optional(),
 	assetFiles: z.array(AssetFileSchema).optional(),
 	settings: AdvancedSettings_DeserializeSchema,
 	activeId: z.string().nullable(),
@@ -1585,7 +1599,7 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	group: ProxyGroup_SerializeSchema,
 }), z.object({
 	kind: z.literal("upsertRoute"),
-	route: RouteSchema,
+	route: Route_SerializeSchema,
 }), z.object({
 	kind: z.literal("upsertRoutingRule"),
 	blockId: z.string(),
@@ -1626,7 +1640,7 @@ export const Command_SerializeSchema = z.union([z.object({
 	subId: z.string(),
 }), z.object({
 	cmd: z.literal("buildRouteShare"),
-	route: RouteSchema,
+	route: Route_SerializeSchema,
 	blocks: z.array(RuleBlock_SerializeSchema),
 }), z.object({
 	cmd: z.literal("buildShareLink"),
@@ -1937,7 +1951,7 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	group: ProxyGroup_DeserializeSchema,
 }), z.object({
 	kind: z.literal("upsertRoute"),
-	route: RouteSchema,
+	route: Route_DeserializeSchema,
 }), z.object({
 	kind: z.literal("upsertRoutingRule"),
 	blockId: z.string(),
@@ -1974,7 +1988,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 	subId: z.string(),
 }), z.object({
 	cmd: z.literal("buildRouteShare"),
-	route: RouteSchema,
+	route: Route_DeserializeSchema,
 	blocks: z.array(RuleBlock_DeserializeSchema),
 }), z.object({
 	cmd: z.literal("buildShareLink"),
@@ -2804,6 +2818,10 @@ export type Response_Deserialize = z.infer<typeof Response_DeserializeSchema>;
 
 export const ResponseSchema = z.union([Response_DeserializeSchema, Response_SerializeSchema]);
 export type Response = z.infer<typeof ResponseSchema>;
+
+
+export const RouteSchema = z.union([Route_DeserializeSchema, Route_SerializeSchema]);
+export type Route = z.infer<typeof RouteSchema>;
 
 
 export const RoutePackageSchema = z.union([RoutePackage_DeserializeSchema, RoutePackage_SerializeSchema]);

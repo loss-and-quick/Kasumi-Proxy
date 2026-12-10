@@ -202,6 +202,45 @@ fn migrate_v4_to_v5(v: &mut Value) {
 /// deserializer defaults it).
 fn migrate_v5_to_v6(v: &mut Value) {
     let Some(obj) = v.as_object_mut() else { return };
+    // Destinations that already name a stored profile keep that meaning even
+    // when the profile id collides with the reserved encodings (`group:<id>`
+    // or the special `active`): v5 builders looked the tag up as a profile
+    // first. Collect ids before mutating (flat legacy entries carry a
+    // top-level `id`, typed ones `meta.id`).
+    let profile_ids: std::collections::HashSet<String> = obj
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|profiles| {
+            profiles
+                .iter()
+                .filter_map(|p| {
+                    p.get("id")
+                        .or_else(|| p.get("meta").and_then(|m| m.get("id")))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // The typed target JSON for a legacy tag, or `None` to leave the legacy
+    // string authoritative: profile-id matches first, then the group prefix.
+    let typed_for_tag = |tag: &str| -> Option<Value> {
+        if profile_ids.contains(tag)
+            && (tag == "active"
+                || tag
+                    .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
+                    .is_some())
+        {
+            Some(json!({ "kind": "profile", "id": tag }))
+        } else if tag
+            .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
+            .is_some_and(|id| !id.is_empty())
+        {
+            Some(legacy_tag_to_target_json(tag))
+        } else {
+            None
+        }
+    };
     if obj.get("activeTarget").is_none()
         && let Some(id) = obj.get("activeId").and_then(Value::as_str)
         && !id.is_empty()
@@ -224,11 +263,8 @@ fn migrate_v5_to_v6(v: &mut Value) {
             .unwrap_or("")
             .trim()
             .to_string();
-        if tag
-            .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
-            .is_some_and(|id| !id.is_empty())
-        {
-            rule_obj.insert("target".into(), legacy_tag_to_target_json(&tag));
+        if let Some(target) = typed_for_tag(&tag) {
+            rule_obj.insert("target".into(), target);
         }
     };
     if let Some(rules) = obj.get_mut("routingRules").and_then(Value::as_array_mut) {
@@ -256,11 +292,8 @@ fn migrate_v5_to_v6(v: &mut Value) {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if tag
-                .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
-                .is_some_and(|id| !id.is_empty())
-            {
-                route.insert("finalTarget".into(), legacy_tag_to_target_json(&tag));
+            if let Some(target) = typed_for_tag(&tag) {
+                route.insert("finalTarget".into(), target);
             }
         }
     }

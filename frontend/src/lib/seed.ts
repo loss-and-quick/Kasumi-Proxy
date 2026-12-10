@@ -10,7 +10,7 @@ import type {
   Meta,
   Profile,
   Protocol,
-  Route,
+  Route_Serialize,
   RoutingRule,
   Tls,
   Transport,
@@ -585,7 +585,7 @@ export const RULE_BLOCKS_SEED: RuleBlock[] = [
   },
 ];
 
-export const ROUTES_SEED: Route[] = [
+export const ROUTES_SEED: Route_Serialize[] = [
   {
     ...newRoute(DEFAULT_ROUTE_ID, "Default"),
     blocks: [

@@ -72,6 +72,7 @@ export type {
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
   Route,
+  Route_Serialize,
   RouteAssignment,
   RoutePackage_Serialize as RoutePackage,
   RouteReason,
