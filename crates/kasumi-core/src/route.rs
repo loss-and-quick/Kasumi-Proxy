@@ -608,6 +608,16 @@ struct SerializedRoutePackage {
     blocks: Vec<PackageBlock>,
 }
 
+/// Rewrite a rule for a portable package: the destination becomes its legacy
+/// string (a profile or group target names nothing on another device, so it
+/// becomes the proxy) and the typed target is cleared, so the exported JSON
+/// never carries a typed group target next to a `proxy` string for a later
+/// legacy-wins sync to flip.
+fn portable_rule(r: &mut RoutingRule) {
+    r.outbound_tag = portable_outbound(&r.route_target().legacy_tag());
+    r.target = None;
+}
+
 /// Export a route and its referenced blocks into a portable JSON package string.
 pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
     let package_blocks: Vec<PackageBlock> = route
@@ -620,7 +630,7 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
                 .iter()
                 .cloned()
                 .map(|mut r| {
-                    r.outbound_tag = portable_outbound(&r.outbound_tag);
+                    portable_rule(&mut r);
                     r
                 })
                 .collect();
@@ -651,7 +661,7 @@ pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
         .filter_map(|r_ref| blocks.iter().find(|b| b.id == r_ref.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .map(|mut r| {
-            r.outbound_tag = portable_outbound(&r.outbound_tag);
+            portable_rule(&mut r);
             r
         })
         .collect();
@@ -675,7 +685,7 @@ pub fn parse_route_package(text: &str) -> Option<RoutePackage> {
         .into_iter()
         .map(|mut b| {
             for rule in &mut b.rules {
-                rule.outbound_tag = portable_outbound(&rule.outbound_tag);
+                portable_rule(rule);
             }
             b
         })
@@ -1180,6 +1190,60 @@ mod tests {
         assert!(parse_route_package(&missing_key).is_none());
         let invalid_version = format!(r#"{{"{PACKAGE_KEY}": 99}}"#);
         assert!(parse_route_package(&invalid_version).is_none());
+    }
+
+    #[test]
+    fn portable_export_never_carries_a_typed_group_target() {
+        // A group-targeted rule exported to a portable package becomes the
+        // proxy with no typed target beside it, so re-importing it cannot
+        // flip the destination through the legacy-wins sync.
+        let mut r = route("r1", &["ads"]);
+        r.final_outbound = "group:pg1".into();
+        r.final_target = Some(crate::proxy_group::RouteTarget::proxy_group("pg1"));
+        let mut blocks = vec![block("ads", &["ad"])];
+        blocks[0].rules[0].outbound_tag = "group:pg1".into();
+        blocks[0].rules[0].target = Some(crate::proxy_group::RouteTarget::proxy_group("pg1"));
+
+        let payload = build_route_share(&r, &blocks);
+        assert!(
+            !payload.export_json.contains("proxyGroup"),
+            "{}",
+            payload.export_json
+        );
+        assert!(
+            !payload.export_json.contains("group:pg1"),
+            "{}",
+            payload.export_json
+        );
+        assert!(
+            !payload.flat_json.contains("proxyGroup"),
+            "{}",
+            payload.flat_json
+        );
+
+        let parsed = parse_route_package(&payload.export_json).expect("valid package");
+        assert_eq!(parsed.final_outbound, "proxy");
+        assert_eq!(parsed.blocks[0].rules[0].outbound_tag, "proxy");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            crate::proxy_group::RouteTarget::Active
+        );
+
+        // A hand-crafted payload pairing a typed group target with the proxy
+        // string is normalized the same way on parse.
+        let crafted = r#"{
+            "kasumiRoute": 1, "name": "X", "finalOutbound": "proxy",
+            "blocks": [{ "name": "B", "enabled": true, "rules": [{
+                "id": "rx", "remarks": "", "enabled": true,
+                "outboundTag": "proxy",
+                "target": { "kind": "proxyGroup", "id": "pg1" }
+            }] }]
+        }"#;
+        let parsed = parse_route_package(crafted).expect("valid crafted package");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            crate::proxy_group::RouteTarget::Active
+        );
     }
 
     #[test]

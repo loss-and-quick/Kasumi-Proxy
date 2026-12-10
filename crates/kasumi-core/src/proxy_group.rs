@@ -368,6 +368,32 @@ pub fn member_incompatibility_reason(
             engine
         ));
     }
+    // Every hop of the member's chain becomes an outbound of the same
+    // config, so a hop locked to the other engine (or a broken chain) makes
+    // the member unbuildable on this engine too.
+    match crate::chain::chain_hops(profile, profiles) {
+        Err(e) => {
+            return Some(format!(
+                "profile \"{}\" can't be built on {:?}: {e}",
+                profile.meta().id,
+                engine
+            ));
+        }
+        Ok(hops) => {
+            for hop in hops {
+                if let Some(locked) = crate::core::locked_core_for(hop.protocol())
+                    && locked != engine
+                {
+                    return Some(format!(
+                        "profile \"{}\" runs only on {:?}, not on {:?}",
+                        hop.meta().id,
+                        locked,
+                        engine
+                    ));
+                }
+            }
+        }
+    }
     match crate::core::chain_forced_core(profile, profiles) {
         Err(conflict) => {
             return Some(format!(
@@ -451,9 +477,13 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
                         profile_id: profile.meta().id.clone(),
                         reason,
                     });
-                } else {
-                    members.push(member);
                 }
+                // An explicitly authored member stays listed even when it
+                // cannot currently build on the group's engine: it remains a
+                // visible incompatible entry (reported by
+                // `proxy_group_target_errors`), never silently dropped. A
+                // Manual selection naming it therefore stays meaningful.
+                members.push(member);
             }
             None => {
                 member.profile_id = None;
@@ -534,16 +564,18 @@ fn resolve_dynamic(
     })
 }
 
-/// The live profile a member resolves to: by its stored profile id when that
-/// profile still matches the identity snapshot, else by identity anywhere in
-/// the state (the profile id was re-created or the profile moved).
+/// The live profile a member resolves to. A stored profile id that still
+/// exists is authoritative — a rename (or other snapshot drift) refreshes
+/// the identity snapshot instead of making the member unavailable. Only
+/// when the id is gone does resolution fall back to the identity snapshot
+/// anywhere in the state (the profile id was re-created or the profile
+/// moved).
 pub fn resolve_member_profile<'a>(
     state: &'a AppState,
     member: &ProxyGroupMember,
 ) -> Option<&'a Profile> {
     if let Some(id) = &member.profile_id
         && let Some(p) = state.profiles.iter().find(|p| p.meta().id == *id)
-        && member.identity.matches_profile(p)
     {
         return Some(p);
     }
@@ -735,7 +767,44 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
     {
         errors.push(e);
     }
+    if state.proxy_groups.len() > MAX_PROXY_GROUPS {
+        errors.push(format!(
+            "proxy group count {} exceeds the limit of {MAX_PROXY_GROUPS}",
+            state.proxy_groups.len()
+        ));
+    }
     for group in &state.proxy_groups {
+        if group.members.len() > MAX_PROXY_GROUP_MEMBERS {
+            errors.push(format!(
+                "proxy group \"{}\" has {} members, over the limit of {MAX_PROXY_GROUP_MEMBERS}",
+                group.id,
+                group.members.len()
+            ));
+        }
+        match &group.membership {
+            ProxyGroupMembership::Folder { folder_id, .. } => {
+                if !state.groups.iter().any(|g| g.id == *folder_id) {
+                    errors.push(format!(
+                        "proxy group \"{}\" membership folder not found: {folder_id}",
+                        group.id
+                    ));
+                }
+            }
+            ProxyGroupMembership::Subscription { sub_id, .. } => {
+                if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
+                    errors.push(format!(
+                        "proxy group \"{}\" membership subscription not found: {sub_id}",
+                        group.id
+                    ));
+                }
+            }
+            ProxyGroupMembership::Explicit => {}
+        }
+        if let Some(filter) = group.membership.filter()
+            && let Err(e) = validate_membership_filter(filter)
+        {
+            errors.push(format!("proxy group \"{}\": {e}", group.id));
+        }
         if group.mode == ProxyGroupMode::AutoLatency && group.selected_member_key.is_some() {
             errors.push(format!(
                 "auto-latency proxy group \"{}\" has a selected member",
@@ -847,11 +916,15 @@ pub fn repoint_members_after_dedup(
 pub fn sync_typed_targets(state: &mut AppState) {
     match &state.active_target {
         Some(ActiveTarget::ProxyGroup { .. }) => state.active_id = None,
-        Some(ActiveTarget::Profile { id }) => {
-            if state.active_id.as_deref() != Some(id.as_str()) {
-                state.active_target = state.active_id.clone().map(ActiveTarget::profile);
+        Some(ActiveTarget::Profile { id }) => match &state.active_id {
+            // An empty legacy projection does not overwrite a typed profile:
+            // the same rule the rule/route targets follow below.
+            None => state.active_id = Some(id.clone()),
+            Some(active_id) if active_id != id => {
+                state.active_target = Some(ActiveTarget::profile(active_id.clone()));
             }
-        }
+            _ => {}
+        },
         None => {
             state.active_target = state.active_id.clone().map(ActiveTarget::profile);
         }
@@ -930,9 +1003,10 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
         resolved.push(group);
     }
     state.proxy_groups = resolved;
-    // Bound the persisted list the same way validation bounds a new group:
-    // a hand-edited state keeps its first groups rather than growing without end.
-    state.proxy_groups.truncate(MAX_PROXY_GROUPS);
+    // No silent truncation here: group/member limits are enforced at the
+    // mutation boundary (validation rejects over-limit writes and imports),
+    // while a hand-edited over-limit state stays intact and is reported by
+    // `proxy_group_target_errors` instead of losing entities.
 }
 
 #[cfg(test)]
@@ -1209,5 +1283,144 @@ mod tests {
         assert!(err.contains("can't be built yet"), "{err}");
         rule.set_route_target(RouteTarget::Direct);
         assert!(ensure_no_group_targets(std::slice::from_ref(&rule)).is_ok());
+    }
+
+    #[test]
+    fn explicit_member_with_singbox_only_via_stays_visible_and_errors() {
+        // An Xray group member whose chain hop is sing-box-only cannot build
+        // on Xray, but the authored member must not vanish in a fixup.
+        let mut state = default_app_state();
+        let hop = profile("hop", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        let mut a = profile("a", "trojan://pw@a.example:443#A");
+        a.meta_mut().via = Some("hop".into());
+        state.profiles = vec![a.clone(), hop];
+        let mut group = explicit_group(vec![member("k1", &a)]);
+        group.selected_member_key = Some("k1".into());
+        state.proxy_groups = vec![group];
+        crate::state::apply_write_fixups(&mut state);
+        let group = &state.proxy_groups[0];
+        assert_eq!(group.members.len(), 1, "incompatible explicit member kept");
+        assert_eq!(group.members[0].key, "k1");
+        assert_eq!(group.members[0].profile_id.as_deref(), Some("a"));
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+        assert!(
+            proxy_group_target_errors(&state)
+                .iter()
+                .any(|e| e.contains("forced to SingBox") || e.contains("SingBox")),
+            "{:?}",
+            proxy_group_target_errors(&state)
+        );
+        // Read-side normalization must not drop it either.
+        crate::normalize::normalize_app_state(&mut state);
+        assert_eq!(state.proxy_groups[0].members.len(), 1);
+    }
+
+    #[test]
+    fn unresolved_imported_members_stay_visible_when_incompatible() {
+        // profile_id=None members whose identity resolves to a custom or
+        // cross-engine profile are kept as incompatible entries.
+        let mut state = default_app_state();
+        let custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "C", "groupId": "g-main" },
+            "raw": "{}",
+            "origin": "provider",
+        }))
+        .unwrap();
+        let h = profile("h", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        state.profiles = vec![custom.clone(), h.clone()];
+        let unresolved = |key: &str, p: &Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: None,
+            identity: ProfileIdentity::from_profile(p),
+            source_tag: Some(key.into()),
+        };
+        state.proxy_groups = vec![explicit_group(vec![
+            unresolved("k-custom", &custom),
+            unresolved("k-h", &h),
+        ])];
+        crate::state::apply_write_fixups(&mut state);
+        let group = &state.proxy_groups[0];
+        assert_eq!(group.members.len(), 2);
+        let errors = proxy_group_target_errors(&state);
+        assert!(errors.iter().any(|e| e.contains("custom")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("runs only on")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn rename_preserves_membership_via_authoritative_profile_id() {
+        let mut state = default_app_state();
+        let mut a = profile("a", "trojan://pw@a.example:443#A");
+        state.profiles = vec![a.clone()];
+        state.proxy_groups = vec![explicit_group(vec![member("k1", &a)])];
+        a.meta_mut().remarks = "Renamed".into();
+        state.profiles = vec![a];
+        crate::state::apply_write_fixups(&mut state);
+        let member = &state.proxy_groups[0].members[0];
+        assert_eq!(member.profile_id.as_deref(), Some("a"));
+        assert!(member.is_available(&state.profiles));
+        assert_eq!(member.identity.remarks, "Renamed");
+        assert!(proxy_group_target_errors(&state).is_empty());
+    }
+
+    #[test]
+    fn empty_legacy_active_does_not_erase_typed_profile() {
+        let mut state = default_app_state();
+        state.profiles = vec![profile("p1", "trojan://pw@a.example:443#A")];
+        state.active_target = Some(ActiveTarget::profile("p1"));
+        state.active_id = None;
+        sync_typed_targets(&mut state);
+        assert_eq!(state.active_id.as_deref(), Some("p1"));
+        assert_eq!(state.active_target, Some(ActiveTarget::profile("p1")));
+        // A non-empty legacy value still wins, as with rules/routes.
+        state.active_id = Some("p2".into());
+        sync_typed_targets(&mut state);
+        assert_eq!(state.active_target, Some(ActiveTarget::profile("p2")));
+        // Migration-shaped state (typed present, legacy null) survives normalize.
+        let mut migrated = default_app_state();
+        migrated.profiles = vec![profile("p1", "trojan://pw@a.example:443#A")];
+        migrated.active_target = Some(ActiveTarget::profile("p1"));
+        crate::normalize::normalize_app_state(&mut migrated);
+        assert_eq!(migrated.active_id.as_deref(), Some("p1"));
+        assert_eq!(migrated.active_target, Some(ActiveTarget::profile("p1")));
+    }
+
+    #[test]
+    fn target_errors_report_missing_sources_and_invalid_filters() {
+        let mut state = default_app_state();
+        let folder_group = ProxyGroup {
+            id: "pg-f".into(),
+            membership: ProxyGroupMembership::Folder {
+                folder_id: "g-gone".into(),
+                filter: None,
+            },
+            ..explicit_group(vec![])
+        };
+        let sub_group = ProxyGroup {
+            id: "pg-s".into(),
+            membership: ProxyGroupMembership::Subscription {
+                sub_id: "s-gone".into(),
+                filter: Some("[invalid".into()),
+            },
+            ..explicit_group(vec![])
+        };
+        state.proxy_groups = vec![folder_group, sub_group];
+        let errors = proxy_group_target_errors(&state);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("membership folder not found")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("membership subscription not found")),
+            "{errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("invalid")), "{errors:?}");
     }
 }

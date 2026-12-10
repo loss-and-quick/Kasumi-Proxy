@@ -403,6 +403,34 @@ fn group_by_name<'a>(state: &'a AppState, name: &str) -> Option<&'a Group> {
         .find(|g| g.name.trim().to_lowercase() == key)
 }
 
+/// Group/member limits for a wholesale incoming group list (backup import,
+/// state replace). Over-limit input is rejected here, at the mutation
+/// boundary, instead of being silently truncated by a later fixup.
+fn validate_proxy_group_limits(groups: &[ProxyGroup]) -> Result<(), String> {
+    if groups.len() > crate::proxy_group::MAX_PROXY_GROUPS {
+        return Err(format!(
+            "proxy group count {} exceeds the limit of {}",
+            groups.len(),
+            crate::proxy_group::MAX_PROXY_GROUPS
+        ));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for group in groups {
+        if !seen.insert(group.id.as_str()) {
+            return Err(format!("duplicate proxy group id: {}", group.id));
+        }
+        if group.members.len() > crate::proxy_group::MAX_PROXY_GROUP_MEMBERS {
+            return Err(format!(
+                "proxy group \"{}\" has {} members, over the limit of {}",
+                group.id,
+                group.members.len(),
+                crate::proxy_group::MAX_PROXY_GROUP_MEMBERS
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_new_group_id(state: &AppState, id: &str, name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -444,11 +472,37 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             if state.proxy_groups.iter().any(|g| g.id == *new_id) {
                 return Err(format!("duplicate proxy group id: {new_id}"));
             }
+            if new_id.trim().is_empty()
+                || new_id.chars().count() > crate::proxy_group::MAX_PROXY_GROUP_KEY_LEN
+            {
+                return Err("proxy group id is empty or too long".into());
+            }
             if name.trim().is_empty() {
                 return Err("proxy group name cannot be empty".into());
             }
-            if !state.proxy_groups.iter().any(|g| g.id == *id) {
-                return Err(format!("proxy group not found: {id}"));
+            if name.chars().count() > crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN {
+                return Err(format!(
+                    "proxy group name exceeds {} characters",
+                    crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN
+                ));
+            }
+            if state.proxy_groups.len() >= crate::proxy_group::MAX_PROXY_GROUPS {
+                return Err(format!(
+                    "proxy group count limit of {} reached",
+                    crate::proxy_group::MAX_PROXY_GROUPS
+                ));
+            }
+            let source = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == *id)
+                .ok_or_else(|| format!("proxy group not found: {id}"))?;
+            if source.members.len() > crate::proxy_group::MAX_PROXY_GROUP_MEMBERS {
+                return Err(format!(
+                    "proxy group \"{id}\" has {} members, over the limit of {}",
+                    source.members.len(),
+                    crate::proxy_group::MAX_PROXY_GROUP_MEMBERS
+                ));
             }
             Ok(())
         }
@@ -553,7 +607,7 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                         return Err(format!("duplicate profile id: {id}"));
                     }
                 }
-                Ok(())
+                validate_proxy_group_limits(&incoming.proxy_groups)
             }
             // A merge discards every incoming row that resolves to a profile already
             // stored here, by id or by identity, so a repeated id is only a problem
@@ -584,6 +638,26 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     }
                     resolved.insert(id, kept);
                 }
+                validate_proxy_group_limits(&incoming.proxy_groups)?;
+                // The merged total must also fit: incoming groups that match
+                // a kept one (by id, or by name+engine as `merge_backup`
+                // matches them) are not added on top of it.
+                let unmatched = incoming
+                    .proxy_groups
+                    .iter()
+                    .filter(|g| {
+                        !state.proxy_groups.iter().any(|old| {
+                            old.id == g.id || (old.name == g.name && old.engine == g.engine)
+                        })
+                    })
+                    .count();
+                if state.proxy_groups.len() + unmatched > crate::proxy_group::MAX_PROXY_GROUPS {
+                    return Err(format!(
+                        "proxy group count {} exceeds the limit of {}",
+                        state.proxy_groups.len() + unmatched,
+                        crate::proxy_group::MAX_PROXY_GROUPS
+                    ));
+                }
                 Ok(())
             }
         },
@@ -595,7 +669,7 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     return Err(format!("duplicate profile id: {id}"));
                 }
             }
-            Ok(())
+            validate_proxy_group_limits(&replacement.proxy_groups)
         }
         _ => Ok(()),
     }
@@ -1186,12 +1260,42 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         .flat_map(|b| b.rules.iter_mut())
         .chain(incoming.routing_rules.iter_mut())
     {
+        // A legacy-only `group:<id>` string (no typed target) remaps too:
+        // derive the typed target from the string, follow it to the kept
+        // group, and write both projections back.
+        if rule.target.is_none()
+            && let RouteTarget::ProxyGroup { id } = RouteTarget::from_legacy_tag(&rule.outbound_tag)
+        {
+            match proxy_groups.get(&id) {
+                Some(kept) => {
+                    rule.set_route_target(RouteTarget::proxy_group(kept.clone()));
+                }
+                None => {
+                    rule.target = Some(RouteTarget::proxy_group(id));
+                }
+            }
+            continue;
+        }
         if let Some(target) = &mut rule.target {
             follow_target(target);
             rule.outbound_tag = target.legacy_tag();
         }
     }
     for route in &mut incoming.routes {
+        if route.final_target.is_none()
+            && let RouteTarget::ProxyGroup { id } =
+                RouteTarget::from_legacy_tag(&route.final_outbound)
+        {
+            match proxy_groups.get(&id) {
+                Some(kept) => {
+                    route.set_final_target(RouteTarget::proxy_group(kept.clone()));
+                }
+                None => {
+                    route.final_target = Some(RouteTarget::proxy_group(id));
+                }
+            }
+            continue;
+        }
         if let Some(target) = &mut route.final_target {
             follow_target(target);
             route.final_outbound = target.legacy_tag();
@@ -3233,6 +3337,202 @@ mod tests {
             .rules;
         assert_eq!(rules[0].outbound_tag, "group:pg-cur");
         assert_eq!(rules[0].route_target(), RouteTarget::proxy_group("pg-cur"));
+    }
+
+    fn pg_value(id: &str, members: usize) -> ProxyGroup {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "engine": "xray",
+            "origin": { "kind": "user" }, "mode": "manual",
+            "membership": { "kind": "explicit" },
+            "members": (0..members).map(|i| serde_json::json!({
+                "key": format!("k{i}"),
+                "identity": { "protocol": "trojan", "address": "a.com", "port": 443, "remarks": "A" }
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clone_proxy_group_enforces_limits_before_mutation() {
+        // At the group-count limit, cloning is rejected rather than applied
+        // and silently truncated by a fixup.
+        let mut s = base();
+        s.proxy_groups = (0..crate::proxy_group::MAX_PROXY_GROUPS)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg0".into(),
+                new_id: "pg-new".into(),
+                name: "New".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("count limit"), "{err}");
+
+        // Over-long clone names are rejected too.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value("pg1", 0)];
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg1".into(),
+                new_id: "pg2".into(),
+                name: "x".repeat(crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN + 1),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("name exceeds"), "{err}");
+
+        // A source already over the member limit cannot be cloned.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value(
+            "pg1",
+            crate::proxy_group::MAX_PROXY_GROUP_MEMBERS + 1,
+        )];
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg1".into(),
+                new_id: "pg2".into(),
+                name: "Two".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("members, over the limit"), "{err}");
+        assert_eq!(s.proxy_groups.len(), 1, "nothing was applied");
+    }
+
+    #[test]
+    fn backup_and_replace_reject_over_limit_group_lists() {
+        let too_many: Vec<ProxyGroup> = (0..crate::proxy_group::MAX_PROXY_GROUPS + 1)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = too_many.clone();
+        for mode in [ImportMode::Replace, ImportMode::Merge] {
+            let err = validate_mutation(
+                &base(),
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(incoming.clone()),
+                    mode,
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeds the limit"), "{mode:?}: {err}");
+        }
+        // One group over the member limit is rejected on replace too.
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![pg_value(
+            "pg1",
+            crate::proxy_group::MAX_PROXY_GROUP_MEMBERS + 1,
+        )];
+        let err = validate_mutation(
+            &base(),
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Replace,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("members, over the limit"), "{err}");
+
+        // Merge whose unmatched groups would push the total over the limit.
+        let mut s = base();
+        s.proxy_groups = (0..crate::proxy_group::MAX_PROXY_GROUPS)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        // pg_value names groups by id, so a fresh id is unmatched.
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![pg_value("pg-brand-new", 0)];
+        let err = validate_mutation(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        // ReplaceState applies the same limits.
+        let mut replacement = default_app_state();
+        replacement.proxy_groups = too_many;
+        let err = validate_mutation(
+            &base(),
+            &MutationIntent::ReplaceState {
+                state: Box::new(replacement),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds the limit"), "{err}");
+    }
+
+    #[test]
+    fn merge_backup_remaps_legacy_group_targets_without_typed_field() {
+        use crate::proxy_group::{ProxyGroupMode, RouteTarget};
+        // Current group pg-cur; the backup's pg-old matches it by name+engine.
+        // Its references exist only as legacy `group:pg-old` strings.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value("pg-cur", 0)];
+        s.proxy_groups[0].name = "Group".into();
+
+        let mut incoming = default_app_state();
+        let mut old = pg_value("pg-old", 0);
+        old.name = "Group".into();
+        old.mode = ProxyGroupMode::Manual;
+        incoming.proxy_groups = vec![old];
+        let mut legacy_rule = rule("win");
+        legacy_rule.outbound_tag = "group:pg-old".into();
+        legacy_rule.target = None;
+        incoming.rule_blocks = vec![RuleBlock {
+            id: "b-new".into(),
+            name: "New".into(),
+            rules: vec![legacy_rule],
+            source_sub_id: None,
+        }];
+        let mut work = crate::route::default_route();
+        work.id = "work".into();
+        work.name = "Work".into();
+        work.final_outbound = "group:pg-old".into();
+        work.final_target = None;
+        incoming.routes = vec![work];
+
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(next.proxy_groups.len(), 1);
+        assert_eq!(next.proxy_groups[0].id, "pg-cur");
+        let merged = next.rule_blocks.iter().find(|b| b.id == "b-new").unwrap();
+        assert_eq!(merged.rules[0].outbound_tag, "group:pg-cur");
+        assert_eq!(
+            merged.rules[0].route_target(),
+            RouteTarget::proxy_group("pg-cur")
+        );
+        let work = next.routes.iter().find(|r| r.id == "work").unwrap();
+        assert_eq!(work.final_outbound, "group:pg-cur");
+        assert_eq!(
+            work.final_target_value(),
+            RouteTarget::proxy_group("pg-cur")
+        );
+        // No dangling reference to the matched-away id survives the fixups.
+        assert!(
+            !crate::proxy_group::proxy_group_target_errors(&next)
+                .iter()
+                .any(|e| e.contains("pg-old")),
+            "{:?}",
+            crate::proxy_group::proxy_group_target_errors(&next)
+        );
     }
 
     #[test]
