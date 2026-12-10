@@ -5,8 +5,10 @@ import {
   errorCode,
   errorMessage,
   isCommandError,
+  isErrorSaveFailed,
   isStateSchemaTooNew,
   isStateUnreadable,
+  isSuperseded,
 } from "../errors";
 
 describe("CommandFailure", () => {
@@ -29,6 +31,22 @@ describe("errorCode", () => {
     expect(errorCode(new Error("the daemon stopped responding"))).toBeNull();
     expect(errorCode("plain string")).toBeNull();
     expect(errorCode(undefined)).toBeNull();
+  });
+});
+
+describe("isSuperseded", () => {
+  it("is true only for the superseded code", () => {
+    expect(isSuperseded(new CommandFailure("superseded", "source changed"))).toBe(true);
+    expect(isSuperseded(new CommandFailure("stateUnreadable", "corrupt"))).toBe(false);
+    expect(isSuperseded(new Error("other"))).toBe(false);
+  });
+});
+
+describe("isErrorSaveFailed", () => {
+  it("is true only for the error-save-failed code", () => {
+    expect(isErrorSaveFailed(new CommandFailure("errorSaveFailed", "could not save"))).toBe(true);
+    expect(isErrorSaveFailed(new CommandFailure("superseded", "source changed"))).toBe(false);
+    expect(isErrorSaveFailed(new Error("other"))).toBe(false);
   });
 });
 

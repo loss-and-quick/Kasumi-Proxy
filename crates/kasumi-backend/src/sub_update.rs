@@ -19,7 +19,9 @@ use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
 use kasumi_core::profile::Profile;
-use kasumi_core::request_identity::{IdentityInput, RequestIdentityDefaults};
+use kasumi_core::request_identity::{
+    IdentityInput, RequestClient, RequestIdentityDefaults, is_valid_hwid,
+};
 use kasumi_core::route::resolve_route;
 #[cfg(test)]
 use kasumi_core::state::BASE_GROUP_ID;
@@ -49,7 +51,7 @@ use crate::net::{
 use crate::platform::Platform;
 use crate::state::{StateWriteLock, try_read_app_state};
 
-use crate::commands::{CommandError, err, state_error};
+use crate::commands::{CommandError, CommandErrorCode, err, state_error};
 use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::targets::SUB as AREA;
@@ -185,7 +187,15 @@ pub(crate) async fn tick(
             Err(e) => {
                 ks_warn!(AREA, "sub-update {}: failed: {}", sub.remarks, e.message);
                 let _g = serialize.lock().await;
-                if let Err(err) = record_error(platform, state_write, &sub.id, &e).await {
+                if let Err(err) = record_error(
+                    platform,
+                    state_write,
+                    &sub.id,
+                    &FetchSource::for_sub(identity, &sub, None),
+                    &e,
+                )
+                .await
+                {
                     ks_warn!(AREA, "sub-update {}: {}", sub.remarks, err.message);
                 }
             }
@@ -218,13 +228,33 @@ pub(crate) async fn update_subscription(
 
     if sub.url.trim().is_empty() {
         let e = SubFetchError::plain("subscription URL is required");
-        return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+        return record_and_reload(
+            platform,
+            serialize,
+            state_write,
+            sub_id,
+            FetchSource::for_sub(&state.settings.request_identity, &sub, None),
+            e,
+        )
+        .await;
     }
     let filter = match compile_subscription_filter(&sub.filter) {
         Ok(f) => f,
         Err(msg) => {
             let e = SubFetchError::plain(&msg);
-            return record_and_reload(platform, serialize, state_write, sub_id, e).await;
+            return record_and_reload(
+                platform,
+                serialize,
+                state_write,
+                sub_id,
+                FetchSource::for_sub(
+                    &state.settings.request_identity,
+                    &sub,
+                    Some(sub.filter.as_str()),
+                ),
+                e,
+            )
+            .await;
         }
     };
 
@@ -256,7 +286,142 @@ pub(crate) async fn update_subscription(
                 Err(e) => Err(e),
             }
         }
-        Err(e) => record_and_reload(platform, serialize, state_write, sub_id, e).await,
+        Err(e) => {
+            record_and_reload(
+                platform,
+                serialize,
+                state_write,
+                sub_id,
+                FetchSource::for_sub(identity, &sub, None),
+                e,
+            )
+            .await
+        }
+    }
+}
+
+/// The source a fetch was made from: what a recorded error may be attached to, and
+/// nothing else. `rejected_filter` is set only when the error is the filter that
+/// failed to compile.
+struct FetchSource<'a> {
+    url: &'a str,
+    fallback_url: Option<&'a str>,
+    rejected_filter: Option<&'a str>,
+    /// The effective request identity the failed request was made with, with
+    /// per-subscription overrides applied over the settings defaults. Owned:
+    /// callers snapshot it at fetch time, and the record path compares against
+    /// a fresh snapshot.
+    identity: EffectiveIdentity,
+}
+
+impl<'a> FetchSource<'a> {
+    fn for_sub(
+        identity: &RequestIdentityDefaults,
+        sub: &'a Subscription,
+        rejected_filter: Option<&'a str>,
+    ) -> Self {
+        Self {
+            url: &sub.url,
+            fallback_url: sub.fallback_url.as_deref(),
+            rejected_filter,
+            identity: EffectiveIdentity::from_input(&IdentityInput::stored(identity, Some(sub))),
+        }
+    }
+
+    /// The effective identity the stored subscription + settings resolve to now.
+    fn current_identity(
+        defaults: &RequestIdentityDefaults,
+        cur: &Subscription,
+    ) -> EffectiveIdentity {
+        EffectiveIdentity::from_input(&IdentityInput::stored(defaults, Some(cur)))
+    }
+}
+
+/// The request identity a fetch actually used, with the override precedence of
+/// `happ_identity`/`resolve` applied: a value the subscription overrides masks
+/// the settings default, so changing an overridden default does not supersede
+/// the fetch, while changing a default the subscription inherits does.
+#[derive(Debug, Clone, PartialEq)]
+struct EffectiveIdentity {
+    client: RequestClient,
+    user_agent: String,
+    hwid: Option<String>,
+    android_user: u32,
+    send_hwid: Option<bool>,
+    hwid_in_cookie: Option<bool>,
+    cookie_jar: bool,
+    device_os: Option<String>,
+    os_version: Option<String>,
+    device_model: Option<String>,
+    locale: Option<String>,
+}
+
+impl EffectiveIdentity {
+    fn from_input(input: &IdentityInput) -> Self {
+        let given = |v: Option<&String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let pick =
+            |sub: Option<&String>, global: Option<&String>| given(sub).or_else(|| given(global));
+        let typed_hwid = |v: Option<&String>| given(v).filter(|h| is_valid_hwid(h));
+        let (defaults, request) = (&input.defaults, &input.request);
+        // The typed HWID that wins; the auto HWID (and with it `android_user`)
+        // only matters when neither layer types a valid one. Incy never reads
+        // the Settings HWID, so it cannot supersede an Incy fetch.
+        let hwid = match input.client {
+            RequestClient::Happ => {
+                typed_hwid(request.hwid.as_ref()).or_else(|| typed_hwid(defaults.hwid.as_ref()))
+            }
+            RequestClient::Incy => typed_hwid(request.hwid.as_ref()),
+        };
+        let android_user = if hwid.is_none() {
+            defaults.android_user
+        } else {
+            0
+        };
+        // Happ reads the subscription's User-Agent first, then Settings;
+        // Incy's User-Agent is the subscription's own (trimmed, possibly empty).
+        let user_agent = match input.client {
+            RequestClient::Happ => {
+                let own = input.user_agent.trim();
+                if !own.is_empty() {
+                    own.to_owned()
+                } else {
+                    defaults.user_agent.trim().to_owned()
+                }
+            }
+            RequestClient::Incy => input.user_agent.trim().to_owned(),
+        };
+        let (send_hwid, hwid_in_cookie, cookie_jar, device_os) = match input.client {
+            RequestClient::Happ => (
+                request.send_hwid.or((!defaults.send_hwid).then_some(false)),
+                request
+                    .hwid_in_cookie
+                    .or(defaults.hwid_in_cookie.then_some(true)),
+                defaults.cookie_jar,
+                pick(request.device_os.as_ref(), defaults.device_os.as_ref()),
+            ),
+            RequestClient::Incy => (
+                Some(request.send_hwid.unwrap_or(defaults.send_hwid)),
+                None,
+                false,
+                None,
+            ),
+        };
+        Self {
+            client: input.client,
+            user_agent,
+            hwid,
+            android_user,
+            send_hwid,
+            hwid_in_cookie,
+            cookie_jar,
+            device_os,
+            os_version: pick(request.os_version.as_ref(), defaults.os_version.as_ref()),
+            device_model: pick(
+                request.device_model.as_ref(),
+                defaults.device_model.as_ref(),
+            ),
+            locale: pick(request.locale.as_ref(), defaults.locale.as_ref()),
+        }
     }
 }
 
@@ -266,11 +431,12 @@ async fn record_and_reload(
     serialize: &Mutex<()>,
     state_write: &StateWriteLock,
     sub_id: &str,
+    source: FetchSource<'_>,
     e: SubFetchError,
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &e).await?
+        record_error(platform, state_write, sub_id, &source, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -575,6 +741,31 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
     }
 }
 
+/// Whether `current` still describes the subscription whose fields the fetch used:
+/// the URL (and its fallback), the name filter, the fetch client/mode and the
+/// TLS/provider-config consent the mapping was computed with. A batch fetched from
+/// one source must never land on another subscription saved under the same id.
+/// The subscription was repointed while its update was in flight. Distinct from a
+/// genuine failure: the caller must not record this against the replacement source.
+fn superseded_err() -> CommandError {
+    CommandError {
+        code: CommandErrorCode::Superseded,
+        message: "subscription changed while it was being updated; please retry".into(),
+    }
+}
+
+fn same_fetch_source(current: &Subscription, fetched: &Subscription) -> bool {
+    current.url == fetched.url
+        && current.filter == fetched.filter
+        && current.fallback_url == fetched.fallback_url
+        && current.allow_insecure == fetched.allow_insecure
+        && current.update_mode == fetched.update_mode
+        && current.client == fetched.client
+        && current.user_agent == fetched.user_agent
+        && current.request == fetched.request
+        && current.allow_provider_configs == fetched.allow_provider_configs
+}
+
 /// Apply a fetched-and-mapped body to the current state, persisting it and — when the
 /// active profile is affected and its rebuilt config changed — restarting the
 /// data-path. Returns the new persisted state (`Ok(None)` if the subscription vanished, or
@@ -596,93 +787,131 @@ async fn apply(
     // write and be silently overwritten. `serialize` is already held: the same
     // lifecycle-first order `run_lifecycle` takes them in.
     let write = state_write.lock().await;
-    let current = match try_read_app_state(platform).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(state_error(e)),
-    };
-    #[cfg(test)]
-    pause_after_state_read(&sub.id).await;
-    let Some(cur_sub) = current
-        .subscriptions
-        .iter()
-        .find(|x| x.id == sub.id)
-        .cloned()
-    else {
-        return Ok(None);
-    };
-    if require_enabled && !cur_sub.enabled {
-        return Ok(None);
-    }
+    // The commit is checked against the revision read here: a writer in
+    // another process may commit while the already-fetched update is being
+    // applied. On a stale revision the pipeline re-runs on the newer state
+    // with the same fetched profiles — nothing is downloaded again.
+    let mut committed = None;
+    for _ in 0..16 {
+        let snapshot = match crate::state::try_read_state_snapshot(platform).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(state_error(e)),
+        };
+        #[cfg(test)]
+        pause_after_state_read(&sub.id).await;
+        let crate::state::StateSnapshot {
+            revision,
+            state: current,
+        } = snapshot;
+        let Some(cur_sub) = current
+            .subscriptions
+            .iter()
+            .find(|x| x.id == sub.id)
+            .cloned()
+        else {
+            // Deleted mid-fetch: a manual refresh must not report a completed
+            // update; the background path stays silent.
+            return if require_enabled {
+                Ok(None)
+            } else {
+                Err(superseded_err())
+            };
+        };
+        if require_enabled && !cur_sub.enabled {
+            return Ok(None);
+        }
+        // The batch was fetched from `sub`'s source: if another process saved a
+        // different source under this id meanwhile, committing would store the old
+        // source's profiles under the new URL and report a successful refresh.
+        // (Refetching is the caller's next update, not this commit's job.)
+        if !same_fetch_source(&cur_sub, sub) {
+            return Err(superseded_err());
+        }
 
-    let outcome_ref = outcome.as_ref();
-    let out = run_subscription_apply_pipeline(
-        &current,
-        &sub.id,
-        &mapped,
-        &now_iso(),
-        SubApplyOptions {
-            dedup_scope: DedupScope::for_subscription_group(cur_sub.group_id.as_deref()),
-            unavailable_protocols: platform.unavailable_protocols(),
-            withhold_unavailable: true,
-            allow_provider_configs: cur_sub.allow_provider_configs,
-            dedup_on_update: current.settings.dedup_on_update,
-        },
-        |next, _changed_sub| {
-            if let Some(o) = outcome_ref
-                && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
-            {
-                let mut updated = next.subscriptions[i].clone();
-                // Only a subscription's very first fetch may switch auto-update on, not
-                // the first one after an upgrade or a lost sub-meta.json.
-                let first_import = o.imported && cur_sub.last_updated.is_empty();
-                let disposition = o.record.content_disposition.as_deref();
-                apply_auto(&mut updated, &o.record.meta, disposition, first_import);
-                updated.warnings.clone_from(&o.warnings);
-                updated.body_encrypted = o.record.encrypted;
-                let now = now_iso();
-                let offers = offer_changes(
-                    next,
-                    &updated,
-                    o.previous.as_ref(),
-                    &o.record.meta,
-                    &o.routing,
-                    &now,
-                );
-                updated.pending_changes = offers.pending;
-                push_audit(&mut updated, offers.audit);
-                rename_owned_group(next, &updated);
-                next.subscriptions[i] = updated;
-                // `happ://routing/off` needs no consent: it only switches off what this
-                // subscription's own routing turned on.
-                if o.routing.contains(&RoutingAction::Off) && routing_off(next, &sub.id) {
-                    let entry = AuditEntry {
-                        at: now,
-                        key: "routing".into(),
-                        outcome: AuditOutcome::AutoApplied,
-                        summary: "happ://routing/off".into(),
-                    };
-                    push_audit(&mut next.subscriptions[i], vec![entry]);
+        let outcome_ref = outcome.as_ref();
+        let out = run_subscription_apply_pipeline(
+            &current,
+            &sub.id,
+            &mapped,
+            &now_iso(),
+            SubApplyOptions {
+                dedup_scope: DedupScope::for_subscription_group(cur_sub.group_id.as_deref()),
+                unavailable_protocols: platform.unavailable_protocols(),
+                withhold_unavailable: true,
+                allow_provider_configs: cur_sub.allow_provider_configs,
+                dedup_on_update: current.settings.dedup_on_update,
+            },
+            |next, _changed_sub| {
+                if let Some(o) = outcome_ref
+                    && let Some(i) = next.subscriptions.iter().position(|x| x.id == sub.id)
+                {
+                    let mut updated = next.subscriptions[i].clone();
+                    // Only a subscription's very first fetch may switch auto-update on, not
+                    // the first one after an upgrade or a lost sub-meta.json.
+                    let first_import = o.imported && cur_sub.last_updated.is_empty();
+                    let disposition = o.record.content_disposition.as_deref();
+                    apply_auto(&mut updated, &o.record.meta, disposition, first_import);
+                    updated.warnings.clone_from(&o.warnings);
+                    updated.body_encrypted = o.record.encrypted;
+                    let now = now_iso();
+                    let offers = offer_changes(
+                        next,
+                        &updated,
+                        o.previous.as_ref(),
+                        &o.record.meta,
+                        &o.routing,
+                        &now,
+                    );
+                    updated.pending_changes = offers.pending;
+                    push_audit(&mut updated, offers.audit);
+                    rename_owned_group(next, &updated);
+                    next.subscriptions[i] = updated;
+                    // `happ://routing/off` needs no consent: it only switches off what this
+                    // subscription's own routing turned on.
+                    if o.routing.contains(&RoutingAction::Off) && routing_off(next, &sub.id) {
+                        let entry = AuditEntry {
+                            at: now,
+                            key: "routing".into(),
+                            outcome: AuditOutcome::AutoApplied,
+                            summary: "happ://routing/off".into(),
+                        };
+                        push_audit(&mut next.subscriptions[i], vec![entry]);
+                    }
                 }
-            }
-        },
-    );
-    let Some(out) = out.ok() else {
-        return Ok(None);
-    };
-    let mut next = out.state;
-    let refreshed = out.refreshed_ids;
-    // Same write tail as the intent path: run the write-side chain (invariants) then
-    // persist. Keeps the chain the single enforcement point across save and fetch.
-    if let Err(e) = crate::commands::persist_with_chain(platform, &current, &mut next, &write).await
-    {
-        ks_warn!(
-            AREA,
-            "sub-update {}: persisting state failed: {e}",
-            sub.remarks
+            },
         );
-        return Err(err(format!("persisting subscription state failed: {e}")));
+        let Some(out) = out.ok() else {
+            return Ok(None);
+        };
+        let mut next = out.state;
+        let refreshed = out.refreshed_ids;
+        // Same write tail as the intent path: run the write-side chain (invariants) then
+        // persist at the revision read above, so a concurrent generation is
+        // re-derived from instead of overwritten.
+        match crate::commands::persist_with_chain(platform, &current, &mut next, &write, revision)
+            .await
+        {
+            Ok(_) => {
+                committed = Some((current, next, refreshed));
+                break;
+            }
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(e)) => {
+                ks_warn!(
+                    AREA,
+                    "sub-update {}: persisting state failed: {e}",
+                    sub.remarks
+                );
+                return Err(err(format!("persisting subscription state failed: {e}")));
+            }
+        }
     }
+    let Some((current, next, refreshed)) = committed else {
+        return Err(err(
+            "state changed concurrently too many times; please retry",
+        ));
+    };
     if let Some(Outcome { record, .. }) = outcome {
         let live: Vec<&str> = next.subscriptions.iter().map(|s| s.id.as_str()).collect();
         if let Err(e) = sub_meta::write_entry(platform, &sub.id, Some(record), &live, &write).await
@@ -779,54 +1008,103 @@ async fn record_error(
     platform: &dyn Platform,
     state_write: &StateWriteLock,
     sub_id: &str,
+    source: &FetchSource<'_>,
     e: &SubFetchError,
 ) -> Result<Option<AppState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
+    // The error fields are re-applied to a fresh snapshot on every attempt, so a
+    // stale revision only costs a re-read — the fetch itself already happened.
     let write = state_write.lock().await;
-    let prev = match try_read_app_state(platform).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return Ok(None),
-        Err(read_err) => {
-            ks_warn!(
-                AREA,
-                "sub-update: could not read state to record error: {read_err}"
-            );
-            // The unreadable document outranks the fetch failure: it is the reason the
-            // error could not be recorded, and the caller must not mistake it for "no
-            // state yet".
-            return Err(state_error(read_err));
-        }
-    };
-    if !prev.subscriptions.iter().any(|x| x.id == sub_id) {
-        return Ok(Some(prev));
-    }
-    let mut next = prev.clone();
-    for x in next.subscriptions.iter_mut() {
-        if x.id == sub_id {
-            x.last_error = Some(e.message.clone());
-            x.last_error_kind.clone_from(&e.kind);
-            if e.needs_consent && offer_provider_configs(x, &now_iso()) {
-                ks_info!(
-                    AREA,
-                    "subscription {}: asked to allow its Xray configs",
-                    x.remarks
-                );
-            }
-        }
-    }
-    match crate::commands::persist_with_chain(platform, &prev, &mut next, &write).await {
-        Ok(()) => Ok(Some(next)),
-        Err(_) => match try_read_app_state(platform).await {
-            Ok(state) => Ok(state),
+    for _ in 0..16 {
+        let snapshot = match crate::state::try_read_state_snapshot(platform).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
             Err(read_err) => {
                 ks_warn!(
                     AREA,
-                    "sub-update: could not reload state after record error: {read_err}"
+                    "sub-update: could not read state to record error: {read_err}"
                 );
-                Err(state_error(read_err))
+                // The unreadable document outranks the fetch failure: it is the reason the
+                // error could not be recorded, and the caller must not mistake it for "no
+                // state yet".
+                return Err(state_error(read_err));
             }
-        },
+        };
+        let crate::state::StateSnapshot {
+            revision,
+            state: prev,
+        } = snapshot;
+        #[cfg(test)]
+        pause_after_state_read(sub_id).await;
+        let Some(cur) = prev.subscriptions.iter().find(|x| x.id == sub_id) else {
+            // Deleted mid-fetch: the manual caller must not report a completed
+            // refresh (the background tick ignores the error either way).
+            return Err(superseded_err());
+        };
+        // The error belongs to the request this caller made: if the source (URL,
+        // fallback or the rejected filter) was since saved differently, attaching
+        // it would blame (and offer provider configs for) a subscription that
+        // never produced it. The distinct superseded outcome keeps a manual
+        // refresh from reporting the replacement's unchanged state as a success.
+        if cur.url != source.url
+            || cur.fallback_url.as_deref() != source.fallback_url
+            || source.rejected_filter.is_some_and(|f| cur.filter != f)
+            || FetchSource::current_identity(&prev.settings.request_identity, cur)
+                != source.identity
+        {
+            return Err(superseded_err());
+        }
+        let mut next = prev.clone();
+        // The offer decision is recomputed per attempt, but its log line is a
+        // side effect of the committed outcome only: a stale retry must not
+        // repeat it, and an uncommitted attempt must not claim it happened.
+        let mut offered: Option<String> = None;
+        // Only the exact row whose URL/fallback passed the source check above:
+        // a whole-state replacement can hold another row with the same id.
+        if let Some(x) = next
+            .subscriptions
+            .iter_mut()
+            .find(|x| x.id == sub_id && x.url == cur.url && x.fallback_url == cur.fallback_url)
+        {
+            x.last_error = Some(e.message.clone());
+            x.last_error_kind.clone_from(&e.kind);
+            if e.needs_consent && offer_provider_configs(x, &now_iso()) {
+                offered = Some(x.remarks.clone());
+            }
+        }
+        match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
+            .await
+        {
+            Ok(_) => {
+                if let Some(remarks) = &offered {
+                    ks_info!(
+                        AREA,
+                        "subscription {}: asked to allow its Xray configs",
+                        remarks
+                    );
+                }
+                return Ok(Some(next));
+            }
+            Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
+            Err(crate::state::StateCommitError::PreCommit(e)) => {
+                // The error could not be saved: reloading the unchanged state and
+                // returning it as success would announce an update that never
+                // recorded the failure. Distinct from Superseded: the fetch did
+                // fail, the caller shows that — but must not record it by id.
+                ks_warn!(
+                    AREA,
+                    "sub-update: could not save the subscription error: {e}"
+                );
+                return Err(CommandError {
+                    code: CommandErrorCode::ErrorSaveFailed,
+                    message: format!("could not save the subscription error: {e}"),
+                });
+            }
+        }
     }
+    Err(err(
+        "state changed concurrently too many times; please retry",
+    ))
 }
 
 #[cfg(test)]
@@ -2690,6 +2968,368 @@ mod tests {
         assert!(applied.unwrap().is_some());
     }
 
+    /// Commit a disjoint edit from a sibling platform — its own in-process
+    /// lock, so only the file lock and the revision check serialize it with
+    /// the writer under test, as another process would.
+    async fn sibling_edit(platform: &TestPlatform) {
+        let sibling = platform.sibling();
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let snapshot = crate::state::try_read_state_snapshot(&sibling)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut edited = snapshot.state.clone();
+        edited.settings.app_log_level = Some(kasumi_core::state::LogLevel::Debug);
+        crate::state::StateStore::commit_if_revision(&sibling, &edited, &write, snapshot.revision)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_rederives_onto_a_newer_generation_without_losing_it() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        // A subscription id no other test applies: the pause seam is global
+        // and keyed by id, so a shared id would let a stranger consume it.
+        let stored = sub("pause-apply-sub", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-apply-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let mut node = sample_vless();
+        node.meta_mut().id = "node-1".into();
+        let mapped = map_fetched_subscription_profiles(&[node], &stored, &profile_filter_regex(""));
+        let applying = {
+            let p = p.clone();
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let lc = RecordingLifecycle::new();
+                apply(
+                    &*p,
+                    &lc,
+                    &StateWriteLock::new(),
+                    &stored,
+                    mapped,
+                    None,
+                    false,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("apply reaches the seam")
+            .unwrap();
+
+        // Another process commits a disjoint edit while apply is paused
+        // between its read and its write: apply must re-derive onto the newer
+        // generation (without fetching again), not overwrite it.
+        sibling_edit(&p).await;
+        drop(release);
+
+        let applied = applying.await.unwrap().unwrap().expect("apply succeeds");
+        assert_eq!(
+            applied.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug),
+            "the concurrent edit survives the apply"
+        );
+        assert!(
+            applied.profiles.iter().any(|pr| pr.meta().id == "node-1"),
+            "the fetched profiles still land"
+        );
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(
+            stored_after.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+        assert!(
+            stored_after
+                .profiles
+                .iter()
+                .any(|pr| pr.meta().id == "node-1"),
+            "the fetched profiles were committed to disk, not only returned"
+        );
+    }
+
+    /// Commit a changed subscription source from a sibling platform while an
+    /// apply is paused between its read and its write.
+    async fn sibling_source_edit(platform: &TestPlatform) {
+        let sibling = platform.sibling();
+        let lock = StateWriteLock::new();
+        let write = lock.lock().await;
+        let snapshot = crate::state::try_read_state_snapshot(&sibling)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut edited = snapshot.state.clone();
+        edited.subscriptions[0].url = "other-url".into();
+        crate::state::StateStore::commit_if_revision(&sibling, &edited, &write, snapshot.revision)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_a_batch_fetched_from_a_superseded_source() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let stored = sub("pause-apply-source-sub", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-apply-source-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let mut node = sample_vless();
+        node.meta_mut().id = "node-1".into();
+        let mapped = map_fetched_subscription_profiles(&[node], &stored, &profile_filter_regex(""));
+        let applying = {
+            let p = p.clone();
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let lc = RecordingLifecycle::new();
+                apply(
+                    &*p,
+                    &lc,
+                    &StateWriteLock::new(),
+                    &stored,
+                    mapped,
+                    None,
+                    false,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("apply reaches the seam")
+            .unwrap();
+
+        // Another process repoints the subscription while apply is paused: the
+        // fetched batch belongs to the old source and must not land on the new one.
+        sibling_source_edit(&p).await;
+        drop(release);
+
+        let err = applying.await.unwrap().unwrap_err();
+        assert_eq!(err.code, CommandErrorCode::Superseded, "{err}");
+        assert!(
+            err.message.contains("changed while it was being updated"),
+            "{err}"
+        );
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(stored_after.subscriptions[0].url, "other-url");
+        assert!(
+            stored_after.profiles.is_empty(),
+            "the superseded batch must not be committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_error_reapplies_onto_a_newer_generation() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("pause-record-sub", "u")];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-record-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let recording = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                record_error(
+                    &*p,
+                    &StateWriteLock::new(),
+                    "pause-record-sub",
+                    &FetchSource {
+                        url: "u",
+                        fallback_url: None,
+                        rejected_filter: None,
+                        identity: EffectiveIdentity::from_input(&IdentityInput::default()),
+                    },
+                    &SubFetchError::plain("boom"),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("record_error reaches the seam")
+            .unwrap();
+
+        sibling_edit(&p).await;
+        drop(release);
+
+        let recorded = recording.await.unwrap().unwrap().expect("record succeeds");
+        assert_eq!(
+            recorded.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug),
+            "the concurrent edit survives the error recording"
+        );
+        let sub = recorded
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "pause-record-sub")
+            .expect("subscription still stored");
+        assert_eq!(sub.last_error.as_deref(), Some("boom"));
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(
+            stored_after.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+        let stored_sub = stored_after
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "pause-record-sub")
+            .expect("subscription still stored on disk");
+        assert_eq!(
+            stored_sub.last_error.as_deref(),
+            Some("boom"),
+            "the recorded error was committed to disk, not only returned"
+        );
+    }
+
+    #[test]
+    fn effective_identity_masks_defaults_the_subscription_overrides() {
+        let mut stored = sub("s1", "u");
+        stored.user_agent = "mine".into();
+        let mut defaults = RequestIdentityDefaults {
+            user_agent: "agent-a".into(),
+            ..Default::default()
+        };
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        // The subscription's own User-Agent masks the Settings one: changing
+        // the default cannot supersede its fetch.
+        defaults.user_agent = "agent-b".into();
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_eq!(before, after);
+
+        // Without the override the same Settings change is effective.
+        stored.user_agent.clear();
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        defaults.user_agent = "agent-a".into();
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_ne!(before, after);
+
+        // A per-subscription device override masks the Settings device field
+        // the same way, while an inherited field still tracks the default.
+        stored.request.device_model = Some("Pixel".into());
+        defaults.device_model = Some("Galaxy".into());
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        defaults.device_model = Some("Other".into());
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_eq!(before, after);
+        assert_eq!(before.device_model.as_deref(), Some("Pixel"));
+    }
+
+    #[tokio::test]
+    async fn record_error_refuses_an_error_from_superseded_request_settings() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("pause-record-identity-sub", "u")];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-record-identity-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let stored = state.subscriptions[0].clone();
+        let defaults = state.settings.request_identity.clone();
+        let recording = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                record_error(
+                    &*p,
+                    &StateWriteLock::new(),
+                    "pause-record-identity-sub",
+                    &FetchSource {
+                        url: "u",
+                        fallback_url: None,
+                        rejected_filter: None,
+                        identity: EffectiveIdentity::from_input(&IdentityInput::stored(
+                            &defaults,
+                            Some(&stored),
+                        )),
+                    },
+                    &SubFetchError::plain("boom"),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("record_error reaches the seam")
+            .unwrap();
+
+        // Another process changes the request settings the failed fetch used
+        // while recording is paused: the error belongs to the old settings.
+        {
+            let sibling = p.sibling();
+            let lock = StateWriteLock::new();
+            let write = lock.lock().await;
+            let snapshot = crate::state::try_read_state_snapshot(&sibling)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut edited = snapshot.state.clone();
+            edited.settings.request_identity.user_agent = "other-agent".into();
+            crate::state::StateStore::commit_if_revision(
+                &sibling,
+                &edited,
+                &write,
+                snapshot.revision,
+            )
+            .await
+            .unwrap();
+        }
+        drop(release);
+
+        let err = recording.await.unwrap().unwrap_err();
+        assert_eq!(err.code, CommandErrorCode::Superseded, "{err}");
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        let stored_sub = stored_after
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "pause-record-identity-sub")
+            .expect("subscription still stored on disk");
+        assert_eq!(
+            stored_sub.last_error, None,
+            "the superseded error must not be recorded"
+        );
+    }
+
     #[tokio::test]
     async fn dedup_on_update_repoints_a_chain_onto_the_surviving_hop() {
         let (p, _d) = TestPlatform::new();
@@ -3073,8 +3713,8 @@ mod tests {
         fresh.meta_mut().id = "fresh".into();
         fresh.meta_mut().remarks = "Fresh".into();
 
-        // The first file seed_app_state persists is profiles.json.
-        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        // ENOSPC staging the single document must surface and persist nothing.
+        p.fail_write_on("app-state.json", std::io::ErrorKind::StorageFull);
         let lc = RecordingLifecycle::running("old");
         let err = apply(
             &p,
@@ -3117,7 +3757,7 @@ mod tests {
         state.subscriptions = vec![sub("s1", &base)];
         seed_app_state(&p, &state).await.unwrap();
 
-        p.fail_write_on("profiles.json", std::io::ErrorKind::StorageFull);
+        p.fail_write_on("app-state.json", std::io::ErrorKind::StorageFull);
         let err = update_subscription(
             &p,
             &lifecycle(),

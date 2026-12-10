@@ -93,7 +93,8 @@ impl Service {
     pub(super) async fn connectivity_check_enabled(
         &self,
     ) -> Result<bool, kasumi_core::state::StateReadError> {
-        Ok(crate::state::try_read_state_shell_on(&*self.platform)
+        Ok(self
+            .cached_state_shell()
             .await?
             .is_none_or(|s| s.settings.connectivity_check))
     }
@@ -109,7 +110,7 @@ impl Service {
         // then give the claim back so a later uplink change tries again.
         let mut attempt = 0;
         let state = loop {
-            match crate::state::try_read_state_shell_on(&*self.platform).await {
+            match self.cached_state_shell().await {
                 Ok(state) => break state,
                 Err(e) => {
                     attempt += 1;

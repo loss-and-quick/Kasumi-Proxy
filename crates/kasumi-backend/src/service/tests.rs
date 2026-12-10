@@ -1617,8 +1617,15 @@ async fn concurrent_mutate_and_asset_update_mark_updated_survive() {
         let p = platform.clone() as Arc<dyn Platform>;
         let svc = Arc::clone(&svc);
         async move {
-            crate::asset_update::mark_updated(&*p, &svc.state_write, "geoip-lock-test", 123456789)
-                .await
+            crate::asset_update::mark_updated(
+                &*p,
+                &svc.state_write,
+                "geoip-lock-test",
+                "http://example.com/geoip.dat",
+                "geoip.dat",
+                123456789,
+            )
+            .await
         }
     });
     reached_rx.await.unwrap();
@@ -2033,7 +2040,12 @@ async fn auto_start_retries_a_state_it_could_not_read() {
         "nothing starts from an unreadable document"
     );
 
-    // Readable again: the next trigger starts the saved profile.
+    // Readable again: the next trigger starts the saved profile. The corrupt
+    // bytes are removed first — a commit never paves over a damaged document.
+    platform
+        .remove_file(&platform.paths().app_state)
+        .await
+        .unwrap();
     seed_active(&platform).await;
     {
         let _g = svc.serialize.lock().await;
@@ -2072,40 +2084,35 @@ async fn a_start_failure_on_an_unreadable_document_keeps_its_code() {
 }
 
 #[tokio::test]
-async fn auto_start_keeps_its_attempt_after_a_real_start_failure() {
+async fn auto_start_hands_its_attempt_back_when_the_start_cannot_read_the_state() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    // profiles.json is damaged while the settings shell still reads: the boot read
-    // succeeds, and the failure only shows up when the start loads the pair.
-    crate::fs::write_text(&*platform, &platform.paths().profiles, "{ not json")
-        .await
-        .unwrap();
+    // The boot shell read succeeds (the document on disk is valid), but the
+    // start itself hits an unreadable-state failure — the platform seam
+    // stands in for the document turning unreadable between the two reads.
+    *platform.start_state_error.lock().unwrap() = Some(StateReadError {
+        code: StateReadErrorCode::SchemaTooNew,
+        message: "app-state.json: newer schema".into(),
+    });
 
     {
         let _g = svc.serialize.lock().await;
         svc.maybe_auto_start().await;
     }
-    // A document that cannot be read is not a failed start: the claim goes back so a
-    // later trigger retries.
+    // A start that failed on the state is not a spent attempt: the claim goes
+    // back so a later trigger retries, exactly as a boot-time unreadable
+    // document does — but through the start-failure branch, not the read loop.
     assert!(!svc.auto_started.load(Ordering::SeqCst));
-    assert!(
-        !platform
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with("start:")),
-        "nothing starts from an unreadable document"
-    );
+    assert!(!platform.running.load(Ordering::SeqCst));
 
-    // Readable again: the next trigger starts the saved profile.
-    seed_active(&platform).await;
+    // The injected failure is consumed: the next trigger starts the profile.
     {
         let _g = svc.serialize.lock().await;
         svc.maybe_auto_start().await;
     }
     assert!(svc.auto_started.load(Ordering::SeqCst));
+    assert!(platform.running.load(Ordering::SeqCst));
     assert!(
         platform
             .calls
@@ -2131,4 +2138,29 @@ async fn the_connectivity_check_pauses_while_the_state_is_unreadable() {
     // Unknown, not "enabled": a probe is a request through the user's server, so the
     // watchdog skips the tick instead of sending one on a guessed setting.
     assert!(svc.connectivity_check_enabled().await.is_err());
+}
+
+#[tokio::test]
+async fn the_cached_shell_projection_revalidates_when_the_document_changes() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    // Validation still runs on the first read (the seeded profile is in the
+    // document), but the published projection carries no profiles.
+    let first = svc.cached_state_shell().await.unwrap().unwrap();
+    assert!(first.active_id.is_some());
+    assert!(first.profiles.is_empty());
+    // An unchanged document serves the same projection.
+    let second = svc.cached_state_shell().await.unwrap().unwrap();
+    assert_eq!(first.active_id, second.active_id);
+
+    // A changed document is revalidated and its new settings win.
+    set_settings(&svc, |s| s.connectivity_check = false).await;
+    assert!(!svc.connectivity_check_enabled().await.unwrap());
+
+    // A document that turns corrupt is reported, never served stale.
+    corrupt_app_state(&*platform).await;
+    assert!(svc.cached_state_shell().await.is_err());
+    assert!(svc.current_status().await.unwrap().state_error.is_some());
 }

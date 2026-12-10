@@ -138,6 +138,11 @@ impl BackendPaths {
         self.data_dir.join("sub-meta.json")
     }
 
+    /// The stable cross-process lock file serializing state readers and writers.
+    pub fn state_lock(&self) -> PathBuf {
+        self.data_dir.join("app-state.lock")
+    }
+
     /// The random Happ HWID used when the device yields none; see [`crate::identity`].
     pub fn happ_device_id(&self) -> PathBuf {
         self.data_dir.join("happ-device-id")
@@ -519,14 +524,19 @@ pub trait Platform: Send + Sync {
         crate::fs::os::write_file_if_absent(path, bytes).await
     }
 
-    /// Acquire a shared cross-process lock for reading the split app-state pair.
+    /// Acquire a shared cross-process lock for reading the state document.
+    /// `Ok(None)` means no lock file exists yet (nobody has written); an
+    /// acquisition failure is an error the caller must surface, not continue
+    /// unlocked past.
     async fn lock_state_shared(&self) -> std::io::Result<Option<StateFileLock>> {
-        crate::fs::os::lock_file_shared(&self.paths().data_dir.join("app-state.lock")).await
+        crate::fs::os::lock_file_shared(&self.paths().state_lock()).await
     }
 
-    /// Acquire an exclusive cross-process lock for writing the split app-state pair.
+    /// Acquire an exclusive cross-process lock for writing the state document.
+    /// `Ok(None)` only when the parent directory is missing, so the real
+    /// write surfaces that error; any other failure is an error.
     async fn lock_state_exclusive(&self) -> std::io::Result<Option<StateFileLock>> {
-        crate::fs::os::lock_file_exclusive(&self.paths().data_dir.join("app-state.lock")).await
+        crate::fs::os::lock_file_exclusive(&self.paths().state_lock()).await
     }
 
     /// Rename or move `from` to `to`.

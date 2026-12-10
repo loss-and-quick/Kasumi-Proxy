@@ -604,7 +604,19 @@ export type CommandError = {
 	message: string,
 };
 
-export type CommandErrorCode = "stateUnreadable" | "stateSchemaTooNew" | "revisionConflict" | "outcomeUnknown";
+export type CommandErrorCode = "stateUnreadable" | "stateSchemaTooNew" | "revisionConflict" |
+/**
+ *  The subscription was repointed while its update was in flight: the fetched
+ *  batch (or its error) belongs to the old source, so nothing was applied.
+ *  Callers must not record it against the replacement subscription.
+ */
+"superseded" |
+/**
+ *  The fetch failed and its error could not be saved either. Distinct from
+ *  Superseded: the caller shows the fetch failure but must not record it
+ *  against the subscription by id.
+ */
+"errorSaveFailed" | "outcomeUnknown";
 
 /**  One client request. The tag `cmd` selects the variant; fields are its inputs. */
 export type Command_Deserialize = ({ cmd: "readState" }) & { allowInsecure?: never; alpn?: never; backup?: never; blocks?: never; count?: never; disableSni?: never; draft?: never; filename?: never; groupId?: never; host?: never; input?: never; insecure?: never; intent?: never; kind?: never; lines?: never; maxKb?: never; mode?: never; pattern?: never; port?: never; profile?: never; profileId?: never; profiles?: never; protocol?: never; route?: never; rules?: never; settings?: never; sni?: never; span?: never; start?: never; subId?: never; takenNames?: never; target?: never; text?: never; url?: never; userAgent?: never } |

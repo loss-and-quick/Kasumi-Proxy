@@ -86,21 +86,20 @@ impl Service {
         // Status is answered from process truth, so an unreadable saved state does not
         // stop it: the state-derived parts fall away and the failure itself is reported
         // in `state_error`, so a client can tell "nothing selected" from "cannot read".
-        let (state, state_error) =
-            match crate::state::try_read_state_shell_on(&*self.platform).await {
-                Ok(state) => {
-                    self.state_error_reported.store(false, Ordering::Relaxed);
-                    (state, None)
+        let (state, state_error) = match self.cached_state_shell().await {
+            Ok(state) => {
+                self.state_error_reported.store(false, Ordering::Relaxed);
+                (state, None)
+            }
+            Err(e) => {
+                // One warning per outage: clients poll this frame every second,
+                // and the repeated line would push other diagnostics out.
+                if !self.state_error_reported.swap(true, Ordering::Relaxed) {
+                    ks_warn!(STATE_AREA, "status without the saved state: {e}");
                 }
-                Err(e) => {
-                    // One warning per outage: clients poll this frame every second,
-                    // and the repeated line would push other diagnostics out.
-                    if !self.state_error_reported.swap(true, Ordering::Relaxed) {
-                        ks_warn!(STATE_AREA, "status without the saved state: {e}");
-                    }
-                    (None, Some(e))
-                }
-            };
+                (None, Some(e))
+            }
+        };
         // The check is unknown when the document cannot be read. Assume it is on, so a
         // running core is not called Connected without a probe that actually landed.
         let check = state
@@ -191,7 +190,7 @@ impl Service {
             Ok(p) if p.running => p,
             _ => return Some(Connectivity::Unknown),
         };
-        let state = match crate::state::try_read_state_shell_on(&*self.platform).await {
+        let state = match self.cached_state_shell().await {
             Ok(state) => state,
             Err(e) => {
                 if origin == ProbeOrigin::Background {
@@ -290,7 +289,7 @@ impl Service {
             Some(id) => Some(id),
             // The verdict then names no profile, which status reads as "says nothing
             // about the active one" — the conservative answer, not a guessed profile.
-            None => match crate::state::try_read_state_shell_on(&*self.platform).await {
+            None => match self.cached_state_shell().await {
                 Ok(state) => state.and_then(|s| s.active_id),
                 Err(e) => {
                     ks_debug!(STATE_AREA, "probe verdict names no profile: {e}");

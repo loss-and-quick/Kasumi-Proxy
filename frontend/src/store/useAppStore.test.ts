@@ -1820,6 +1820,35 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().subscriptions[0].lastErrorKind ?? null).toBeNull();
   });
 
+  it.each([
+    ["superseded", "source changed while updating"],
+    ["errorSaveFailed", "could not save the subscription error"],
+  ] as const)("updateSub does not record a %s failure against the subscription", async (code, message) => {
+    const sub = makeSub({ id: "s1", remarks: "QuietSub", lastError: "HTTP 404" });
+    bridge.readState.mockResolvedValue(makeState({ subscriptions: [sub] }));
+    await useAppStore.getState().hydrate();
+    useAppStore.setState({ toasts: [], recentActivity: [] });
+    bridge.mutate.mockClear();
+    // The store module is re-imported per test, so its CommandFailure class is
+    // too; take the class from the same fresh registry the store loaded.
+    const { CommandFailure } = await import("./errors");
+    bridge.applySubscription.mockRejectedValue(new CommandFailure(code, message));
+
+    await useAppStore.getState().updateSub("s1");
+
+    // Neither outcome may be written back by id: it could land on a
+    // replacement subscription that now reuses this id.
+    expect(bridge.mutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "setSubError" }),
+    );
+    expect(useAppStore.getState().subscriptions[0].lastError).toBe("HTTP 404");
+    // The failure is still shown, no success activity is recorded, and the
+    // in-flight marker clears.
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain("Update failed: QuietSub");
+    expect(useAppStore.getState().recentActivity).toEqual([]);
+    expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
+  });
+
   it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
     bridge.readState.mockResolvedValue(
       makeState({

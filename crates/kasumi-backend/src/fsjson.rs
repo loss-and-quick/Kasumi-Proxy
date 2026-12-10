@@ -1,6 +1,6 @@
 //! Atomic JSON read/write routed through [`Platform`]: write to a temp sibling,
 //! flush + `sync_all`, rename over the target, and `sync_dir` on the parent so a
-//! crash mid-write never leaves a half-written `app-state.json`/`profiles.json`.
+//! crash mid-write never leaves a half-written document behind.
 //!
 //! Raw OS implementations live in [`os`] for [`Platform`]'s default methods and
 //! OS-level shell helpers.
