@@ -19,7 +19,9 @@ use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
 use kasumi_core::profile::Profile;
-use kasumi_core::request_identity::{IdentityInput, RequestIdentityDefaults};
+use kasumi_core::request_identity::{
+    IdentityInput, RequestClient, RequestIdentityDefaults, is_valid_hwid,
+};
 use kasumi_core::route::resolve_route;
 #[cfg(test)]
 use kasumi_core::state::BASE_GROUP_ID;
@@ -305,10 +307,11 @@ struct FetchSource<'a> {
     url: &'a str,
     fallback_url: Option<&'a str>,
     rejected_filter: Option<&'a str>,
-    /// The resolved request identity (per-subscription fields plus the settings
-    /// defaults) the failed request was made with. Owned: callers snapshot it at
-    /// fetch time, and the record path compares against a fresh snapshot.
-    identity: IdentityInput,
+    /// The effective request identity the failed request was made with, with
+    /// per-subscription overrides applied over the settings defaults. Owned:
+    /// callers snapshot it at fetch time, and the record path compares against
+    /// a fresh snapshot.
+    identity: EffectiveIdentity,
 }
 
 impl<'a> FetchSource<'a> {
@@ -321,13 +324,104 @@ impl<'a> FetchSource<'a> {
             url: &sub.url,
             fallback_url: sub.fallback_url.as_deref(),
             rejected_filter,
-            identity: IdentityInput::stored(identity, Some(sub)),
+            identity: EffectiveIdentity::from_input(&IdentityInput::stored(identity, Some(sub))),
         }
     }
 
-    /// The identity the stored subscription + settings resolve to right now.
-    fn current_identity(defaults: &RequestIdentityDefaults, cur: &Subscription) -> IdentityInput {
-        IdentityInput::stored(defaults, Some(cur))
+    /// The effective identity the stored subscription + settings resolve to now.
+    fn current_identity(
+        defaults: &RequestIdentityDefaults,
+        cur: &Subscription,
+    ) -> EffectiveIdentity {
+        EffectiveIdentity::from_input(&IdentityInput::stored(defaults, Some(cur)))
+    }
+}
+
+/// The request identity a fetch actually used, with the override precedence of
+/// `happ_identity`/`resolve` applied: a value the subscription overrides masks
+/// the settings default, so changing an overridden default does not supersede
+/// the fetch, while changing a default the subscription inherits does.
+#[derive(Debug, Clone, PartialEq)]
+struct EffectiveIdentity {
+    client: RequestClient,
+    user_agent: String,
+    hwid: Option<String>,
+    android_user: u32,
+    send_hwid: Option<bool>,
+    hwid_in_cookie: Option<bool>,
+    cookie_jar: bool,
+    device_os: Option<String>,
+    os_version: Option<String>,
+    device_model: Option<String>,
+    locale: Option<String>,
+}
+
+impl EffectiveIdentity {
+    fn from_input(input: &IdentityInput) -> Self {
+        let given = |v: Option<&String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let pick =
+            |sub: Option<&String>, global: Option<&String>| given(sub).or_else(|| given(global));
+        let typed_hwid = |v: Option<&String>| given(v).filter(|h| is_valid_hwid(h));
+        let (defaults, request) = (&input.defaults, &input.request);
+        // The typed HWID that wins; the auto HWID (and with it `android_user`)
+        // only matters when neither layer types a valid one. Incy never reads
+        // the Settings HWID, so it cannot supersede an Incy fetch.
+        let hwid = match input.client {
+            RequestClient::Happ => {
+                typed_hwid(request.hwid.as_ref()).or_else(|| typed_hwid(defaults.hwid.as_ref()))
+            }
+            RequestClient::Incy => typed_hwid(request.hwid.as_ref()),
+        };
+        let android_user = if hwid.is_none() {
+            defaults.android_user
+        } else {
+            0
+        };
+        // Happ reads the subscription's User-Agent first, then Settings;
+        // Incy's User-Agent is the subscription's own (trimmed, possibly empty).
+        let user_agent = match input.client {
+            RequestClient::Happ => {
+                let own = input.user_agent.trim();
+                if !own.is_empty() {
+                    own.to_owned()
+                } else {
+                    defaults.user_agent.trim().to_owned()
+                }
+            }
+            RequestClient::Incy => input.user_agent.trim().to_owned(),
+        };
+        let (send_hwid, hwid_in_cookie, cookie_jar, device_os) = match input.client {
+            RequestClient::Happ => (
+                request.send_hwid.or((!defaults.send_hwid).then_some(false)),
+                request
+                    .hwid_in_cookie
+                    .or(defaults.hwid_in_cookie.then_some(true)),
+                defaults.cookie_jar,
+                pick(request.device_os.as_ref(), defaults.device_os.as_ref()),
+            ),
+            RequestClient::Incy => (
+                Some(request.send_hwid.unwrap_or(defaults.send_hwid)),
+                None,
+                false,
+                None,
+            ),
+        };
+        Self {
+            client: input.client,
+            user_agent,
+            hwid,
+            android_user,
+            send_hwid,
+            hwid_in_cookie,
+            cookie_jar,
+            device_os,
+            os_version: pick(request.os_version.as_ref(), defaults.os_version.as_ref()),
+            device_model: pick(
+                request.device_model.as_ref(),
+                defaults.device_model.as_ref(),
+            ),
+            locale: pick(request.locale.as_ref(), defaults.locale.as_ref()),
+        }
     }
 }
 
@@ -3074,7 +3168,7 @@ mod tests {
                         url: "u",
                         fallback_url: None,
                         rejected_filter: None,
-                        identity: IdentityInput::default(),
+                        identity: EffectiveIdentity::from_input(&IdentityInput::default()),
                     },
                     &SubFetchError::plain("boom"),
                 )
@@ -3118,6 +3212,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn effective_identity_masks_defaults_the_subscription_overrides() {
+        let mut stored = sub("s1", "u");
+        stored.user_agent = "mine".into();
+        let mut defaults = RequestIdentityDefaults {
+            user_agent: "agent-a".into(),
+            ..Default::default()
+        };
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        // The subscription's own User-Agent masks the Settings one: changing
+        // the default cannot supersede its fetch.
+        defaults.user_agent = "agent-b".into();
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_eq!(before, after);
+
+        // Without the override the same Settings change is effective.
+        stored.user_agent.clear();
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        defaults.user_agent = "agent-a".into();
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_ne!(before, after);
+
+        // A per-subscription device override masks the Settings device field
+        // the same way, while an inherited field still tracks the default.
+        stored.request.device_model = Some("Pixel".into());
+        defaults.device_model = Some("Galaxy".into());
+        let before =
+            EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        defaults.device_model = Some("Other".into());
+        let after = EffectiveIdentity::from_input(&IdentityInput::stored(&defaults, Some(&stored)));
+        assert_eq!(before, after);
+        assert_eq!(before.device_model.as_deref(), Some("Pixel"));
+    }
+
     #[tokio::test]
     async fn record_error_refuses_an_error_from_superseded_request_settings() {
         let _seam = APPLY_PAUSE_TESTS.lock().await;
@@ -3148,7 +3278,10 @@ mod tests {
                         url: "u",
                         fallback_url: None,
                         rejected_filter: None,
-                        identity: IdentityInput::stored(&defaults, Some(&stored)),
+                        identity: EffectiveIdentity::from_input(&IdentityInput::stored(
+                            &defaults,
+                            Some(&stored),
+                        )),
                     },
                     &SubFetchError::plain("boom"),
                 )
