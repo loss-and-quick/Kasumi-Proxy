@@ -194,6 +194,34 @@ describe("ws-rpc push stream", () => {
     await expect(reply).rejects.toSatisfy((e: unknown) => errorCode(e) === "stateSchemaTooNew");
   });
 
+  it("a reconnect never resends an in-flight mutation; the numeric id is correlation only", async () => {
+    const { subscribeStatus, wsDispatch } = await import("../ws-rpc");
+    subscribeStatus(() => {});
+    await settle();
+    const first = last();
+    first.open();
+    await settle();
+
+    const mutation = wsDispatch({
+      cmd: "mutate",
+      intent: { kind: "reorderGroups", from: 0, to: 1 },
+    } as never);
+    const failed = expect(mutation).rejects.toThrow("connection closed");
+    await settle();
+    expect(first.sent).toHaveLength(1);
+    expect(first.sent[0].id).toBeTypeOf("number");
+
+    first.close();
+    await failed;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    last().open();
+    await settle();
+    // Nothing was resent on the new socket: the write's outcome is unknown to
+    // this client, so the caller re-reads canonical state instead of replaying.
+    expect(last().sent).toHaveLength(0);
+  });
+
   it("reconnects after a drop, back on the short delay", async () => {
     const { subscribeStatus } = await import("../ws-rpc");
     subscribeStatus(() => {});

@@ -33,6 +33,10 @@ The repository layout, build instructions and requirements are in
   return a typed `StateReadError`; a lenient reader is named for its policy and a damaged
   document never becomes a default or an empty policy. The rules are in
   [docs/state-read-policy.md](docs/state-read-policy.md).
+- **Writes are never replayed automatically**: after a failed or ambiguous mutation the
+  frontend re-reads canonical backend state and keeps the original error; only an explicit
+  user action dispatches again. The rules are in
+  [docs/mutation-outcomes.md](docs/mutation-outcomes.md).
 
 ## Checks before finishing
 

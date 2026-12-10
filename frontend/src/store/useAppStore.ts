@@ -579,12 +579,35 @@ export const useAppStore = create<Store>((set, get) => {
       get().notify(translateCurrent("store.routingEditNoRestart"));
     }
   };
+  // A failed write may still have committed — only its reply may have been
+  // lost — so the in-memory slice is not evidence of backend state. Re-read
+  // the canonical state and render it; the intent itself is never
+  // re-dispatched, since re-sending a relative reorder, a clone or a backup
+  // import could apply it twice (docs/mutation-outcomes.md). A failed re-read
+  // only logs: it must not mask the original write error.
+  // Each new Mutate/Import dispatch bumps writeEpoch, invalidating any older
+  // failed write's re-read: a delayed read must not overwrite the result of a
+  // newer dispatch that has since landed (its success, or its own re-read).
+  // Daemon-driven refreshes (headless sub apply / asset update pushes) bump it
+  // too, for the same reason.
+  let writeEpoch = 0;
+  const rehydrateAfterFailedWrite = async (epoch: number): Promise<void> => {
+    if (epoch !== writeEpoch) return;
+    try {
+      const state = await bridge.readState();
+      if (epoch !== writeEpoch) return;
+      applyState(state);
+    } catch (e: unknown) {
+      logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+    }
+  };
   const mutateState = (
     intent: MutationIntent,
     opts: { notifyRouting?: boolean } = {},
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
+    const epoch = ++writeEpoch;
     return bridge
       .mutate(intent)
       .then(async (next) => {
@@ -594,8 +617,9 @@ export const useAppStore = create<Store>((set, get) => {
         }
         return next;
       })
-      .catch((e: unknown) => {
+      .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        await rehydrateAfterFailedWrite(epoch);
         throw new ReportedError(e);
       });
   };
@@ -741,11 +765,16 @@ export const useAppStore = create<Store>((set, get) => {
   // The daemon fetched & applied a subscription headlessly (it owns the restart
   // decision too) — re-read the persisted state so the UI reflects the new
   // profiles. Safe to overwrite in-memory data: every user mutation writes
-  // through immediately, so at most an in-flight edit races this.
+  // through immediately, so at most an in-flight edit races this. Bumping
+  // writeEpoch first also invalidates a failed write's still-pending recovery
+  // re-read, whose older snapshot must not replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
+    const epoch = ++writeEpoch;
     try {
       const state = await bridge.readState();
-      applyState(state);
+      // A mutation dispatched while this read was pending has newer state on
+      // screen; this snapshot predates it and must not replace it.
+      if (epoch === writeEpoch) applyState(state);
     } catch {
       return;
     }
@@ -755,9 +784,17 @@ export const useAppStore = create<Store>((set, get) => {
   // `lastUpdated` and may have restarted the core, so re-read the persisted state
   // the same way a headless sub-apply does.
   const onDaemonAssetsUpdated = async (info: AssetsUpdatedEvent) => {
+    // As in onDaemonSubApplied: a daemon-driven refresh supersedes any failed
+    // write's pending recovery re-read.
+    const epoch = ++writeEpoch;
     try {
       const state = await bridge.readState();
-      set({ assetFiles: state.assetFiles, settings: mergeSettings(state.settings) });
+      // Apply the full canonical state, as onDaemonSubApplied does: the write
+      // whose reply was lost may have committed group/profile changes that
+      // only this read carries, and the discarded recovery snapshot must not
+      // be the only source for them. But if a mutation landed while this read
+      // was pending, the snapshot predates it — keep the newer on-screen state.
+      if (epoch === writeEpoch) applyState(state);
       get().refreshReadiness();
     } catch {
       return;
@@ -1643,10 +1680,12 @@ export const useAppStore = create<Store>((set, get) => {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
       }
       let restored: BackupRestored;
+      const epoch = ++writeEpoch;
       try {
         restored = await bridge.importBackup(incoming, mode);
       } catch (e: unknown) {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        await rehydrateAfterFailedWrite(epoch);
         throw new ReportedError(e);
       }
       applyState(restored.state);
