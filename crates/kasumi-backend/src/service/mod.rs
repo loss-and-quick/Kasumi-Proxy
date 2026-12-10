@@ -116,6 +116,10 @@ pub struct Service {
     /// takes it first and `state_write` second, matching the apply path's
     /// `os_proxy_blocked` -> `state_write` order underneath it.
     reconcile_lock: Mutex<()>,
+    /// Test seam armed on this service only, so a parallel service reaching
+    /// the same revision can never consume another service's pause.
+    #[cfg(test)]
+    watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -158,6 +162,8 @@ impl Service {
             os_proxy_valid: AtomicBool::new(true),
             last_reconciled_revision: AtomicU64::new(0),
             reconcile_lock: Mutex::new(()),
+            #[cfg(test)]
+            watermark_pause: std::sync::Mutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),

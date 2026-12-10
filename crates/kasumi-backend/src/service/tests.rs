@@ -986,11 +986,16 @@ async fn a_paused_older_reconciliation_cannot_decide_after_a_newer_one() {
     // the exact window where it used to decide last, after the newer one.
     let (reached, reached_rx) = tokio::sync::oneshot::channel();
     let (release, release_rx) = tokio::sync::oneshot::channel();
-    *super::lifecycle::WATERMARK_PAUSE.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+    *svc.watermark_pause.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
         revision: committed.revision,
         reached,
         release: release_rx,
     });
+    // A parallel service over the same platform reaching the same revision
+    // must not consume this service's pause: it reconciles straight through
+    // (nothing is running under it), leaving the armed pause for `svc`.
+    let other = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    other.reconcile_committed(&older).await;
     let older_task = {
         let svc = Arc::clone(&svc);
         tokio::spawn(async move { svc.reconcile_committed(&older).await })

@@ -55,29 +55,10 @@ pub(super) struct WatermarkPause {
     pub release: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(test)]
-pub(super) static WATERMARK_PAUSE: std::sync::Mutex<Option<WatermarkPause>> =
-    std::sync::Mutex::new(None);
-
-/// Serializes the tests that arm [`WATERMARK_PAUSE`], as with the other seams.
+/// Serializes the tests that arm a service's watermark pause, as with the
+/// other seams. The pause itself lives on the service being tested.
 #[cfg(test)]
 pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-async fn pause_after_watermark_claim(revision: u64) {
-    let pause = {
-        let mut armed = WATERMARK_PAUSE.lock().unwrap();
-        match armed.as_ref() {
-            Some(p) if p.revision == revision => armed.take(),
-            _ => None,
-        }
-    };
-    let Some(pause) = pause else {
-        return;
-    };
-    let _ = pause.reached.send(());
-    let _ = pause.release.await;
-}
 
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
@@ -330,6 +311,25 @@ impl Service {
     /// restart. The caller must apply it only after releasing `state_write`, because
     /// `set_os_proxy` runs external commands. Production callers hold
     /// `reconcile_lock` across this decision and its application.
+    /// Hold this service's reconciliation at the armed revision, if a test
+    /// armed it on this service. Another service reaching the same revision
+    /// has its own empty pause slot and is unaffected.
+    #[cfg(test)]
+    async fn pause_after_watermark_claim(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.watermark_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
     pub(super) async fn refresh_pending_restart(
         &self,
         state: &AppState,
@@ -345,7 +345,7 @@ impl Service {
         self.last_reconciled_revision
             .fetch_max(revision, Ordering::SeqCst);
         #[cfg(test)]
-        pause_after_watermark_claim(revision).await;
+        self.pause_after_watermark_claim(revision).await;
         // Clone the baseline out so no std lock is held across the build below.
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.
