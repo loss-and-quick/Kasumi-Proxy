@@ -910,15 +910,20 @@ pub async fn dispatch(
         }
 
         Command::ResolveCores { profiles } => {
-            // One snapshot supplies both settings and stored profiles. The
-            // given profiles may be unsaved drafts: they stand in for their
-            // stored copies while the chains are walked.
-            let state = crate::state::try_read_app_state(platform)
+            // The shell supplies settings. Stored profiles are walked only
+            // when a draft actually has a `via` chain to resolve; a draft
+            // without one resolves on its own, so no full read runs for it.
+            // The given profiles may be unsaved drafts: they stand in for
+            // their stored copies while the chains are walked.
+            let settings = crate::state::try_read_state_shell_on(platform)
                 .await
-                .map_err(state_error)?;
-            let (settings, stored) = match state {
-                Some(s) => (s.settings, s.profiles),
-                None => (Default::default(), Vec::new()),
+                .map_err(state_error)?
+                .map(|s| s.settings)
+                .unwrap_or_default();
+            let stored = if profiles.iter().any(|p| p.meta().via.is_some()) {
+                stored_profiles(platform).await?
+            } else {
+                Vec::new()
             };
             Ok(Response::CoreResolutions(resolve_core_resolutions(
                 &profiles, &stored, &settings,
@@ -2143,16 +2148,20 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_cores_surfaces_corrupt_state_files() {
+        // A legacy profiles.json beside no app-state is an orphaned pair, but no
+        // draft has a chain to walk, so the stored profiles are never read and
+        // the (absent) settings simply default — the corrupt sidecar is not
+        // consulted at all.
         let (p, _d) = TestPlatform::new();
         let lock = crate::state::StateWriteLock::new();
         tokio::fs::write(&p.paths().profiles, b"{not json")
             .await
             .unwrap();
-        let err = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] })
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("profiles.json"), "{err}");
+        let ok = dispatch(&p, &lock, Command::ResolveCores { profiles: vec![] }).await;
+        assert!(matches!(ok, Ok(Response::CoreResolutions(_))), "{ok:?}");
 
+        // A corrupt app-state.json is the settings source: unreadable settings
+        // fail the command with the coded state error.
         let (p, _d) = TestPlatform::new();
         let lock = crate::state::StateWriteLock::new();
         tokio::fs::write(&p.paths().app_state, b"{not json")
