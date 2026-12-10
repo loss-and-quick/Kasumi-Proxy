@@ -579,6 +579,19 @@ export const useAppStore = create<Store>((set, get) => {
       get().notify(translateCurrent("store.routingEditNoRestart"));
     }
   };
+  // A failed write may still have committed — only its reply may have been
+  // lost — so the in-memory slice is not evidence of backend state. Re-read
+  // the canonical state and render it; the intent itself is never
+  // re-dispatched, since re-sending a relative reorder, a clone or a backup
+  // import could apply it twice (docs/mutation-outcomes.md). A failed re-read
+  // only logs: it must not mask the original write error.
+  const rehydrateAfterFailedWrite = async (): Promise<void> => {
+    try {
+      applyState(await bridge.readState());
+    } catch (e: unknown) {
+      logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+    }
+  };
   const mutateState = (
     intent: MutationIntent,
     opts: { notifyRouting?: boolean } = {},
@@ -594,8 +607,9 @@ export const useAppStore = create<Store>((set, get) => {
         }
         return next;
       })
-      .catch((e: unknown) => {
+      .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        await rehydrateAfterFailedWrite();
         throw new ReportedError(e);
       });
   };
@@ -1647,6 +1661,7 @@ export const useAppStore = create<Store>((set, get) => {
         restored = await bridge.importBackup(incoming, mode);
       } catch (e: unknown) {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
+        await rehydrateAfterFailedWrite();
         throw new ReportedError(e);
       }
       applyState(restored.state);

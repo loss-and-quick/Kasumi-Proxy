@@ -101,3 +101,6 @@ URL and timeout for a probe the user asked for, an unknown profile name, a skipp
 daemon's WebSocket replies and Tauri's `dispatch`, into the generated frontend bindings.
 The frontend branches on `code` (`isStateUnreadable`, `isStateSchemaTooNew`); localized
 text is presentation only.
+
+What the frontend does after a write whose outcome it cannot see — canonical
+re-read, never an automatic replay — is [mutation outcomes](mutation-outcomes.md).

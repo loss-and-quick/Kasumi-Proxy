@@ -752,6 +752,16 @@ describe("useAppStore", () => {
 
     it("leaves allowProviderConfigs and provider configs intact when upsertSub fails so Save can be retried", async () => {
       setUp("c1");
+      // The canonical backend state after the failed write is the pre-write state.
+      bridge.readState.mockResolvedValue(
+        makeState({
+          profiles: useAppStore.getState().profiles,
+          groups: useAppStore.getState().groups,
+          subscriptions: useAppStore.getState().subscriptions,
+          settings: DEFAULT_SETTINGS,
+          activeId: "c1",
+        }),
+      );
       bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
       await expect(save(false)).rejects.toThrow();
       let s = useAppStore.getState();
@@ -822,6 +832,121 @@ describe("useAppStore", () => {
     await expect(useAppStore.getState().setSetting("tunMtu", 1400)).rejects.toThrow("disk full");
     const toasts = useAppStore.getState().toasts.map((x) => x.msg);
     expect(toasts.filter((x) => x.includes("disk full"))).toHaveLength(1);
+  });
+
+  describe("mutation outcomes", () => {
+    const group = (id: string) => ({ id, name: id });
+    const threeGroups = () => [group("a"), group("b"), group("c")];
+
+    it("a lost Mutate reply re-reads canonical state, keeps the rejection and never re-dispatches", async () => {
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      // The backend committed the reorder; only the reply was lost.
+      bridge.readState.mockResolvedValue(
+        makeState({ groups: [group("b"), group("c"), group("a")] }),
+      );
+      bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+
+      await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("connection lost");
+
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+      expect(bridge.readState).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["b", "c", "a"]);
+    });
+
+    it("a failed canonical re-read does not mask the original write error and does not replay", async () => {
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      bridge.readState.mockRejectedValueOnce(new Error("state unreadable"));
+      bridge.mutate.mockRejectedValueOnce(new Error("write lost"));
+
+      await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("write lost");
+
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["a", "b", "c"]);
+    });
+
+    it("a reload only hydrates and never replays a mutation or a backup import", async () => {
+      bridge.readState.mockResolvedValue(makeState({ groups: threeGroups(), version: "1" }));
+      await useAppStore.getState().hydrate();
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      expect(bridge.importBackup).not.toHaveBeenCalled();
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["a", "b", "c"]);
+    });
+
+    it("an explicit second reorder is a new dispatch, applied to the canonical state", async () => {
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      bridge.readState.mockResolvedValue(
+        makeState({ groups: [group("b"), group("c"), group("a")] }),
+      );
+      bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+      await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("connection lost");
+
+      await useAppStore.getState().reorderGroups(0, 2);
+
+      expect(bridge.mutate).toHaveBeenCalledTimes(2);
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+        "reorderGroups",
+        "reorderGroups",
+      ]);
+      // The backend mutation also ensures the base group, hence "g-main" first.
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main", "c", "a", "b"]);
+    });
+
+    it("clone generates a fresh entity id only on a new explicit dispatch", async () => {
+      const src = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        profiles: [src],
+        groups: [],
+        subscriptions: [],
+        settings: DEFAULT_SETTINGS,
+        activeId: null,
+      });
+      bridge.readState.mockResolvedValue(makeState({ profiles: [src] }));
+      bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+      await expect(useAppStore.getState().cloneProfile("p1")).rejects.toThrow("connection lost");
+
+      await useAppStore.getState().cloneProfile("p1");
+
+      const cloneIds = bridge.mutate.mock.calls
+        .map(([intent]) => intent)
+        .filter((intent) => intent.kind === "cloneProfile")
+        .map((intent) => intent.newId);
+      expect(cloneIds).toHaveLength(2);
+      expect(cloneIds[1]).not.toBe(cloneIds[0]);
+    });
+
+    it("an ambiguous backup Replace re-reads canonical state and does not restart the service", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        ...makeState({ profiles: [p1], activeId: "p1" }),
+        service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+      });
+      bridge.readState.mockResolvedValue(makeState({ groups: [group("imported")] }));
+      bridge.importBackup.mockRejectedValueOnce(new Error("response lost"));
+
+      await expect(
+        useAppStore.getState().importBackup(JSON.stringify(makeState()), "replace"),
+      ).rejects.toThrow("response lost");
+
+      expect(bridge.importBackup).toHaveBeenCalledTimes(1);
+      expect(bridge.stop).toHaveBeenCalledTimes(1);
+      expect(bridge.start).not.toHaveBeenCalled();
+      expect(useAppStore.getState().service.state).toBe("stopped");
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["imported"]);
+    });
+
+    it("an ambiguous backup Merge re-reads canonical state and never re-dispatches the import", async () => {
+      useAppStore.setState({ ...makeState(), toasts: [] });
+      bridge.readState.mockResolvedValue(makeState({ groups: [group("merged")] }));
+      bridge.importBackup.mockRejectedValueOnce(new Error("response lost"));
+
+      await expect(
+        useAppStore.getState().importBackup(JSON.stringify(makeState()), "merge"),
+      ).rejects.toThrow("response lost");
+
+      expect(bridge.importBackup).toHaveBeenCalledTimes(1);
+      expect(bridge.start).not.toHaveBeenCalled();
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["merged"]);
+    });
   });
 
   /** One block "b1" with `rules`, run by the default route. */
@@ -2785,6 +2910,19 @@ describe("useAppStore", () => {
       service: runningStatus("p1"),
     });
     bridge.status.mockResolvedValue(runningStatus("p1"));
+    // The canonical backend state after the failed write is the pre-write state.
+    bridge.readState.mockResolvedValue(
+      makeState({
+        profiles: [runningOwned],
+        groups: [
+          { id: "g-main", name: "Main" },
+          { id: "gs1", name: "Sub 1", subId: "s1" },
+        ],
+        subscriptions: [makeSub({ id: "s1", groupId: "gs1" })],
+        settings: DEFAULT_SETTINGS,
+        activeId: "p1",
+      }),
+    );
     bridge.mutate.mockRejectedValueOnce(new Error("write failed"));
 
     await expect(useAppStore.getState().removeSub("s1")).rejects.toThrow("write failed");

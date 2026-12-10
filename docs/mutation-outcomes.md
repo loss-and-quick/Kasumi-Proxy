@@ -1,0 +1,45 @@
+# Mutation outcomes
+
+A backend commit and a client response are different events. A rejected or
+lost response does not prove the write was not applied: the commit may have
+landed and only the reply was lost. Conversely, a client that never received
+a reply has no evidence about which generation the backend now holds.
+
+## The contract
+
+- After an ambiguous write, the frontend reads the canonical backend state
+  (`readState`) and renders that. The in-memory copy is never treated as
+  evidence of what the backend holds.
+- A non-idempotent intent — a relative reorder, a clone with a freshly
+  generated id, a backup merge or replace — is **never automatically replayed**.
+  Re-sending it after a lost response could apply it twice. There are no
+  mutation request ids, receipts, `localStorage` correctness journals,
+  overlays or tombstones, and the wire carries no `Fresh`/`Retry` attempt
+  marker or expected revision for this purpose.
+- A reload performs a hydrate only. It never replays a write that was in
+  flight when the page went away.
+- A repeated action the user explicitly confirms is a **new** dispatch of a
+  new logical action, not a retry of the old one: a clone generates a new
+  entity id, a reorder is computed from the canonical state now on screen.
+- The numeric id on the WebSocket transport only correlates a reply with its
+  request. A reconnect never resends an in-flight mutation; the waiting call
+  fails and the caller re-reads canonical state.
+- Internal backend retries are a different layer: `StateStore` re-deriving
+  the next envelope when its snapshot changed under it is backend-internal
+  revision handling, not a client retry, and it is unaffected by this policy.
+
+## Backup replace
+
+A replace stops the service before dispatching, so a running core never reads
+a half-replaced document. An ambiguous outcome afterwards does not restart
+it: the canonical re-read only refreshes the persisted slice. Restarting is
+a separate, explicit user action.
+
+## Why no exactly-once protocol
+
+A bounded receipt store cannot distinguish "never seen" from "seen and
+pruned", so a bounded exactly-once protocol would need a fail-closed
+`OutcomeUnknown` state and a backend-owned retention design. That is only
+worth building behind an explicit product requirement for automatic retries;
+it is not promised by the current behaviour. If that requirement ever
+arrives, it is a separate design, not an extension of this page.
