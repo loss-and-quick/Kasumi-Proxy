@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use kasumi_core::contract::PushFrame;
 use kasumi_core::mutate::{Backup, MutationIntent};
+use kasumi_core::state::AppState;
 
 use crate::commands::{self, BackupRestored, Command, CommandError, Response, err};
 use crate::platform::Platform;
@@ -34,6 +35,16 @@ use self::lifecycle::{LifecycleCmd, LiveProxyApply, RunningPath};
 use self::status::ProbeVerdict;
 
 const EVENT_CHANNEL_CAP: usize = 64;
+
+/// The last validated shell projection and the exact document bytes it was
+/// validated from. The 1 Hz status push re-reads the file each tick, but only
+/// a byte change re-runs the full parse; the cached projection has its
+/// profiles stripped after validation, since the status/watchdog readers
+/// consume only `settings` and `active_id`.
+struct CachedShell {
+    bytes: Vec<u8>,
+    state: AppState,
+}
 
 pub struct Service {
     platform: Arc<dyn Platform>,
@@ -100,6 +111,9 @@ pub struct Service {
     /// outage. The status push runs every second, so a corrupt document would
     /// otherwise repeat the same line for as long as it stays broken.
     state_error_reported: AtomicBool,
+    /// The last validated shell projection, keyed by the exact document bytes
+    /// it came from, so unchanged status ticks skip the full re-parse.
+    shell_cache: Mutex<Option<CachedShell>>,
 }
 
 impl Service {
@@ -134,11 +148,62 @@ impl Service {
             pending_live_proxy: Mutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
+            shell_cache: Mutex::new(None),
         })
     }
 
     pub fn platform(&self) -> &dyn Platform {
         &*self.platform
+    }
+
+    /// The validated shell projection (`settings` + `active_id`) for the
+    /// status and watchdog readers. The file is re-read every call, but when
+    /// its bytes are unchanged the cached projection is returned without
+    /// re-decoding every profile; a changed document is fully validated
+    /// before its projection is published, and a parse failure is reported,
+    /// never served stale. The returned state's `profiles` is empty by
+    /// construction — callers must not rely on it.
+    pub(super) async fn cached_state_shell(
+        &self,
+    ) -> Result<Option<AppState>, kasumi_core::state::StateReadError> {
+        let path = self.platform.paths().app_state.clone();
+        let bytes = match self.platform.read_file(&path).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                *self.shell_cache.lock().await = None;
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(kasumi_core::state::StateReadError::unreadable(
+                    &path,
+                    e.to_string(),
+                ));
+            }
+        };
+        let mut guard = self.shell_cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.bytes == bytes
+        {
+            return Ok(Some(cached.state.clone()));
+        }
+        match crate::state::parse_shell_bytes(&path, &bytes) {
+            Ok(Some(mut state)) => {
+                state.profiles.clear();
+                *guard = Some(CachedShell {
+                    bytes,
+                    state: state.clone(),
+                });
+                Ok(Some(state))
+            }
+            Ok(None) => {
+                *guard = None;
+                Ok(None)
+            }
+            Err(e) => {
+                *guard = None;
+                Err(e)
+            }
+        }
     }
 
     /// Run one command. Lifecycle commands go through the serialized chain; every

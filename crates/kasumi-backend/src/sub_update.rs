@@ -189,11 +189,7 @@ pub(crate) async fn tick(
                     platform,
                     state_write,
                     &sub.id,
-                    &FetchSource {
-                        url: &sub.url,
-                        fallback_url: sub.fallback_url.as_deref(),
-                        rejected_filter: None,
-                    },
+                    &FetchSource::for_sub(identity, &sub, None),
                     &e,
                 )
                 .await
@@ -235,11 +231,7 @@ pub(crate) async fn update_subscription(
             serialize,
             state_write,
             sub_id,
-            FetchSource {
-                url: &sub.url,
-                fallback_url: sub.fallback_url.as_deref(),
-                rejected_filter: None,
-            },
+            FetchSource::for_sub(&state.settings.request_identity, &sub, None),
             e,
         )
         .await;
@@ -253,11 +245,11 @@ pub(crate) async fn update_subscription(
                 serialize,
                 state_write,
                 sub_id,
-                FetchSource {
-                    url: &sub.url,
-                    fallback_url: sub.fallback_url.as_deref(),
-                    rejected_filter: Some(sub.filter.as_str()),
-                },
+                FetchSource::for_sub(
+                    &state.settings.request_identity,
+                    &sub,
+                    Some(sub.filter.as_str()),
+                ),
                 e,
             )
             .await;
@@ -298,11 +290,7 @@ pub(crate) async fn update_subscription(
                 serialize,
                 state_write,
                 sub_id,
-                FetchSource {
-                    url: &sub.url,
-                    fallback_url: sub.fallback_url.as_deref(),
-                    rejected_filter: None,
-                },
+                FetchSource::for_sub(identity, &sub, None),
                 e,
             )
             .await
@@ -317,6 +305,30 @@ struct FetchSource<'a> {
     url: &'a str,
     fallback_url: Option<&'a str>,
     rejected_filter: Option<&'a str>,
+    /// The resolved request identity (per-subscription fields plus the settings
+    /// defaults) the failed request was made with. Owned: callers snapshot it at
+    /// fetch time, and the record path compares against a fresh snapshot.
+    identity: IdentityInput,
+}
+
+impl<'a> FetchSource<'a> {
+    fn for_sub(
+        identity: &RequestIdentityDefaults,
+        sub: &'a Subscription,
+        rejected_filter: Option<&'a str>,
+    ) -> Self {
+        Self {
+            url: &sub.url,
+            fallback_url: sub.fallback_url.as_deref(),
+            rejected_filter,
+            identity: IdentityInput::stored(identity, Some(sub)),
+        }
+    }
+
+    /// The identity the stored subscription + settings resolve to right now.
+    fn current_identity(defaults: &RequestIdentityDefaults, cur: &Subscription) -> IdentityInput {
+        IdentityInput::stored(defaults, Some(cur))
+    }
 }
 
 /// Record a soft failure on the subscription and return the persisted state.
@@ -943,6 +955,8 @@ async fn record_error(
         if cur.url != source.url
             || cur.fallback_url.as_deref() != source.fallback_url
             || source.rejected_filter.is_some_and(|f| cur.filter != f)
+            || FetchSource::current_identity(&prev.settings.request_identity, cur)
+                != source.identity
         {
             return Err(superseded_err());
         }
@@ -2944,6 +2958,13 @@ mod tests {
             stored_after.settings.app_log_level,
             Some(kasumi_core::state::LogLevel::Debug)
         );
+        assert!(
+            stored_after
+                .profiles
+                .iter()
+                .any(|pr| pr.meta().id == "node-1"),
+            "the fetched profiles were committed to disk, not only returned"
+        );
     }
 
     /// Commit a changed subscription source from a sibling platform while an
@@ -3053,6 +3074,7 @@ mod tests {
                         url: "u",
                         fallback_url: None,
                         rejected_filter: None,
+                        identity: IdentityInput::default(),
                     },
                     &SubFetchError::plain("boom"),
                 )
@@ -3079,6 +3101,100 @@ mod tests {
             .find(|s| s.id == "pause-record-sub")
             .expect("subscription still stored");
         assert_eq!(sub.last_error.as_deref(), Some("boom"));
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        assert_eq!(
+            stored_after.settings.app_log_level,
+            Some(kasumi_core::state::LogLevel::Debug)
+        );
+        let stored_sub = stored_after
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "pause-record-sub")
+            .expect("subscription still stored on disk");
+        assert_eq!(
+            stored_sub.last_error.as_deref(),
+            Some("boom"),
+            "the recorded error was committed to disk, not only returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_error_refuses_an_error_from_superseded_request_settings() {
+        let _seam = APPLY_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        let p = std::sync::Arc::new(p);
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("pause-record-identity-sub", "u")];
+        seed_app_state(&*p, &state).await.unwrap();
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *APPLY_PAUSE.lock().unwrap() = Some(ApplyPause {
+            sub_id: "pause-record-identity-sub".into(),
+            reached,
+            release: release_rx,
+        });
+
+        let stored = state.subscriptions[0].clone();
+        let defaults = state.settings.request_identity.clone();
+        let recording = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                record_error(
+                    &*p,
+                    &StateWriteLock::new(),
+                    "pause-record-identity-sub",
+                    &FetchSource {
+                        url: "u",
+                        fallback_url: None,
+                        rejected_filter: None,
+                        identity: IdentityInput::stored(&defaults, Some(&stored)),
+                    },
+                    &SubFetchError::plain("boom"),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("record_error reaches the seam")
+            .unwrap();
+
+        // Another process changes the request settings the failed fetch used
+        // while recording is paused: the error belongs to the old settings.
+        {
+            let sibling = p.sibling();
+            let lock = StateWriteLock::new();
+            let write = lock.lock().await;
+            let snapshot = crate::state::try_read_state_snapshot(&sibling)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut edited = snapshot.state.clone();
+            edited.settings.request_identity.user_agent = "other-agent".into();
+            crate::state::StateStore::commit_if_revision(
+                &sibling,
+                &edited,
+                &write,
+                snapshot.revision,
+            )
+            .await
+            .unwrap();
+        }
+        drop(release);
+
+        let err = recording.await.unwrap().unwrap_err();
+        assert_eq!(err.code, CommandErrorCode::Superseded, "{err}");
+        let stored_after = read_app_state_or_skip(&*p).await.unwrap();
+        let stored_sub = stored_after
+            .subscriptions
+            .iter()
+            .find(|s| s.id == "pause-record-identity-sub")
+            .expect("subscription still stored on disk");
+        assert_eq!(
+            stored_sub.last_error, None,
+            "the superseded error must not be recorded"
+        );
     }
 
     #[tokio::test]

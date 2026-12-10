@@ -2139,3 +2139,28 @@ async fn the_connectivity_check_pauses_while_the_state_is_unreadable() {
     // watchdog skips the tick instead of sending one on a guessed setting.
     assert!(svc.connectivity_check_enabled().await.is_err());
 }
+
+#[tokio::test]
+async fn the_cached_shell_projection_revalidates_when_the_document_changes() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    // Validation still runs on the first read (the seeded profile is in the
+    // document), but the published projection carries no profiles.
+    let first = svc.cached_state_shell().await.unwrap().unwrap();
+    assert!(first.active_id.is_some());
+    assert!(first.profiles.is_empty());
+    // An unchanged document serves the same projection.
+    let second = svc.cached_state_shell().await.unwrap().unwrap();
+    assert_eq!(first.active_id, second.active_id);
+
+    // A changed document is revalidated and its new settings win.
+    set_settings(&svc, |s| s.connectivity_check = false).await;
+    assert!(!svc.connectivity_check_enabled().await.unwrap());
+
+    // A document that turns corrupt is reported, never served stale.
+    corrupt_app_state(&*platform).await;
+    assert!(svc.cached_state_shell().await.is_err());
+    assert!(svc.current_status().await.unwrap().state_error.is_some());
+}

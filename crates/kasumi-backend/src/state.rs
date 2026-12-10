@@ -2,9 +2,11 @@
 //! a backend-private storage envelope (storage version + revision + the full
 //! [`AppState`], profiles included), atomically replaced on every commit so a
 //! reader only ever observes one complete generation. The historical split
-//! layout (`app-state.json` shell + `profiles.json`) is read strictly for
-//! migration and preserved on disk untouched; the first commit after that
-//! writes the single document.
+//! layout (`app-state.json` shell + `profiles.json` sidecar) is read strictly
+//! for migration: the first commit replaces the shell at `app-state.json` with
+//! the envelope, preserving the original shell bytes in
+//! `app-state.legacy-backup.json` (sidecar bytes in `profiles.legacy-backup.json`);
+//! `profiles.json` itself stays on disk untouched and unread as current state.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,16 +239,32 @@ fn envelope_revision(path: &Path, doc: &Value) -> Result<Option<u64>, StateReadE
             format!("unsupported storage version {version}"),
         ));
     }
-    let Some(revision) = doc.get("revision").and_then(Value::as_u64) else {
+    let Some(revision) = doc
+        .get("revision")
+        .and_then(Value::as_u64)
+        .filter(|r| *r > 0)
+    else {
         return Err(StateReadError::wrong_shape(
             path,
-            "revision must be a non-negative integer",
+            "revision must be a positive integer",
         ));
     };
     if !doc.get("state").is_some_and(Value::is_object) {
         return Err(StateReadError::wrong_shape(
             path,
             "the storage envelope must hold the state as an object",
+        ));
+    }
+    // The envelope carries the whole state, profiles included: one without
+    // them is half a document, never an empty profile list.
+    if !doc
+        .get("state")
+        .and_then(|s| s.get("profiles"))
+        .is_some_and(Value::is_array)
+    {
+        return Err(StateReadError::wrong_shape(
+            path,
+            "the storage envelope must hold state.profiles as an array",
         ));
     }
     Ok(Some(revision))
@@ -692,7 +710,10 @@ pub async fn try_read_state_shell_on(
 /// normalized: that needs the profiles (a dangling `active_id` is judged
 /// against them) — and for the legacy split layout the sidecar is not read
 /// here at all, so a corrupt `profiles.json` cannot disable settings reads.
-fn parse_shell_bytes(path: &Path, bytes: &[u8]) -> Result<Option<AppState>, StateReadError> {
+pub(crate) fn parse_shell_bytes(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Option<AppState>, StateReadError> {
     let doc: Value = parse_json(path, bytes)?;
     if envelope_revision(path, &doc)?.is_some() {
         let inner = doc.get("state").cloned().unwrap_or(Value::Null);
@@ -1516,6 +1537,9 @@ mod tests {
     async fn malformed_envelopes_are_damaged_documents_not_legacy_ones() {
         for doc in [
             serde_json::json!({"storageVersion": 1, "revision": 1}),
+            serde_json::json!({"storageVersion": 1, "revision": 0, "state": {"profiles": []}}),
+            serde_json::json!({"storageVersion": 1, "revision": 1, "state": {"settings": {}}}),
+            serde_json::json!({"storageVersion": 1, "revision": 1, "state": {"profiles": "none"}}),
             serde_json::json!({"storageVersion": 1, "state": {}}),
             serde_json::json!({"storageVersion": "1", "revision": 1, "state": {}}),
             serde_json::json!({"storageVersion": 99, "revision": 1, "state": {}}),
