@@ -787,7 +787,11 @@ export const useAppStore = create<Store>((set, get) => {
     writeEpoch += 1;
     try {
       const state = await bridge.readState();
-      set({ assetFiles: state.assetFiles, settings: mergeSettings(state.settings) });
+      // Apply the full canonical state, as onDaemonSubApplied does: the write
+      // whose reply was lost may have committed group/profile changes that
+      // only this read carries, and the discarded recovery snapshot must not
+      // be the only source for them.
+      applyState(state);
       get().refreshReadiness();
     } catch {
       return;

@@ -1043,6 +1043,47 @@ describe("useAppStore", () => {
       expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["fresh"]);
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["g-main"]);
     });
+
+    it("a daemon assetsUpdated refresh applies the full state and invalidates a pending recovery", async () => {
+      let push: ((info: AssetsUpdatedEvent) => void) | null = null;
+      bridge.onAssetsUpdated.mockImplementation((cb) => {
+        push = cb;
+        return () => {};
+      });
+      await useAppStore.getState().hydrate();
+      expect(push).not.toBeNull();
+
+      // A write whose reply was lost may have committed; its recovery re-read
+      // captures the pre-write groups pending while the assets push lands.
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      let resolveStaleRead!: (state: AppState) => void;
+      const staleRead = new Promise<AppState>((resolve) => {
+        resolveStaleRead = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => staleRead);
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+      const readsBefore = bridge.readState.mock.calls.length;
+      const a = useAppStore.getState().reorderGroups(0, 2);
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      await vi.waitFor(() => expect(bridge.readState.mock.calls.length).toBe(readsBefore + 1));
+
+      // The assets push re-reads canonical state — including the committed
+      // reorder — and must apply all of it, not only assets/settings.
+      bridge.readState.mockResolvedValueOnce(
+        makeState({ groups: [group("c"), group("a"), group("b")] }),
+      );
+      (push as unknown as (info: AssetsUpdatedEvent) => void)({
+        remarks: ["geoip.dat"],
+        restartPending: false,
+      });
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
+      });
+
+      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      await aFailure;
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
+    });
   });
 
   /** One block "b1" with `rules`, run by the default route. */
