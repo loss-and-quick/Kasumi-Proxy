@@ -189,6 +189,7 @@ pub(crate) async fn tick(
                 let _g = serialize.lock().await;
                 if let Err(err) = record_error(
                     platform,
+                    lifecycle,
                     state_write,
                     &sub.id,
                     &FetchSource::for_sub(identity, &sub, None),
@@ -230,6 +231,7 @@ pub(crate) async fn update_subscription(
         let e = SubFetchError::plain("subscription URL is required");
         return record_and_reload(
             platform,
+            lifecycle,
             serialize,
             state_write,
             sub_id,
@@ -244,6 +246,7 @@ pub(crate) async fn update_subscription(
             let e = SubFetchError::plain(&msg);
             return record_and_reload(
                 platform,
+                lifecycle,
                 serialize,
                 state_write,
                 sub_id,
@@ -289,6 +292,7 @@ pub(crate) async fn update_subscription(
         Err(e) => {
             record_and_reload(
                 platform,
+                lifecycle,
                 serialize,
                 state_write,
                 sub_id,
@@ -428,6 +432,7 @@ impl EffectiveIdentity {
 /// Record a soft failure on the subscription and return the persisted state.
 async fn record_and_reload(
     platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
     serialize: &Mutex<()>,
     state_write: &StateWriteLock,
     sub_id: &str,
@@ -436,7 +441,7 @@ async fn record_and_reload(
 ) -> Result<AppState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
-        record_error(platform, state_write, sub_id, &source, &e).await?
+        record_error(platform, lifecycle, state_write, sub_id, &source, &e).await?
     };
     state.ok_or_else(|| err(e.message))
 }
@@ -791,7 +796,7 @@ async fn apply(
     // another process may commit while the already-fetched update is being
     // applied. On a stale revision the pipeline re-runs on the newer state
     // with the same fetched profiles — nothing is downloaded again.
-    let mut committed = None;
+    let mut committed_state = None;
     for _ in 0..16 {
         let snapshot = match crate::state::try_read_state_snapshot(platform).await {
             Ok(Some(snapshot)) => snapshot,
@@ -892,8 +897,13 @@ async fn apply(
         match crate::commands::persist_with_chain(platform, &current, &mut next, &write, revision)
             .await
         {
-            Ok(_) => {
-                committed = Some((current, next, refreshed));
+            Ok(outcome) => {
+                let committed = crate::state::CommittedState::from_outcome(
+                    &outcome,
+                    next.clone(),
+                    crate::state::CommitOrigin::SubscriptionApply,
+                );
+                committed_state = Some((current, next, refreshed, committed));
                 break;
             }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
@@ -907,7 +917,7 @@ async fn apply(
             }
         }
     }
-    let Some((current, next, refreshed)) = committed else {
+    let Some((current, next, refreshed, committed)) = committed_state else {
         return Err(err(
             "state changed concurrently too many times; please retry",
         ));
@@ -923,11 +933,12 @@ async fn apply(
             );
         }
     }
-    // The refresh is judged while the write guard still proves `next` is the
-    // persisted state: judged after its release, a stale `next` could clear a
-    // pending restart a save in the gap had just set. Acting on the verdict
-    // (restart/stop) waits for the release — the lifecycle path takes its own
-    // locks and must not be entered holding this one.
+    // The restart verdict is judged while the write guard still proves `next`
+    // is the persisted state. Acting on it (restart/stop) waits for the release
+    // — the lifecycle path takes its own locks and must not be entered holding
+    // this one. The generic runtime reconciliation runs after the release
+    // through the one committed-state path, whose revision guard keeps a stale
+    // completion from clearing a decision a newer save took in the gap.
     //
     // The restart is about the core, not about the selection: a switch the user
     // saved but has not started stays theirs, and a refresh that leaves the
@@ -960,17 +971,13 @@ async fn apply(
             {
                 Some(next_id)
             } else {
-                lifecycle.note_state_saved(&next).await;
                 None
             }
         }
-        None => {
-            lifecycle.note_state_saved(&next).await;
-            None
-        }
+        None => None,
     };
     drop(write);
-    lifecycle.flush_live_proxy().await;
+    lifecycle.reconcile_committed(&committed).await;
     if let Some(next_id) = restart_to {
         let _ = match &next_id {
             Some(id) => lifecycle.restart(Some(id.clone())).await,
@@ -1006,6 +1013,7 @@ fn config_changed(
 
 async fn record_error(
     platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
     state_write: &StateWriteLock,
     sub_id: &str,
     source: &FetchSource<'_>,
@@ -1015,6 +1023,7 @@ async fn record_error(
     // The error fields are re-applied to a fresh snapshot on every attempt, so a
     // stale revision only costs a re-read — the fetch itself already happened.
     let write = state_write.lock().await;
+    let mut committed = None;
     for _ in 0..16 {
         let snapshot = match crate::state::try_read_state_snapshot(platform).await {
             Ok(Some(snapshot)) => snapshot,
@@ -1075,7 +1084,7 @@ async fn record_error(
         match crate::commands::persist_with_chain(platform, &prev, &mut next, &write, revision)
             .await
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 if let Some(remarks) = &offered {
                     ks_info!(
                         AREA,
@@ -1083,7 +1092,12 @@ async fn record_error(
                         remarks
                     );
                 }
-                return Ok(Some(next));
+                committed = Some(crate::state::CommittedState::from_outcome(
+                    &outcome,
+                    next,
+                    crate::state::CommitOrigin::SubscriptionError,
+                ));
+                break;
             }
             Err(crate::state::StateCommitError::StaleRevision { .. }) => continue,
             Err(crate::state::StateCommitError::PreCommit(e)) => {
@@ -1102,9 +1116,14 @@ async fn record_error(
             }
         }
     }
-    Err(err(
-        "state changed concurrently too many times; please retry",
-    ))
+    let Some(committed) = committed else {
+        return Err(err(
+            "state changed concurrently too many times; please retry",
+        ));
+    };
+    drop(write);
+    lifecycle.reconcile_committed(&committed).await;
+    Ok(Some(committed.state))
 }
 
 #[cfg(test)]
@@ -1181,18 +1200,22 @@ mod tests {
         async fn running_profile_id(&self) -> Option<String> {
             self.running.clone()
         }
-        async fn note_state_saved(&self, state: &AppState) {
-            let active = state.active_id.as_deref().unwrap_or("-");
-            self.calls.lock().unwrap().push(format!("saved:{active}"));
+        async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+            let active = committed.state.active_id.as_deref().unwrap_or("-");
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("reconciled:{:?}:{active}", committed.origin));
         }
     }
 
-    /// Records whether `note_state_saved` ran while the caller still held the
-    /// state-write guard: judged after the release, a stale snapshot could clear
-    /// a pending restart a save in the gap had just set.
+    /// Records whether reconciliation ran while the caller still held the
+    /// state-write guard: external effects must wait for the release, and the
+    /// revision guard in the real service keeps a stale completion from
+    /// clearing a decision a newer save took in the gap.
     struct GuardAssertingLifecycle {
         state_write: Arc<StateWriteLock>,
-        saved_under_guard: StdMutex<Vec<bool>>,
+        reconciled_under_guard: StdMutex<Vec<bool>>,
     }
 
     #[async_trait::async_trait]
@@ -1209,8 +1232,8 @@ mod tests {
         async fn reload_app_filter(&self) -> Result<(), String> {
             Ok(())
         }
-        async fn note_state_saved(&self, _state: &AppState) {
-            self.saved_under_guard
+        async fn reconcile_committed(&self, _committed: &crate::state::CommittedState) {
+            self.reconciled_under_guard
                 .lock()
                 .unwrap()
                 .push(self.state_write.is_locked());
@@ -1218,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_saved_refresh_is_judged_under_the_write_guard() {
+    async fn the_saved_refresh_is_reconciled_after_the_write_guard() {
         let (p, _d) = TestPlatform::new();
         let mut state = default_app_state();
         state.subscriptions = vec![sub("s1", "u")];
@@ -1231,9 +1254,9 @@ mod tests {
         let state_write = Arc::new(StateWriteLock::new());
         let lc = GuardAssertingLifecycle {
             state_write: Arc::clone(&state_write),
-            saved_under_guard: StdMutex::new(vec![]),
+            reconciled_under_guard: StdMutex::new(vec![]),
         };
-        // Nothing runs, so the refresh takes the note_state_saved path.
+        // Nothing runs, so the refresh takes the reconciliation path.
         apply(
             &p,
             &lc,
@@ -1247,7 +1270,7 @@ mod tests {
         .unwrap()
         .expect("apply succeeds");
 
-        assert_eq!(*lc.saved_under_guard.lock().unwrap(), vec![true]);
+        assert_eq!(*lc.reconciled_under_guard.lock().unwrap(), vec![false]);
     }
 
     #[test]
@@ -1295,7 +1318,12 @@ mod tests {
 
         let after = read_app_state_or_skip(&p).await.unwrap();
         assert!(after.subscriptions[0].last_error.is_some());
-        assert!(lc.calls.lock().unwrap().is_empty());
+        // Recording the error is a commit like any other: it reconciles, without
+        // restarting or stopping anything.
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionError:-"]
+        );
     }
 
     #[tokio::test]
@@ -1343,7 +1371,10 @@ mod tests {
         .expect("apply succeeds");
 
         // The core keeps dialing `running`: the saved switch stays the user's.
-        assert_eq!(*lc.calls.lock().unwrap(), ["saved:manual"]);
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:manual"]
+        );
         assert_eq!(next.active_id.as_deref(), Some("manual"));
         let manual = next
             .profiles
@@ -1399,7 +1430,13 @@ mod tests {
         .expect("apply succeeds");
 
         // The restart names the profile the core dials, not the saved one.
-        assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"exit-a\")"]);
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            [
+                "reconciled:SubscriptionApply:saved",
+                "restart:Some(\"exit-a\")"
+            ]
+        );
         assert_eq!(next.active_id.as_deref(), Some("saved"));
     }
 
@@ -1438,7 +1475,10 @@ mod tests {
         .unwrap()
         .expect("apply succeeds");
 
-        assert_eq!(*lc.calls.lock().unwrap(), ["saved:hop-next"]);
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:hop-next"]
+        );
     }
 
     #[tokio::test]
@@ -1479,7 +1519,13 @@ mod tests {
         .expect("apply succeeds");
 
         // The running profile's replacement is started, not stopped.
-        assert_eq!(*lc.calls.lock().unwrap(), ["restart:Some(\"fresh\")"]);
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            [
+                "reconciled:SubscriptionApply:selected",
+                "restart:Some(\"fresh\")"
+            ]
+        );
         assert_eq!(next.active_id.as_deref(), Some("selected"));
         let ids: Vec<&str> = next.profiles.iter().map(|x| x.meta().id.as_str()).collect();
         assert!(ids.contains(&"fresh"), "{ids:?}");
@@ -1560,7 +1606,10 @@ mod tests {
         .await
         .unwrap()
         .expect("apply returns the new state");
-        assert_eq!(*lc.calls.lock().unwrap(), ["saved:fresh"]);
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:fresh"]
+        );
     }
 
     #[tokio::test]
@@ -1674,7 +1723,10 @@ mod tests {
                 .await
                 .unwrap();
         assert!(returned.subscriptions[0].last_error.is_some());
-        assert!(lc.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionError:-"]
+        );
     }
 
     #[tokio::test]
@@ -2424,7 +2476,7 @@ mod tests {
         .await
         .unwrap();
         let mut calls = lc.calls.lock().unwrap().clone();
-        calls.retain(|c| !c.starts_with("saved"));
+        calls.retain(|c| !c.starts_with("reconciled"));
         calls
     }
 
@@ -3159,9 +3211,11 @@ mod tests {
 
         let recording = {
             let p = p.clone();
+            let lc = Arc::new(RecordingLifecycle::new());
             tokio::spawn(async move {
                 record_error(
                     &*p,
+                    &*lc,
                     &StateWriteLock::new(),
                     "pause-record-sub",
                     &FetchSource {
@@ -3269,9 +3323,11 @@ mod tests {
         let defaults = state.settings.request_identity.clone();
         let recording = {
             let p = p.clone();
+            let lc = Arc::new(RecordingLifecycle::new());
             tokio::spawn(async move {
                 record_error(
                     &*p,
+                    &*lc,
                     &StateWriteLock::new(),
                     "pause-record-identity-sub",
                     &FetchSource {
@@ -3617,7 +3673,10 @@ mod tests {
             .find(|x| x.meta().id == "manual")
             .unwrap();
         assert_eq!(manual0.meta().via.as_deref(), Some("hop-old"));
-        assert_eq!(*lc0.calls.lock().unwrap(), ["saved:manual"]);
+        assert_eq!(
+            *lc0.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:manual"]
+        );
 
         // 2. Re-created under a new id: the chain follows it, so the core restarts.
         let mut hop_same = hop.clone();
@@ -3641,7 +3700,13 @@ mod tests {
             .find(|x| x.meta().id == "manual")
             .unwrap();
         assert_eq!(manual1.meta().via.as_deref(), Some("hop-same"));
-        assert_eq!(*lc1.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+        assert_eq!(
+            *lc1.calls.lock().unwrap(),
+            [
+                "reconciled:SubscriptionApply:manual",
+                "restart:Some(\"manual\")"
+            ]
+        );
 
         // 3. A changed port on the hop: restarts the profile whose chain dials it.
         let mut hop_changed = crate::testutil::vless_at(9443);
@@ -3666,7 +3731,13 @@ mod tests {
             .find(|x| x.meta().id == "manual")
             .unwrap();
         assert_eq!(manual2.meta().via.as_deref(), Some("hop-changed"));
-        assert_eq!(*lc2.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+        assert_eq!(
+            *lc2.calls.lock().unwrap(),
+            [
+                "reconciled:SubscriptionApply:manual",
+                "restart:Some(\"manual\")"
+            ]
+        );
 
         // 4. The hop gone: the chain is cleared and the core restarts direct.
         let mut other = crate::testutil::vless_at(9555);
@@ -3691,7 +3762,13 @@ mod tests {
             .find(|x| x.meta().id == "manual")
             .unwrap();
         assert_eq!(manual3.meta().via, None);
-        assert_eq!(*lc3.calls.lock().unwrap(), ["restart:Some(\"manual\")"]);
+        assert_eq!(
+            *lc3.calls.lock().unwrap(),
+            [
+                "reconciled:SubscriptionApply:manual",
+                "restart:Some(\"manual\")"
+            ]
+        );
     }
 
     #[tokio::test]
