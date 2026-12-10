@@ -1153,6 +1153,50 @@ async fn ui_and_backup_routes_reconcile_their_actual_committed_revisions() {
 }
 
 #[tokio::test]
+async fn apply_subscription_reply_pairs_its_revision_with_the_committed_state() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = default_app_state();
+    state.subscriptions = vec![kasumi_core::state::Subscription {
+        id: "s1".into(),
+        remarks: "Sub".into(),
+        // An empty URL takes the soft-failure path: the error is recorded as
+        // one commit, with no network fetch involved.
+        url: String::new(),
+        ..Default::default()
+    }];
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let before = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let Response::State(reply) = svc
+        .dispatch(Command::ApplySubscription {
+            sub_id: "s1".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+
+    let after = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(reply.revision, after.revision);
+    assert_eq!(reply.state, after.state);
+    assert_eq!(
+        reply.state.subscriptions[0].last_error.as_deref(),
+        Some("subscription URL is required")
+    );
+}
+
+#[tokio::test]
 async fn a_durability_warning_still_reconciles_without_replaying_the_mutation() {
     let (platform, _d) = RecordingPlatform::new();
     seed_active(&platform).await;

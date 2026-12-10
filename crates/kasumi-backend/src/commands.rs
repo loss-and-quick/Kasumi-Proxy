@@ -432,7 +432,7 @@ pub enum Response {
     Profile(Box<Profile>),
     RequestIdentity(Box<ResolvedIdentity>),
     ImportInput(Box<ResolvedImport>),
-    BackupRestored(Box<BackupRestored>),
+    BackupRestored(Box<BackupRestoredReply>),
     Readiness(Box<ReadinessReport>),
     RouteShare(Box<RouteSharePayload>),
     RoutePackage(Option<Box<RoutePackage>>),
@@ -449,6 +449,18 @@ pub enum Response {
 pub use kasumi_core::contract::{
     BackupRestored, ReadinessIssue, ReadinessReport, StateReply, SubOwnershipInfo,
 };
+
+/// A backup restore as the backend reports it: the pure restore result
+/// (`BackupRestored`) beside the StateStore revision it was committed at.
+/// The revision is backend persistence metadata added once at this boundary
+/// — the pure core/wasm result carries none.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoredReply {
+    pub state: AppState,
+    pub skipped_profiles: u32,
+    pub revision: u64,
+}
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
 pub(crate) use kasumi_core::asset::safe_filename;

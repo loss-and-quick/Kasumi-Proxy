@@ -22,7 +22,9 @@ a reply has no evidence about which generation the backend now holds.
   one guard covers a failed write's recovery re-read, a delayed hydrate, a
   daemon-push refresh (headless subscription apply or asset update), and a
   subscription apply whose fetch finished before a newer edit committed.
-  If the re-read itself fails (e.g. its
+  The guard is per store instance: a page load re-baselines from its hydrate
+  snapshot, and reconnect/reset semantics for a store whose backend was
+  externally cleared are out of scope here. If the re-read itself fails (e.g. its
   connection attempt), the store logs the error and keeps the previous
   in-memory state; reconnecting does not by itself re-read state, so the
   displayed state can remain stale until the user reloads.

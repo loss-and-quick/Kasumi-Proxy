@@ -607,6 +607,23 @@ export const useAppStore = create<Store>((set, get) => {
       logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
     }
   };
+  // The persisted slice as the store currently holds it — the canonical state
+  // a caller must see after a dispatch attempt, even when that dispatch's own
+  // snapshot was dropped as stale behind a newer generation.
+  const currentAppState = (): AppState => {
+    const s = get();
+    return {
+      profiles: s.profiles,
+      groups: s.groups,
+      subscriptions: s.subscriptions,
+      ruleBlocks: s.ruleBlocks,
+      routes: s.routes,
+      assetFiles: s.assetFiles,
+      settings: s.settings,
+      activeId: s.activeId,
+      version: s.version,
+    };
+  };
   const mutateState = (
     intent: MutationIntent,
     opts: { notifyRouting?: boolean } = {},
@@ -620,7 +637,7 @@ export const useAppStore = create<Store>((set, get) => {
         if (notifyRouting) {
           await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
         }
-        return snapshot.state;
+        return currentAppState();
       })
       .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
@@ -689,7 +706,9 @@ export const useAppStore = create<Store>((set, get) => {
     applyState(next);
     await get().refreshStatus();
 
-    const updated = next.state.subscriptions.find((x) => x.id === id);
+    // Read the outcome from the slice the store actually holds: this apply's
+    // snapshot may have been dropped behind a newer generation.
+    const updated = get().subscriptions.find((x) => x.id === id);
     if (updated?.lastError) {
       get().notify(translateCurrent("store.sub.updateFailed", { name: sub.remarks }));
       return;
@@ -916,10 +935,13 @@ export const useAppStore = create<Store>((set, get) => {
           .slice(0, MAX_PERSISTED_TEST_RESULTS);
       }
       const restoredTestResults = Object.fromEntries(restoredEntries);
-      if (restoredEntries.length !== Object.keys(storedTestResults).length) {
+      const superseded = appliedRevision !== null && snapshot.revision < appliedRevision;
+      // Prune storage only for the snapshot actually applied: a superseded
+      // hydrate's stale profile set must not delete diagnostics belonging to
+      // profiles only the newer generation carries.
+      if (!superseded && restoredEntries.length !== Object.keys(storedTestResults).length) {
         persistTestResults(restoredTestResults);
       }
-      const superseded = appliedRevision !== null && snapshot.revision < appliedRevision;
       if (superseded) {
         // A newer generation already landed (a mutation finishing ahead of
         // this delayed read): keep its slice, only mark hydration done and

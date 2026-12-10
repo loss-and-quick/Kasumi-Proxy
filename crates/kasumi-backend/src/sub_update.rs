@@ -205,6 +205,27 @@ pub(crate) async fn tick(
     }
 }
 
+/// What a manual subscription update hands back: either the generation this
+/// call actually committed, or — when the apply found nothing to commit (the
+/// subscription vanished or was disabled mid-fetch) — the current unchanged
+/// snapshot, paired with its revision without claiming a commit (or any
+/// post-commit reconciliation) for it.
+#[derive(Debug)]
+pub(crate) enum SubscriptionOutcome {
+    Committed(crate::state::CommittedState),
+    Current { revision: u64, state: AppState },
+}
+
+impl SubscriptionOutcome {
+    #[cfg(test)]
+    pub(crate) fn state(self) -> AppState {
+        match self {
+            SubscriptionOutcome::Committed(committed) => committed.state,
+            SubscriptionOutcome::Current { state, .. } => state,
+        }
+    }
+}
+
 /// Manually update one subscription (the UI's "update now"): fetch its URL and apply
 /// the parsed profiles through the same path the headless updater uses, returning the
 /// new merged state. Soft failures (empty URL, broken filter, fetch error) are
@@ -219,7 +240,7 @@ pub(crate) async fn update_subscription(
     state_write: &StateWriteLock,
     cookies: &Arc<SubCookies>,
     sub_id: &str,
-) -> Result<crate::state::CommittedState, CommandError> {
+) -> Result<SubscriptionOutcome, CommandError> {
     let state = try_read_app_state(platform)
         .await
         .map_err(state_error)?
@@ -279,18 +300,19 @@ pub(crate) async fn update_subscription(
             .await;
             drop(_g);
             match applied {
-                Ok(Some(next)) => Ok(next),
+                Ok(Some(committed)) => Ok(SubscriptionOutcome::Committed(committed)),
                 Ok(None) => {
+                    // Nothing was committed by this call: report the current
+                    // snapshot as-is, under the write lock so the revision
+                    // pairs with exactly this state.
                     let _write = state_write.lock().await;
                     let snapshot = crate::state::try_read_state_snapshot(platform)
                         .await
                         .map_err(state_error)?
                         .ok_or_else(|| err("state unavailable after apply"))?;
-                    Ok(crate::state::CommittedState {
+                    Ok(SubscriptionOutcome::Current {
                         revision: snapshot.revision,
                         state: snapshot.state,
-                        origin: crate::state::CommitOrigin::SubscriptionApply,
-                        durability_warning: None,
                     })
                 }
                 Err(e) => Err(e),
@@ -445,12 +467,14 @@ async fn record_and_reload(
     sub_id: &str,
     source: FetchSource<'_>,
     e: SubFetchError,
-) -> Result<crate::state::CommittedState, CommandError> {
-    let state = {
+) -> Result<SubscriptionOutcome, CommandError> {
+    let committed = {
         let _g = serialize.lock().await;
         record_error(platform, lifecycle, state_write, sub_id, &source, &e).await?
     };
-    state.ok_or_else(|| err(e.message))
+    committed
+        .ok_or_else(|| err(e.message))
+        .map(SubscriptionOutcome::Committed)
 }
 
 /// A failed update: the message for the log, the kind for the UI to translate.
@@ -1733,7 +1757,7 @@ mod tests {
             update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
                 .await
                 .unwrap()
-                .state;
+                .state();
         assert!(returned.subscriptions[0].last_error.is_some());
         assert_eq!(
             *lc.calls.lock().unwrap(),
@@ -1753,7 +1777,7 @@ mod tests {
             update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
                 .await
                 .unwrap()
-                .state;
+                .state();
         assert_eq!(
             returned.subscriptions[0].last_error.as_deref(),
             Some("subscription URL is required")
@@ -2111,7 +2135,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .state
+        .state()
     }
 
     async fn assert_kept(p: &TestPlatform, error: &str) {

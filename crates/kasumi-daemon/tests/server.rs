@@ -166,7 +166,9 @@ async fn ws_typed_request_response() {
     // (0 for the never-written default document).
     assert_eq!(reply["value"]["value"]["revision"], 0);
     // The default state carries the mandatory base group.
-    let groups = reply["value"]["value"]["state"]["groups"].as_array().unwrap();
+    let groups = reply["value"]["value"]["state"]["groups"]
+        .as_array()
+        .unwrap();
     assert!(groups.iter().any(|g| g["id"] == "g-main"));
 }
 

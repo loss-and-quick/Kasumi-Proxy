@@ -384,9 +384,6 @@ pub struct SubOwnershipInfo {
 pub struct BackupRestored {
     pub state: AppState,
     pub skipped_profiles: u32,
-    /// The StateStore revision the restored state was committed at. Local
-    /// persistence metadata, never imported from the backup document itself.
-    pub revision: u64,
 }
 
 /// One canonical persisted-state generation on the wire: the state exactly as

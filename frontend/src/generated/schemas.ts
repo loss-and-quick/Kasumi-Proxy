@@ -1222,24 +1222,24 @@ export const AssetDraftIssueSchema = z.object({
 export type AssetDraftIssue = z.infer<typeof AssetDraftIssueSchema>;
 
 
-export const BackupRestored_SerializeSchema = z.object({
+export const BackupRestoredReply_SerializeSchema = z.object({
 	state: AppState_SerializeSchema,
 	skippedProfiles: z.number(),
 	revision: z.number(),
 });
-export type BackupRestored_Serialize = z.infer<typeof BackupRestored_SerializeSchema>;
+export type BackupRestoredReply_Serialize = z.infer<typeof BackupRestoredReply_SerializeSchema>;
 
 
-export const BackupRestored_DeserializeSchema = z.object({
+export const BackupRestoredReply_DeserializeSchema = z.object({
 	state: AppState_DeserializeSchema,
 	skippedProfiles: z.number(),
 	revision: z.number(),
 });
-export type BackupRestored_Deserialize = z.infer<typeof BackupRestored_DeserializeSchema>;
+export type BackupRestoredReply_Deserialize = z.infer<typeof BackupRestoredReply_DeserializeSchema>;
 
 
-export const BackupRestoredSchema = z.union([BackupRestored_DeserializeSchema, BackupRestored_SerializeSchema]);
-export type BackupRestored = z.infer<typeof BackupRestoredSchema>;
+export const BackupRestoredReplySchema = z.union([BackupRestoredReply_DeserializeSchema, BackupRestoredReply_SerializeSchema]);
+export type BackupRestoredReply = z.infer<typeof BackupRestoredReplySchema>;
 
 
 export const BlockCatchAllReportSchema = z.object({
@@ -2336,7 +2336,7 @@ export const Response_SerializeSchema = z.union([z.object({
 	value: z.array(z.string()),
 }), z.object({
 	kind: z.literal("backupRestored"),
-	value: BackupRestored_SerializeSchema,
+	value: BackupRestoredReply_SerializeSchema,
 }), z.object({
 	kind: z.literal("blockCatchAllReports"),
 	value: z.array(BlockCatchAllReportSchema),
@@ -2479,7 +2479,7 @@ export const Response_DeserializeSchema = z.union([z.object({
 	value: z.array(z.string()),
 }), z.object({
 	kind: z.literal("backupRestored"),
-	value: BackupRestored_DeserializeSchema,
+	value: BackupRestoredReply_DeserializeSchema,
 }), z.object({
 	kind: z.literal("blockCatchAllReports"),
 	value: z.array(BlockCatchAllReportSchema),

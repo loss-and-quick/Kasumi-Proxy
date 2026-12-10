@@ -266,7 +266,6 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             serde_json::to_value(BackupRestored {
                 state: next,
                 skipped_profiles: read.skipped_profiles,
-                revision: 0,
             })
             .map_err(|e| e.to_string())
         }
@@ -696,6 +695,10 @@ mod tests {
             "mode": "merge"
         }));
         assert_eq!(res["ok"], true);
+        // The pure restore result carries no backend revision: the backend
+        // (or the mock bridge) adds the committed revision once, at its own
+        // boundary — a fictional 0 here would read as a real generation.
+        assert!(res["value"].get("revision").is_none());
         assert_eq!(res["value"]["skippedProfiles"], 1);
         assert_eq!(
             res["value"]["state"]["profiles"].as_array().unwrap().len(),

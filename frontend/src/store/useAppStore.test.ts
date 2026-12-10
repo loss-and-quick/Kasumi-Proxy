@@ -1225,7 +1225,7 @@ describe("useAppStore", () => {
       await useAppStore.getState().renameGroup("b", "Beta");
 
       dImport.resolve({
-        state: { ...stateA(), schemaVersion: SCHEMA_VERSION },
+        state: stateA(),
         skippedProfiles: 0,
         revision: 2,
       });
@@ -1246,7 +1246,7 @@ describe("useAppStore", () => {
       expect(groupIds()).toEqual(["a-renamed", "b", "c"]);
 
       dImport.resolve({
-        state: { ...stateB(), schemaVersion: SCHEMA_VERSION },
+        state: stateB(),
         skippedProfiles: 0,
         revision: 3,
       });
@@ -1284,6 +1284,102 @@ describe("useAppStore", () => {
       expect(groupIds()).toEqual(["a-renamed", "b-renamed", "c"]);
       // A (failed), B (successful): no replay, no hydrate migration write.
       expect(bridge.mutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("a dropped stale mutate result does not drive resolveGroup's answer", async () => {
+      useAppStore.setState({ ...makeState({ version: "1" }) });
+      const dA = deferred<StateSnapshot>();
+      const dB = deferred<StateSnapshot>();
+      bridge.mutate
+        .mockImplementationOnce(() => dA.promise)
+        .mockImplementationOnce(() => dB.promise);
+
+      const a = useAppStore.getState().resolveGroup({ newName: "Alpha" }, "Alpha");
+      const b = useAppStore.getState().resolveGroup({ newName: "Beta" }, "Beta");
+
+      dB.resolve(snap(makeState({ groups: [{ id: "g-b", name: "Beta" }], version: "1" }), 2));
+      await b;
+      dA.resolve(snap(makeState({ groups: [{ id: "g-a", name: "Alpha" }], version: "1" }), 1));
+
+      // The stale snapshot was dropped, so the answer comes from the slice the
+      // store actually holds (Beta's generation), which has no Alpha group.
+      expect(await a).toBe("g-main");
+      expect(groupIds()).toEqual(["g-b"]);
+    });
+
+    it("a stale subscription-apply snapshot does not drive the update toast", async () => {
+      const sub = makeSub({ id: "s1", remarks: "Sub", count: 1 });
+      useAppStore.setState({
+        ...makeState({ subscriptions: [sub], version: "1" }),
+        toasts: [],
+      });
+      const dApply = deferred<StateSnapshot>();
+      bridge.applySubscription.mockImplementationOnce(() => dApply.promise);
+      const updating = useAppStore.getState().updateSub("s1");
+      await vi.waitFor(() => expect(bridge.applySubscription).toHaveBeenCalledTimes(1));
+
+      // A newer mutation (count 7) lands while the fetch-bound apply is out.
+      bridge.mutate.mockResolvedValueOnce(
+        snap(makeState({ subscriptions: [{ ...sub, count: 7 }], version: "1" }), 2),
+      );
+      await useAppStore.getState().renameGroup("a", "Alpha");
+
+      dApply.resolve(snap(makeState({ subscriptions: [{ ...sub, count: 99 }], version: "1" }), 1));
+      await updating;
+
+      expect(useAppStore.getState().subscriptions[0].count).toBe(7);
+      const toasts = useAppStore.getState().toasts.map((t) => t.msg);
+      expect(toasts).toContain("Sub: 7 profiles");
+      expect(toasts).not.toContain("Sub: 99 profiles");
+    });
+
+    it("a superseded hydrate does not prune stored diagnostics of newer profiles", async () => {
+      const storageKey = "kasumi-proxy.test-results.v2";
+      const store = new Map<string, string>();
+      Object.defineProperty(globalThis, "localStorage", {
+        value: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => store.set(k, String(v)),
+          removeItem: (k: string) => store.delete(k),
+          clear: () => store.clear(),
+          key: (i: number) => [...store.keys()][i] ?? null,
+          get length() {
+            return store.size;
+          },
+        } as Storage,
+        configurable: true,
+        writable: true,
+      });
+      const measurement = { ping: 42, speed: null, pingMeasuredAt: 1000, speedMeasuredAt: null };
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({ v: 2, results: { new1: measurement, old1: measurement } }),
+      );
+      try {
+        useAppStore.setState({ ...makeState({ version: "1" }) });
+        const dHydrate = deferred<StateSnapshot>();
+        bridge.readState.mockImplementationOnce(() => dHydrate.promise);
+        const hydrating = useAppStore.getState().hydrate();
+
+        const newProfile = makeVless({ meta: { id: "new1" } });
+        bridge.mutate.mockResolvedValueOnce(
+          snap(makeState({ profiles: [newProfile], version: "1" }), 2),
+        );
+        await useAppStore.getState().renameGroup("a", "Alpha");
+
+        const oldProfile = makeVless({ meta: { id: "old1" } });
+        dHydrate.resolve(snap(makeState({ profiles: [oldProfile], version: "1" }), 1));
+        await hydrating;
+
+        expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["new1"]);
+        const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
+          results: Record<string, unknown>;
+        };
+        expect(Object.keys(stored.results).sort()).toEqual(["new1", "old1"]);
+      } finally {
+        localStorage.removeItem(storageKey);
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      }
     });
   });
 
@@ -1333,7 +1429,7 @@ describe("useAppStore", () => {
   it("restoring says how many profiles the backend left out", async () => {
     useAppStore.setState({ ...makeState(), toasts: [] });
     bridge.importBackup.mockResolvedValueOnce({
-      state: { ...makeState(), schemaVersion: SCHEMA_VERSION },
+      state: makeState(),
       skippedProfiles: 2,
       revision: 1,
     });

@@ -4,7 +4,6 @@ import type {
   AppState_Serialize,
   AssetDraftInput,
   AssetDraftIssue,
-  BackupRestored_Serialize as BackupRestored,
   BlockCatchAllReport,
   CoreResolution,
   DeviceFacts_Serialize as DeviceFacts,
@@ -43,6 +42,9 @@ interface KasumiWasmExports extends WebAssembly.Exports {
 }
 
 type WasmEnvelope<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** The pure wasm restore result: no backend revision (the bridge adds it). */
+type BackupRestored = { state: AppState; skippedProfiles: number };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

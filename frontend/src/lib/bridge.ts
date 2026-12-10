@@ -11,7 +11,6 @@ import type {
   AssetDraftInput,
   AssetDraftIssue,
   AssetsUpdatedEvent,
-  BackupRestored_Serialize as BackupRestored,
   BlockCatchAllReport,
   Capabilities,
   ConnectionProbe,
@@ -51,7 +50,6 @@ export type {
   AssetsUpdatedEvent,
   AuditEntry,
   AuditOutcome,
-  BackupRestored_Serialize as BackupRestored,
   Capabilities,
   ChangeAction_Serialize as ChangeAction,
   ConnectionProbe,
@@ -111,6 +109,15 @@ export type AppState = Omit<AppState_Serialize, "schemaVersion">;
 export interface StateSnapshot {
   revision: number;
   state: AppState;
+}
+
+/** A backup restore as a Bridge reports it: the pure restore result beside
+ *  the StateStore revision it was committed at, added once by the backend
+ *  (or the mock) at its boundary — the pure core/wasm result carries none. */
+export interface BackupRestored {
+  state: AppState;
+  skippedProfiles: number;
+  revision: number;
 }
 
 /** The five truthful run states the UI renders (see Rust `RunState`):

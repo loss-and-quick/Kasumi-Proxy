@@ -520,28 +520,35 @@ export type AuditEntry = {
 
 export type AuditOutcome = "autoApplied" | "offered" | "accepted" | "rejected" | "ignored";
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored = BackupRestored_Serialize | BackupRestored_Deserialize;
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply = BackupRestoredReply_Serialize | BackupRestoredReply_Deserialize;
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored_Deserialize = {
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply_Deserialize = {
 	state: AppState_Deserialize,
 	skippedProfiles: number,
-	/**
-	 *  The StateStore revision the restored state was committed at. Local
-	 *  persistence metadata, never imported from the backup document itself.
-	 */
 	revision: number,
 };
 
-/**  A restored backup: the new state and how many of its profiles were left out. */
-export type BackupRestored_Serialize = {
+/**
+ *  A backup restore as the backend reports it: the pure restore result
+ *  (`BackupRestored`) beside the StateStore revision it was committed at.
+ *  The revision is backend persistence metadata added once at this boundary
+ *  — the pure core/wasm result carries none.
+ */
+export type BackupRestoredReply_Serialize = {
 	state: AppState_Serialize,
 	skippedProfiles: number,
-	/**
-	 *  The StateStore revision the restored state was committed at. Local
-	 *  persistence metadata, never imported from the backup document itself.
-	 */
 	revision: number,
 };
 
@@ -1703,7 +1710,7 @@ export type Response_Deserialize = { kind: "state"; value: StateReply_Deserializ
 /**  Throughput in bytes/sec; `null` when there is no result. */
 { kind: "speed"; value: number | null } |
 /**  A bare acknowledgement (`{ok: true}` / no body in the old protocol). */
-({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Deserialize } | { kind: "importInput"; value: ResolvedImport_Deserialize } | { kind: "backupRestored"; value: BackupRestored_Deserialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Deserialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Deserialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Deserialize };
+({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Deserialize } | { kind: "importInput"; value: ResolvedImport_Deserialize } | { kind: "backupRestored"; value: BackupRestoredReply_Deserialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Deserialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Deserialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Deserialize };
 
 /**  One reply. The tag `kind` selects the payload shape under `value`. */
 export type Response_Serialize = { kind: "state"; value: StateReply_Serialize } | { kind: "profiles"; value: Profile[] } | { kind: "text"; value: string } | { kind: "ports"; value: number[] } | { kind: "assets"; value: string[] } | { kind: "capabilities"; value: Capabilities } | { kind: "apps"; value: AppInfo_Serialize[] } |
@@ -1727,7 +1734,7 @@ export type Response_Serialize = { kind: "state"; value: StateReply_Serialize } 
 /**  Throughput in bytes/sec; `null` when there is no result. */
 { kind: "speed"; value: number | null } |
 /**  A bare acknowledgement (`{ok: true}` / no body in the old protocol). */
-({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Serialize } | { kind: "importInput"; value: ResolvedImport_Serialize } | { kind: "backupRestored"; value: BackupRestored_Serialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Serialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Serialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Serialize };
+({ kind: "ok" }) & { value?: never } | { kind: "profileIssues"; value: ProfileFieldIssue[] } | { kind: "profile"; value: Profile } | { kind: "requestIdentity"; value: ResolvedIdentity_Serialize } | { kind: "importInput"; value: ResolvedImport_Serialize } | { kind: "backupRestored"; value: BackupRestoredReply_Serialize } | { kind: "readiness"; value: ReadinessReport } | { kind: "routeShare"; value: RouteSharePayload } | { kind: "routePackage"; value: RoutePackage_Serialize | null } | { kind: "assetDraftIssues"; value: AssetDraftIssue[] } | { kind: "blockCatchAllReports"; value: BlockCatchAllReport[] } | { kind: "routingRules"; value: RoutingRule_Serialize[] } | { kind: "filterRegexValid"; value: boolean } | { kind: "subscriptionUrlSecurity"; value: SubscriptionUrlSecurity } | { kind: "tlsCert"; value: TlsCertInfo } | { kind: "routeAssignments"; value: { [key in string]: RouteAssignment } } | { kind: "subOwnership"; value: SubOwnershipInfo_Serialize };
 
 /**  Which blocks, in what order, a set of profiles runs with. */
 export type Route = {

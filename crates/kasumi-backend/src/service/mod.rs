@@ -24,7 +24,7 @@ use kasumi_core::contract::PushFrame;
 use kasumi_core::mutate::{Backup, MutationIntent};
 use kasumi_core::state::AppState;
 
-use crate::commands::{self, BackupRestored, Command, CommandError, Response, err};
+use crate::commands::{self, Command, CommandError, Response, err};
 use crate::platform::Platform;
 use crate::state::StateWriteLock;
 use crate::sub_cookies::SubCookies;
@@ -273,14 +273,16 @@ impl Service {
                 .await?;
                 drop(write);
                 self.reconcile_committed(&committed).await;
-                Ok(Response::BackupRestored(Box::new(BackupRestored {
-                    state: committed.state,
-                    skipped_profiles,
-                    revision: committed.revision,
-                })))
+                Ok(Response::BackupRestored(Box::new(
+                    crate::commands::BackupRestoredReply {
+                        state: committed.state,
+                        skipped_profiles,
+                        revision: committed.revision,
+                    },
+                )))
             }
             Command::ApplySubscription { sub_id } => {
-                let state = sub_update::update_subscription(
+                let outcome = sub_update::update_subscription(
                     &*self.platform,
                     self,
                     &self.serialize,
@@ -290,10 +292,21 @@ impl Service {
                 )
                 .await?;
                 self.emit_status().await;
-                Ok(Response::State(Box::new(crate::commands::StateReply {
-                    revision: state.revision,
-                    state: state.state,
-                })))
+                // An unchanged snapshot (nothing committed) replies with its
+                // current revision paired to its state, without claiming the
+                // commit this call never made.
+                let reply = match outcome {
+                    sub_update::SubscriptionOutcome::Committed(committed) => {
+                        crate::commands::StateReply {
+                            revision: committed.revision,
+                            state: committed.state,
+                        }
+                    }
+                    sub_update::SubscriptionOutcome::Current { revision, state } => {
+                        crate::commands::StateReply { revision, state }
+                    }
+                };
+                Ok(Response::State(Box::new(reply)))
             }
             Command::DownloadAsset {
                 filename,
