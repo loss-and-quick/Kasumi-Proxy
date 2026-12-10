@@ -769,10 +769,12 @@ export const useAppStore = create<Store>((set, get) => {
   // writeEpoch first also invalidates a failed write's still-pending recovery
   // re-read, whose older snapshot must not replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
-    writeEpoch += 1;
+    const epoch = ++writeEpoch;
     try {
       const state = await bridge.readState();
-      applyState(state);
+      // A mutation dispatched while this read was pending has newer state on
+      // screen; this snapshot predates it and must not replace it.
+      if (epoch === writeEpoch) applyState(state);
     } catch {
       return;
     }
@@ -784,14 +786,15 @@ export const useAppStore = create<Store>((set, get) => {
   const onDaemonAssetsUpdated = async (info: AssetsUpdatedEvent) => {
     // As in onDaemonSubApplied: a daemon-driven refresh supersedes any failed
     // write's pending recovery re-read.
-    writeEpoch += 1;
+    const epoch = ++writeEpoch;
     try {
       const state = await bridge.readState();
       // Apply the full canonical state, as onDaemonSubApplied does: the write
       // whose reply was lost may have committed group/profile changes that
       // only this read carries, and the discarded recovery snapshot must not
-      // be the only source for them.
-      applyState(state);
+      // be the only source for them. But if a mutation landed while this read
+      // was pending, the snapshot predates it — keep the newer on-screen state.
+      if (epoch === writeEpoch) applyState(state);
       get().refreshReadiness();
     } catch {
       return;

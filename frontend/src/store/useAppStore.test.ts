@@ -1084,6 +1084,43 @@ describe("useAppStore", () => {
       await aFailure;
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
     });
+
+    it("a delayed assets read does not overwrite a mutation that landed while it was pending", async () => {
+      let push: ((info: AssetsUpdatedEvent) => void) | null = null;
+      bridge.onAssetsUpdated.mockImplementation((cb) => {
+        push = cb;
+        return () => {};
+      });
+      await useAppStore.getState().hydrate();
+      expect(push).not.toBeNull();
+
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      let resolveRead!: (state: AppState) => void;
+      const pendingRead = new Promise<AppState>((resolve) => {
+        resolveRead = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => pendingRead);
+      const readsBefore = bridge.readState.mock.calls.length;
+      (push as unknown as (info: AssetsUpdatedEvent) => void)({
+        remarks: ["geoip.dat"],
+        restartPending: false,
+      });
+      await vi.waitFor(() => expect(bridge.readState.mock.calls.length).toBe(readsBefore + 1));
+
+      // A later mutation succeeds and lands on screen while the assets read
+      // is still in flight.
+      await useAppStore.getState().reorderGroups(0, 2);
+      const afterMutation = useAppStore.getState().groups.map((g) => g.id);
+
+      // The stale assets snapshot (pre-mutation groups) must not restore them.
+      resolveRead(makeState({ groups: threeGroups() }));
+      await vi.waitFor(() => {
+        expect(
+          useAppStore.getState().recentActivity.some((e) => e.text.includes("geoip.dat")),
+        ).toBe(true);
+      });
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(afterMutation);
+    });
   });
 
   /** One block "b1" with `rules`, run by the default route. */
