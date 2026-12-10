@@ -808,7 +808,8 @@ export const useAppStore = create<Store>((set, get) => {
       // Apply the full canonical state, as onDaemonSubApplied does: the write
       // whose reply was lost may have committed group/profile changes that
       // only this read carries, and the discarded recovery snapshot must not
-      // be the only source for them.
+      // be the only source for them. The revision guard in applyState drops
+      // this snapshot if a newer mutation landed while the read was pending.
       applyState(await bridge.readState());
       get().refreshReadiness();
     } catch {
