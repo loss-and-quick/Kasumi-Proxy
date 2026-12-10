@@ -31,7 +31,7 @@ use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
 
-use self::lifecycle::{LifecycleCmd, LiveProxyApply, RunningPath};
+use self::lifecycle::{LifecycleCmd, RunningPath};
 use self::status::ProbeVerdict;
 
 const EVENT_CHANNEL_CAP: usize = 64;
@@ -102,9 +102,24 @@ pub struct Service {
     /// and true only after a successful apply, so a config save cannot clear
     /// `pending_restart` while the OS proxy is still un-applied.
     os_proxy_valid: AtomicBool,
-    /// A live OS-proxy action deferred from a `note_state_saved` call that ran under
-    /// the state-write guard.
-    pending_live_proxy: Mutex<Option<LiveProxyApply>>,
+    /// The newest committed revision whose runtime decision has been taken.
+    /// A delayed reconciliation carrying an older revision is dropped against
+    /// this watermark instead of overwriting the newer decision; the newest
+    /// revision itself may reconcile again when the running baseline changed
+    /// underneath it (a start settling against the same generation it built).
+    last_reconciled_revision: AtomicU64,
+    /// Serializes one whole committed-generation decision with applying it:
+    /// the watermark claim, the pending-restart flip and the live OS-proxy
+    /// generation bump must land as one unit, or an older revision that
+    /// loaded the watermark first could still decide last. `state_write` is
+    /// always dropped before this lock is taken by a writer; the settle path
+    /// takes it first and `state_write` second, matching the apply path's
+    /// `os_proxy_blocked` -> `state_write` order underneath it.
+    reconcile_lock: Mutex<()>,
+    /// Test seam armed on this service only, so a parallel service reaching
+    /// the same revision can never consume another service's pause.
+    #[cfg(test)]
+    watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -145,7 +160,10 @@ impl Service {
             os_proxy_blocked: Mutex::new(false),
             os_proxy_generation: AtomicU64::new(0),
             os_proxy_valid: AtomicBool::new(true),
-            pending_live_proxy: Mutex::new(None),
+            last_reconciled_revision: AtomicU64::new(0),
+            reconcile_lock: Mutex::new(()),
+            #[cfg(test)]
+            watermark_pause: std::sync::Mutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
@@ -220,16 +238,18 @@ impl Service {
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
                 let write = self.state_write.lock().await;
-                let state = commands::run_mutation(&*self.platform, &intent, &write).await?;
-                // A mutation never restarts the data path; instead compare what
-                // runs against what the new state would start (still under the
-                // lock so a concurrent edit can't interleave its own recompute).
-                let action = self.refresh_pending_restart(&state).await;
+                let committed = commands::run_mutation_committed(
+                    &*self.platform,
+                    &intent,
+                    &write,
+                    crate::state::CommitOrigin::UiMutation,
+                )
+                .await?;
                 drop(write);
-                if let Some(action) = action {
-                    self.apply_live_proxy_action(action).await;
-                }
-                Ok(Response::State(Box::new(state)))
+                // A mutation never restarts the data path; reconciliation compares
+                // what runs against the committed state, outside the write lock.
+                self.reconcile_committed(&committed).await;
+                Ok(Response::State(Box::new(committed.state)))
             }
             Command::ImportBackup { backup, mode } => {
                 let write = self.state_write.lock().await;
@@ -241,14 +261,17 @@ impl Service {
                     incoming: Box::new(incoming),
                     mode,
                 };
-                let state = commands::run_mutation(&*self.platform, &intent, &write).await?;
-                let action = self.refresh_pending_restart(&state).await;
+                let committed = commands::run_mutation_committed(
+                    &*self.platform,
+                    &intent,
+                    &write,
+                    crate::state::CommitOrigin::BackupImport,
+                )
+                .await?;
                 drop(write);
-                if let Some(action) = action {
-                    self.apply_live_proxy_action(action).await;
-                }
+                self.reconcile_committed(&committed).await;
                 Ok(Response::BackupRestored(Box::new(BackupRestored {
-                    state,
+                    state: committed.state,
                     skipped_profiles,
                 })))
             }
