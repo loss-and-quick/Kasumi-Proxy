@@ -266,6 +266,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             serde_json::to_value(BackupRestored {
                 state: next,
                 skipped_profiles: read.skipped_profiles,
+                revision: 0,
             })
             .map_err(|e| e.to_string())
         }

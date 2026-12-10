@@ -400,9 +400,10 @@ async fn concurrent_mutations_serialize_without_lost_update() {
     r1.unwrap();
     r2.unwrap();
 
-    let Response::State(state) = svc.dispatch(Command::ReadState).await.unwrap() else {
+    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
         panic!()
     };
+    let state = reply.state;
     let mut ids: Vec<&str> = state
         .profiles
         .iter()
@@ -433,17 +434,19 @@ async fn importing_a_backup_reports_the_profiles_left_out() {
     };
     assert_eq!(restored.skipped_profiles, 1);
     assert_eq!(restored.state.profiles.len(), 1);
-    let Response::State(state) = svc.dispatch(Command::ReadState).await.unwrap() else {
+    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
         panic!()
     };
+    let state = reply.state;
     assert_eq!(state.profiles.len(), 1);
 }
 
 /// Mutate the persisted settings through the service (the UI's write path).
 async fn set_settings(svc: &Service, edit: impl FnOnce(&mut kasumi_core::state::AdvancedSettings)) {
-    let Response::State(state) = svc.dispatch(Command::ReadState).await.unwrap() else {
+    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
         panic!()
     };
+    let state = reply.state;
     let mut settings = state.settings.clone();
     edit(&mut settings);
     svc.dispatch(Command::Mutate {
@@ -1124,6 +1127,29 @@ async fn ui_and_backup_routes_reconcile_their_actual_committed_revisions() {
         .unwrap();
     assert_eq!(after_backup.revision, after_ui.revision + 1);
     assert!(!after_backup.state.settings.fragment);
+
+    // The wire replies carry the committed revision with the exact state it
+    // committed, so a client can order snapshots from either transport by
+    // generation instead of by completion order.
+    assert_eq!(restored.revision, after_backup.revision);
+    assert_eq!(restored.state, after_backup.state);
+    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
+        panic!("expected State response");
+    };
+    assert_eq!(reply.revision, after_backup.revision);
+    assert_eq!(reply.state, after_backup.state);
+    let Response::State(reply) = svc
+        .dispatch(Command::Mutate {
+            intent: Box::new(MutationIntent::SetSettings {
+                settings: Box::new(after_backup.state.settings.clone()),
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected State response");
+    };
+    assert_eq!(reply.revision, after_backup.revision + 1);
 }
 
 #[tokio::test]
@@ -2199,7 +2225,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
 
     let mut edited = make_sub();
     edited.allow_provider_configs = false;
-    let Response::State(after) = svc
+    let Response::State(reply) = svc
         .dispatch(Command::Mutate {
             intent: Box::new(MutationIntent::UpsertSub {
                 subscription: Box::new(edited.clone()),
@@ -2212,6 +2238,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     else {
         panic!("expected State response");
     };
+    let after = reply.state;
     assert_eq!(after.active_id, None);
     assert!(after.profiles.is_empty());
     assert!(pending_restart(&svc).await);
@@ -2245,7 +2272,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
         .unwrap();
     assert!(!pending_restart(&svc2).await);
 
-    let Response::State(after2) = svc2
+    let Response::State(reply) = svc2
         .dispatch(Command::Mutate {
             intent: Box::new(MutationIntent::UpsertSub {
                 subscription: Box::new(edited),
@@ -2258,6 +2285,7 @@ async fn withdrawing_running_provider_config_via_upsert_sub_flags_pending_restar
     else {
         panic!("expected State response");
     };
+    let after2 = reply.state;
     assert_eq!(after2.active_id.as_deref(), Some("fallback"));
     assert!(pending_restart(&svc2).await);
 }

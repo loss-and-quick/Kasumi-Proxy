@@ -1225,6 +1225,7 @@ export type AssetDraftIssue = z.infer<typeof AssetDraftIssueSchema>;
 export const BackupRestored_SerializeSchema = z.object({
 	state: AppState_SerializeSchema,
 	skippedProfiles: z.number(),
+	revision: z.number(),
 });
 export type BackupRestored_Serialize = z.infer<typeof BackupRestored_SerializeSchema>;
 
@@ -1232,6 +1233,7 @@ export type BackupRestored_Serialize = z.infer<typeof BackupRestored_SerializeSc
 export const BackupRestored_DeserializeSchema = z.object({
 	state: AppState_DeserializeSchema,
 	skippedProfiles: z.number(),
+	revision: z.number(),
 });
 export type BackupRestored_Deserialize = z.infer<typeof BackupRestored_DeserializeSchema>;
 
@@ -2258,6 +2260,13 @@ export const SubOwnershipInfo_SerializeSchema = z.object({
 export type SubOwnershipInfo_Serialize = z.infer<typeof SubOwnershipInfo_SerializeSchema>;
 
 
+export const StateReply_SerializeSchema = z.object({
+	revision: z.number(),
+	state: AppState_SerializeSchema,
+});
+export type StateReply_Serialize = z.infer<typeof StateReply_SerializeSchema>;
+
+
 export const StateReadErrorCodeSchema = z.union([z.literal("missingCompanion"), z.literal("notJson"), z.literal("schemaMalformed"), z.literal("schemaTooNew"), z.literal("unreadable"), z.literal("wrongShape")]);
 export type StateReadErrorCode = z.infer<typeof StateReadErrorCodeSchema>;
 
@@ -2398,7 +2407,7 @@ export const Response_SerializeSchema = z.union([z.object({
 	value: z.number().nullable(),
 }), z.object({
 	kind: z.literal("state"),
-	value: AppState_SerializeSchema,
+	value: StateReply_SerializeSchema,
 }), z.object({
 	kind: z.literal("status"),
 	value: ServiceStatus_SerializeSchema,
@@ -2426,6 +2435,13 @@ export const SubOwnershipInfo_DeserializeSchema = z.object({
 	providerConfigCount: z.number(),
 });
 export type SubOwnershipInfo_Deserialize = z.infer<typeof SubOwnershipInfo_DeserializeSchema>;
+
+
+export const StateReply_DeserializeSchema = z.object({
+	revision: z.number(),
+	state: AppState_DeserializeSchema,
+});
+export type StateReply_Deserialize = z.infer<typeof StateReply_DeserializeSchema>;
 
 
 export const ServiceState_DeserializeSchema = z.object({
@@ -2534,7 +2550,7 @@ export const Response_DeserializeSchema = z.union([z.object({
 	value: z.number().nullable(),
 }), z.object({
 	kind: z.literal("state"),
-	value: AppState_DeserializeSchema,
+	value: StateReply_DeserializeSchema,
 }), z.object({
 	kind: z.literal("status"),
 	value: ServiceStatus_DeserializeSchema,
@@ -2591,6 +2607,10 @@ export type ServiceState = z.infer<typeof ServiceStateSchema>;
 
 export const ServiceStatusSchema = z.union([ServiceStatus_DeserializeSchema, ServiceStatus_SerializeSchema]);
 export type ServiceStatus = z.infer<typeof ServiceStatusSchema>;
+
+
+export const StateReplySchema = z.union([StateReply_DeserializeSchema, StateReply_SerializeSchema]);
+export type StateReply = z.infer<typeof StateReplySchema>;
 
 
 export const SubAppliedEventSchema = z.object({

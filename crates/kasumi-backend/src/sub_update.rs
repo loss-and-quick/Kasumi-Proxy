@@ -164,10 +164,11 @@ pub(crate) async fn tick(
                 )
                 .await
                 {
-                    Ok(Some(next)) => {
+                    Ok(Some(committed)) => {
                         ks_info!(AREA, "sub-update {}: applied {count} profiles", sub.remarks);
                         // The provider may have renamed it.
-                        let remarks = next
+                        let remarks = committed
+                            .state
                             .subscriptions
                             .iter()
                             .find(|x| x.id == sub.id)
@@ -218,7 +219,7 @@ pub(crate) async fn update_subscription(
     state_write: &StateWriteLock,
     cookies: &Arc<SubCookies>,
     sub_id: &str,
-) -> Result<AppState, CommandError> {
+) -> Result<crate::state::CommittedState, CommandError> {
     let state = try_read_app_state(platform)
         .await
         .map_err(state_error)?
@@ -281,10 +282,16 @@ pub(crate) async fn update_subscription(
                 Ok(Some(next)) => Ok(next),
                 Ok(None) => {
                     let _write = state_write.lock().await;
-                    try_read_app_state(platform)
+                    let snapshot = crate::state::try_read_state_snapshot(platform)
                         .await
                         .map_err(state_error)?
-                        .ok_or_else(|| err("state unavailable after apply"))
+                        .ok_or_else(|| err("state unavailable after apply"))?;
+                    Ok(crate::state::CommittedState {
+                        revision: snapshot.revision,
+                        state: snapshot.state,
+                        origin: crate::state::CommitOrigin::SubscriptionApply,
+                        durability_warning: None,
+                    })
                 }
                 Err(e) => Err(e),
             }
@@ -438,7 +445,7 @@ async fn record_and_reload(
     sub_id: &str,
     source: FetchSource<'_>,
     e: SubFetchError,
-) -> Result<AppState, CommandError> {
+) -> Result<crate::state::CommittedState, CommandError> {
     let state = {
         let _g = serialize.lock().await;
         record_error(platform, lifecycle, state_write, sub_id, &source, &e).await?
@@ -786,7 +793,7 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Result<Option<AppState>, CommandError> {
+) -> Result<Option<crate::state::CommittedState>, CommandError> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
@@ -984,7 +991,7 @@ async fn apply(
             None => lifecycle.stop().await,
         };
     }
-    Ok(Some(next))
+    Ok(Some(committed))
 }
 
 /// Rebuild the active profile's config before/after the update and report whether
@@ -1018,7 +1025,7 @@ async fn record_error(
     sub_id: &str,
     source: &FetchSource<'_>,
     e: &SubFetchError,
-) -> Result<Option<AppState>, CommandError> {
+) -> Result<Option<crate::state::CommittedState>, CommandError> {
     // Same read-modify-write window as `apply`: a concurrent edit must not be lost.
     // The error fields are re-applied to a fresh snapshot on every attempt, so a
     // stale revision only costs a re-read — the fetch itself already happened.
@@ -1123,7 +1130,7 @@ async fn record_error(
     };
     drop(write);
     lifecycle.reconcile_committed(&committed).await;
-    Ok(Some(committed.state))
+    Ok(Some(committed))
 }
 
 #[cfg(test)]
@@ -1368,7 +1375,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
 
         // The core keeps dialing `running`: the saved switch stays the user's.
         assert_eq!(
@@ -1427,7 +1435,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
 
         // The restart names the profile the core dials, not the saved one.
         assert_eq!(
@@ -1516,7 +1525,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
 
         // The running profile's replacement is started, not stopped.
         assert_eq!(
@@ -1563,7 +1573,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply returns the new state");
+        .expect("apply returns the new state")
+        .state;
         assert_eq!(next.subscriptions[0].count, 1);
 
         let after = read_app_state_or_skip(&p).await.unwrap();
@@ -1721,7 +1732,8 @@ mod tests {
         let returned =
             update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
                 .await
-                .unwrap();
+                .unwrap()
+                .state;
         assert!(returned.subscriptions[0].last_error.is_some());
         assert_eq!(
             *lc.calls.lock().unwrap(),
@@ -1740,7 +1752,8 @@ mod tests {
         let returned =
             update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
                 .await
-                .unwrap();
+                .unwrap()
+                .state;
         assert_eq!(
             returned.subscriptions[0].last_error.as_deref(),
             Some("subscription URL is required")
@@ -2098,6 +2111,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .state
     }
 
     async fn assert_kept(p: &TestPlatform, error: &str) {
@@ -2869,7 +2883,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("first apply succeeds");
+        .expect("first apply succeeds")
+        .state;
         assert_eq!(after_first.profiles.len(), 1);
         assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
         assert_eq!(after_first.profiles[0].meta().sub_id.as_deref(), Some("s1"));
@@ -2890,7 +2905,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("second apply succeeds");
+        .expect("second apply succeeds")
+        .state;
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
         assert_eq!(after_second.profiles[0].meta().group_id, "g-new");
@@ -2934,7 +2950,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         assert_eq!(
             after
                 .profiles
@@ -3089,7 +3106,12 @@ mod tests {
         sibling_edit(&p).await;
         drop(release);
 
-        let applied = applying.await.unwrap().unwrap().expect("apply succeeds");
+        let applied = applying
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("apply succeeds")
+            .state;
         assert_eq!(
             applied.settings.app_log_level,
             Some(kasumi_core::state::LogLevel::Debug),
@@ -3237,7 +3259,12 @@ mod tests {
         sibling_edit(&p).await;
         drop(release);
 
-        let recorded = recording.await.unwrap().unwrap().expect("record succeeds");
+        let recorded = recording
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("record succeeds")
+            .state;
         assert_eq!(
             recorded.settings.app_log_level,
             Some(kasumi_core::state::LogLevel::Debug),
@@ -3435,7 +3462,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let chained = after
             .profiles
             .iter()
@@ -3481,7 +3509,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
 
         let wasm = kasumi_wasm::dispatch_json_str(
             &serde_json::json!({
@@ -3577,7 +3606,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
     }
@@ -3622,7 +3652,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let ids: Vec<&str> = after
             .profiles
             .iter()
@@ -3666,7 +3697,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let manual0 = next0
             .profiles
             .iter()
@@ -3693,7 +3725,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let manual1 = next1
             .profiles
             .iter()
@@ -3724,7 +3757,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let manual2 = next2
             .profiles
             .iter()
@@ -3755,7 +3789,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("apply succeeds");
+        .expect("apply succeeds")
+        .state;
         let manual3 = next3
             .profiles
             .iter()

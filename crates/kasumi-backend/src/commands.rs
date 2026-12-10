@@ -400,7 +400,7 @@ pub enum Command {
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum Response {
-    State(Box<AppState>),
+    State(Box<StateReply>),
     Profiles(Vec<Profile>),
     Text(String),
     Ports(Vec<u16>),
@@ -447,7 +447,7 @@ pub enum Response {
 }
 
 pub use kasumi_core::contract::{
-    BackupRestored, ReadinessIssue, ReadinessReport, SubOwnershipInfo,
+    BackupRestored, ReadinessIssue, ReadinessReport, StateReply, SubOwnershipInfo,
 };
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
@@ -549,11 +549,20 @@ pub async fn dispatch(
             // The single read path: the full canonical state — profiles merged in,
             // schema-migrated and normalized — so the UI renders it as-is (no
             // client-side merge/normalize, mirroring the single Mutate write path).
-            let state = crate::state::try_read_app_state(platform)
+            let snapshot = crate::state::try_read_state_snapshot(platform)
                 .await
-                .map_err(state_error)?
-                .unwrap_or_else(default_app_state);
-            Ok(Response::State(Box::new(state)))
+                .map_err(state_error)?;
+            let reply = match snapshot {
+                Some(s) => StateReply {
+                    revision: s.revision,
+                    state: s.state,
+                },
+                None => StateReply {
+                    revision: 0,
+                    state: default_app_state(),
+                },
+            };
+            Ok(Response::State(Box::new(reply)))
         }
         Command::FetchSubscription {
             url,
@@ -1112,9 +1121,10 @@ mod tests {
         let r = dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
             .await
             .unwrap();
-        let Response::State(state) = r else {
+        let Response::State(reply) = r else {
             panic!("expected state")
         };
+        let state = reply.state;
         assert!(state.active_id.is_none());
         assert!(state.groups.iter().any(|g| g.id == "g-main"));
     }
@@ -1268,13 +1278,14 @@ mod tests {
 
         // One Mutate writes both files; ReadState merges them back into one canonical
         // state with profiles included.
-        let Response::State(state) =
+        let Response::State(reply) =
             dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
                 .await
                 .unwrap()
         else {
             panic!()
         };
+        let state = reply.state;
         assert_eq!(state.active_id, None);
         assert!(state.profiles.is_empty());
     }
@@ -1439,13 +1450,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.message, "the SOCKS and HTTP ports are both 10808");
         // Nothing was written.
-        let Response::State(state) =
+        let Response::State(reply) =
             dispatch(&p, &crate::state::StateWriteLock::new(), Command::ReadState)
                 .await
                 .unwrap()
         else {
             panic!()
         };
+        let state = reply.state;
         assert_eq!(state.settings.local_http_port, None);
 
         let Response::PortCollision(check) = dispatch(

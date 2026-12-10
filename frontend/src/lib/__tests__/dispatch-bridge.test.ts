@@ -67,6 +67,28 @@ describe("dispatch-bridge batch diagnostics", () => {
     expect(results).toEqual({ a: 1000, b: 1000 });
   });
 
+  it("state replies carry the committed revision on every state path", async () => {
+    // Both transports (Tauri IPC and the daemon WebSocket) build their Bridge
+    // through createBridge, so the revision projection lives in this one
+    // unwrapping: readState, mutate and applySubscription all surface it.
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState" || cmd.cmd === "mutate" || cmd.cmd === "applySubscription") {
+        return {
+          kind: "state",
+          value: { revision: 5, state: stateWith([]) },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    expect((await bridge.readState()).revision).toBe(5);
+    expect(
+      (await bridge.mutate({ kind: "renameGroup", id: "a", name: "A" } as never)).revision,
+    ).toBe(5);
+    expect((await bridge.applySubscription("s1")).revision).toBe(5);
+  });
+
   it("pingAll reads fresh state so a stale cache can't drop the requested ids", async () => {
     let readStateCalls = 0;
     const pinged: string[] = [];
@@ -75,8 +97,8 @@ describe("dispatch-bridge batch diagnostics", () => {
         readStateCalls++;
         return {
           kind: "state",
-          value: stateWith([endpointProfile("a"), endpointProfile("b")]),
-        } as Response_Serialize;
+          value: { revision: 7, state: stateWith([endpointProfile("a"), endpointProfile("b")]) },
+        } as unknown as Response_Serialize;
       }
       if (cmd.cmd === "ping") {
         pinged.push(cmd.profileId);

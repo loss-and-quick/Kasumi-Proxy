@@ -384,6 +384,21 @@ pub struct SubOwnershipInfo {
 pub struct BackupRestored {
     pub state: AppState,
     pub skipped_profiles: u32,
+    /// The StateStore revision the restored state was committed at. Local
+    /// persistence metadata, never imported from the backup document itself.
+    pub revision: u64,
+}
+
+/// One canonical persisted-state generation on the wire: the state exactly as
+/// committed, plus the StateStore revision it was committed at. The revision
+/// is monotonic per store (it survives restarts and backup restores), so a
+/// client can drop a snapshot that completes after a newer one instead of
+/// letting an older generation overwrite the newest.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StateReply {
+    pub revision: u64,
+    pub state: AppState,
 }
 
 /// A condition preventing or impeding proxy startup.

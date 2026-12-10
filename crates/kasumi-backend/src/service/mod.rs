@@ -249,7 +249,10 @@ impl Service {
                 // A mutation never restarts the data path; reconciliation compares
                 // what runs against the committed state, outside the write lock.
                 self.reconcile_committed(&committed).await;
-                Ok(Response::State(Box::new(committed.state)))
+                Ok(Response::State(Box::new(crate::commands::StateReply {
+                    revision: committed.revision,
+                    state: committed.state,
+                })))
             }
             Command::ImportBackup { backup, mode } => {
                 let write = self.state_write.lock().await;
@@ -273,6 +276,7 @@ impl Service {
                 Ok(Response::BackupRestored(Box::new(BackupRestored {
                     state: committed.state,
                     skipped_profiles,
+                    revision: committed.revision,
                 })))
             }
             Command::ApplySubscription { sub_id } => {
@@ -286,7 +290,10 @@ impl Service {
                 )
                 .await?;
                 self.emit_status().await;
-                Ok(Response::State(Box::new(state)))
+                Ok(Response::State(Box::new(crate::commands::StateReply {
+                    revision: state.revision,
+                    state: state.state,
+                })))
             }
             Command::DownloadAsset {
                 filename,

@@ -34,6 +34,7 @@ import type {
   RouteSharePayload,
   RuleBlock,
   ServiceStatus,
+  StateSnapshot,
   TlsCertInfo,
 } from "./bridge";
 import * as wasm from "./kasumi-wasm";
@@ -92,6 +93,10 @@ function serialized<T>(transition: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** The committed generation counter, advanced by every write like the real
+ *  StateStore revision, so the store's ordering guard sees the same contract. */
+let revision = 0;
+
 /** The state as a caller gets it: copies of the collections it may edit. */
 function snapshot(): AppState {
   return {
@@ -103,6 +108,10 @@ function snapshot(): AppState {
     routes: [...state.routes],
     assetFiles: [...state.assetFiles],
   };
+}
+
+function snapshotReply(): StateSnapshot {
+  return { revision, state: snapshot() };
 }
 
 function cloneServiceStatus(): ServiceStatus {
@@ -362,8 +371,8 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return { ok: true };
   },
 
-  readState(): Promise<AppState> {
-    return Promise.resolve(snapshot());
+  readState(): Promise<StateSnapshot> {
+    return Promise.resolve(snapshotReply());
   },
 
   mutate(intent) {
@@ -371,10 +380,11 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     const requested = structuredClone(intent);
     return serialized(async () => {
       state = await wasm.applyMutation(state, requested, false);
+      revision += 1;
       if (requested.kind === "setSettings" && serviceState.state === "connected") {
         serviceState = { ...serviceState, pendingRestart: true };
       }
-      return snapshot();
+      return snapshotReply();
     });
   },
 
@@ -383,7 +393,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return simFetchSub(url);
   },
 
-  applySubscription(subId: string): Promise<AppState> {
+  applySubscription(subId: string): Promise<StateSnapshot> {
     return serialized(async () => {
       const sub = state.subscriptions.find((x) => x.id === subId);
       if (!sub) throw new Error(`subscription not found: ${subId}`);
@@ -411,7 +421,8 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
           }
         }
       }
-      return snapshot();
+      revision += 1;
+      return snapshotReply();
     });
   },
 
@@ -582,7 +593,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
   },
 
   async exportBackup(): Promise<Blob> {
-    const json = JSON.stringify(await this.readState(), null, 2);
+    const json = JSON.stringify((await this.readState()).state, null, 2);
     return new Blob([json], { type: "application/json" });
   },
 
@@ -592,7 +603,8 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return serialized(async () => {
       const restored = await wasm.importBackup(state, input, mode, false);
       state = restored.state;
-      return { ...restored, state: structuredClone(restored.state) };
+      revision += 1;
+      return { ...restored, revision, state: structuredClone(restored.state) };
     });
   },
 };
