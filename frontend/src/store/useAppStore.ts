@@ -585,9 +585,16 @@ export const useAppStore = create<Store>((set, get) => {
   // re-dispatched, since re-sending a relative reorder, a clone or a backup
   // import could apply it twice (docs/mutation-outcomes.md). A failed re-read
   // only logs: it must not mask the original write error.
-  const rehydrateAfterFailedWrite = async (): Promise<void> => {
+  // Each new Mutate/Import dispatch bumps writeEpoch, invalidating any older
+  // failed write's re-read: a delayed read must not overwrite the result of a
+  // newer dispatch that has since landed (its success, or its own re-read).
+  let writeEpoch = 0;
+  const rehydrateAfterFailedWrite = async (epoch: number): Promise<void> => {
+    if (epoch !== writeEpoch) return;
     try {
-      applyState(await bridge.readState());
+      const state = await bridge.readState();
+      if (epoch !== writeEpoch) return;
+      applyState(state);
     } catch (e: unknown) {
       logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
     }
@@ -598,6 +605,7 @@ export const useAppStore = create<Store>((set, get) => {
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
+    const epoch = ++writeEpoch;
     return bridge
       .mutate(intent)
       .then(async (next) => {
@@ -609,7 +617,7 @@ export const useAppStore = create<Store>((set, get) => {
       })
       .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite();
+        await rehydrateAfterFailedWrite(epoch);
         throw new ReportedError(e);
       });
   };
@@ -1657,11 +1665,12 @@ export const useAppStore = create<Store>((set, get) => {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
       }
       let restored: BackupRestored;
+      const epoch = ++writeEpoch;
       try {
         restored = await bridge.importBackup(incoming, mode);
       } catch (e: unknown) {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite();
+        await rehydrateAfterFailedWrite(epoch);
         throw new ReportedError(e);
       }
       applyState(restored.state);

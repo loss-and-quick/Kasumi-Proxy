@@ -9,7 +9,14 @@ a reply has no evidence about which generation the backend now holds.
 
 - After an ambiguous write, the frontend reads the canonical backend state
   (`readState`) and renders that. The in-memory copy is never treated as
-  evidence of what the backend holds.
+  evidence of what the backend holds. In this client that re-read is
+  implemented for failed/ambiguous Mutate and backup Import (merge/replace)
+  dispatches in the store — not unconditionally for every write-like path:
+  e.g. a subscription fetch whose update was superseded keeps its own error
+  handling and records nothing against the replacement subscription. A
+  re-read belonging to an older failed dispatch is dropped if a newer
+  Mutate/Import has been dispatched in the meantime, so a delayed reply
+  cannot overwrite the newer result.
 - A non-idempotent intent — a relative reorder, a clone with a freshly
   generated id, a backup merge or replace — is **never automatically replayed**.
   Re-sending it after a lost response could apply it twice. There are no
@@ -23,7 +30,7 @@ a reply has no evidence about which generation the backend now holds.
   entity id, a reorder is computed from the canonical state now on screen.
 - The numeric id on the WebSocket transport only correlates a reply with its
   request. A reconnect never resends an in-flight mutation; the waiting call
-  fails and the caller re-reads canonical state.
+  fails and the store's failed-write handling above re-reads canonical state.
 - Internal backend retries are a different layer: `StateStore` re-deriving
   the next envelope when its snapshot changed under it is backend-internal
   revision handling, not a client retry, and it is unaffected by this policy.

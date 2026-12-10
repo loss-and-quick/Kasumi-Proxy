@@ -947,6 +947,55 @@ describe("useAppStore", () => {
       expect(bridge.start).not.toHaveBeenCalled();
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["merged"]);
     });
+
+    it("a delayed re-read from a failed write does not overwrite a newer successful write", async () => {
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      let resolveStaleRead!: (state: AppState) => void;
+      const staleRead = new Promise<AppState>((resolve) => {
+        resolveStaleRead = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => staleRead);
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+
+      const a = useAppStore.getState().reorderGroups(0, 2);
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
+
+      await useAppStore.getState().reorderGroups(0, 2);
+      const afterB = useAppStore.getState().groups.map((g) => g.id);
+
+      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      await aFailure;
+
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(afterB);
+      expect(afterB).not.toEqual(["b", "c", "a"]);
+    });
+
+    it("when the newer write also fails, only its own re-read applies, not the older delayed one", async () => {
+      useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+      let resolveStaleRead!: (state: AppState) => void;
+      const staleRead = new Promise<AppState>((resolve) => {
+        resolveStaleRead = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => staleRead);
+      bridge.readState.mockResolvedValueOnce(
+        makeState({ groups: [group("c"), group("a"), group("b")] }),
+      );
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+      bridge.mutate.mockRejectedValueOnce(new Error("lost B"));
+
+      const a = useAppStore.getState().reorderGroups(0, 2);
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
+
+      await expect(useAppStore.getState().reorderGroups(0, 2)).rejects.toThrow("lost B");
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
+
+      resolveStaleRead(makeState({ groups: [group("b"), group("c"), group("a")] }));
+      await aFailure;
+
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["c", "a", "b"]);
+    });
   });
 
   /** One block "b1" with `rules`, run by the default route. */
