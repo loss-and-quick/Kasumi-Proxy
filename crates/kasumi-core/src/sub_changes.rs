@@ -786,6 +786,7 @@ fn import_routing(state: &mut AppState, target: RoutingTarget, r: &RoutingImport
                 Vec::new()
             },
             final_outbound: routing_final(r),
+            final_target: None,
             source_sub_id,
         },
     );
@@ -823,6 +824,7 @@ fn routing_rules(id_prefix: &str, r: &RoutingImport) -> Vec<RoutingRule> {
             remarks: name.to_owned(),
             enabled: true,
             outbound_tag: outbound.to_owned(),
+            target: None,
             domain: sites.then(|| entries.to_vec()),
             ip: (!sites).then(|| entries.to_vec()),
             port: None,

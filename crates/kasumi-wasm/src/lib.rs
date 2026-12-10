@@ -212,6 +212,17 @@ pub enum WasmRequest {
         #[serde(rename = "freshRaw")]
         fresh_raw: Vec<Profile>,
     },
+    /// Resolve a proxy group's membership against the state (the same
+    /// resolution the write fixups persist).
+    ResolveProxyGroupMembers {
+        state: Box<AppState>,
+        #[serde(rename = "groupId")]
+        group_id: String,
+    },
+    /// Every unresolved/invalid proxy-group reference in the state.
+    ValidateProxyGroups {
+        state: Box<AppState>,
+    },
     CheckReadiness {
         state: Box<AppState>,
         #[serde(default, rename = "profileId")]
@@ -481,6 +492,22 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                 &mapped,
             ))
             .map_err(|e| e.to_string())
+        }
+        WasmRequest::ResolveProxyGroupMembers { state, group_id } => {
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| format!("proxy group not found: {group_id}"))?
+                .clone();
+            serde_json::to_value(kasumi_core::proxy_group::resolve_proxy_group_members(
+                &state, &group,
+            )?)
+            .map_err(|e| e.to_string())
+        }
+        WasmRequest::ValidateProxyGroups { state } => {
+            serde_json::to_value(kasumi_core::proxy_group::proxy_group_target_errors(&state))
+                .map_err(|e| e.to_string())
         }
         WasmRequest::CheckReadiness {
             state,
@@ -856,6 +883,7 @@ mod tests {
                 remarks: "Rule".into(),
                 enabled: true,
                 outbound_tag: "moved".into(),
+                target: None,
                 domain: Some(vec!["example.com".into()]),
                 ip: None,
                 port: None,
@@ -875,6 +903,7 @@ mod tests {
             groups: vec![],
             blocks: vec![],
             final_outbound: "moved".into(),
+            final_target: None,
             source_sub_id: None,
         });
 
@@ -1128,6 +1157,7 @@ mod tests {
             groups: vec![],
             blocks: vec![],
             final_outbound: "proxy".into(),
+            final_target: None,
             source_sub_id: None,
         });
 
@@ -1293,6 +1323,7 @@ mod tests {
                 remarks: "via hop".into(),
                 enabled: true,
                 outbound_tag: "old-hop".into(),
+                target: None,
                 domain: Some(vec!["example.com".into()]),
                 ip: None,
                 port: None,
@@ -1319,6 +1350,7 @@ mod tests {
                 enabled: true,
             }],
             final_outbound: "old-hop".into(),
+            final_target: None,
             source_sub_id: None,
         });
 
@@ -1387,6 +1419,7 @@ mod tests {
                 remarks: String::new(),
                 enabled: true,
                 outbound_tag: "dup".into(),
+                target: None,
                 domain: None,
                 ip: None,
                 port: None,
@@ -1406,6 +1439,7 @@ mod tests {
             groups: vec![],
             blocks: vec![],
             final_outbound: "dup".into(),
+            final_target: None,
             source_sub_id: None,
         });
 
@@ -1473,6 +1507,7 @@ mod tests {
                 remarks: "geo".into(),
                 enabled: true,
                 outbound_tag: "direct".into(),
+                target: None,
                 domain: Some(vec!["geosite:ru".into()]),
                 ip: None,
                 port: None,

@@ -885,6 +885,7 @@ pub fn build_xray_config(
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
 ) -> Result<Value, String> {
+    crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     build_config(p, s, routing_rules, profiles, BuildKind::Runtime).map(|(config, _)| config)
 }
 
@@ -1483,6 +1484,7 @@ mod tests {
             remarks: "r".into(),
             enabled: true,
             outbound_tag: outbound.into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -1762,6 +1764,7 @@ mod tests {
             remarks: "ru".into(),
             enabled: true,
             outbound_tag: "direct".into(),
+            target: None,
             domain: None,
             ip: Some(vec!["geoip:ru".into()]),
             port: None,
@@ -2020,6 +2023,7 @@ mod tests {
         let user_rule = RoutingRule {
             domain: Some(vec!["example.com".into()]),
             outbound_tag: "proxy".into(),
+            target: None,
             ..source_rule("proxy")
         };
         let cfg = build_xray_config(&p, &s, &[user_rule], &[]).unwrap();

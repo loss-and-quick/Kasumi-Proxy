@@ -46,6 +46,7 @@ pub fn build_core_config(
     srs_dir: &str,
     host: HostTraits,
 ) -> Result<CoreConfig, String> {
+    crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     let engine = resolve_core(profile, settings, profiles).map_err(|e| e.to_string())?;
     let plan = DataPathPlan::resolve(engine, settings, host);
     let config = match engine {

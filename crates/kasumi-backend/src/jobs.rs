@@ -780,6 +780,7 @@ mod tests {
                 remarks: "cn sites".into(),
                 enabled: true,
                 outbound_tag: "direct".into(),
+                target: None,
                 domain: Some(vec!["geosite:cn".into()]),
                 ip: Some(vec!["geoip:cn".into()]),
                 port: None,

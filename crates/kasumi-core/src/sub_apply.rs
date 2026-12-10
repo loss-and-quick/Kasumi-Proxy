@@ -518,6 +518,18 @@ pub fn repoint_dropped_profile_refs(state: &mut AppState, replaced: &HashMap<Str
             rule.outbound_tag = kept.clone();
         }
     }
+
+    crate::proxy_group::repoint_members_after_dedup(
+        &mut state.proxy_groups,
+        &state.profiles,
+        replaced,
+    );
+    if let Some(crate::proxy_group::ActiveTarget::Profile { id }) = &state.active_target
+        && let Some(kept) = replaced.get(id)
+    {
+        state.active_target = Some(crate::proxy_group::ActiveTarget::profile(kept.clone()));
+        state.active_id = Some(kept.clone());
+    }
 }
 
 #[cfg(test)]
@@ -1074,6 +1086,7 @@ mod tests {
                 enabled: true,
             }],
             final_outbound: final_outbound.into(),
+            final_target: None,
             source_sub_id: None,
         }
     }
@@ -1084,6 +1097,7 @@ mod tests {
             remarks: String::new(),
             enabled: true,
             outbound_tag: outbound_tag.into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -1637,6 +1651,7 @@ mod tests {
                 groups: vec![],
                 blocks: vec![],
                 final_outbound: "moved".into(),
+                final_target: None,
                 source_sub_id: None,
             }],
             rule_blocks: vec![RuleBlock {
@@ -1647,6 +1662,7 @@ mod tests {
                     remarks: "Rule".into(),
                     enabled: true,
                     outbound_tag: "moved".into(),
+                    target: None,
                     domain: Some(vec!["example.com".into()]),
                     ip: None,
                     port: None,
@@ -1899,6 +1915,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],
@@ -1957,6 +1974,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],
@@ -2023,6 +2041,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],

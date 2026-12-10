@@ -230,9 +230,13 @@ pub struct Route {
     #[serde(default)]
     pub blocks: Vec<RouteBlockRef>,
     /// Where traffic no rule matched goes: `proxy`, `direct`, `block` or a
-    /// profile id.
+    /// profile id. Legacy string projection of `final_target`.
     #[serde(default = "proxy_outbound")]
     pub final_outbound: String,
+    /// Typed form of `final_outbound`; domain logic reads this (see
+    /// [`Route::final_target_value`]).
+    #[serde(default)]
+    pub final_target: Option<crate::proxy_group::RouteTarget>,
     /// The subscription whose provider routing this route was imported from.
     #[serde(default)]
     pub source_sub_id: Option<String>,
@@ -256,7 +260,24 @@ pub fn default_route() -> Route {
         groups: Vec::new(),
         blocks: Vec::new(),
         final_outbound: PROXY_OUTBOUND.into(),
+        final_target: None,
         source_sub_id: None,
+    }
+}
+
+impl Route {
+    /// The typed final destination: the stored typed target when present,
+    /// otherwise decoded from the legacy `final_outbound` projection.
+    pub fn final_target_value(&self) -> crate::proxy_group::RouteTarget {
+        self.final_target.clone().unwrap_or_else(|| {
+            crate::proxy_group::RouteTarget::from_legacy_tag(&self.final_outbound)
+        })
+    }
+
+    /// Set the typed final destination and its legacy projection together.
+    pub fn set_final_target(&mut self, target: crate::proxy_group::RouteTarget) {
+        self.final_outbound = target.legacy_tag();
+        self.final_target = Some(target);
     }
 }
 
@@ -347,9 +368,9 @@ pub fn resolve_route(state: &AppState, profile: &Profile) -> Vec<RoutingRule> {
         .filter_map(|b| state.rule_blocks.iter().find(|x| x.id == b.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .collect();
-    let last = route.final_outbound.trim();
-    if !last.is_empty() && last != PROXY_OUTBOUND {
-        rules.push(catch_all_rule(last));
+    let target = route.final_target_value();
+    if target != crate::proxy_group::RouteTarget::Active {
+        rules.push(catch_all_rule(&target.legacy_tag()));
     }
     rules
 }
@@ -361,6 +382,7 @@ fn catch_all_rule(outbound: &str) -> RoutingRule {
         remarks: String::new(),
         enabled: true,
         outbound_tag: outbound.into(),
+        target: Some(crate::proxy_group::RouteTarget::from_legacy_tag(outbound)),
         domain: None,
         ip: None,
         port: None,
@@ -741,6 +763,10 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
         } else {
             route.final_outbound = PROXY_OUTBOUND.into();
         }
+        let derived = crate::proxy_group::RouteTarget::from_legacy_tag(&route.final_outbound);
+        if route.final_target.is_some() || derived.is_group() {
+            route.final_target = Some(derived);
+        }
     }
     for rule in state
         .rule_blocks
@@ -750,6 +776,10 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
         // A rule whose profile is gone falls back to the proxy, as the builders
         // already treat a missing profile.
         rule.outbound_tag = refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+        let derived = crate::proxy_group::RouteTarget::from_legacy_tag(&rule.outbound_tag);
+        if rule.target.is_some() || derived.is_group() {
+            rule.target = Some(derived);
+        }
     }
 }
 
@@ -852,6 +882,7 @@ mod tests {
             remarks: id.into(),
             enabled: true,
             outbound_tag: outbound.into(),
+            target: None,
             domain: Some(vec![format!("{id}.example")]),
             ip: None,
             port: None,

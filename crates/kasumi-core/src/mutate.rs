@@ -17,6 +17,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{CustomOrigin, Profile};
+use crate::proxy_group::{
+    ActiveTarget, ProxyGroup, ProxyGroupMode, RouteTarget, validate_active_target,
+    validate_proxy_group, validate_route_target,
+};
 use crate::route::{
     DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
     reuse_equivalent_folded_block, same_block, set_profile_route, unique_block_id, unique_route_id,
@@ -124,6 +128,57 @@ pub enum MutationIntent {
     ReorderGroups {
         from: u32,
         to: u32,
+    },
+
+    // ---- proxy groups ----
+    /// Add or replace a proxy group (by `id`). Explicit members are stored as
+    /// given and re-resolved by the write fixups; dynamic membership is
+    /// derived from the folder/subscription it names.
+    UpsertProxyGroup {
+        group: Box<ProxyGroup>,
+    },
+    /// Remove a user-owned proxy group. Targets that referenced it stay as
+    /// explicit unresolved references; they never fall back silently.
+    RemoveProxyGroup {
+        id: String,
+    },
+    /// Copy a proxy group into a fresh user-owned one (`new_id`, `name`),
+    /// inserted right after the source.
+    #[serde(rename_all = "camelCase")]
+    CloneProxyGroup {
+        id: String,
+        new_id: String,
+        name: String,
+    },
+    /// Reorder by index.
+    ReorderProxyGroups {
+        from: u32,
+        to: u32,
+    },
+    /// Set (or clear) a Manual group's selected member, by stable member key.
+    #[serde(rename_all = "camelCase")]
+    SetProxyGroupMemberSelection {
+        group_id: String,
+        #[serde(default)]
+        member_key: Option<String>,
+    },
+    /// Set (or clear) the typed active target: a profile or a proxy group.
+    SetActiveTarget {
+        #[serde(default)]
+        target: Option<ActiveTarget>,
+    },
+    /// Point a routing rule at a typed target (profile or proxy group).
+    #[serde(rename_all = "camelCase")]
+    SetRoutingRuleTarget {
+        block_id: String,
+        rule_id: String,
+        target: RouteTarget,
+    },
+    /// Point a route's final destination at a typed target.
+    #[serde(rename_all = "camelCase")]
+    SetRouteFinalTarget {
+        route_id: String,
+        target: RouteTarget,
     },
 
     // ---- subscriptions ----
@@ -371,6 +426,94 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             create_group: Some(spec),
             ..
         } => validate_new_group_id(state, &spec.id, &spec.name),
+        MutationIntent::UpsertProxyGroup { group } => {
+            let previous = state.proxy_groups.iter().find(|g| g.id == group.id);
+            validate_proxy_group(state, group, previous)
+        }
+        MutationIntent::RemoveProxyGroup { id } => {
+            if let Some(group) = state.proxy_groups.iter().find(|g| g.id == *id)
+                && group.is_subscription_owned()
+            {
+                return Err(format!(
+                    "subscription-owned proxy group cannot be removed directly: {id}"
+                ));
+            }
+            Ok(())
+        }
+        MutationIntent::CloneProxyGroup { id, new_id, name } => {
+            if state.proxy_groups.iter().any(|g| g.id == *new_id) {
+                return Err(format!("duplicate proxy group id: {new_id}"));
+            }
+            if name.trim().is_empty() {
+                return Err("proxy group name cannot be empty".into());
+            }
+            if !state.proxy_groups.iter().any(|g| g.id == *id) {
+                return Err(format!("proxy group not found: {id}"));
+            }
+            Ok(())
+        }
+        MutationIntent::SetProxyGroupMemberSelection {
+            group_id,
+            member_key,
+        } => {
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == *group_id)
+                .ok_or_else(|| format!("proxy group not found: {group_id}"))?;
+            if group.mode == ProxyGroupMode::AutoLatency && member_key.is_some() {
+                return Err(format!(
+                    "auto-latency proxy group cannot have a selected member: {group_id}"
+                ));
+            }
+            if let Some(key) = member_key
+                && group.member_by_key(key).is_none()
+            {
+                return Err(format!("selected member not found: {key}"));
+            }
+            Ok(())
+        }
+        MutationIntent::SetActiveTarget {
+            target: Some(target),
+        } => validate_active_target(state, target),
+        MutationIntent::SetRoutingRuleTarget {
+            block_id,
+            rule_id,
+            target,
+        } => {
+            if !state
+                .rule_blocks
+                .iter()
+                .any(|b| b.id == *block_id && b.rules.iter().any(|r| r.id == *rule_id))
+            {
+                return Err(format!("routing rule not found: {block_id}/{rule_id}"));
+            }
+            validate_route_target(state, target)
+        }
+        MutationIntent::SetRouteFinalTarget { route_id, target } => {
+            if !state.routes.iter().any(|r| r.id == *route_id) {
+                return Err(format!("route not found: {route_id}"));
+            }
+            validate_route_target(state, target)
+        }
+        MutationIntent::UpsertRoutingRule { rule, .. } => {
+            if let Some(target) = &rule.target
+                && target.is_group()
+            {
+                validate_route_target(state, target)
+            } else {
+                Ok(())
+            }
+        }
+        MutationIntent::UpsertRoute { route } => {
+            if let Some(target) = &route.final_target
+                && target.is_group()
+            {
+                validate_route_target(state, target)
+            } else {
+                Ok(())
+            }
+        }
         MutationIntent::CloneProfile { new_id, .. } => {
             if state.profiles.iter().any(|p| p.meta().id == *new_id) {
                 return Err(format!("duplicate profile id: {new_id}"));
@@ -606,6 +749,63 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             move_item_by_index(&mut state.groups, from, (*to as usize).max(pinned));
         }
 
+        MutationIntent::UpsertProxyGroup { group } => {
+            let mut group = (**group).clone();
+            if group.mode == ProxyGroupMode::AutoLatency {
+                group.selected_member_key = None;
+            }
+            upsert_by_id(&mut state.proxy_groups, group);
+        }
+        MutationIntent::RemoveProxyGroup { id } => {
+            state.proxy_groups.retain(|g| g.id != *id);
+        }
+        MutationIntent::CloneProxyGroup { id, new_id, name } => {
+            if let Some(idx) = state.proxy_groups.iter().position(|g| g.id == *id) {
+                let mut copy = state.proxy_groups[idx].clone();
+                copy.id = new_id.clone();
+                copy.name = name.clone();
+                copy.origin = crate::proxy_group::ProxyGroupOrigin::User;
+                state.proxy_groups.insert(idx + 1, copy);
+            }
+        }
+        MutationIntent::ReorderProxyGroups { from, to } => {
+            move_item_by_index(&mut state.proxy_groups, *from as usize, *to as usize);
+        }
+        MutationIntent::SetProxyGroupMemberSelection {
+            group_id,
+            member_key,
+        } => {
+            if let Some(group) = state.proxy_groups.iter_mut().find(|g| g.id == *group_id) {
+                group.selected_member_key = member_key.clone();
+            }
+        }
+        MutationIntent::SetActiveTarget { target } => {
+            state.active_target = target.clone();
+            state.active_id = target
+                .as_ref()
+                .and_then(ActiveTarget::profile_id)
+                .map(str::to_string);
+        }
+        MutationIntent::SetRoutingRuleTarget {
+            block_id,
+            rule_id,
+            target,
+        } => {
+            if let Some(rule) = state
+                .rule_blocks
+                .iter_mut()
+                .find(|b| b.id == *block_id)
+                .and_then(|b| b.rules.iter_mut().find(|r| r.id == *rule_id))
+            {
+                rule.set_route_target(target.clone());
+            }
+        }
+        MutationIntent::SetRouteFinalTarget { route_id, target } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
+                route.set_final_target(target.clone());
+            }
+        }
+
         MutationIntent::UpsertSub {
             subscription,
             original,
@@ -809,6 +1009,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 groups: Vec::new(),
                 blocks: block_refs,
                 final_outbound: package.final_outbound.clone(),
+                final_target: Some(RouteTarget::from_legacy_tag(&package.final_outbound)),
                 source_sub_id: None,
             };
             state.routes.push(route);
@@ -830,6 +1031,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         }
         MutationIntent::SetActive { id } => {
             state.active_id = id.clone();
+            state.active_target = id.clone().map(ActiveTarget::profile);
         }
 
         MutationIntent::ImportBackup { incoming, mode } => match mode {
@@ -906,6 +1108,12 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         |a, b| a.meta().id == b.meta().id || crate::sub_apply::same_profile_identity(a, b),
         |p| &p.meta().id,
     );
+    let proxy_groups = matched_ids(
+        &state.proxy_groups,
+        &incoming.proxy_groups,
+        |a, b| a.id == b.id || (a.name == b.name && a.engine == b.engine),
+        |g| &g.id,
+    );
     let follow = |map: &std::collections::HashMap<String, String>, id: &mut String| {
         if let Some(kept) = map.get(id.as_str()) {
             id.clone_from(kept);
@@ -936,6 +1144,58 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             .source_sub_id
             .iter_mut()
             .for_each(|s| follow(&subs, s));
+    }
+    // Proxy groups: remap folder/subscription sources and member profiles,
+    // and follow group references in typed targets to the kept group. Member
+    // keys and Manual selections are stable within a group, so they carry
+    // over unchanged; an Auto group never carries a selection.
+    for group in &mut incoming.proxy_groups {
+        match &mut group.origin {
+            crate::proxy_group::ProxyGroupOrigin::User => {}
+            crate::proxy_group::ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                follow(&subs, sub_id);
+            }
+        }
+        match &mut group.membership {
+            crate::proxy_group::ProxyGroupMembership::Explicit => {}
+            crate::proxy_group::ProxyGroupMembership::Folder { folder_id, .. } => {
+                follow(&groups, folder_id);
+            }
+            crate::proxy_group::ProxyGroupMembership::Subscription { sub_id, .. } => {
+                follow(&subs, sub_id);
+            }
+        }
+        for member in &mut group.members {
+            member
+                .profile_id
+                .iter_mut()
+                .for_each(|p| follow(&profiles, p));
+        }
+        if group.mode == ProxyGroupMode::AutoLatency {
+            group.selected_member_key = None;
+        }
+    }
+    let follow_target = |target: &mut RouteTarget| {
+        if let RouteTarget::ProxyGroup { id } = target {
+            follow(&proxy_groups, id);
+        }
+    };
+    for rule in incoming
+        .rule_blocks
+        .iter_mut()
+        .flat_map(|b| b.rules.iter_mut())
+        .chain(incoming.routing_rules.iter_mut())
+    {
+        if let Some(target) = &mut rule.target {
+            follow_target(target);
+            rule.outbound_tag = target.legacy_tag();
+        }
+    }
+    for route in &mut incoming.routes {
+        if let Some(target) = &mut route.final_target {
+            follow_target(target);
+            route.final_outbound = target.legacy_tag();
+        }
     }
     crate::route::repoint_profile_ids(&mut incoming, &|id| {
         Some(profiles.get(id).cloned().unwrap_or_else(|| id.to_owned()))
@@ -970,6 +1230,13 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             .profiles
             .iter()
             .filter(|p| !profiles.contains_key(&p.meta().id))
+            .cloned(),
+    );
+    state.proxy_groups.extend(
+        incoming
+            .proxy_groups
+            .iter()
+            .filter(|g| !proxy_groups.contains_key(&g.id))
             .cloned(),
     );
     merge_routes(state, &incoming);
@@ -1237,6 +1504,11 @@ impl HasId for RuleBlock {
     }
 }
 impl HasId for AssetFile {
+    fn entity_id(&self) -> &str {
+        &self.id
+    }
+}
+impl HasId for ProxyGroup {
     fn entity_id(&self) -> &str {
         &self.id
     }
@@ -2002,6 +2274,7 @@ mod tests {
             remarks: id.into(),
             enabled: true,
             outbound_tag: "proxy".into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -2499,8 +2772,10 @@ mod tests {
         // The Backup screen has never written `schemaVersion`.
         let mut unstamped = stamped.clone();
         unstamped.as_object_mut().unwrap().remove("schemaVersion");
-        let expected: AppState = serde_json::from_value(stamped.clone()).unwrap();
         for backup in [stamped, unstamped] {
+            let mut expected_doc = backup.clone();
+            crate::migrate::migrate_backup(&mut expected_doc).unwrap();
+            let expected: AppState = serde_json::from_value(expected_doc).unwrap();
             let MutationIntent::ImportBackup { incoming, .. } =
                 import_intent(&backup, "replace").unwrap()
             else {
@@ -2890,6 +3165,74 @@ mod tests {
                 .unwrap_err()
                 .contains("b-dup")
         );
+    }
+
+    #[test]
+    fn merge_backup_remaps_group_targets_to_the_kept_group() {
+        use crate::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin, RouteTarget,
+        };
+        let member = |key: &str, pid: &str| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(pid.into()),
+            identity: ProfileIdentity {
+                protocol: crate::profile::Protocol::Trojan,
+                address: "a.com".into(),
+                port: Some(443),
+                remarks: "A".into(),
+            },
+            source_tag: None,
+        };
+        let group = |id: &str| ProxyGroup {
+            id: id.into(),
+            name: "Group".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k1", "p1")],
+            selected_member_key: Some("k1".into()),
+        };
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p1", "g-main")];
+        s.proxy_groups = vec![group("pg-cur")];
+        s.active_target = Some(ActiveTarget::proxy_group("pg-cur"));
+
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![group("pg-old")];
+        let mut rule = rule("win");
+        rule.set_route_target(RouteTarget::proxy_group("pg-old"));
+        incoming.rule_blocks = vec![RuleBlock {
+            id: "b-new".into(),
+            name: "New".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(next.proxy_groups.len(), 1);
+        assert_eq!(next.proxy_groups[0].id, "pg-cur");
+        assert_eq!(
+            next.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k1")
+        );
+        let rules = &next
+            .rule_blocks
+            .iter()
+            .find(|b| b.id == "b-new")
+            .unwrap()
+            .rules;
+        assert_eq!(rules[0].outbound_tag, "group:pg-cur");
+        assert_eq!(rules[0].route_target(), RouteTarget::proxy_group("pg-cur"));
     }
 
     #[test]
