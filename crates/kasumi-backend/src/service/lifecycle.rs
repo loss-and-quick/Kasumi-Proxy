@@ -45,6 +45,40 @@ pub(super) struct LiveProxyApply {
     pub generation: u64,
 }
 
+/// Test seam: hold a reconciliation right after it claimed the watermark, so a
+/// test can start a newer reconciliation and observe it queue behind the lock
+/// instead of deciding in between. Armed only for one revision.
+#[cfg(test)]
+pub(super) struct WatermarkPause {
+    pub revision: u64,
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(super) static WATERMARK_PAUSE: std::sync::Mutex<Option<WatermarkPause>> =
+    std::sync::Mutex::new(None);
+
+/// Serializes the tests that arm [`WATERMARK_PAUSE`], as with the other seams.
+#[cfg(test)]
+pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+async fn pause_after_watermark_claim(revision: u64) {
+    let pause = {
+        let mut armed = WATERMARK_PAUSE.lock().unwrap();
+        match armed.as_ref() {
+            Some(p) if p.revision == revision => armed.take(),
+            _ => None,
+        }
+    };
+    let Some(pause) = pause else {
+        return;
+    };
+    let _ = pause.reached.send(());
+    let _ = pause.release.await;
+}
+
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
@@ -247,6 +281,10 @@ impl Service {
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
     async fn settle_pending_restart(&self) {
+        // The reconcile lock is taken before `state_write`, matching the
+        // order the apply path below it uses, so deciding and applying one
+        // generation stays atomic without inverting lock order anywhere.
+        let _reconcile = self.reconcile_lock.lock().await;
         let action = {
             let _g = self.state_write.lock().await;
             let snapshot = match crate::state::try_read_state_snapshot(&*self.platform).await {
@@ -274,6 +312,12 @@ impl Service {
     /// and call after releasing `state_write`; a delayed completion carrying an
     /// older revision never overwrites the decision a newer revision took.
     pub(super) async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+        // Decision and application run as one serialized unit: holding the
+        // lock across both is what stops an older revision that loaded the
+        // watermark first from deciding (and flipping pending state) after
+        // a newer revision already did. Writers call this only after
+        // releasing `state_write`, so external effects stay outside that lock.
+        let _reconcile = self.reconcile_lock.lock().await;
         let action = self
             .refresh_pending_restart(&committed.state, committed.revision)
             .await;
@@ -284,7 +328,8 @@ impl Service {
 
     /// Returns a live OS-proxy action when the mode switch can be applied without a
     /// restart. The caller must apply it only after releasing `state_write`, because
-    /// `set_os_proxy` runs external commands.
+    /// `set_os_proxy` runs external commands. Production callers hold
+    /// `reconcile_lock` across this decision and its application.
     pub(super) async fn refresh_pending_restart(
         &self,
         state: &AppState,
@@ -299,6 +344,8 @@ impl Service {
         }
         self.last_reconciled_revision
             .fetch_max(revision, Ordering::SeqCst);
+        #[cfg(test)]
+        pause_after_watermark_claim(revision).await;
         // Clone the baseline out so no std lock is held across the build below.
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.

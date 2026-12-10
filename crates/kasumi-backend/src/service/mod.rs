@@ -108,6 +108,14 @@ pub struct Service {
     /// revision itself may reconcile again when the running baseline changed
     /// underneath it (a start settling against the same generation it built).
     last_reconciled_revision: AtomicU64,
+    /// Serializes one whole committed-generation decision with applying it:
+    /// the watermark claim, the pending-restart flip and the live OS-proxy
+    /// generation bump must land as one unit, or an older revision that
+    /// loaded the watermark first could still decide last. `state_write` is
+    /// always dropped before this lock is taken by a writer; the settle path
+    /// takes it first and `state_write` second, matching the apply path's
+    /// `os_proxy_blocked` -> `state_write` order underneath it.
+    reconcile_lock: Mutex<()>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -149,6 +157,7 @@ impl Service {
             os_proxy_generation: AtomicU64::new(0),
             os_proxy_valid: AtomicBool::new(true),
             last_reconciled_revision: AtomicU64::new(0),
+            reconcile_lock: Mutex::new(()),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
