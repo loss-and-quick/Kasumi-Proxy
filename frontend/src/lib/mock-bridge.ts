@@ -246,9 +246,13 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      // Restart runs the saved profile selection (or the running profile when
-      // a group is selected) without persisting it: simStart must not write a
-      // profile target over a saved group selection.
+      // A selected proxy group can't be built yet: reject like the backend
+      // instead of falling back to the running profile and overwriting the
+      // saved group selection.
+      if (state.activeTarget?.kind === "proxyGroup") {
+        throw new Error(`proxy group "${state.activeTarget.id}" can't be built yet`);
+      }
+      // Restart runs the saved profile selection without persisting it.
       const runningId = state.activeId ?? serviceState.runningId;
       await simStop();
       return runningId ? simStart(runningId, { persistSelection: false }) : cloneServiceStatus();
