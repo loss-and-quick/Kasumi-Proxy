@@ -8,8 +8,7 @@
 //! ignored with a warning; internal context rules are preserved.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -239,44 +238,72 @@ fn validate_ipv4_host(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Normalize an accepted probe URL: trim surrounding whitespace, then emit
+/// the parsed form (lowercased scheme/host, default port dropped) with any
+/// userinfo and fragment removed, so credentials never reach a built config
+/// or a diagnostic message. `None` when the URL is not an accepted probe URL.
+pub fn normalized_probe_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut u = Url::parse(trimmed).ok()?;
+    if !u.username().is_empty() || u.password().is_some() {
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+    }
+    u.set_fragment(None);
+    let normalized = u.to_string();
+    validate_probe_url(&normalized).then_some(normalized)
+}
+
 pub fn validate_probe_url(raw: &str) -> bool {
-    let Ok(u) = Url::parse(raw) else {
+    let Ok(u) = Url::parse(raw.trim()) else {
         return false;
     };
     if u.scheme() != "http" && u.scheme() != "https" {
         return false;
     }
-    let Some(host_str) = u.host_str() else {
-        return false;
-    };
-    if host_str.is_empty() {
-        return false;
-    }
-    if let Ok(ip) = Ipv4Addr::from_str(host_str) {
-        if !validate_ipv4_host(ip) {
-            return false;
+    // Match on the parsed host variants: bracketed IPv6 literals parse
+    // through `host()` even where the host string form would mislead.
+    match u.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if !validate_ipv4_host(ip) {
+                return false;
+            }
         }
-    } else if let Ok(ip) = Ipv6Addr::from_str(host_str) {
-        if ip.is_loopback() || ip.is_unspecified() {
-            return false;
+        Some(url::Host::Ipv6(ip)) => {
+            // IPv4-mapped addresses are judged by the IPv4 rules (a mapped
+            // loopback/private address is not loopback in IPv6 form).
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                if !validate_ipv4_host(mapped) {
+                    return false;
+                }
+            } else if ip.is_loopback() || ip.is_unspecified() {
+                return false;
+            }
+            if ip.to_ipv4_mapped().is_none() {
+                let segs = ip.segments();
+                if (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xff00) == 0xff00
+                {
+                    return false;
+                }
+            }
         }
-        let segs = ip.segments();
-        if (segs[0] & 0xfe00) == 0xfc00
-            || (segs[0] & 0xffc0) == 0xfe80
-            || (segs[0] & 0xff00) == 0xff00
-        {
-            return false;
+        Some(url::Host::Domain(host_str)) => {
+            if host_str.is_empty() {
+                return false;
+            }
+            if host_str.eq_ignore_ascii_case("localhost") {
+                return false;
+            }
+            if !host_str
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return false;
+            }
         }
-    } else {
-        if host_str.eq_ignore_ascii_case("localhost") {
-            return false;
-        }
-        if !host_str
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
-            return false;
-        }
+        None => return false,
     }
     if let Some(port) = u.port()
         && port == 0
@@ -943,12 +970,11 @@ impl ProviderFragment {
                     path: format!("{path}.probeUrl"),
                     reason: "missing probe URL",
                 })?;
-            if !validate_probe_url(probe_url) {
-                return Err(SanitizeError::Incompatible {
+            let normalized_probe_url =
+                normalized_probe_url(probe_url).ok_or_else(|| SanitizeError::Incompatible {
                     path: format!("{path}.probeUrl"),
                     reason: "invalid probe URL",
-                });
-            }
+                })?;
             if let Some(dur_str) = obj.get("probeInterval").and_then(Value::as_str) {
                 let dur =
                     parse_duration_string(dur_str).ok_or_else(|| SanitizeError::Incompatible {
@@ -1005,10 +1031,17 @@ impl ProviderFragment {
                     reason: "observatory selector exceeds maximum members",
                 });
             }
+            // Retain the normalized URL, never the raw padded string: the
+            // emitted observatory object is consumed verbatim by Xray.
+            let mut raw = obs.clone();
+            if let Some(obj) = raw.as_object_mut() {
+                obj.remove("probeUrl");
+                obj.insert("probeURL".into(), Value::String(normalized_probe_url));
+            }
             fragment_observatory = Some(FragmentObservatory {
                 is_burst: false,
                 subjects,
-                raw: obs.clone(),
+                raw,
             });
         } else if let Some(bobs) = burst_observatory {
             let path = "burstObservatory";

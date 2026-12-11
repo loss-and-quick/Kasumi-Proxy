@@ -8,11 +8,10 @@ use regex::Regex;
 use crate::chain::chain_hops;
 use crate::contract::{ReadinessIssue, ReadinessReport};
 use crate::core::resolve_core;
-use crate::core_config::build_core_config;
+use crate::core_config::{build_core_config, build_core_config_for_state};
 use crate::data_path_plan::HostTraits;
 use crate::enums::{CoreEngine, wire_value};
 use crate::profile::{Profile, Protocol};
-use crate::route::resolve_route;
 use crate::state::AppState;
 
 /// The geo asset `.dat` basenames a built core config requires to run.
@@ -105,41 +104,136 @@ impl ReadinessCheck {
     }
 }
 
-/// Resolve the profile and collect readiness issues that do not need a built
-/// config: missing profile, port collision, and core conflict.
+/// What a readiness check launches: one profile (plus the reachable group
+/// members its rules compile in), or the active proxy group. Member lists
+/// cover the unavailable-protocol check; profiles are cloned so the check
+/// owns what it refuses over.
+enum ReadinessRoot {
+    None,
+    Profile {
+        profile: Box<Profile>,
+        group_members: Vec<Profile>,
+    },
+    Group {
+        members: Vec<Profile>,
+    },
+}
+
+impl ReadinessRoot {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn refused_over(&self) -> Vec<&Profile> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Profile {
+                profile,
+                group_members,
+            } => std::iter::once(profile.as_ref())
+                .chain(group_members.iter())
+                .collect(),
+            Self::Group { members } => members.iter().collect(),
+        }
+    }
+
+    /// The state-builder override for this root (`Some(id)` for a profile
+    /// root, `None` for the active group).
+    fn profile_override(&self) -> Option<&str> {
+        match self {
+            Self::Profile { profile, .. } => Some(profile.meta().id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve the launch root and collect readiness issues that do not need a
+/// built config: missing root, port collision, and core conflict. A group
+/// root resolves its engine from the group itself and compiles its reachable
+/// groups here so a broken reachable group fails readiness with the
+/// compiler's structured error; unreachable groups are never compiled.
 fn begin_readiness(
     state: &AppState,
     profile_id: Option<&str>,
     supports_proxy_modes: bool,
-) -> (Option<Profile>, ReadinessCheck) {
-    // A group active target is never silently read as "no active profile":
-    // report it explicitly (compilation is a later stage).
+    unavailable: &[Protocol],
+) -> (ReadinessRoot, ReadinessCheck) {
+    // The PAC listener runs only in PAC mode; the host flag is capability.
+    let pac_runs =
+        supports_proxy_modes && state.settings.proxy_mode == crate::state::ProxyMode::Pac;
+    let mut issues = Vec::new();
     if profile_id.is_none_or(|s| s.is_empty())
         && let Some(crate::proxy_group::ActiveTarget::ProxyGroup { id }) = &state.active_target
     {
-        let message = if state.proxy_groups.iter().any(|g| g.id == *id) {
-            format!(
-                "active proxy group \"{id}\" can't be started yet: \
-                 proxy-group config compilation isn't wired up"
-            )
-        } else {
-            format!("active proxy group not found: {id}")
+        let Some(group) = state.proxy_groups.iter().find(|g| g.id == *id) else {
+            issues.push(ReadinessIssue::ConfigError {
+                message: format!("active proxy group not found: {id}"),
+            });
+            return (
+                ReadinessRoot::None,
+                ReadinessCheck {
+                    profile_id: None,
+                    engine: None,
+                    issues,
+                },
+            );
         };
+        let engine = group.engine;
+        if let Some(c) = state
+            .settings
+            .port_collision_for(pac_runs, engine == CoreEngine::SingBox)
+        {
+            issues.push(ReadinessIssue::PortCollision(c));
+        }
+        let rules = if state.settings.routing_mode == crate::state::RoutingMode::Rules {
+            crate::route::resolve_default_route(state)
+        } else {
+            Vec::new()
+        };
+        let root = match crate::routing_plan::compile_routing_plan(
+            state,
+            engine,
+            state.active_target.as_ref(),
+            &rules,
+        ) {
+            Ok(plan) => ReadinessRoot::Group {
+                members: plan
+                    .groups
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.members.iter())
+                    .filter_map(|m| {
+                        state
+                            .profiles
+                            .iter()
+                            .find(|p| p.meta().id == m.profile_id)
+                            .cloned()
+                    })
+                    .collect(),
+            },
+            // Not recorded here: the config build below compiles the same
+            // plan and reports this error once via set_config_error.
+            Err(_) => ReadinessRoot::Group {
+                members: Vec::new(),
+            },
+        };
+        let _ = unavailable;
         return (
-            None,
+            root,
             ReadinessCheck {
                 profile_id: None,
-                engine: None,
-                issues: vec![ReadinessIssue::ConfigError { message }],
+                engine: Some(engine),
+                issues,
             },
         );
     }
     let id = profile_id
         .filter(|s| !s.is_empty())
+        .or_else(|| state.active_target.as_ref().and_then(|t| t.profile_id()))
         .or(state.active_id.as_deref());
     let Some(id) = id else {
         return (
-            None,
+            ReadinessRoot::None,
             ReadinessCheck {
                 profile_id: None,
                 engine: None,
@@ -149,7 +243,7 @@ fn begin_readiness(
     };
     let Some(profile) = state.profiles.iter().find(|p| p.meta().id == id).cloned() else {
         return (
-            None,
+            ReadinessRoot::None,
             ReadinessCheck {
                 profile_id: Some(id.to_string()),
                 engine: None,
@@ -158,11 +252,6 @@ fn begin_readiness(
         );
     };
 
-    let mut issues = Vec::new();
-    if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
-        issues.push(ReadinessIssue::PortCollision(c));
-    }
-
     let engine = match resolve_core(&profile, &state.settings, &state.profiles) {
         Ok(engine) => Some(engine),
         Err(conflict) => {
@@ -170,9 +259,32 @@ fn begin_readiness(
             None
         }
     };
+    if let Some(c) = state
+        .settings
+        .port_collision_for(pac_runs, engine == Some(CoreEngine::SingBox))
+    {
+        issues.push(ReadinessIssue::PortCollision(c));
+    }
 
+    // Reachable group members join the unavailable-protocol check: a
+    // rule-referenced group dials through its members' protocols too. Only
+    // compiled when an engine resolved and a check will actually run.
+    let group_members = if engine.is_some() && !unavailable.is_empty() {
+        match crate::core_config::reachable_group_member_profiles(state, Some(id), None) {
+            Ok(members) => members,
+            Err(e) => {
+                issues.push(ReadinessIssue::ConfigError { message: e });
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     (
-        Some(profile),
+        ReadinessRoot::Profile {
+            profile: Box::new(profile),
+            group_members,
+        },
         ReadinessCheck {
             profile_id: Some(id.to_string()),
             engine,
@@ -246,20 +358,32 @@ pub fn check_readiness_with(
     tune: impl FnOnce(CoreEngine, &mut serde_json::Value),
     check_assets: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<ReadinessReport, String> {
-    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
-    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
-        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes, unavailable);
+    if !root.is_none()
+        && let Some(engine) = check.engine()
+    {
+        let refused = root
+            .refused_over()
+            .iter()
+            .find_map(|p| refuse_unavailable(p, &state.profiles, unavailable).err());
+        if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            let rules = resolve_route(state, profile);
-            match build_core_config(
-                profile,
-                &state.settings,
-                &rules,
-                &state.profiles,
-                srs_dir,
-                host,
-            ) {
+            // Profile roots build through the profile-only path (the same one
+            // backend launch uses), so a group-targeting rule reports the
+            // same refusal here as at startup; group roots use the full plan.
+            let built_result = match &root {
+                ReadinessRoot::Profile { profile, .. } => build_core_config(
+                    profile,
+                    &state.settings,
+                    &crate::route::resolve_route(state, profile),
+                    &state.profiles,
+                    srs_dir,
+                    host,
+                ),
+                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
+            };
+            match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);
                     if let Some(has_asset) = check_assets {
@@ -292,20 +416,29 @@ where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
-    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
-        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes, unavailable);
+    if !root.is_none()
+        && let Some(engine) = check.engine()
+    {
+        let refused = root
+            .refused_over()
+            .iter()
+            .find_map(|p| refuse_unavailable(p, &state.profiles, unavailable).err());
+        if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            let rules = resolve_route(state, profile);
-            match build_core_config(
-                profile,
-                &state.settings,
-                &rules,
-                &state.profiles,
-                srs_dir,
-                host,
-            ) {
+            let built_result = match &root {
+                ReadinessRoot::Profile { profile, .. } => build_core_config(
+                    profile,
+                    &state.settings,
+                    &crate::route::resolve_route(state, profile),
+                    &state.profiles,
+                    srs_dir,
+                    host,
+                ),
+                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
+            };
+            match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);
                     if let Some(has_asset) = check_assets.as_mut() {
@@ -389,8 +522,8 @@ mod tests {
     #[test]
     fn begin_readiness_reports_no_active_profile() {
         let state = crate::state::default_app_state();
-        let (profile, check) = begin_readiness(&state, None, false);
-        assert!(profile.is_none());
+        let (root, check) = begin_readiness(&state, None, false, &[]);
+        assert!(root.is_none());
         let report = check.finish();
         assert!(!report.ok);
         assert_eq!(report.profile_id, None);
@@ -416,8 +549,8 @@ mod tests {
         state.settings.local_socks_port = Some(10808);
         state.settings.local_http_port = Some(10808);
 
-        let (found, mut check) = begin_readiness(&state, Some(&id), false);
-        assert!(found.is_some());
+        let (found, mut check) = begin_readiness(&state, Some(&id), false, &[]);
+        assert!(matches!(found, ReadinessRoot::Profile { .. }));
         assert!(check.engine().is_some());
         check.set_missing_geo_assets(vec!["geosite.dat".into()]);
         let report = check.finish();

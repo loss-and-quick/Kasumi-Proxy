@@ -447,9 +447,7 @@ pub fn dedup_profiles_in_state(
     let profile_ids_before: std::collections::HashSet<String> =
         state.profiles.iter().map(|p| p.meta().id.clone()).collect();
     let effective = |typed: &Option<crate::proxy_group::RouteTarget>, legacy: &str| {
-        typed
-            .clone()
-            .unwrap_or_else(|| crate::proxy_group::derived_target(&profile_ids_before, legacy))
+        crate::proxy_group::resolve_route_target(typed.as_ref(), legacy, &profile_ids_before)
     };
     let route_dests: Vec<crate::proxy_group::RouteTarget> = state
         .routes

@@ -53,6 +53,7 @@ pub mod proxy_group;
 pub mod readiness;
 pub mod request_identity;
 pub mod route;
+pub mod routing_plan;
 pub mod share;
 pub mod singbox_config;
 pub mod singbox_import;

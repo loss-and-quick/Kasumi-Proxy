@@ -222,6 +222,13 @@ impl AdvancedSettings {
     /// Every pair of local listeners these settings put on one port. `pac`
     /// says whether the platform runs the PAC server at all (desktop only).
     pub fn port_collisions(&self, pac: bool) -> Vec<PortCollision> {
+        self.port_collisions_for(pac, false)
+    }
+
+    /// [`Self::port_collisions`] for a resolved launch: `mixed_socks_http`
+    /// says this engine binds SOCKS+HTTP as one mixed listener when they
+    /// share a port (sing-box), so that pair is not a collision.
+    pub fn port_collisions_for(&self, pac: bool, mixed_socks_http: bool) -> Vec<PortCollision> {
         let socks = self.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
         let http = self.local_http_port.unwrap_or(DEFAULT_LOCAL_HTTP_PORT);
         let mut ports = vec![
@@ -229,6 +236,12 @@ impl AdvancedSettings {
             (LocalPort::Http, http),
             (LocalPort::Force, force_socks_port(socks, http)),
         ];
+        if mixed_socks_http {
+            // The saved HTTP port is not a listener on this launch at all
+            // (only an input to deriving the force port): exclude it, while
+            // PAC (when present) is still checked against the mixed port.
+            ports.remove(1);
+        }
         if pac {
             ports.push((
                 LocalPort::Pac,
@@ -254,6 +267,14 @@ impl AdvancedSettings {
     /// says whether the platform runs the PAC server at all (desktop only).
     pub fn port_collision(&self, pac: bool) -> Option<PortCollision> {
         self.port_collisions(pac).into_iter().next()
+    }
+
+    /// [`Self::port_collision`] for a resolved launch (see
+    /// [`Self::port_collisions_for`]).
+    pub fn port_collision_for(&self, pac: bool, mixed_socks_http: bool) -> Option<PortCollision> {
+        self.port_collisions_for(pac, mixed_socks_http)
+            .into_iter()
+            .next()
     }
 
     /// The first port collision in `self` that was not already present in `prev`.
@@ -460,6 +481,24 @@ impl RoutingRule {
         self.target
             .clone()
             .unwrap_or_else(|| crate::proxy_group::RouteTarget::from_legacy_tag(&self.outbound_tag))
+    }
+
+    /// The destination under the shared typed-vs-legacy precedence with
+    /// stored-profile context (`profile_ids`): a legacy-only tag naming a
+    /// stored profile (`active`, `group:<id>`) keeps its profile
+    /// meaning instead of decoding context-free into a special/group target.
+    /// Builder paths without a compiled plan resolve through this so they
+    /// agree with the plan; [`Self::route_target`] remains for context-free
+    /// callers (export/analysis) that have no profile set.
+    pub fn route_target_in(
+        &self,
+        profile_ids: &std::collections::HashSet<String>,
+    ) -> crate::proxy_group::RouteTarget {
+        crate::proxy_group::resolve_route_target(
+            self.target.as_ref(),
+            &self.outbound_tag,
+            profile_ids,
+        )
     }
 
     /// Set the typed destination and its legacy string projection together.

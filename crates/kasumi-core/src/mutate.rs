@@ -455,15 +455,9 @@ fn effective_saved_target(
     typed: &Option<crate::proxy_group::RouteTarget>,
     legacy: &str,
 ) -> crate::proxy_group::RouteTarget {
-    let legacy = legacy.trim();
     let profile_ids: std::collections::HashSet<String> =
         state.profiles.iter().map(|p| p.meta().id.clone()).collect();
-    let derived = crate::proxy_group::derived_target(&profile_ids, legacy);
-    match typed {
-        Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => derived,
-        Some(target) => target.clone(),
-        None => derived,
-    }
+    crate::proxy_group::resolve_route_target(typed.as_ref(), legacy, &profile_ids)
 }
 
 /// Validate invariants that must reject an invalid [`MutationIntent`] before
@@ -3403,6 +3397,8 @@ mod tests {
             membership: ProxyGroupMembership::Explicit,
             members: vec![member("k1", "p1")],
             selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
         };
         let mut s = base();
         s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p1", "g-main")];

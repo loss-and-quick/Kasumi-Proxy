@@ -737,6 +737,8 @@ export const ProxyGroup_SerializeSchema = z.object({
 	membership: ProxyGroupMembership_SerializeSchema,
 	members: z.array(ProxyGroupMember_SerializeSchema),
 	selectedMemberKey: z.string().nullable().optional(),
+	probeUrl: z.string().nullable().optional(),
+	probeIntervalSecs: z.number().nullable().optional(),
 });
 export type ProxyGroup_Serialize = z.infer<typeof ProxyGroup_SerializeSchema>;
 
@@ -1331,6 +1333,8 @@ export const ProxyGroup_DeserializeSchema = z.object({
 	membership: ProxyGroupMembership_DeserializeSchema.optional(),
 	members: z.array(ProxyGroupMember_DeserializeSchema).optional(),
 	selectedMemberKey: z.string().nullable().optional(),
+	probeUrl: z.string().nullable().optional(),
+	probeIntervalSecs: z.number().nullable().optional(),
 });
 export type ProxyGroup_Deserialize = z.infer<typeof ProxyGroup_DeserializeSchema>;
 
