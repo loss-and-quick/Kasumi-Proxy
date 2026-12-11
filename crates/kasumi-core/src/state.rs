@@ -482,7 +482,7 @@ impl RoutingRule {
 
     /// The destination under the shared typed-vs-legacy precedence with
     /// stored-profile context (`profile_ids`): a legacy-only tag naming a
-    /// stored profile (`direct`, `active`, `group:<id>`) keeps its profile
+    /// stored profile (`active`, `group:<id>`) keeps its profile
     /// meaning instead of decoding context-free into a special/group target.
     /// Builder paths without a compiled plan resolve through this so they
     /// agree with the plan; [`Self::route_target`] remains for context-free

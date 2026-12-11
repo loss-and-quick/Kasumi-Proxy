@@ -1522,7 +1522,7 @@ fn build_singbox_profile_targets(
             }
         } else {
             // Plan-less path: resolve with the stored-profile context so a
-            // legacy-only tag naming a stored profile (`direct`, `active`,
+            // legacy-only tag naming a stored profile (`active`,
             // `group:<id>`) agrees with the compiled plan instead of the
             // context-free decode.
             let profile_ids: std::collections::HashSet<String> =
