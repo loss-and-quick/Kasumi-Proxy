@@ -14,7 +14,7 @@ use happ_sub::{MergeMode, MetaMap, RoutingAction};
 use tokio::sync::Mutex;
 
 use kasumi_core::contract::SubAppliedEvent;
-use kasumi_core::core_config::{active_config_changed, build_core_config};
+use kasumi_core::core_config::{active_config_changed, build_core_config_for_state};
 use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
@@ -22,7 +22,6 @@ use kasumi_core::profile::Profile;
 use kasumi_core::request_identity::{
     IdentityInput, RequestClient, RequestIdentityDefaults, is_valid_hwid,
 };
-use kasumi_core::route::resolve_route;
 #[cfg(test)]
 use kasumi_core::state::BASE_GROUP_ID;
 use kasumi_core::state::{
@@ -1029,13 +1028,13 @@ fn config_changed(
 ) -> bool {
     let old = prev.profiles.iter().find(|p| p.meta().id == prev_id);
     let new = next_id.and_then(|id| next.profiles.iter().find(|p| p.meta().id == id));
-    let (Some(old), Some(new)) = (old, new) else {
+    if old.is_none() || new.is_none() {
         return true; // can't compare → restart to be safe
-    };
-    let prev_rules = resolve_route(prev, old);
-    let next_rules = resolve_route(next, new);
-    let prev_cfg = build_core_config(old, &prev.settings, &prev_rules, &prev.profiles, "", host);
-    let next_cfg = build_core_config(new, &next.settings, &next_rules, &next.profiles, "", host);
+    }
+    // State-aware builds so reachable proxy groups compile the same way the
+    // launch path builds them; an unchanged group config must not churn.
+    let prev_cfg = build_core_config_for_state(prev, Some(prev_id), "", host);
+    let next_cfg = build_core_config_for_state(next, next_id, "", host);
     match (prev_cfg, next_cfg) {
         (Ok(a), Ok(b)) => active_config_changed(&a, &b),
         _ => true, // a build failed → don't risk leaving a stale config

@@ -19,7 +19,7 @@ use kasumi_core::singbox_config::build_singbox_bridge_config;
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config, err, state_error};
+use crate::commands::{CommandError, build_profile_config, build_state_config, err, state_error};
 use crate::fs::{
     create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
     write_text,
@@ -127,12 +127,27 @@ pub async fn resolve_and_write_config(
         .map(str::to_owned)
         .or_else(|| state.active_id.clone())
         .unwrap_or_default();
-    let built = build_profile_config(platform, &state, &id)?;
+    // No profile id means the active target is a proxy group: build it from
+    // the state with no profile override (the group has no single profile
+    // for the plan to name; runtime status for groups is a later stage).
+    let built = if id.is_empty()
+        && matches!(
+            state.active_target,
+            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. })
+        ) {
+        build_state_config(platform, &state, None)?
+    } else {
+        build_profile_config(platform, &state, &id)?
+    };
     // The plan names the profile it runs, so the shell records it with the data path
     // and a later process can tell what the core dials.
-    let built = CoreConfig {
-        plan: built.plan.for_profile(&id),
-        ..built
+    let built = if id.is_empty() {
+        built
+    } else {
+        CoreConfig {
+            plan: built.plan.for_profile(&id),
+            ..built
+        }
     };
     let engine = built.engine();
     let cfg_path = match engine {

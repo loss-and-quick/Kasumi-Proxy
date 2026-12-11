@@ -350,26 +350,41 @@ impl Service {
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.
         let generation = self.os_proxy_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(active_id) = state.active_id.as_deref() else {
+        // A group active target has no profile id: build it from the state
+        // instead. Its semantic config does not depend on the Manual
+        // selection, so a selection change alone reads as no restart pending.
+        let group_active = matches!(
+            state.active_target,
+            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. })
+        );
+        let active_id = state.active_id.as_deref();
+        if active_id.is_none() && !group_active {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return None;
-        };
+        }
         // A state that can't build (e.g. the active profile was just removed or
         // switched to an unbuildable fallback) still leaves the running core stale
         // when the running profile is gone or no longer active. A failed build can
         // also invalidate an already-deferred live proxy action (generation bumped,
         // action skipped), so keep restart pending rather than silently discarding it.
-        let Ok(next_cfg) = commands::build_profile_config(&*self.platform, state, active_id) else {
+        let next_cfg = match active_id {
+            Some(id) => commands::build_profile_config(&*self.platform, state, id),
+            None => commands::build_state_config(&*self.platform, state, None),
+        };
+        let Ok(next_cfg) = next_cfg else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return None;
         };
         let effect = mutation_effect(&running.config, &next_cfg);
-        if effect != MutationEffect::SetPending(true) && running.profile_id != active_id {
-            self.adopt_active_id(&running.profile_id, active_id);
+        if effect != MutationEffect::SetPending(true)
+            && let Some(id) = active_id
+            && running.profile_id != id
+        {
+            self.adopt_active_id(&running.profile_id, id);
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {

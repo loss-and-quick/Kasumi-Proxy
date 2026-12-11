@@ -21,7 +21,7 @@ use kasumi_core::contract::{
     ServiceStatus, TestKind, WsInfo,
 };
 use kasumi_core::core::chain_conflicts;
-use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
+use kasumi_core::core_config::{CoreConfig, resolve_core_resolutions};
 use kasumi_core::data_path_plan::AppRouting;
 use kasumi_core::enums::CoreEngine;
 use kasumi_core::import_input::{ResolvedImport, resolve_import_text, withhold_unavailable};
@@ -484,22 +484,44 @@ pub(crate) fn build_profile_config(
     state: &AppState,
     id: &str,
 ) -> Result<CoreConfig, CommandError> {
+    build_state_config(platform, state, Some(id))
+}
+
+/// Build the launch config for a state snapshot's active target (or one named
+/// profile when `profile_override` is set) through the state-aware core
+/// builder, so reachable proxy groups compile into the config. A group root
+/// builds from the active target with no profile override.
+pub(crate) fn build_state_config(
+    platform: &dyn Platform,
+    state: &AppState,
+    profile_override: Option<&str>,
+) -> Result<CoreConfig, CommandError> {
     let paths = platform.paths();
     let profiles = &state.profiles;
-    let profile = profiles
-        .iter()
-        .find(|p| p.meta().id == id)
-        .ok_or_else(|| err(format!("profile not found: {id}")))?;
-    kasumi_core::readiness::refuse_unavailable(profile, profiles, platform.unavailable_protocols())
+    if let Some(id) = profile_override {
+        let profile = profiles
+            .iter()
+            .find(|p| p.meta().id == id)
+            .ok_or_else(|| err(format!("profile not found: {id}")))?;
+        kasumi_core::readiness::refuse_unavailable(
+            profile,
+            profiles,
+            platform.unavailable_protocols(),
+        )
         .map_err(err)?;
-    let rules = kasumi_core::route::resolve_route(state, profile);
+    }
     let srs_dir = paths.srs_dir.to_str().unwrap_or("");
     let settings = &state.settings;
     let host = platform.host_traits();
     // The plan normalizes the proxy mode for the host, so a non-tun mode restored
     // from a desktop backup still builds the tun an Android data path needs.
-    let mut built =
-        build_core_config(profile, settings, &rules, profiles, srs_dir, host).map_err(err)?;
+    let mut built = kasumi_core::core_config::build_core_config_for_state(
+        state,
+        profile_override,
+        srs_dir,
+        host,
+    )
+    .map_err(err)?;
     tune_built_config(platform, settings, built.engine(), &mut built.config);
     Ok(built)
 }

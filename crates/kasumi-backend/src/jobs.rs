@@ -379,6 +379,7 @@ async fn build_test_config(
                     loopback_only: true,
                     no_private_bypass: false,
                     srs_dir,
+                    proxy_groups: None,
                 },
             )?;
             (value, "outbound proxy".to_string())

@@ -1136,6 +1136,7 @@ mod tests {
                 loopback_only: false,
                 no_private_bypass: false,
                 srs_dir: "",
+                proxy_groups: None,
             };
             let sing_box = build_singbox_config(&p, &s, &[], profiles, opts).unwrap();
             for (cfg, port_key) in [(&xray, "port"), (&sing_box, "listen_port")] {
