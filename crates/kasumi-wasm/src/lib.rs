@@ -1600,9 +1600,11 @@ mod tests {
                 .any(|i| matches!(i, ReadinessIssue::PortCollision(_)))
         );
 
-        // PAC port collision only applies when supportsProxyModes is true.
+        // PAC port collision only applies when supportsProxyModes is true
+        // and the launch mode actually runs PAC.
         state.settings.local_http_port = None;
         state.settings.local_pac_port = Some(DEFAULT_LOCAL_SOCKS_PORT);
+        state.settings.proxy_mode = kasumi_core::state::ProxyMode::Pac;
         let res_no_pac = call_json(json!({
             "op": "checkReadiness",
             "state": state,
