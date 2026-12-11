@@ -168,6 +168,32 @@ impl EmittedTags {
     pub fn member_tag(&self, profile_id: &str) -> Option<&str> {
         self.member_tag.get(profile_id).map(String::as_str)
     }
+
+    /// Xray owner-aware prefix policy: balancer selectors and observatory
+    /// subjects match outbound tags by prefix, so no other emitted tag may
+    /// extend a member tag (`ksg:00000000:a-backup` would be captured by the
+    /// `ksg:00000000:a` selector entry) — that would silently route a
+    /// non-member into the group. Sing-box selectors match exactly, so this
+    /// check is Xray-only and exact-tag semantics elsewhere are unchanged.
+    pub fn check_selector_prefixes(&self) -> Result<(), GroupBuildError> {
+        for (member_tag, owner) in &self.by_tag {
+            if !matches!(owner, TagOwner::Member { .. }) {
+                continue;
+            }
+            for tag in self.by_tag.keys() {
+                if tag != member_tag && tag.starts_with(member_tag.as_str()) {
+                    return Err(GroupBuildError::TagCollision {
+                        tag: tag.clone(),
+                        reason: format!(
+                            "Xray selector for member tag \"{member_tag}\" would prefix-match \
+                             this outbound, which is not that member"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -874,6 +900,12 @@ pub fn compile_routing_plan(
             let tag = member_tag_of.get(hop_id).copied().unwrap_or(hop_id);
             emitted.register(owner, tag)?;
         }
+    }
+
+    // Xray selectors/subjects match by prefix: no emitted tag may extend a
+    // member tag (see `EmittedTags::check_selector_prefixes`).
+    if engine == CoreEngine::Xray {
+        emitted.check_selector_prefixes()?;
     }
 
     // 6. Final destinations with emitted tags.
@@ -1626,5 +1658,184 @@ mod tests {
             compile_routing_plan(&state, CoreEngine::Xray, state.active_target.as_ref(), &[])
                 .is_ok()
         );
+    }
+
+    fn legacy_rule(id: &str, tag: &str) -> RoutingRule {
+        RoutingRule {
+            id: id.into(),
+            remarks: id.into(),
+            enabled: true,
+            outbound_tag: tag.into(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        }
+    }
+
+    #[test]
+    fn plan_less_builders_resolve_legacy_profiles_with_stored_context() {
+        // Stored profiles named `active` / `group:pg1` referenced by
+        // legacy-only rules (no typed target) must build as those profiles
+        // through the public profile-only builders, agreeing with the
+        // compiled plan — not as the proxy root or a group. A legacy-only
+        // `direct` stays the direct special on both paths.
+        let mk = |engine: CoreEngine| {
+            let root_uri = match engine {
+                CoreEngine::Xray => "vless://u@r.example:443?type=tcp#R",
+                CoreEngine::SingBox => "tuic://u:pw@t.example:443?sni=t.example#R",
+            };
+            let profiles = vec![
+                profile("root", root_uri),
+                profile("active", "vless://u@a.example:443?type=tcp#A"),
+                profile("group:pg1", "vless://u@g.example:443?type=tcp#G"),
+                profile("direct", "vless://u@d.example:443?type=tcp#D"),
+            ];
+            let rules = vec![
+                legacy_rule("r1", "active"),
+                legacy_rule("r2", "group:pg1"),
+                legacy_rule("r3", "direct"),
+            ];
+            let settings = crate::state::AdvancedSettings {
+                routing_mode: RoutingMode::Rules,
+                ..Default::default()
+            };
+            (profiles, rules, settings)
+        };
+
+        // Xray (plan-less public builder).
+        let (profiles, rules, settings) = mk(CoreEngine::Xray);
+        let cfg = crate::xray_config::build_xray_config(&profiles[0], &settings, &rules, &profiles)
+            .unwrap();
+        assert!(tagged(&cfg, "active").is_some(), "active profile outbound");
+        assert_eq!(tagged(&cfg, "active").unwrap()["protocol"], "vless");
+        assert!(
+            tagged(&cfg, "group:pg1").is_some(),
+            "group-named profile outbound"
+        );
+        assert_eq!(tagged(&cfg, "group:pg1").unwrap()["protocol"], "vless");
+        assert_eq!(
+            tagged_count(&cfg, "direct"),
+            1,
+            "only the special direct outbound"
+        );
+        assert_eq!(tagged(&cfg, "direct").unwrap()["protocol"], "freedom");
+        assert!(cfg["routing"]["balancers"].is_null(), "no balancer");
+        let outbound_tags: Vec<&str> = cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["outboundTag"].as_str())
+            .collect();
+        assert!(outbound_tags.contains(&"active"), "{outbound_tags:?}");
+        assert!(outbound_tags.contains(&"group:pg1"), "{outbound_tags:?}");
+        assert!(outbound_tags.contains(&"direct"), "{outbound_tags:?}");
+
+        // Sing-box (plan-less public builder).
+        let (profiles, rules, settings) = mk(CoreEngine::SingBox);
+        let cfg = crate::singbox_config::build_singbox_config(
+            &profiles[0],
+            &settings,
+            &rules,
+            &profiles,
+            crate::singbox_config::SingboxBuildOpts::default(),
+        )
+        .unwrap();
+        assert!(tagged(&cfg, "active").is_some(), "active profile outbound");
+        assert_eq!(tagged(&cfg, "active").unwrap()["type"], "vless");
+        assert!(
+            tagged(&cfg, "group:pg1").is_some(),
+            "group-named profile outbound"
+        );
+        assert_eq!(tagged(&cfg, "group:pg1").unwrap()["type"], "vless");
+        assert_eq!(
+            tagged_count(&cfg, "direct"),
+            1,
+            "only the special direct outbound"
+        );
+        let route_outbounds: Vec<&str> = cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["outbound"].as_str())
+            .collect();
+        assert!(route_outbounds.contains(&"active"), "{route_outbounds:?}");
+        assert!(
+            route_outbounds.contains(&"group:pg1"),
+            "{route_outbounds:?}"
+        );
+        assert!(route_outbounds.contains(&"direct"), "{route_outbounds:?}");
+    }
+
+    #[test]
+    fn catch_all_final_resolves_with_stored_profile_context() {
+        // Unsynced legacy-only finalOutbound naming a stored profile must
+        // synthesize a typed Profile catch-all, not a group/proxy one.
+        for stored in ["group:pg1", "active"] {
+            let stored_profile = profile(stored, "vless://u@a.example:443?type=tcp#A");
+            let mut state = default_app_state();
+            state.profiles = vec![stored_profile];
+            state.routes[0].final_outbound = stored.into();
+            state.routes[0].final_target = None;
+            let rules = crate::route::resolve_default_route(&state);
+            let catch_all = rules.last().expect("catch-all synthesized");
+            assert_eq!(
+                catch_all.target,
+                Some(RouteTarget::profile(stored)),
+                "stored profile {stored}"
+            );
+        }
+        // Without a stored profile of that name the legacy group encoding
+        // keeps its meaning.
+        let mut state = default_app_state();
+        state.routes[0].final_outbound = "group:pg1".into();
+        let rules = crate::route::resolve_default_route(&state);
+        assert_eq!(
+            rules.last().unwrap().target,
+            Some(RouteTarget::proxy_group("pg1"))
+        );
+    }
+
+    #[test]
+    fn xray_selector_prefix_extension_by_raw_profile_collides() {
+        // A raw emitted profile extending a member tag would be captured by
+        // the Xray balancer/observatory prefix selector.
+        let a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        let raw = profile(
+            "ksg:00000000:a-backup",
+            "vless://u@b.example:443?type=tcp#B",
+        );
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), raw];
+        state.proxy_groups = vec![group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a)],
+        )];
+        let rules = vec![
+            rule("r1", RouteTarget::profile("ksg:00000000:a-backup")),
+            rule("r2", RouteTarget::proxy_group("pg1")),
+        ];
+        let err = compile_routing_plan(&state, CoreEngine::Xray, None, &rules).unwrap_err();
+        assert!(
+            matches!(&err, GroupBuildError::TagCollision { tag, .. } if tag == "ksg:00000000:a-backup"),
+            "{err}"
+        );
+
+        // Sing-box selectors match exactly: the same state compiles there.
+        state.proxy_groups[0].engine = CoreEngine::SingBox;
+        assert!(compile_routing_plan(&state, CoreEngine::SingBox, None, &rules).is_ok());
+
+        // Xray again, but the raw profile is never emitted (no rule, not a
+        // member or hop): no collision, it simply is not in the config.
+        state.proxy_groups[0].engine = CoreEngine::Xray;
+        let rules = vec![rule("r2", RouteTarget::proxy_group("pg1"))];
+        assert!(compile_routing_plan(&state, CoreEngine::Xray, None, &rules).is_ok());
     }
 }
