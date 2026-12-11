@@ -1549,7 +1549,7 @@ fn build_singbox_profile_targets(
             // (the state-aware compile path already rejects this collision).
             // Legacy-only `direct` rules never reach this loop (they resolve
             // to the Direct special, not a Profile reference).
-            if id == "direct" && !active.is_some_and(|p| p.meta().id == id) {
+            if id == "direct" && active.is_none_or(|p| p.meta().id != id) {
                 return Err(
                     "a rule targets profile \"direct\", whose outbound tag collides \
                      with the built-in direct outbound"
