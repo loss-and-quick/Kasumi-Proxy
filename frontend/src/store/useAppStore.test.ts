@@ -2473,7 +2473,11 @@ describe("useAppStore", () => {
     );
     expect(useAppStore.getState().subscriptions[0].count).toBe(7);
     expect(useAppStore.getState().subscriptions[0].lastError ?? null).toBeNull();
-    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain("Update failed: QuietSub");
+    // The backend's distinct restart error is shown verbatim, not the generic
+    // update-failed toast a failed fetch would get.
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain(
+      "restarting onto the refreshed build failed: boom",
+    );
     expect(useAppStore.getState().recentActivity).toEqual([]);
     expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
   });
