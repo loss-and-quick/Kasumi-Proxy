@@ -660,7 +660,14 @@ export type CommandErrorCode = "stateUnreadable" | "stateSchemaTooNew" | "revisi
  *  Superseded: the caller shows the fetch failure but must not record it
  *  against the subscription by id.
  */
-"errorSaveFailed" | "outcomeUnknown";
+"errorSaveFailed" | "outcomeUnknown" |
+/**
+ *  The subscription update committed, but restarting the core onto the
+ *  judged replacement failed. The refreshed state is on disk and must be
+ *  adopted; the failure is reported distinctly, never as a fetch failure
+ *  and never as a success with no core behind it.
+ */
+"restartFailed";
 
 /**  One client request. The tag `cmd` selects the variant; fields are its inputs. */
 export type Command_Deserialize = ({ cmd: "readState" }) & { allowInsecure?: never; alpn?: never; backup?: never; blocks?: never; count?: never; disableSni?: never; draft?: never; filename?: never; groupId?: never; host?: never; input?: never; insecure?: never; intent?: never; kind?: never; lines?: never; maxKb?: never; mode?: never; pattern?: never; port?: never; profile?: never; profileId?: never; profiles?: never; protocol?: never; route?: never; rules?: never; settings?: never; sni?: never; span?: never; start?: never; subId?: never; takenNames?: never; target?: never; text?: never; url?: never; userAgent?: never } |

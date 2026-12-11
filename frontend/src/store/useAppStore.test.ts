@@ -2451,6 +2451,33 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
   });
 
+  it("updateSub adopts the committed state when the restart failed, without setSubError", async () => {
+    const sub = makeSub({ id: "s1", remarks: "QuietSub", lastError: "HTTP 404", count: 1 });
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
+    await useAppStore.getState().hydrate();
+    useAppStore.setState({ toasts: [], recentActivity: [] });
+    bridge.mutate.mockClear();
+    const { CommandFailure } = await import("./errors");
+    bridge.applySubscription.mockRejectedValue(
+      new CommandFailure("restartFailed", "restarting onto the refreshed build failed: boom"),
+    );
+    // The committed refresh is on disk with the new count.
+    bridge.readState.mockResolvedValue(
+      snap(makeState({ subscriptions: [{ ...sub, count: 7, lastError: null }] })),
+    );
+
+    await useAppStore.getState().updateSub("s1");
+
+    expect(bridge.mutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "setSubError" }),
+    );
+    expect(useAppStore.getState().subscriptions[0].count).toBe(7);
+    expect(useAppStore.getState().subscriptions[0].lastError ?? null).toBeNull();
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain("Update failed: QuietSub");
+    expect(useAppStore.getState().recentActivity).toEqual([]);
+    expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
+  });
+
   it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
     bridge.readState.mockResolvedValue(
       snap(
