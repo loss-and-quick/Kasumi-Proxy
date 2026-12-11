@@ -318,8 +318,16 @@ async fn starting_a_group_root_records_a_group_running_root() {
     assert!(cfg.contains("\"balancers\""), "{cfg}");
     assert!(cfg.contains("group:pg1"), "{cfg}");
     // A known group root's probe verdict is nobody's profile: even after the
-    // saved selection moves to profile `b`, diagnostics started against the
-    // running group must not be attributed to it.
+    // saved selection moves to profile `b` (saved without starting it), the
+    // still-running group must not be attributed to `b`.
+    svc.dispatch(Command::Mutate {
+        intent: Box::new(kasumi_core::mutate::MutationIntent::SetActiveTarget {
+            target: Some(ActiveTarget::profile("b")),
+        }),
+    })
+    .await
+    .unwrap();
+    assert_eq!(svc.running_group_id().as_deref(), Some("pg1"));
     assert_eq!(svc.probed_profile().await, None);
 }
 

@@ -276,11 +276,61 @@ struct GroupRef {
     context: String,
 }
 
+/// Whether `engine`'s renderer emits anything for this rule at all: a rule
+/// whose domain/IP entries are all blank or `#` comments builds to nothing on
+/// either core (and suppresses the port/network-only fallback), and a rule
+/// with no match fields builds to a condition-less object both drop. Such a
+/// rule must not make its target group mandatory.
+fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
+    let valid_entries = |list: &Option<Vec<String>>| {
+        list.as_ref().is_some_and(|entries| {
+            entries.iter().any(|e| {
+                let t = e.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+        })
+    };
+    if valid_entries(&rule.domain) || valid_entries(&rule.ip) {
+        return true;
+    }
+    let names_destinations = rule.domain.as_ref().is_some_and(|d| !d.is_empty())
+        || rule.ip.as_ref().is_some_and(|ip| !ip.is_empty());
+    if names_destinations {
+        return false;
+    }
+    let other = rule.port.as_ref().is_some_and(|p| !p.is_empty())
+        || rule.network.is_some()
+        || rule
+            .protocol
+            .as_ref()
+            .is_some_and(|protocols| !protocols.is_empty())
+        || rule
+            .process
+            .as_ref()
+            .is_some_and(|processes| !processes.is_empty())
+        || rule
+            .source_ip
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty());
+    match engine {
+        CoreEngine::SingBox => {
+            other
+                || rule
+                    .package_name
+                    .as_ref()
+                    .is_some_and(|packages| !packages.is_empty())
+        }
+        CoreEngine::Xray => other,
+    }
+}
+
 /// Reachable group references: the active root first, then each enabled
 /// routing rule's group target in rule order, duplicates dropped. A rule
 /// naming Android packages never reaches an Xray config (the Xray builder
 /// drops package-scoped rules wholesale, since it cannot match them), so on
-/// Xray it makes no group reachable; sing-box does emit package rules.
+/// Xray it makes no group reachable; sing-box does emit package rules. Rules
+/// neither renderer can emit (see [`rule_renderable_on`]) make no group
+/// reachable on either engine.
 fn reachable_refs(
     active: Option<&ActiveTarget>,
     rules: &[RoutingRule],
@@ -299,7 +349,7 @@ fn reachable_refs(
         push(id, "active target".into(), &mut refs);
     }
     for rule in rules {
-        if !rule.enabled {
+        if !rule.enabled || !rule_renderable_on(rule, engine) {
             continue;
         }
         if engine == CoreEngine::Xray
@@ -331,6 +381,8 @@ pub fn compile_proxy_groups(
     let root_group_id = active.and_then(|t| t.group_id()).map(str::to_string);
     let mut compiled: Vec<CompiledProxyGroup> = Vec::new();
     let mut shared_probe: Option<(String, Duration)> = None;
+    let mut shared_singbox_probes: std::collections::HashMap<String, Option<(String, Duration)>> =
+        std::collections::HashMap::new();
     for reference in &refs {
         // Duplicate ids in the source state (hand-edited or restored state
         // bypasses mutation validation) make the reference ambiguous — fail
@@ -363,9 +415,32 @@ pub fn compile_proxy_groups(
             });
         }
         let compiled_group = compile_group(state, group, engine, root_group_id.as_deref())?;
+        // Sing-box urltest history is keyed by member outbound tag, not by
+        // probe URL: two Auto groups sharing a member tag with different
+        // effective probe options would let one group's probe result stand
+        // in for the other's. Require agreement for overlapping groups.
+        if engine == CoreEngine::SingBox && compiled_group.mode == ProxyGroupMode::AutoLatency {
+            let options = compiled_group.shared_probe_options();
+            for member in &compiled_group.members {
+                match shared_singbox_probes.get(member.tag.as_str()) {
+                    Some(existing) if existing != &options => {
+                        return Err(GroupBuildError::InvalidProbeOptions {
+                            id: group.id.clone(),
+                            reason: "shares a member outbound with another auto-latency \
+                                     group that uses different probe options"
+                                .into(),
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        shared_singbox_probes.insert(member.tag.clone(), options.clone());
+                    }
+                }
+            }
+        }
         // Only Xray shares one observatory across Auto groups, so only there
         // must their probe options agree; sing-box urltests each carry their
-        // own validated options.
+        // own validated options (subject to the shared-tag rule above).
         if engine == CoreEngine::Xray && compiled_group.mode == ProxyGroupMode::AutoLatency {
             let options = compiled_group.shared_probe_options();
             match (&shared_probe, &options) {
@@ -400,13 +475,41 @@ pub fn compile_proxy_groups(
             }
         }
         // A profile id inside the reserved namespace could collide with a
-        // generated member tag (or be prefix-matched by one); reject it.
-        for profile in &state.profiles {
-            if profile.meta().id.starts_with(XRAY_MEMBER_TAG_PREFIX) {
-                return Err(GroupBuildError::TagCollision {
-                    tag: profile.meta().id.clone(),
-                    reason: "profile id uses the reserved proxy-group member tag prefix".into(),
-                });
+        // generated member tag (or be prefix-matched by one); reject it only
+        // when this config actually emits member tags — an unrelated profile
+        // that never becomes an outbound cannot collide with anything.
+        if compiled.iter().any(|g| !g.members.is_empty()) {
+            // Outbounds this config emits: the root profile (if any), every
+            // compiled member, and every hop reachable through their chains.
+            let mut emitted: HashSet<&str> = HashSet::new();
+            if let Some(pid) = active.and_then(|t| t.profile_id()) {
+                emitted.insert(pid);
+            }
+            let by_id = crate::chain::index_profiles(state.profiles.iter());
+            let mut queue: Vec<&str> = compiled
+                .iter()
+                .flat_map(|g| g.members.iter().map(|m| m.profile_id.as_str()))
+                .collect();
+            if let Some(pid) = active.and_then(|t| t.profile_id()) {
+                queue.push(pid);
+            }
+            while let Some(pid) = queue.pop() {
+                if !emitted.insert(pid) {
+                    continue;
+                }
+                if let Some(profile) = by_id.get(pid)
+                    && let Some(via) = profile.meta().via.as_deref()
+                {
+                    queue.push(via);
+                }
+            }
+            for pid in &emitted {
+                if pid.starts_with(XRAY_MEMBER_TAG_PREFIX) {
+                    return Err(GroupBuildError::TagCollision {
+                        tag: (*pid).to_string(),
+                        reason: "profile id uses the reserved proxy-group member tag prefix".into(),
+                    });
+                }
             }
         }
     }
@@ -418,6 +521,7 @@ pub fn compile_proxy_groups(
         .iter()
         .map(|p| p.meta().id.as_str())
         .collect();
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     for group in &compiled {
         if SPECIAL_TAGS.contains(&group.tag.as_str()) && group.tag != "proxy" {
             return Err(GroupBuildError::TagCollision {
@@ -442,6 +546,24 @@ pub fn compile_proxy_groups(
                         group.id
                     ),
                 });
+            }
+            // The member's chain hops are emitted outbounds too: a hop whose
+            // id is a reserved tag (direct/block/proxy) would silently merge
+            // with the built-in outbound or the root alias.
+            if let Some(&member_profile) = by_id.get(member.profile_id.as_str())
+                && let Ok(hops) = crate::chain::hops_indexed(member_profile, &by_id)
+            {
+                for hop in hops {
+                    if SPECIAL_TAGS.contains(&hop.meta().id.as_str()) {
+                        return Err(GroupBuildError::TagCollision {
+                            tag: hop.meta().id.clone(),
+                            reason: format!(
+                                "chain hop of proxy group \"{}\" member \"{}\" collides with a special outbound",
+                                group.id, member.profile_id
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
@@ -601,7 +723,9 @@ pub fn ensure_rules_compiled(
     for rule in rules.iter().filter(|r| {
         r.enabled
             // Mirror `reachable_refs`: package-scoped rules never reach an
-            // Xray config, so they demand no compiled group there.
+            // Xray config, so they demand no compiled group there; rules the
+            // renderer cannot emit demand none anywhere.
+            && rule_renderable_on(r, engine)
             && !(engine == CoreEngine::Xray
                 && r.package_name
                     .as_ref()
@@ -1239,7 +1363,8 @@ mod builder_tests {
         assert_eq!(urltest["idle_timeout"], "1800s");
 
         // Past sing-box's 30m idle default (1860s = 31m): the idle timeout
-        // follows the interval instead of expiring results between probes.
+        // follows the interval (plus a margin so the scheduled probe runs
+        // before the idle cutoff) instead of expiring results between probes.
         state.proxy_groups[0].probe_interval_secs = Some(1860);
         let cfg = build(&state).unwrap();
         let urltest = outbounds(&cfg.config, "outbounds")
@@ -1247,7 +1372,7 @@ mod builder_tests {
             .find(|o| o["tag"] == "proxy")
             .unwrap();
         assert_eq!(urltest["interval"], "1860s");
-        assert_eq!(urltest["idle_timeout"], "1860s");
+        assert_eq!(urltest["idle_timeout"], "1920s");
     }
 
     #[test]

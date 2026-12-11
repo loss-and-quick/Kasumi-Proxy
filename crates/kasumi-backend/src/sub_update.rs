@@ -1083,6 +1083,25 @@ fn config_changed(
     if old.is_none() || new.is_none() {
         return true; // can't compare → restart to be safe
     }
+    // Same lost-hop protection as the group-root verdict, for groups this
+    // profile's rules target: report unchanged (no restart; reconciliation
+    // flags the replacement pending) instead of rebuilding without the hop.
+    if let Some(old_profile) = old {
+        let mut group_ids: Vec<String> = Vec::new();
+        for rule in kasumi_core::route::resolve_route(prev, old_profile) {
+            if let Some(gid) = rule.route_target().group_id()
+                && !group_ids.iter().any(|g| g == gid)
+            {
+                group_ids.push(gid.to_string());
+            }
+        }
+        if group_ids
+            .iter()
+            .any(|gid| lost_required_hop(prev, next, gid))
+        {
+            return false;
+        }
+    }
     // State-aware builds so reachable proxy groups compile the same way the
     // launch path builds them; an unchanged group config must not churn.
     let prev_cfg = build_core_config_for_state(prev, Some(prev_id), "", host);
@@ -1106,12 +1125,74 @@ enum GroupRefreshVerdict {
 /// Compare the running group's build before/after a refresh: the same group
 /// built from each state, so an unchanged re-fetch must not churn the
 /// connection and a changed member set must restart it.
+/// Whether a refresh removed a `via` hop that a reachable group member (or
+/// its chain) required, without rebinding it to an equivalent profile. The
+/// apply pipeline clears such `via`s, so the refreshed config would happily
+/// build with the member connecting directly — silently dropping the chain
+/// the user configured. Detected by pairing each prev-reachable profile with
+/// its next counterpart (same id, else same identity) and comparing `via`
+/// presence; a member that vanished entirely is a legitimate change, not a
+/// lost hop.
+fn lost_required_hop(prev: &AppState, next: &AppState, group_id: &str) -> bool {
+    let Some(group) = prev.proxy_groups.iter().find(|g| g.id == group_id) else {
+        return false;
+    };
+    let Ok(resolved) = kasumi_core::proxy_group::resolve_proxy_group_members(prev, group) else {
+        return false;
+    };
+    let mut reachable: Vec<String> = resolved
+        .members
+        .iter()
+        .filter_map(|m| m.profile_id.clone())
+        .collect();
+    let mut i = 0;
+    while i < reachable.len() {
+        let id = reachable[i].clone();
+        i += 1;
+        if let Some(p) = prev.profiles.iter().find(|p| p.meta().id == id)
+            && let Some(via) = &p.meta().via
+            && !reachable.contains(via)
+        {
+            reachable.push(via.clone());
+        }
+    }
+    for id in reachable {
+        let Some(p_prev) = prev.profiles.iter().find(|p| p.meta().id == id) else {
+            continue;
+        };
+        if p_prev.meta().via.is_none() {
+            continue;
+        }
+        let counterpart = next
+            .profiles
+            .iter()
+            .find(|p| p.meta().id == id)
+            .or_else(|| {
+                let wanted = kasumi_core::proxy_group::ProfileIdentity::from_profile(p_prev);
+                next.profiles
+                    .iter()
+                    .find(|p| kasumi_core::proxy_group::ProfileIdentity::from_profile(p) == wanted)
+            });
+        if let Some(n) = counterpart
+            && n.meta().via.is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn group_refresh_verdict(
     prev: &AppState,
     next: &AppState,
     group_id: &str,
     host: HostTraits,
 ) -> GroupRefreshVerdict {
+    if lost_required_hop(prev, next, group_id) {
+        return GroupRefreshVerdict::ReplacementInvalid(format!(
+            "proxy group \"{group_id}\" member lost a required chain hop"
+        ));
+    }
     let next_cfg = match build_core_config_for_group(next, group_id, "", host) {
         Ok(cfg) => cfg,
         Err(e) => return GroupRefreshVerdict::ReplacementInvalid(e),

@@ -26,7 +26,6 @@ use crate::fs::{
     create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
     write_text,
 };
-use crate::fsjson::write_text_atomic;
 use crate::platform::Platform;
 use crate::proc::{RunOpts, pid_matches_bin, run, spawn_logged};
 
@@ -138,12 +137,12 @@ impl RunningRoot {
 /// root it was built from. The active id and the built config come from
 /// the same snapshot so a concurrent mutation cannot invalidate the selection
 /// between them.
-pub async fn resolve_and_write_config(
+async fn resolve_and_build_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
     forced_group: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
-) -> Result<(CoreConfig, RunningRoot), CommandError> {
+) -> Result<(CoreConfig, RunningRoot, std::path::PathBuf, String), CommandError> {
     let paths = platform.paths();
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
@@ -200,9 +199,93 @@ pub async fn resolve_and_write_config(
     };
     let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
     validate_geo_assets(platform, engine, &cfg_text).await?;
-    write_text_atomic(platform, cfg_path, &cfg_text)
+    Ok((built, root, cfg_path.clone(), cfg_text))
+}
+
+/// A built config staged beside its final path, not yet installed: the live
+/// config file still holds the previous generation until
+/// [`install_staged_config`] renames it into place.
+pub struct StagedConfig {
+    staged_path: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+}
+
+/// Build as [`resolve_and_write_config`] does, but only stage the config file
+/// (flushed temp sibling), leaving the live config untouched. The caller
+/// installs it via [`install_staged_config`] once teardown of the old data
+/// path has succeeded, so a failed preflight/stop never leaves replacement
+/// bytes at the live path.
+pub async fn resolve_and_stage_config(
+    platform: &dyn Platform,
+    profile_id: Option<&str>,
+    forced_group: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
+) -> Result<(CoreConfig, RunningRoot, StagedConfig), CommandError> {
+    let (built, root, cfg_path, cfg_text) =
+        resolve_and_build_config(platform, profile_id, forced_group, state_write).await?;
+    let staged_path = platform
+        .stage_file_atomic(&cfg_path, cfg_text.as_bytes())
         .await
         .map_err(|e| err(e.to_string()))?;
+    Ok((
+        built,
+        root,
+        StagedConfig {
+            staged_path,
+            cfg_path,
+        },
+    ))
+}
+
+/// Install a staged config at its final path. A rename failure is returned
+/// as an error with the live file unchanged (the staged temp is cleaned up);
+/// a directory-sync failure after the rename is only a durability warning —
+/// the new config is already live and the start proceeds.
+pub async fn install_staged_config(
+    platform: &dyn Platform,
+    staged: &StagedConfig,
+) -> Result<(), CommandError> {
+    platform
+        .commit_staged_file(&staged.staged_path, &staged.cfg_path)
+        .await
+        .map_err(|e| {
+            err(format!(
+                "failed to install staged config at {}: {e}",
+                staged.cfg_path.display()
+            ))
+        })?;
+    if let Some(parent) = staged
+        .cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = platform.sync_dir(parent).await
+    {
+        ks_warn!(
+            ASSET_AREA,
+            "staged config installed at {} but directory sync failed: {e}",
+            staged.cfg_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Discard a staged config that will never be installed (best-effort).
+pub async fn discard_staged_config(platform: &dyn Platform, staged: &StagedConfig) {
+    let _ = platform.remove_file(&staged.staged_path).await;
+}
+
+/// Build, stage and immediately install the config (the pre-staging call
+/// shape): equivalent to the previous direct write, for callers that install
+/// in the same breath.
+pub async fn resolve_and_write_config(
+    platform: &dyn Platform,
+    profile_id: Option<&str>,
+    forced_group: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
+) -> Result<(CoreConfig, RunningRoot), CommandError> {
+    let (built, root, staged) =
+        resolve_and_stage_config(platform, profile_id, forced_group, state_write).await?;
+    install_staged_config(platform, &staged).await?;
     Ok((built, root))
 }
 

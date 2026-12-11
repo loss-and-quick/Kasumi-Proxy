@@ -541,23 +541,38 @@ fn build_with_tune(
     forced_group: Option<&str>,
     built: Result<CoreConfig, String>,
 ) -> Result<CoreConfig, CommandError> {
+    // Same host-aware collision check readiness runs (PAC only where the host
+    // runs it), before anything is written or the running core is stopped.
+    if let Some(collision) = state
+        .settings
+        .port_collision(platform.host_traits().proxy_modes)
+    {
+        return Err(err(collision.to_string()));
+    }
     let profiles = &state.profiles;
     let unavailable = platform.unavailable_protocols();
-    if let Some(id) = profile_override {
-        let profile = profiles
-            .iter()
-            .find(|p| p.meta().id == id)
-            .ok_or_else(|| err(format!("profile not found: {id}")))?;
-        kasumi_core::readiness::refuse_unavailable(profile, profiles, unavailable).map_err(err)?;
-    }
-    let members = kasumi_core::core_config::reachable_group_member_profiles(
-        state,
-        profile_override,
-        forced_group,
-    )
-    .map_err(err)?;
-    for member in &members {
-        kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable).map_err(err)?;
+    // Availability is a platform pass over the launch inputs; where nothing
+    // is unavailable it must not re-validate groups ahead of the build
+    // (which fails closed on its own result below).
+    if !unavailable.is_empty() {
+        if let Some(id) = profile_override {
+            let profile = profiles
+                .iter()
+                .find(|p| p.meta().id == id)
+                .ok_or_else(|| err(format!("profile not found: {id}")))?;
+            kasumi_core::readiness::refuse_unavailable(profile, profiles, unavailable)
+                .map_err(err)?;
+        }
+        let members = kasumi_core::core_config::reachable_group_member_profiles(
+            state,
+            profile_override,
+            forced_group,
+        )
+        .map_err(err)?;
+        for member in &members {
+            kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable)
+                .map_err(err)?;
+        }
     }
     let settings = &state.settings;
     // The plan normalizes the proxy mode for the host, so a non-tun mode restored
@@ -1965,6 +1980,54 @@ mod tests {
         state.active_target = Some(ActiveTarget::profile("ok"));
         state.active_id = Some("ok".into());
         assert!(build_profile_config(&p, &state, "ok").is_ok());
+
+        // Referenced again from the profile root: an enabled rule targeting
+        // pg1 makes its unavailable member refuse the launch too. The root
+        // profile must resolve to the group's engine (sing-box only here).
+        let mut ok_singbox = kasumi_core::share::parse_share_link(
+            "hysteria2://pw@ok.example:443?hysteria2port=443#OK",
+            None,
+        )
+        .unwrap();
+        ok_singbox.meta_mut().id = "ok".into();
+        state.profiles[1] = ok_singbox;
+        state.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "B".into(),
+            rules: vec![kasumi_core::state::RoutingRule {
+                id: "r1".into(),
+                remarks: "to group".into(),
+                enabled: true,
+                outbound_tag: "group:pg1".into(),
+                target: Some(kasumi_core::proxy_group::RouteTarget::proxy_group("pg1")),
+                domain: Some(vec!["example.com".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            }],
+            source_sub_id: None,
+        }];
+        if let Some(def) = state
+            .routes
+            .iter_mut()
+            .find(|r| r.id == kasumi_core::route::DEFAULT_ROUTE_ID)
+        {
+            def.blocks = vec![kasumi_core::route::RouteBlockRef {
+                block_id: "b1".into(),
+                enabled: true,
+            }];
+        }
+        let e = build_profile_config(&p, &state, "ok").unwrap_err();
+        assert!(
+            e.message.contains("Naive isn't available on Android"),
+            "{}",
+            e.message
+        );
     }
 
     /// The build must come from the state the caller passes in, not from whatever

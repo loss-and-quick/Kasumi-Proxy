@@ -127,7 +127,16 @@ impl Service {
         let Some(state) = state else {
             return;
         };
-        if state.active_id.is_none() || !state.settings.auto_start {
+        // A typed group target is a valid boot selection even though its
+        // legacy active_id projection is null; fall back to the legacy id
+        // for pre-v6 documents that have no typed target yet. The normal
+        // start path validates the selected root.
+        let has_target = state.active_id.is_some()
+            || matches!(
+                &state.active_target,
+                Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. })
+            );
+        if !has_target || !state.settings.auto_start {
             return;
         }
         // A boot-time start that fails is invisible otherwise: nothing else runs at

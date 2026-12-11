@@ -345,6 +345,14 @@ pub fn validated_probe_options(
     let secs = group
         .probe_interval_secs
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
+    // Both cores parse the emitted "<secs>s" duration with signed-nanosecond
+    // range; above i64::MAX/1e9 seconds they reject the whole config.
+    const MAX_PROBE_INTERVAL_SECS: u64 = 9_223_372_036;
+    if secs > MAX_PROBE_INTERVAL_SECS {
+        return Err(format!(
+            "probe interval {secs}s exceeds the maximum {MAX_PROBE_INTERVAL_SECS}s"
+        ));
+    }
     let interval = std::time::Duration::from_secs(secs);
     if interval < crate::provider_graph::MIN_PROBE_INTERVAL {
         return Err(format!(

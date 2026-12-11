@@ -8,7 +8,9 @@ use kasumi_core::data_path_plan::DataPathPlan;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::{RunningRoot, resolve_and_write_config};
+use crate::lifecycle::{
+    RunningRoot, discard_staged_config, install_staged_config, resolve_and_stage_config,
+};
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -147,7 +149,9 @@ impl Service {
         forced_group: Option<&str>,
         verb: &str,
     ) -> Result<(), CommandError> {
-        let (built, root) = resolve_and_write_config(
+        // Stage only: the live config path keeps the previous generation
+        // until teardown below succeeds and the staged file is installed.
+        let (built, root, staged) = resolve_and_stage_config(
             &*self.platform,
             profile_id,
             forced_group,
@@ -168,16 +172,29 @@ impl Service {
                 self.os_proxy_valid.store(true, Ordering::SeqCst);
             }
         }
-        self.platform
+        if let Err(e) = self
+            .platform
             .stop_data_path(StopDataPath {
                 keep_service_state: true,
             })
             .await
-            .map_err(|e| err(e.to_string()))?;
+        {
+            // Teardown failed: the live config still holds the previous
+            // generation; drop the staged replacement untouched.
+            discard_staged_config(&*self.platform, &staged).await;
+            return Err(err(e.to_string()));
+        }
         // Nothing runs until the new start lands, so nothing can be stale:
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
+        // Install only now that teardown succeeded: a pre-rename failure
+        // leaves the live file at the previous generation (reported as an
+        // error), while a post-rename sync failure is a logged warning.
+        if let Err(e) = install_staged_config(&*self.platform, &staged).await {
+            ks_error!(AREA, "{verb} failed to install staged config: {e}");
+            return Err(e);
+        }
 
         ks_info!(
             AREA,
@@ -216,22 +233,21 @@ impl Service {
             *blocked = false;
             // Supersede live actions captured for the replaced data path.
             self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
-            let os_proxy_applied = match self
-                .platform
-                .set_os_proxy(built.plan.mode, &built.plan)
-                .await
-            {
+            let applied_mode = built.plan.mode;
+            let plan = built.plan.clone();
+            // Publish the running root BEFORE the OS-proxy await: the core can
+            // already accept probes, and a probe starting during the wait must
+            // attribute to the group actually running, not fall back to a
+            // profile saved in the meantime. Validity below still publishes
+            // under the same lock, so no live action can overwrite it.
+            self.note_data_path_started(built, root);
+            let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
                 Err(e) => {
                     ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
                     false
                 }
             };
-            let applied_mode = built.plan.mode;
-            // Publish baseline and validity while still holding `os_proxy_blocked`
-            // so a concurrent live action cannot observe/publish a newer invalid
-            // state that this earlier start result would overwrite.
-            self.note_data_path_started(built, root);
             if os_proxy_applied {
                 self.os_proxy_valid.store(true, Ordering::SeqCst);
             } else {
@@ -547,9 +563,17 @@ impl LifecycleControl for Service {
         Service::running_group_id(self)
     }
     async fn restart_group(&self, group_id: &str) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::RestartGroup(group_id.to_string()))
+        let result = self
+            .run_lifecycle(LifecycleCmd::RestartGroup(group_id.to_string()))
             .await
-            .map_err(|e| e.message)
+            .map_err(|e| e.message);
+        // Like `serialized`: publish the settled status (the successful
+        // restart clears pending_restart) instead of leaving subscribers on
+        // the pre-restart frame until the next periodic push.
+        if result.is_ok() {
+            self.emit_status().await;
+        }
+        result
     }
     async fn note_assets_changed(&self) {
         if !self.assets_stale.swap(true, Ordering::SeqCst) {

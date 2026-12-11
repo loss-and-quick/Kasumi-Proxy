@@ -128,6 +128,7 @@ fn begin_readiness(
     state: &AppState,
     profile_id: Option<&str>,
     supports_proxy_modes: bool,
+    unavailable: &[Protocol],
 ) -> (ReadinessRoot, ReadinessCheck) {
     let mut issues = Vec::new();
     if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
@@ -230,8 +231,9 @@ fn begin_readiness(
     // Reachable group members join the unavailable-protocol check below:
     // a rule-referenced group dials through its members' protocols too.
     // Only compiled when an engine resolved (a core conflict already fails
-    // the check without a build).
-    let group_members = if engine.is_some() {
+    // the check without a build) and an availability pass will actually run;
+    // with nothing unavailable the build below validates groups on its own.
+    let group_members = if engine.is_some() && !unavailable.is_empty() {
         match crate::core_config::reachable_group_member_profiles(state, Some(id), None) {
             Ok(members) => Some(members),
             Err(e) => {
@@ -380,7 +382,7 @@ pub fn check_readiness_with(
     tune: impl FnOnce(CoreEngine, &mut serde_json::Value),
     check_assets: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<ReadinessReport, String> {
-    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes, unavailable);
     if let Some(engine) = check.engine() {
         match root_disposition(&root, &state.profiles, unavailable, &mut check) {
             RootBuild::Skip => {}
@@ -419,7 +421,7 @@ where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes, unavailable);
     if let Some(engine) = check.engine() {
         match root_disposition(&root, &state.profiles, unavailable, &mut check) {
             RootBuild::Skip => {}
@@ -509,7 +511,7 @@ mod tests {
     #[test]
     fn begin_readiness_reports_no_active_profile() {
         let state = crate::state::default_app_state();
-        let (root, check) = begin_readiness(&state, None, false);
+        let (root, check) = begin_readiness(&state, None, false, &[]);
         assert!(matches!(root, ReadinessRoot::None));
         let report = check.finish();
         assert!(!report.ok);
@@ -536,7 +538,7 @@ mod tests {
         state.settings.local_socks_port = Some(10808);
         state.settings.local_http_port = Some(10808);
 
-        let (root, mut check) = begin_readiness(&state, Some(&id), false);
+        let (root, mut check) = begin_readiness(&state, Some(&id), false, &[]);
         assert!(matches!(root, ReadinessRoot::Profile { .. }));
         assert!(check.engine().is_some());
         check.set_missing_geo_assets(vec!["geosite.dat".into()]);

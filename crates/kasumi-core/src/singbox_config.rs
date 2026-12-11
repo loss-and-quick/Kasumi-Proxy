@@ -1824,8 +1824,12 @@ pub fn build_singbox_config_rooted(
                     // An interval past sing-box's 30m default idle timeout
                     // would let cached results expire between probes, so the
                     // idle timeout follows the interval when it exceeds the
-                    // default instead of silently expiring every round.
-                    let idle_secs = interval.as_secs().max(1800);
+                    // default instead of silently expiring every round. The
+                    // margin past the interval matters: sing-box checks the
+                    // idle cutoff before running the scheduled probe, so an
+                    // idle timeout equal to the interval can stop the ticker
+                    // right before that probe runs.
+                    let idle_secs = interval.as_secs().saturating_add(60).max(1800);
                     json!({
                         "type": "urltest", "tag": group.tag, "outbounds": tags,
                         "url": url, "interval": format!("{}s", interval.as_secs()),

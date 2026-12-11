@@ -134,15 +134,30 @@ impl Service {
             } else {
                 let verdict = self.connectivity.lock().unwrap().clone();
                 // A verdict on another profile's core says nothing about this one.
-                if verdict.profile_id == active_id {
+                // An anonymous (group) verdict is trusted while a group is the
+                // running root — even after the saved selection switched to a
+                // profile — but its latency is never attributed to that profile.
+                let running_group = self
+                    .running_config
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|r| r.group_id().is_some());
+                let verdict_applies = match &verdict.profile_id {
+                    Some(id) => active_id.as_deref() == Some(id.as_str()),
+                    None => running_group || active_id.is_none(),
+                };
+                if verdict_applies {
                     match verdict.connectivity {
                         Connectivity::Reachable {
                             latency_ms: ms,
                             checked_at_ms,
                         } => {
                             service.state = RunState::Connected;
-                            latency_ms = Some(ms);
-                            latency_checked_at_ms = Some(checked_at_ms);
+                            if verdict.profile_id.is_some() {
+                                latency_ms = Some(ms);
+                                latency_checked_at_ms = Some(checked_at_ms);
+                            }
                         }
                         Connectivity::Unreachable(reason) => {
                             service.state = RunState::NoInternet;
