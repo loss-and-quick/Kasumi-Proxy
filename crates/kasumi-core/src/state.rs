@@ -236,7 +236,10 @@ impl AdvancedSettings {
             (LocalPort::Http, http),
             (LocalPort::Force, force_socks_port(socks, http)),
         ];
-        if mixed_socks_http && socks == http {
+        if mixed_socks_http {
+            // The saved HTTP port is not a listener on this launch at all
+            // (only an input to deriving the force port): exclude it, while
+            // PAC (when present) is still checked against the mixed port.
             ports.remove(1);
         }
         if pac {

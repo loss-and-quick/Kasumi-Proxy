@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::chain::chain_hops;
 use crate::contract::{ReadinessIssue, ReadinessReport};
 use crate::core::resolve_core;
-use crate::core_config::build_core_config_for_state;
+use crate::core_config::{build_core_config, build_core_config_for_state};
 use crate::data_path_plan::HostTraits;
 use crate::enums::{CoreEngine, wire_value};
 use crate::profile::{Profile, Protocol};
@@ -158,6 +158,9 @@ fn begin_readiness(
     supports_proxy_modes: bool,
     unavailable: &[Protocol],
 ) -> (ReadinessRoot, ReadinessCheck) {
+    // The PAC listener runs only in PAC mode; the host flag is capability.
+    let pac_runs =
+        supports_proxy_modes && state.settings.proxy_mode == crate::state::ProxyMode::Pac;
     let mut issues = Vec::new();
     if profile_id.is_none_or(|s| s.is_empty())
         && let Some(crate::proxy_group::ActiveTarget::ProxyGroup { id }) = &state.active_target
@@ -178,7 +181,7 @@ fn begin_readiness(
         let engine = group.engine;
         if let Some(c) = state
             .settings
-            .port_collision_for(supports_proxy_modes, engine == CoreEngine::SingBox)
+            .port_collision_for(pac_runs, engine == CoreEngine::SingBox)
         {
             issues.push(ReadinessIssue::PortCollision(c));
         }
@@ -208,14 +211,11 @@ fn begin_readiness(
                     })
                     .collect(),
             },
-            Err(e) => {
-                issues.push(ReadinessIssue::ConfigError {
-                    message: e.to_string(),
-                });
-                ReadinessRoot::Group {
-                    members: Vec::new(),
-                }
-            }
+            // Not recorded here: the config build below compiles the same
+            // plan and reports this error once via set_config_error.
+            Err(_) => ReadinessRoot::Group {
+                members: Vec::new(),
+            },
         };
         let _ = unavailable;
         return (
@@ -261,7 +261,7 @@ fn begin_readiness(
     };
     if let Some(c) = state
         .settings
-        .port_collision_for(supports_proxy_modes, engine == Some(CoreEngine::SingBox))
+        .port_collision_for(pac_runs, engine == Some(CoreEngine::SingBox))
     {
         issues.push(ReadinessIssue::PortCollision(c));
     }
@@ -369,7 +369,21 @@ pub fn check_readiness_with(
         if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            match build_core_config_for_state(state, root.profile_override(), srs_dir, host) {
+            // Profile roots build through the profile-only path (the same one
+            // backend launch uses), so a group-targeting rule reports the
+            // same refusal here as at startup; group roots use the full plan.
+            let built_result = match &root {
+                ReadinessRoot::Profile { profile, .. } => build_core_config(
+                    profile,
+                    &state.settings,
+                    &crate::route::resolve_route(state, profile),
+                    &state.profiles,
+                    srs_dir,
+                    host,
+                ),
+                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
+            };
+            match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);
                     if let Some(has_asset) = check_assets {
@@ -413,7 +427,18 @@ where
         if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            match build_core_config_for_state(state, root.profile_override(), srs_dir, host) {
+            let built_result = match &root {
+                ReadinessRoot::Profile { profile, .. } => build_core_config(
+                    profile,
+                    &state.settings,
+                    &crate::route::resolve_route(state, profile),
+                    &state.profiles,
+                    srs_dir,
+                    host,
+                ),
+                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
+            };
+            match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);
                     if let Some(has_asset) = check_assets.as_mut() {
