@@ -13,7 +13,7 @@ use crate::group_compile::{CompiledProxyGroup, CompiledProxyGroups, GroupBuildEr
 use crate::mixins::{PinKind, Transport};
 use crate::outbound_bind::preserve_loopback_singbox_egress;
 use crate::profile::Profile;
-use crate::proxy_group::{PROXY_GROUP_TAG_PREFIX, ProxyGroupMode};
+use crate::proxy_group::{PROXY_GROUP_TAG_PREFIX, ProxyGroupMode, RouteTarget};
 use crate::state::{
     AdvancedSettings, AppFilterMode, DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_SOCKS_PORT,
     DEFAULT_REMOTE_DNS, DomainStrategy, FAKEIP_INET4_RANGE, RoutingMode, RoutingRule,
@@ -998,15 +998,16 @@ fn push_source_matchers(rule: &RoutingRule, out: &mut Value) {
     }
 }
 
-fn build_base_singbox_rule(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Value {
+fn build_base_singbox_rule(rule: &RoutingRule, resolve: &dyn Fn(&RoutingRule) -> String) -> Value {
     // The effective typed target renders, not the legacy string: a restored
     // rule may carry a typed group/profile/block target with an empty or
-    // stale legacy projection.
-    let effective = rule.route_target().legacy_tag();
-    let mut out = if effective == "block" {
+    // stale legacy projection. Resolution receives the whole rule so an
+    // explicit typed ProxyGroup target stays a group even when a profile
+    // sharing its legacy tag exists.
+    let mut out = if matches!(rule.route_target(), RouteTarget::Block) {
         json!({ "action": "reject" })
     } else {
-        json!({ "outbound": resolve(&effective) })
+        json!({ "outbound": resolve(rule) })
     };
     if let Some(port) = rule.port.as_deref().filter(|p| !p.trim().is_empty()) {
         for item in split_csv(port).unwrap_or_default() {
@@ -1123,7 +1124,7 @@ struct StructuredRules {
 
 fn build_structured_singbox_rules(
     routing_rules: &[RoutingRule],
-    resolve: &dyn Fn(&str) -> String,
+    resolve: &dyn Fn(&RoutingRule) -> String,
 ) -> StructuredRules {
     let mut rules = Vec::new();
     let mut ip_rules = Vec::new();
@@ -1196,7 +1197,9 @@ fn build_structured_singbox_rules(
 /// appends). That holds when the built rule keeps no condition but ports and
 /// transports covering everything, as malformed ports can leave behind.
 pub fn matches_every_connection(rule: &RoutingRule) -> bool {
-    let built = build_structured_singbox_rules(std::slice::from_ref(rule), &|t| t.to_owned());
+    let built = build_structured_singbox_rules(std::slice::from_ref(rule), &|r: &RoutingRule| {
+        r.route_target().legacy_tag()
+    });
     let [only] = built.rules.as_slice() else {
         return false;
     };
@@ -1399,7 +1402,7 @@ fn build_singbox_route(
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     extra_rule_set_tags: &Tags,
-    resolve: &dyn Fn(&str) -> String,
+    resolve: &dyn Fn(&RoutingRule) -> String,
     srs_dir: &str,
     no_private_bypass: bool,
 ) -> Value {
@@ -1495,6 +1498,12 @@ fn build_singbox_profile_targets(
     if s.routing_mode == RoutingMode::Rules {
         let mut referenced: Vec<String> = Vec::new();
         for r in routing_rules {
+            // An explicitly typed ProxyGroup target is not a profile
+            // reference (typed preservation in resolution); legacy-only
+            // destinations keep the stage-1 profile precedence below.
+            if matches!(r.target, Some(RouteTarget::ProxyGroup { .. })) {
+                continue;
+            }
             // Effective typed target, not the legacy projection (see
             // `build_base_singbox_rule`).
             let effective = r.route_target().legacy_tag();
@@ -1829,7 +1838,13 @@ pub fn build_singbox_config_rooted(
                     // idle cutoff before running the scheduled probe, so an
                     // idle timeout equal to the interval can stop the ticker
                     // right before that probe runs.
-                    let idle_secs = interval.as_secs().saturating_add(60).max(1800);
+                    // The margin must not push the emitted duration past the
+                    // signed-nanosecond bound sing-box's parser enforces.
+                    let idle_secs = interval
+                        .as_secs()
+                        .saturating_add(60)
+                        .min(9_223_372_036)
+                        .max(1800);
                     json!({
                         "type": "urltest", "tag": group.tag, "outbounds": tags,
                         "url": url, "interval": format!("{}s", interval.as_secs()),
@@ -1864,6 +1879,21 @@ pub fn build_singbox_config_rooted(
             .get(tag)
             .cloned()
             .unwrap_or_else(|| "proxy".into())
+    };
+    // Typed targets render as themselves: an explicit ProxyGroup target goes
+    // to the compiled group even when a profile literally named `group:<id>`
+    // exists (the collision the compiler rejects for non-root groups; the
+    // root group's tag is the shared `proxy` alias). Legacy-only
+    // destinations keep the string resolution above.
+    let resolve_typed = |rule: &RoutingRule| -> String {
+        match &rule.target {
+            Some(RouteTarget::ProxyGroup { id }) => opts
+                .proxy_groups
+                .and_then(|plan| plan.tag_for(id))
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "proxy".into()),
+            _ => resolve(&rule.route_target().legacy_tag()),
+        }
     };
 
     let listen = if !opts.loopback_only && s.allow_non_localhost {
@@ -1916,7 +1946,7 @@ pub fn build_singbox_config_rooted(
         s,
         routing_rules,
         &shared_rule_set_tags,
-        &resolve,
+        &resolve_typed,
         opts.srs_dir,
         opts.no_private_bypass,
     );
@@ -2038,7 +2068,7 @@ mod tests {
             source_ip: Some(vec!["192.168.1.0/24".into()]),
             ..source_rule("direct")
         };
-        let resolve = |t: &str| t.to_string();
+        let resolve = |r: &RoutingRule| r.route_target().legacy_tag();
         let out = build_structured_singbox_rules(std::slice::from_ref(&rule), &resolve);
         // Source matchers alone still make a rule.
         assert_eq!(out.rules.len(), 1);

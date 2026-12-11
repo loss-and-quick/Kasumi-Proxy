@@ -889,22 +889,19 @@ fn build_dns(s: &AdvancedSettings) -> Value {
 /// and verifies it against the live balancer instead — the semantic config
 /// must not change when only the selection does. Auto rides the shared
 /// observatory's latency picks via `leastPing`.
-/// Member outbound tags as a balancer or observatory must name them: the
-/// active profile's outbound is the shared `proxy` one (its member outbound
-/// is not built a second time), every other member rides its namespaced
-/// member tag. The same mapping the sing-box builder applies.
-fn group_member_tags(group: &CompiledProxyGroup, active_id: Option<&str>) -> Vec<String> {
+/// Member outbound tags as a balancer or observatory must name them: always
+/// the namespaced member tag. The active member additionally rides the
+/// shared `proxy` outbound as the launch root, but naming `proxy` here would
+/// prefix-match unrelated outbounds (`proxy-backup`, …) in Xray selectors —
+/// the rooted builder emits the active member under its member tag too.
+fn group_member_tags(group: &CompiledProxyGroup, _active_id: Option<&str>) -> Vec<String> {
     let mut seen_pids: HashSet<&str> = HashSet::new();
     let mut tags: Vec<String> = Vec::new();
     for member in &group.members {
         if !seen_pids.insert(member.profile_id.as_str()) {
             continue;
         }
-        tags.push(if Some(member.profile_id.as_str()) == active_id {
-            "proxy".to_string()
-        } else {
-            member.tag.clone()
-        });
+        tags.push(member.tag.clone());
     }
     tags
 }
@@ -1321,6 +1318,34 @@ fn build_config(
         (obs, None) => obs,
     };
     let mut targets = po.outbounds.clone();
+    // The active member also rides under its namespaced member tag (a clone
+    // of the shared `proxy` outbound): balancer selectors and observatory
+    // subjects name member tags only, since a bare `proxy` selector entry
+    // prefix-matches unrelated outbounds like `proxy-backup`.
+    if let (Some(plan), Some(active_pid)) = (proxy_groups, active_id) {
+        let proxy_ob = targets
+            .iter()
+            .chain(head.iter())
+            .find(|o| o["tag"] == "proxy")
+            .cloned();
+        if let Some(proxy_ob) = proxy_ob {
+            for group in &plan.groups {
+                for member in &group.members {
+                    if member.profile_id == active_pid
+                        && !targets
+                            .iter()
+                            .any(|o| o["tag"].as_str() == Some(member.tag.as_str()))
+                    {
+                        let mut dup = proxy_ob.clone();
+                        if let Some(obj) = dup.as_object_mut() {
+                            obj.insert("tag".into(), member.tag.clone().into());
+                        }
+                        targets.push(dup);
+                    }
+                }
+            }
+        }
+    }
     // Root-group members already ride in `head`; drop their duplicates from
     // the rule-target outbounds so each tag is emitted once.
     if matches!(root, XrayRoot::Group(_)) {

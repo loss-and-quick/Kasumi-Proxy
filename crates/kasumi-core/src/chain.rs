@@ -4,7 +4,7 @@
 //! sing-box `detour`, xray `sockopt.dialerProxy` — so the first hop in the list is
 //! the only server the device connects to directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::profile::Profile;
 use crate::state::AppState;
@@ -91,11 +91,37 @@ pub fn chain_candidates(p: &Profile, profiles: &[Profile]) -> Vec<String> {
 /// circular chain turns the participants back into direct connections instead of
 /// leaving profiles that can't start. A tail running into a cycle keeps its `via`:
 /// once the cycle is broken, the tail is a valid chain. Pure; idempotent.
+///
+/// Exception: profiles reachable from a proxy-group member (the member and its
+/// existing hop chain) keep a dangling `via`. Group compilation fails closed on
+/// incomplete chains, so erasing the link would silently turn the member into a
+/// direct connection; keeping it preserves a detectable missing-hop condition
+/// until the hop is repaired or rebound.
 pub fn fixup_dangling_via(state: &mut AppState) {
     let mut vias: HashMap<&str, Option<&str>> = HashMap::new();
     for p in &state.profiles {
         let meta = p.meta();
         vias.entry(meta.id.as_str()).or_insert(meta.via.as_deref());
+    }
+    let mut protected: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for group in &state.proxy_groups {
+        for member in &group.members {
+            if let Some(pid) = member.profile_id.as_deref()
+                && vias.contains_key(pid)
+                && protected.insert(pid)
+            {
+                stack.push(pid);
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if let Some(Some(via)) = vias.get(id)
+            && vias.contains_key(via)
+            && protected.insert(via)
+        {
+            stack.push(via);
+        }
     }
     let on_cycle = |id: &str| {
         let mut seen = vec![id];
@@ -117,9 +143,11 @@ pub fn fixup_dangling_via(state: &mut AppState) {
         .iter()
         .map(|p| {
             let meta = p.meta();
-            meta.via
-                .as_deref()
-                .is_some_and(|via| !vias.contains_key(via) || on_cycle(&meta.id))
+            !protected.contains(meta.id.as_str())
+                && meta
+                    .via
+                    .as_deref()
+                    .is_some_and(|via| !vias.contains_key(via) || on_cycle(&meta.id))
         })
         .collect();
     for (p, clear) in state.profiles.iter_mut().zip(clear) {

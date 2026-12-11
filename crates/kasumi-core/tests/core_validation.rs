@@ -3268,16 +3268,20 @@ fn xray_group_naming_the_active_profile_validates_against_real_cores() {
     let srs_dir = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     for (mode, member_ids, selector) in [
-        (ProxyGroupMode::Manual, vec!["active"], vec!["proxy"]),
+        (
+            ProxyGroupMode::Manual,
+            vec!["active"],
+            vec!["ksg:00000000:active"],
+        ),
         (
             ProxyGroupMode::Manual,
             vec!["active", "b"],
-            vec!["proxy", "ksg:00000001:b"],
+            vec!["ksg:00000000:active", "ksg:00000001:b"],
         ),
         (
             ProxyGroupMode::AutoLatency,
             vec!["active", "b"],
-            vec!["proxy", "ksg:00000001:b"],
+            vec!["ksg:00000000:active", "ksg:00000001:b"],
         ),
     ] {
         let active = member_profile("active", "a.example");

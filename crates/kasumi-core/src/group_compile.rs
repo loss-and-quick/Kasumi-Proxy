@@ -282,22 +282,21 @@ struct GroupRef {
 /// with no match fields builds to a condition-less object both drop. Such a
 /// rule must not make its target group mandatory.
 fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
-    let valid_entries = |list: &Option<Vec<String>>| {
+    // Usable list entries per renderer: Xray discards blank and `#`-comment
+    // entries in both lists; sing-box's IP parser does not treat `#` as a
+    // comment (it emits the entry as an ip_cidr matcher), while its domain
+    // parser does.
+    let usable = |list: &Option<Vec<String>>, hash_is_comment: bool| {
         list.as_ref().is_some_and(|entries| {
             entries.iter().any(|e| {
                 let t = e.trim();
-                !t.is_empty() && !t.starts_with('#')
+                !t.is_empty() && (!hash_is_comment || !t.starts_with('#'))
             })
         })
     };
-    if valid_entries(&rule.domain) || valid_entries(&rule.ip) {
-        return true;
-    }
-    let names_destinations = rule.domain.as_ref().is_some_and(|d| !d.is_empty())
-        || rule.ip.as_ref().is_some_and(|ip| !ip.is_empty());
-    if names_destinations {
-        return false;
-    }
+    let domain_present = rule.domain.as_ref().is_some_and(|d| !d.is_empty());
+    let ip_present = rule.ip.as_ref().is_some_and(|ip| !ip.is_empty());
+    let domain_valid = usable(&rule.domain, true);
     let other = rule.port.as_ref().is_some_and(|p| !p.is_empty())
         || rule.network.is_some()
         || rule
@@ -313,14 +312,27 @@ fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
             .as_ref()
             .is_some_and(|sources| !sources.is_empty());
     match engine {
+        CoreEngine::Xray => {
+            // `build_rule_object` returns None when a present domain/IP list
+            // filters to nothing — even alongside a valid counterpart list.
+            if (domain_present && !domain_valid) || (ip_present && !usable(&rule.ip, true)) {
+                return false;
+            }
+            domain_valid || usable(&rule.ip, true) || other
+        }
         CoreEngine::SingBox => {
+            if domain_valid || usable(&rule.ip, false) {
+                return true;
+            }
+            if domain_present || ip_present {
+                return false;
+            }
             other
                 || rule
                     .package_name
                     .as_ref()
                     .is_some_and(|packages| !packages.is_empty())
         }
-        CoreEngine::Xray => other,
     }
 }
 
@@ -492,6 +504,25 @@ pub fn compile_proxy_groups(
                 .collect();
             if let Some(pid) = active.and_then(|t| t.profile_id()) {
                 queue.push(pid);
+            }
+            // Rule-referenced profiles are emitted outbounds too (typed
+            // Profile targets, plus legacy tags naming a stored profile):
+            // their chains ride along via the closure below.
+            for rule in rules {
+                match &rule.target {
+                    Some(RouteTarget::Profile { id }) => {
+                        if by_id.contains_key(id.as_str()) {
+                            queue.push(id.as_str());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        let tag = rule.outbound_tag.trim();
+                        if by_id.contains_key(tag) {
+                            queue.push(tag);
+                        }
+                    }
+                }
             }
             while let Some(pid) = queue.pop() {
                 if !emitted.insert(pid) {
@@ -1337,6 +1368,43 @@ mod builder_tests {
     }
 
     #[test]
+    fn renderer_eligibility_matches_each_builder() {
+        let rule = |domain: Option<Vec<String>>, ip: Option<Vec<String>>| RoutingRule {
+            id: "r".into(),
+            remarks: String::new(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain,
+            ip,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        let some = |v: &str| Some(vec![v.to_string()]);
+        // Xray drops the whole rule when a present IP list filters to
+        // nothing, even beside a valid domain; sing-box emits the `#` IP
+        // entry as an ip_cidr matcher, so the rule renders there.
+        let mixed = rule(some("example.com"), some("# 10.0.0.0/8"));
+        assert!(!rule_renderable_on(&mixed, CoreEngine::Xray));
+        assert!(rule_renderable_on(&mixed, CoreEngine::SingBox));
+        let comment_ip = rule(None, some("# 10.0.0.0/8"));
+        assert!(!rule_renderable_on(&comment_ip, CoreEngine::Xray));
+        assert!(rule_renderable_on(&comment_ip, CoreEngine::SingBox));
+        // Comment-only domains render on neither core.
+        let comment_domain = rule(some("# disabled.example"), None);
+        assert!(!rule_renderable_on(&comment_domain, CoreEngine::Xray));
+        assert!(!rule_renderable_on(&comment_domain, CoreEngine::SingBox));
+        // Valid domains render on both.
+        let valid = rule(some("example.com"), None);
+        assert!(rule_renderable_on(&valid, CoreEngine::Xray));
+        assert!(rule_renderable_on(&valid, CoreEngine::SingBox));
+    }
+
+    #[test]
     fn singbox_auto_root_is_a_urltest_with_validated_probe_options() {
         let (mut state, _) = two_member_state(CoreEngine::SingBox, ProxyGroupMode::AutoLatency);
         state.active_target = Some(ActiveTarget::proxy_group("pg1"));
@@ -1373,6 +1441,31 @@ mod builder_tests {
             .unwrap();
         assert_eq!(urltest["interval"], "1860s");
         assert_eq!(urltest["idle_timeout"], "1920s");
+    }
+
+    #[test]
+    fn singbox_root_group_rule_stays_group_when_profile_shares_its_legacy_tag() {
+        // pg1 is the root group (tag `proxy`) and a profile is literally
+        // named `group:pg1`: a typed ProxyGroup rule must render to the
+        // group, not to that profile's outbound.
+        let mut state = rule_group_state(
+            CoreEngine::SingBox,
+            "vless://u@active.example:443?type=tcp#Active",
+        );
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        state.active_id = None;
+        let shadow = profile("group:pg1", "vless://u@shadow.example:443?type=tcp#Shadow");
+        state.profiles.push(shadow);
+        // The typed rule carries no legacy projection at all.
+        state.rule_blocks[0].rules[0].outbound_tag = String::new();
+        let cfg = build(&state).unwrap();
+        assert_eq!(cfg.engine(), CoreEngine::SingBox);
+        let rules = cfg.config["route"]["rules"].as_array().unwrap();
+        let rule = rules
+            .iter()
+            .find(|r| r["domain_keyword"] == serde_json::json!(["x.example"]))
+            .expect("domain rule emitted");
+        assert_eq!(rule["outbound"], "proxy");
     }
 
     #[test]
@@ -1666,24 +1759,30 @@ mod builder_tests {
     }
 
     #[test]
-    fn xray_non_root_group_naming_the_active_profile_selects_proxy() {
-        // The active profile's outbound is the shared `proxy` one, so a group
-        // containing it must select `proxy` — never a profile-id tag that was
-        // never emitted. Covers the single-member group (its only candidate
-        // is the active outbound) and a mixed group (active must not drop).
+    fn xray_non_root_group_naming_the_active_profile_selects_member_tag() {
+        // The active profile also rides its namespaced member tag (emitted as
+        // a clone of the shared `proxy` outbound): selectors must name member
+        // tags only, because a bare `proxy` selector entry prefix-matches
+        // unrelated outbounds like `proxy-backup`. Covers the single-member
+        // group and a mixed group (active must not drop).
         for (mode, member_ids, selector, subjects) in [
-            (ProxyGroupMode::Manual, vec!["active"], vec!["proxy"], None),
+            (
+                ProxyGroupMode::Manual,
+                vec!["active"],
+                vec!["ksg:00000000:active"],
+                None,
+            ),
             (
                 ProxyGroupMode::Manual,
                 vec!["active", "b"],
-                vec!["proxy", "ksg:00000001:b"],
+                vec!["ksg:00000000:active", "ksg:00000001:b"],
                 None,
             ),
             (
                 ProxyGroupMode::AutoLatency,
                 vec!["active", "b"],
-                vec!["proxy", "ksg:00000001:b"],
-                Some(vec!["proxy", "ksg:00000001:b"]),
+                vec!["ksg:00000000:active", "ksg:00000001:b"],
+                Some(vec!["ksg:00000000:active", "ksg:00000001:b"]),
             ),
         ] {
             let active = profile("active", "trojan://pw@a.example:443#A");
@@ -1746,6 +1845,11 @@ mod builder_tests {
                 .filter(|o| o["tag"] == "proxy")
                 .count();
             assert_eq!(proxy_outbounds, 1, "{mode:?} {member_ids:?}");
+            let ksg_active = outbounds(&cfg.config, "outbounds")
+                .iter()
+                .filter(|o| o["tag"] == "ksg:00000000:active")
+                .count();
+            assert_eq!(ksg_active, 1, "{mode:?} {member_ids:?}");
             if let Some(subjects) = subjects {
                 assert_eq!(
                     cfg.config["observatory"]["subjectSelector"],

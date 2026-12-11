@@ -1032,7 +1032,37 @@ async fn apply(
                 // the running core to without a reconnect.
                 let moved = next_id.as_deref() != Some(running_id.as_str())
                     && current.active_id.as_deref() != Some(running_id.as_str());
-                if moved
+                // A lost required hop in any group the running profile's
+                // rules reach must not restart — including when the profile
+                // was replaced under a new id (`moved` skips config_changed):
+                // the working core stays, reconciliation flags it pending.
+                let lost_hop = current
+                    .profiles
+                    .iter()
+                    .find(|p| p.meta().id == running_id)
+                    .map(|running| {
+                        let mut gids: Vec<String> = Vec::new();
+                        for rule in kasumi_core::route::resolve_route(&current, running) {
+                            if let Some(gid) = rule.route_target().group_id()
+                                && !gids.iter().any(|g| g == gid)
+                            {
+                                gids.push(gid.to_string());
+                            }
+                        }
+                        gids.iter().any(|gid| {
+                            lost_required_hop(&current, &next, gid) || has_dangling_hop(&next, gid)
+                        })
+                    })
+                    .unwrap_or(false);
+                if lost_hop {
+                    ks_error!(
+                        AREA,
+                        "subscription refresh left the running profile untouched: \
+                         a reachable proxy-group member lost a required chain hop \
+                         (restart pending)"
+                    );
+                    RefreshAction::Nothing
+                } else if moved
                     || config_changed(
                         &current,
                         &running_id,
@@ -1182,13 +1212,68 @@ fn lost_required_hop(prev: &AppState, next: &AppState, group_id: &str) -> bool {
     false
 }
 
+/// Whether `state` itself carries a dangling required hop for `group_id`:
+/// a reachable member (or one of its chain hops) whose `via` names a profile
+/// that no longer exists. Unlike the diff-based check this survives the
+/// first clearing refresh, because fixup preserves dangling vias on group
+/// members — the condition stays detectable until the hop is repaired.
+fn has_dangling_hop(state: &AppState, group_id: &str) -> bool {
+    let Some(group) = state.proxy_groups.iter().find(|g| g.id == group_id) else {
+        return false;
+    };
+    let Ok(resolved) = kasumi_core::proxy_group::resolve_proxy_group_members(state, group) else {
+        return false;
+    };
+    let mut queue: Vec<String> = resolved
+        .members
+        .iter()
+        .filter_map(|m| m.profile_id.clone())
+        .collect();
+    let mut seen: std::collections::HashSet<String> = queue.iter().cloned().collect();
+    while let Some(id) = queue.pop() {
+        let Some(p) = state.profiles.iter().find(|p| p.meta().id == id) else {
+            continue;
+        };
+        if let Some(via) = &p.meta().via {
+            if !state.profiles.iter().any(|q| &q.meta().id == via) {
+                return true;
+            }
+            if seen.insert(via.clone()) {
+                queue.push(via.clone());
+            }
+        }
+    }
+    false
+}
+
+/// Every group a refresh restart must not lose a required hop for: the group
+/// root itself plus groups the default route's rules target (they compile
+/// into the same launch).
+fn refresh_guard_groups(next: &AppState, root_group_id: &str) -> Vec<String> {
+    let mut ids = vec![root_group_id.to_string()];
+    for rule in kasumi_core::route::resolve_default_route(next) {
+        if let Some(gid) = rule.route_target().group_id()
+            && !ids.iter().any(|g| g == gid)
+        {
+            ids.push(gid.to_string());
+        }
+    }
+    ids
+}
+
 fn group_refresh_verdict(
     prev: &AppState,
     next: &AppState,
     group_id: &str,
     host: HostTraits,
 ) -> GroupRefreshVerdict {
-    if lost_required_hop(prev, next, group_id) {
+    // The root group and every default-route group compiled into the same
+    // launch must keep their required hops — whether this refresh removed
+    // one (diff) or an earlier one already did (dangling in `next` itself).
+    if refresh_guard_groups(next, group_id)
+        .iter()
+        .any(|gid| lost_required_hop(prev, next, gid) || has_dangling_hop(next, gid))
+    {
         return GroupRefreshVerdict::ReplacementInvalid(format!(
             "proxy group \"{group_id}\" member lost a required chain hop"
         ));
@@ -4311,5 +4396,135 @@ mod tests {
             !meta.contains_key("s1"),
             "sub-meta must not be written: {meta:?}"
         );
+    }
+
+    /// A state whose group `pg1` has member `e` dialing through hop `h`.
+    fn group_with_hop_state() -> AppState {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut hop = sample_vless();
+        hop.meta_mut().id = "h".into();
+        let mut e = sample_vless();
+        e.meta_mut().id = "e".into();
+        e.meta_mut().via = Some("h".into());
+        let member = |key: &str, p: &Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(p.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(p),
+            source_tag: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![e.clone(), hop];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k-e", &e)],
+            selected_member_key: Some("k-e".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        state
+    }
+
+    #[test]
+    fn refresh_verdict_refuses_restart_when_member_loses_required_hop() {
+        let host = HostTraits {
+            proxy_modes: false,
+            app_routing: kasumi_core::data_path_plan::AppRouting::PerProcess,
+        };
+        let prev = group_with_hop_state();
+        // The refresh removed hop `h`; the pipeline cleared e's via.
+        let mut next = prev.clone();
+        next.profiles.retain(|p| p.meta().id != "h");
+        next.profiles[0].meta_mut().via = None;
+        assert!(matches!(
+            group_refresh_verdict(&prev, &next, "pg1", host),
+            GroupRefreshVerdict::ReplacementInvalid(_)
+        ));
+        // A later refresh compares against the already-cleared state: the
+        // dangling condition must still refuse (via preserved by fixup).
+        let mut dangling = prev.clone();
+        dangling.profiles.retain(|p| p.meta().id != "h");
+        assert!(has_dangling_hop(&dangling, "pg1"));
+        assert!(matches!(
+            group_refresh_verdict(&dangling, &dangling.clone(), "pg1", host),
+            GroupRefreshVerdict::ReplacementInvalid(_)
+        ));
+        // Rebinding the hop (via points at a present profile) proceeds.
+        let mut rebound = prev.clone();
+        assert!(matches!(
+            group_refresh_verdict(&prev, &rebound, "pg1", host),
+            GroupRefreshVerdict::Unchanged
+        ));
+        assert!(!has_dangling_hop(&rebound, "pg1"));
+    }
+
+    #[test]
+    fn refresh_verdict_checks_default_route_groups_not_only_root() {
+        let host = HostTraits {
+            proxy_modes: false,
+            app_routing: kasumi_core::data_path_plan::AppRouting::PerProcess,
+        };
+        let mut prev = group_with_hop_state();
+        // A second group targeted by a default-route rule also loses its hop.
+        let mut pg2 = prev.proxy_groups[0].clone();
+        pg2.id = "pg2".into();
+        prev.proxy_groups.push(pg2);
+        let mut next = prev.clone();
+        next.profiles.retain(|p| p.meta().id != "h");
+        next.profiles[0].meta_mut().via = None;
+        // Default route rule targeting pg2 (via a block on the default route).
+        let routing_rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "to pg2".into(),
+            enabled: true,
+            outbound_tag: "group:pg2".into(),
+            target: Some(kasumi_core::proxy_group::RouteTarget::proxy_group("pg2")),
+            domain: Some(vec!["example.com".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        for state in [&mut prev, &mut next] {
+            state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+                id: "b1".into(),
+                name: "B".into(),
+                rules: vec![routing_rule.clone()],
+                source_sub_id: None,
+            }];
+            if let Some(def) = state
+                .routes
+                .iter_mut()
+                .find(|r| r.id == kasumi_core::route::DEFAULT_ROUTE_ID)
+            {
+                def.blocks = vec![kasumi_core::route::RouteBlockRef {
+                    block_id: "b1".into(),
+                    enabled: true,
+                }];
+            }
+        }
+        // Root pg1 is untouched in prev->next except the shared hop loss also
+        // affects it; target only pg2's loss by restoring pg1's hop presence:
+        // both groups share member e, so assert via the guard list directly.
+        assert!(
+            refresh_guard_groups(&next, "pg1")
+                .iter()
+                .any(|g| g == "pg2")
+        );
+        assert!(matches!(
+            group_refresh_verdict(&prev, &next, "pg1", host),
+            GroupRefreshVerdict::ReplacementInvalid(_)
+        ));
     }
 }
