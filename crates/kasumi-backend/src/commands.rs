@@ -93,6 +93,11 @@ pub enum CommandErrorCode {
     /// against the subscription by id.
     ErrorSaveFailed,
     OutcomeUnknown,
+    /// The subscription update committed, but restarting the core onto the
+    /// judged replacement failed. The refreshed state is on disk and must be
+    /// adopted; the failure is reported distinctly, never as a fetch failure
+    /// and never as a success with no core behind it.
+    RestartFailed,
 }
 
 impl fmt::Display for CommandErrorCode {
@@ -104,6 +109,7 @@ impl fmt::Display for CommandErrorCode {
             CommandErrorCode::Superseded => "superseded",
             CommandErrorCode::ErrorSaveFailed => "error-save-failed",
             CommandErrorCode::OutcomeUnknown => "outcome-unknown",
+            CommandErrorCode::RestartFailed => "restart-failed",
         };
         write!(f, "{name}")
     }

@@ -36,6 +36,26 @@ impl CoreConfig {
     pub fn engine(&self) -> CoreEngine {
         self.plan.engine
     }
+
+    /// A stable identity for this exact build: the engine, the resolved TUN
+    /// engine, the plan and the config document, canonicalized. Two builds
+    /// with the same hash are the same artifact; a verdict recorded against
+    /// one hash must never be executed as a different build.
+    pub fn semantic_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let canonical = serde_json::json!({
+            "engine": self.engine(),
+            "tun": self.tun,
+            "plan": self.plan,
+            "config": self.config,
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        let mut out = String::with_capacity(64);
+        for b in Sha256::digest(&bytes) {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
 }
 
 /// Build the launch config for a profile. `srs_dir` is the platform's rule-set
@@ -498,6 +518,26 @@ mod tests {
         s2.fragment = true; // changes the built config
         let c = build_core_config(&p, &s2, &[], std::slice::from_ref(&p), "", HOST).unwrap();
         assert!(active_config_changed(&a, &c));
+    }
+
+    #[test]
+    fn semantic_hash_identifies_the_exact_build() {
+        let s = AdvancedSettings::default();
+        let p = parse_share_link("vless://u@e.x:443?type=tcp&security=tls&sni=s", None).unwrap();
+        let a = build_core_config(&p, &s, &[], std::slice::from_ref(&p), "", HOST).unwrap();
+        assert_eq!(a.semantic_hash().len(), 64);
+        assert_eq!(a.semantic_hash(), a.clone().semantic_hash());
+
+        let mut s2 = s.clone();
+        s2.fragment = true;
+        let c = build_core_config(&p, &s2, &[], std::slice::from_ref(&p), "", HOST).unwrap();
+        assert_ne!(a.semantic_hash(), c.semantic_hash());
+
+        // The plan's ports are part of the artifact even when the config
+        // document happens to agree.
+        let mut renamed = a.clone();
+        renamed.plan = renamed.plan.for_profile("another-profile");
+        assert_ne!(a.semantic_hash(), renamed.semantic_hash());
     }
 
     #[test]

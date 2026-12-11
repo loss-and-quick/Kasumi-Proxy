@@ -147,6 +147,182 @@ pub async fn resolve_and_write_config(
     Ok((built, id))
 }
 
+/// One exact build a restart verdict was judged against: the tuned
+/// [`CoreConfig`] itself, the typed root it runs, and the committed state
+/// revision it was built from. Installing it never re-reads saved state and
+/// never re-selects a target — a later edit is a new verdict's business, so
+/// an edit landing between verdict and execution cannot be started unjudged.
+#[derive(Debug, Clone)]
+pub struct JudgedArtifact {
+    pub config: CoreConfig,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+    pub revision: u64,
+}
+
+impl JudgedArtifact {
+    /// The semantic identity of the exact build (see
+    /// [`CoreConfig::semantic_hash`]).
+    pub fn config_hash(&self) -> String {
+        self.config.semantic_hash()
+    }
+
+    /// The exact config document text a start writes for this artifact.
+    pub fn config_text(&self) -> String {
+        serde_json::to_string_pretty(&self.config.config).unwrap_or_default()
+    }
+
+    pub fn profile_id(&self) -> Option<&str> {
+        self.root.profile_id()
+    }
+}
+
+/// What is actually running, as a lifecycle caller needs it for a verdict:
+/// the exact build the core was started with and the typed root it dials.
+#[derive(Debug, Clone)]
+pub struct RunningBaseline {
+    pub config: CoreConfig,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+}
+
+/// Build and preflight the artifact for `root` from one committed state
+/// snapshot: tune it, name its profile in the plan, and check the geo assets
+/// its config references are present — all before anything is torn down, so
+/// an invalid replacement leaves a working core and its OS proxy untouched.
+pub async fn build_judged_artifact(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    root: kasumi_core::proxy_group::ActiveTarget,
+    revision: u64,
+) -> Result<JudgedArtifact, CommandError> {
+    let profile_id = root
+        .profile_id()
+        .ok_or_else(|| err("a judged refresh artifact needs a profile root"))?;
+    let mut built = build_profile_config(platform, state, profile_id)?;
+    built.plan = built.plan.for_profile(profile_id);
+    let artifact = JudgedArtifact {
+        config: built,
+        root,
+        revision,
+    };
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()).await?;
+    Ok(artifact)
+}
+
+/// The durable half of a judged artifact whose install has not landed: which
+/// committed revision and semantic hash it binds, under which typed root,
+/// with which plan. The config document itself lives in the staged file the
+/// record is written after (see [`BackendPaths::judged_refresh_staged`]), so
+/// the record alone never carries profile material beyond what the live
+/// config file already holds.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedRecord {
+    pub revision: u64,
+    pub config_hash: String,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+    pub plan: kasumi_core::data_path_plan::DataPathPlan,
+    pub tun: TunEngine,
+}
+
+impl JudgedRecord {
+    pub fn of(artifact: &JudgedArtifact) -> Self {
+        Self {
+            revision: artifact.revision,
+            config_hash: artifact.config_hash(),
+            root: artifact.root.clone(),
+            plan: artifact.config.plan.clone(),
+            tun: artifact.config.tun,
+        }
+    }
+
+    pub fn matches(&self, artifact: &JudgedArtifact) -> bool {
+        self.revision == artifact.revision && self.config_hash == artifact.config_hash()
+    }
+}
+
+/// Persist `artifact` durably before any visible side effect: the staged
+/// config first, then the record naming it. A crash after this point recovers
+/// exactly this artifact; a failure here leaves the running core untouched.
+pub async fn write_judged_record(
+    platform: &dyn Platform,
+    artifact: &JudgedArtifact,
+) -> Result<(), CommandError> {
+    let paths = platform.paths();
+    platform
+        .write_file_atomic(
+            &paths.judged_refresh_staged(),
+            artifact.config_text().as_bytes(),
+        )
+        .await
+        .map_err(|e| err(format!("staging the judged config failed: {e}")))?;
+    let record = JudgedRecord::of(artifact);
+    let bytes = serde_json::to_vec(&record).map_err(|e| err(e.to_string()))?;
+    platform
+        .write_file_atomic(&paths.judged_refresh_record(), &bytes)
+        .await
+        .map_err(|e| err(format!("recording the judged artifact failed: {e}")))?;
+    Ok(())
+}
+
+/// Read the durable judged record, if one is owed. A file that does not
+/// parse is an error, never an invitation to install whatever is saved now.
+pub async fn read_judged_record(
+    platform: &dyn Platform,
+) -> Result<Option<JudgedRecord>, CommandError> {
+    let path = platform.paths().judged_refresh_record();
+    let Some(bytes) = platform
+        .read_file(&path)
+        .await
+        .map_err(|e| err(format!("cannot read {}: {e}", path.display())))?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| err(format!("judged refresh record is unreadable: {e}")))
+}
+
+/// Drop the durable judged record and its staged config. Missing files are
+/// not an error: clearing an already-clear record is the outcome wanted.
+pub async fn clear_judged_record(platform: &dyn Platform) {
+    let paths = platform.paths();
+    let _ = platform.remove_file(&paths.judged_refresh_record()).await;
+    let _ = platform.remove_file(&paths.judged_refresh_staged()).await;
+}
+
+/// Rebuild the artifact a record names from its staged config, verifying the
+/// staged document still hashes to the recorded semantic hash. Any mismatch
+/// fails closed — the caller must not fall back to the newest saved build.
+pub async fn load_judged_artifact(
+    platform: &dyn Platform,
+    record: &JudgedRecord,
+) -> Result<JudgedArtifact, CommandError> {
+    let path = platform.paths().judged_refresh_staged();
+    let bytes = platform
+        .read_file(&path)
+        .await
+        .map_err(|e| err(format!("cannot read {}: {e}", path.display())))?
+        .ok_or_else(|| err("the staged judged config is missing"))?;
+    let config: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| err(format!("staged judged config is not valid JSON: {e}")))?;
+    let artifact = JudgedArtifact {
+        config: CoreConfig {
+            plan: record.plan.clone(),
+            tun: record.tun,
+            config,
+        },
+        root: record.root.clone(),
+        revision: record.revision,
+    };
+    if artifact.config_hash() != record.config_hash {
+        return Err(err(
+            "staged judged config does not match its recorded hash; refusing to install it",
+        ));
+    }
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()).await?;
+    Ok(artifact)
+}
+
 // ---------- geo assets (geodat2srs) ----------
 
 pub use kasumi_core::readiness::{referenced_srs, required_geo_assets};
@@ -875,5 +1051,53 @@ mod tests {
             .await
             .unwrap();
         assert!(resolve_and_write_config(&p, None, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn judged_record_roundtrips_and_a_tampered_stage_fails_closed() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let root = kasumi_core::proxy_group::ActiveTarget::profile(id);
+        let artifact = build_judged_artifact(&p, &state, root.clone(), 7)
+            .await
+            .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+        assert!(record.matches(&artifact));
+        assert_eq!(record.root, root);
+        let loaded = load_judged_artifact(&p, &record).await.unwrap();
+        assert_eq!(loaded.config_hash(), artifact.config_hash());
+        assert_eq!(loaded.revision, 7);
+
+        // A staged document that no longer hashes to the record is refused,
+        // never silently replaced by whatever is saved now.
+        crate::fs::write_text(&p, &p.paths().judged_refresh_staged(), "{}")
+            .await
+            .unwrap();
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("hash"), "{err}");
+
+        clear_judged_record(&p).await;
+        assert!(read_judged_record(&p).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_group_root_is_refused_rather_than_fallen_back() {
+        let (p, _d) = TestPlatform::new();
+        let state = default_app_state();
+        let err = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("profile root"), "{err}");
     }
 }

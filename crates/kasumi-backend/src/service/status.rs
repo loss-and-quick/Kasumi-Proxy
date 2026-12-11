@@ -305,7 +305,7 @@ impl Service {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|r| r.profile_id.clone())
+            .and_then(|r| r.profile_id().map(str::to_owned))
     }
 
     /// Forget the last verdict (the data path went down or is being replaced). Bumps

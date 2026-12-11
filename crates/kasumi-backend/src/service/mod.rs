@@ -31,8 +31,11 @@ use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
 
+use kasumi_log::ks_warn;
+
 use self::lifecycle::{LifecycleCmd, RunningPath};
 use self::status::ProbeVerdict;
+use crate::targets::SERVICE as SERVICE_AREA;
 
 const EVENT_CHANNEL_CAP: usize = 64;
 
@@ -120,6 +123,11 @@ pub struct Service {
     /// the same revision can never consume another service's pause.
     #[cfg(test)]
     watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed on this service only (see the watermark pause): holds
+    /// a judged install at its revision guard so a test can commit an edit
+    /// in the verdict→execution gap.
+    #[cfg(test)]
+    judged_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -164,6 +172,8 @@ impl Service {
             reconcile_lock: Mutex::new(()),
             #[cfg(test)]
             watermark_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            judged_pause: std::sync::Mutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
@@ -371,6 +381,15 @@ impl Service {
         tokio::spawn(async move {
             {
                 let _g = this.serialize.lock().await;
+                // A judged refresh artifact whose install never landed is
+                // recovered first — exactly as recorded, without a fetch.
+                // Only when nothing is running does the boot auto-start apply.
+                match this.recover_judged_refresh().await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
+                    }
+                }
                 this.maybe_auto_start().await;
             }
             this.emit_status().await;

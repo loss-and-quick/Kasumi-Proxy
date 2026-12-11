@@ -143,6 +143,21 @@ impl BackendPaths {
         self.data_dir.join("app-state.lock")
     }
 
+    /// The durable record of a judged refresh artifact whose install has not
+    /// landed yet (revision + semantic hash + root + plan). Written before
+    /// any teardown so a process restart can retry exactly that artifact or
+    /// fail closed on a mismatch, never a newer saved build.
+    pub fn judged_refresh_record(&self) -> PathBuf {
+        self.data_dir.join("judged-refresh.json")
+    }
+
+    /// The staged core config of the judged artifact the record names,
+    /// written before the record so the record never points at a missing or
+    /// half-written config.
+    pub fn judged_refresh_staged(&self) -> PathBuf {
+        self.data_dir.join("judged-refresh-config.json")
+    }
+
     /// The random Happ HWID used when the device yields none; see [`crate::identity`].
     pub fn happ_device_id(&self) -> PathBuf {
         self.data_dir.join("happ-device-id")

@@ -102,6 +102,11 @@ impl Service {
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
+        // A recovery (or any start) already brought a data path up in this
+        // process: the boot start must not churn it with a fresh rebuild.
+        if self.running_config.lock().unwrap().is_some() {
+            return;
+        }
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }

@@ -14,15 +14,14 @@ use happ_sub::{MergeMode, MetaMap, RoutingAction};
 use tokio::sync::Mutex;
 
 use kasumi_core::contract::SubAppliedEvent;
-use kasumi_core::core_config::{active_config_changed, build_core_config};
-use kasumi_core::data_path_plan::HostTraits;
+use kasumi_core::core_config::active_config_changed;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
 use kasumi_core::profile::Profile;
+use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::request_identity::{
     IdentityInput, RequestClient, RequestIdentityDefaults, is_valid_hwid,
 };
-use kasumi_core::route::resolve_route;
 #[cfg(test)]
 use kasumi_core::state::BASE_GROUP_ID;
 use kasumi_core::state::{
@@ -56,7 +55,7 @@ use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::targets::SUB as AREA;
 use crate::updater::{self, LifecycleControl, now_ms};
-use kasumi_log::{ks_info, ks_warn};
+use kasumi_log::{ks_error, ks_info, ks_warn};
 
 /// One warning per outage while the saved state cannot be read.
 static STATE_READ_WARN: crate::state::OutageWarn = crate::state::OutageWarn::new();
@@ -164,10 +163,18 @@ pub(crate) async fn tick(
                 )
                 .await
                 {
-                    Ok(Some(committed)) => {
+                    Ok(Some(out)) => {
                         ks_info!(AREA, "sub-update {}: applied {count} profiles", sub.remarks);
+                        if let Some(failure) = &out.restart_failure {
+                            ks_warn!(
+                                AREA,
+                                "sub-update {}: restart onto the refreshed build failed: {failure}",
+                                sub.remarks
+                            );
+                        }
                         // The provider may have renamed it.
-                        let remarks = committed
+                        let remarks = out
+                            .committed
                             .state
                             .subscriptions
                             .iter()
@@ -300,7 +307,18 @@ pub(crate) async fn update_subscription(
             .await;
             drop(_g);
             match applied {
-                Ok(Some(committed)) => Ok(SubscriptionOutcome::Committed(committed)),
+                Ok(Some(out)) => {
+                    if let Some(failure) = out.restart_failure {
+                        // The refresh committed and is on disk; only the
+                        // automatic restart failed. Report that distinctly —
+                        // never as a fetch failure, never as plain success.
+                        return Err(CommandError {
+                            code: CommandErrorCode::RestartFailed,
+                            message: format!("subscription refreshed, but {failure}"),
+                        });
+                    }
+                    Ok(SubscriptionOutcome::Committed(out.committed))
+                }
                 Ok(None) => {
                     // Nothing was committed by this call: report the current
                     // snapshot as-is, under the write lock so the revision
@@ -817,7 +835,7 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Result<Option<crate::state::CommittedState>, CommandError> {
+) -> Result<Option<ApplyOutcome>, CommandError> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
@@ -965,81 +983,189 @@ async fn apply(
         }
     }
     // The restart verdict is judged while the write guard still proves `next`
-    // is the persisted state. Acting on it (restart/stop) waits for the release
-    // — the lifecycle path takes its own locks and must not be entered holding
-    // this one. The generic runtime reconciliation runs after the release
-    // through the one committed-state path, whose revision guard keeps a stale
+    // is the persisted state, and it binds an exact artifact to the committed
+    // revision. Acting on it (install/stop) waits for the release — the
+    // lifecycle path takes its own locks and must not be entered holding this
+    // one. The generic runtime reconciliation runs after the release through
+    // the one committed-state path, whose revision guard keeps a stale
     // completion from clearing a decision a newer save took in the gap.
     //
     // The restart is about the core, not about the selection: a switch the user
     // saved but has not started stays theirs, and a refresh that leaves the
     // running profile as it was must not interrupt it.
-    let restart_to = match lifecycle.running_profile_id().await {
-        Some(running_id) => {
-            // Where the profile the core dials points after the refresh: the same map
-            // that renames this subscription's re-created profiles, so an equivalent
-            // fetch moves the core to the replacement instead of leaving it on an id
-            // that is gone.
-            let next_id = refreshed
-                .get(&running_id)
-                .cloned()
-                .unwrap_or_else(|| Some(running_id.clone()))
-                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
-            // A replacement under a new id is a restart even when the build is
-            // identical — the core has to be started from the profile that now stands
-            // for it — unless that profile is the selection, which the status hands
-            // the running core to without a reconnect.
-            let moved = next_id.as_deref() != Some(running_id.as_str())
-                && current.active_id.as_deref() != Some(running_id.as_str());
-            if moved
-                || config_changed(
-                    &current,
-                    &running_id,
-                    &next,
-                    next_id.as_deref(),
-                    platform.host_traits(),
-                )
-            {
-                Some(next_id)
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
+    let verdict = judge_refresh(
+        platform,
+        lifecycle,
+        &current,
+        &next,
+        &refreshed,
+        committed.revision,
+    )
+    .await;
+    #[cfg(test)]
+    pause_after_verdict(&sub.id).await;
     drop(write);
     lifecycle.reconcile_committed(&committed).await;
-    if let Some(next_id) = restart_to {
-        let _ = match &next_id {
-            Some(id) => lifecycle.restart(Some(id.clone())).await,
-            None => lifecycle.stop().await,
-        };
+    let mut restart_failure = None;
+    match verdict {
+        RefreshVerdict::Nothing => {}
+        RefreshVerdict::Invalid(message) => {
+            // The replacement never built: the working core and OS proxy stay
+            // untouched and `pending_restart` (from reconciliation) keeps the
+            // restart owed. Surfaced, never reported as a clean refresh.
+            restart_failure = Some(format!(
+                "the refreshed build is invalid and the running core was kept: {message}"
+            ));
+        }
+        RefreshVerdict::Stop => {
+            if let Err(e) = lifecycle.stop().await {
+                restart_failure = Some(format!(
+                    "stopping the core whose profile the refresh removed failed: {e}"
+                ));
+            }
+        }
+        RefreshVerdict::Install(artifact) => {
+            if let Err(e) = lifecycle.install_judged(artifact).await {
+                ks_error!(AREA, "subscription refresh restart failed: {e}");
+                restart_failure = Some(format!("restarting onto the refreshed build failed: {e}"));
+            }
+        }
     }
-    Ok(Some(committed))
+    Ok(Some(ApplyOutcome {
+        committed,
+        restart_failure,
+    }))
 }
 
-/// Rebuild the active profile's config before/after the update and report whether
-/// it differs — an unchanged re-fetch must not churn the connection.
-fn config_changed(
+/// What one committed refresh decided about the running core.
+enum RefreshVerdict {
+    Nothing,
+    /// The replacement does not build; keep the running core and pend the restart.
+    Invalid(String),
+    /// The running profile is gone from the refreshed state; stop the core.
+    Stop,
+    /// Install exactly this judged artifact.
+    Install(crate::lifecycle::JudgedArtifact),
+}
+
+/// Judge a committed refresh against the build that actually runs.
+///
+/// The proposed replacement is built and preflighted from the committed
+/// `next` snapshot and bound to its revision. It is installed only when it
+/// differs from the running baseline *and* this fetch introduced the
+/// difference (or a durable judged record already owes exactly this
+/// artifact): a fetch-only difference that already runs restarts nothing,
+/// and an unrelated pending edit is never applied by a refresh.
+async fn judge_refresh(
+    platform: &dyn Platform,
+    lifecycle: &dyn LifecycleControl,
     prev: &AppState,
-    prev_id: &str,
     next: &AppState,
-    next_id: Option<&str>,
-    host: HostTraits,
-) -> bool {
-    let old = prev.profiles.iter().find(|p| p.meta().id == prev_id);
-    let new = next_id.and_then(|id| next.profiles.iter().find(|p| p.meta().id == id));
-    let (Some(old), Some(new)) = (old, new) else {
-        return true; // can't compare → restart to be safe
+    refreshed: &HashMap<String, Option<String>>,
+    revision: u64,
+) -> RefreshVerdict {
+    let Some(running_id) = lifecycle.running_profile_id().await else {
+        return RefreshVerdict::Nothing;
     };
-    let prev_rules = resolve_route(prev, old);
-    let next_rules = resolve_route(next, new);
-    let prev_cfg = build_core_config(old, &prev.settings, &prev_rules, &prev.profiles, "", host);
-    let next_cfg = build_core_config(new, &next.settings, &next_rules, &next.profiles, "", host);
-    match (prev_cfg, next_cfg) {
-        (Ok(a), Ok(b)) => active_config_changed(&a, &b),
-        _ => true, // a build failed → don't risk leaving a stale config
+    // Where the profile the core dials points after the refresh: the same map
+    // that renames this subscription's re-created profiles, so an equivalent
+    // fetch moves the core to the replacement instead of leaving it on an id
+    // that is gone.
+    let next_id = refreshed
+        .get(&running_id)
+        .cloned()
+        .unwrap_or_else(|| Some(running_id.clone()))
+        .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+    let Some(next_id) = next_id else {
+        return RefreshVerdict::Stop;
+    };
+    // A replacement under a new id is a restart even when the build is
+    // identical — the core has to be started from the profile that now stands
+    // for it — unless that profile is the selection, which the status hands
+    // the running core to without a reconnect.
+    let moved = next_id != running_id && prev.active_id.as_deref() != Some(running_id.as_str());
+    let artifact = match crate::lifecycle::build_judged_artifact(
+        platform,
+        next,
+        ActiveTarget::profile(next_id.clone()),
+        revision,
+    )
+    .await
+    {
+        Ok(artifact) => artifact,
+        Err(e) => return RefreshVerdict::Invalid(e.message),
+    };
+    let fetch_changed = match crate::commands::build_profile_config(platform, prev, &running_id) {
+        Ok(prev_cfg) => active_config_changed(&prev_cfg, &artifact.config),
+        // The previous saved build no longer builds: treat as changed so the
+        // verdict follows the running comparison instead of stalling.
+        Err(_) => true,
+    };
+    let running_differs = match lifecycle.running_baseline().await {
+        Some(baseline) => active_config_changed(&baseline.config, &artifact.config),
+        None => fetch_changed,
+    };
+    let retry_owed = crate::lifecycle::read_judged_record(platform)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.config_hash == artifact.config_hash());
+    if moved || (running_differs && (fetch_changed || retry_owed)) {
+        RefreshVerdict::Install(artifact)
+    } else {
+        RefreshVerdict::Nothing
     }
+}
+
+/// What an apply committed, plus the automatic restart's outcome: a failed
+/// restart is a distinct runtime failure alongside the committed snapshot
+/// (the refreshed state is on disk either way), never a fetch failure.
+#[derive(Debug)]
+pub(crate) struct ApplyOutcome {
+    pub(crate) committed: crate::state::CommittedState,
+    restart_failure: Option<String>,
+}
+
+impl std::ops::Deref for ApplyOutcome {
+    type Target = crate::state::CommittedState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.committed
+    }
+}
+
+/// Test seam: hold an apply right after its verdict, so a test can commit a
+/// concurrent edit in the verdict→execution gap and observe the install
+/// refuse the stale artifact instead of starting it.
+#[cfg(test)]
+pub(crate) struct VerdictPause {
+    pub sub_id: String,
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(crate) static VERDICT_PAUSE: std::sync::Mutex<Option<VerdictPause>> =
+    std::sync::Mutex::new(None);
+
+/// Serializes the tests that arm [`VERDICT_PAUSE`], as with the other seams.
+#[cfg(test)]
+pub(crate) static VERDICT_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+async fn pause_after_verdict(sub_id: &str) {
+    let pause = {
+        let mut armed = VERDICT_PAUSE.lock().unwrap();
+        match armed.as_ref() {
+            Some(p) if p.sub_id == sub_id => armed.take(),
+            _ => None,
+        }
+    };
+    let Some(pause) = pause else {
+        return;
+    };
+    let _ = pause.reached.send(());
+    let _ = pause.release.await;
 }
 
 async fn record_error(
@@ -1191,6 +1317,14 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         /// The profile the core is dialing, as the real service knows it.
         running: Option<String>,
+        /// The exact build that core was started with, when a test sets one.
+        baseline: Option<crate::lifecycle::RunningBaseline>,
+        /// A platform (usually a sibling over the same dir) for the revision
+        /// guard a real judged install runs.
+        platform: Option<TestPlatform>,
+        /// `(revision, config hash)` of every artifact actually installed.
+        installed: StdMutex<Vec<(u64, String)>>,
+        fail_install: bool,
     }
 
     impl RecordingLifecycle {
@@ -1198,6 +1332,10 @@ mod tests {
             Self {
                 calls: StdMutex::new(vec![]),
                 running: None,
+                baseline: None,
+                platform: None,
+                installed: StdMutex::new(vec![]),
+                fail_install: false,
             }
         }
 
@@ -1207,6 +1345,16 @@ mod tests {
                 running: Some(id.into()),
                 ..Self::new()
             }
+        }
+
+        fn with_baseline(mut self, baseline: crate::lifecycle::RunningBaseline) -> Self {
+            self.baseline = Some(baseline);
+            self
+        }
+
+        fn with_platform(mut self, platform: TestPlatform) -> Self {
+            self.platform = Some(platform);
+            self
         }
     }
 
@@ -1230,6 +1378,40 @@ mod tests {
         }
         async fn running_profile_id(&self) -> Option<String> {
             self.running.clone()
+        }
+        async fn running_baseline(&self) -> Option<crate::lifecycle::RunningBaseline> {
+            self.baseline.clone()
+        }
+        async fn install_judged(
+            &self,
+            artifact: crate::lifecycle::JudgedArtifact,
+        ) -> Result<(), String> {
+            if let Some(platform) = &self.platform {
+                let snapshot = crate::state::try_read_state_snapshot(platform)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "app-state not found".to_string())?;
+                if snapshot.revision != artifact.revision {
+                    self.calls.lock().unwrap().push(format!(
+                        "install-stale:{}!={}",
+                        snapshot.revision, artifact.revision
+                    ));
+                    return Err(format!(
+                        "saved state advanced to revision {} past the judged revision {}",
+                        snapshot.revision, artifact.revision
+                    ));
+                }
+            }
+            if self.fail_install {
+                return Err("install failed".into());
+            }
+            self.installed
+                .lock()
+                .unwrap()
+                .push((artifact.revision, artifact.config_hash()));
+            let id = artifact.profile_id().map(str::to_owned);
+            self.calls.lock().unwrap().push(format!("restart:{id:?}"));
+            Ok(())
         }
         async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
             let active = committed.state.active_id.as_deref().unwrap_or("-");
@@ -1400,6 +1582,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
 
         // The core keeps dialing `running`: the saved switch stays the user's.
@@ -1460,6 +1643,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
 
         // The restart names the profile the core dials, not the saved one.
@@ -1550,6 +1734,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
 
         // The running profile's replacement is started, not stopped.
@@ -1598,6 +1783,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply returns the new state")
+        .committed
         .state;
         assert_eq!(next.subscriptions[0].count, 1);
 
@@ -2908,6 +3094,7 @@ mod tests {
         .await
         .unwrap()
         .expect("first apply succeeds")
+        .committed
         .state;
         assert_eq!(after_first.profiles.len(), 1);
         assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
@@ -2930,6 +3117,7 @@ mod tests {
         .await
         .unwrap()
         .expect("second apply succeeds")
+        .committed
         .state;
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
@@ -2975,6 +3163,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         assert_eq!(
             after
@@ -3135,6 +3324,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .expect("apply succeeds")
+            .committed
             .state;
         assert_eq!(
             applied.settings.app_log_level,
@@ -3487,6 +3677,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let chained = after
             .profiles
@@ -3534,6 +3725,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
 
         let wasm = kasumi_wasm::dispatch_json_str(
@@ -3631,6 +3823,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
@@ -3677,6 +3870,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let ids: Vec<&str> = after
             .profiles
@@ -3722,6 +3916,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let manual0 = next0
             .profiles
@@ -3750,6 +3945,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let manual1 = next1
             .profiles
@@ -3782,6 +3978,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let manual2 = next2
             .profiles
@@ -3814,6 +4011,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .committed
         .state;
         let manual3 = next3
             .profiles
@@ -3919,5 +4117,329 @@ mod tests {
             !meta.contains_key("s1"),
             "sub-meta must not be written: {meta:?}"
         );
+    }
+
+    /// Seed one subscription with one active profile dialing at `port`, and
+    /// return the profile id.
+    async fn seed_running_profile(p: &TestPlatform, port: u16) -> String {
+        let mut profile = crate::testutil::vless_at(port);
+        profile.meta_mut().id = "p1".into();
+        profile.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![profile];
+        state.active_id = Some("p1".into());
+        seed_app_state(p, &state).await.unwrap();
+        "p1".into()
+    }
+
+    /// The baseline a core started from `state`'s profile `id` would carry.
+    async fn baseline_for(
+        p: &TestPlatform,
+        state: &AppState,
+        id: &str,
+    ) -> crate::lifecycle::RunningBaseline {
+        let artifact =
+            crate::lifecycle::build_judged_artifact(p, state, ActiveTarget::profile(id), 0)
+                .await
+                .unwrap();
+        crate::lifecycle::RunningBaseline {
+            config: artifact.config,
+            root: ActiveTarget::profile(id),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ports_edit_in_the_verdict_gap_aborts_the_install() {
+        let _serial = VERDICT_PAUSE_TESTS.lock().await;
+        let (p, _d) = TestPlatform::new();
+        // A subscription id no other test applies under: the verdict seam is
+        // process-global, so a parallel apply must never consume this pause.
+        let id = "p1".to_string();
+        let mut profile = crate::testutil::vless_at(443);
+        profile.meta_mut().id = id.clone();
+        profile.meta_mut().sub_id = Some("gap-sub".into());
+        let mut seed = default_app_state();
+        seed.subscriptions = vec![sub("gap-sub", "u")];
+        seed.profiles = vec![profile];
+        seed.active_id = Some(id.clone());
+        seed_app_state(&p, &seed).await.unwrap();
+        let stored = sub("gap-sub", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline = baseline_for(&p, &seeded, &id).await;
+
+        let lc = Arc::new(
+            RecordingLifecycle::running(&id)
+                .with_baseline(baseline)
+                .with_platform(p.sibling()),
+        );
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("gap-sub".into());
+
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *VERDICT_PAUSE.lock().unwrap() = Some(VerdictPause {
+            sub_id: "gap-sub".into(),
+            reached,
+            release: release_rx,
+        });
+        let task = {
+            let platform = p.sibling();
+            let state_write = Arc::new(StateWriteLock::new());
+            let lc = Arc::clone(&lc);
+            tokio::spawn(async move {
+                apply(
+                    &platform,
+                    &*lc,
+                    &state_write,
+                    &stored,
+                    vec![fetched],
+                    None,
+                    false,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+            .await
+            .expect("apply reaches the verdict seam")
+            .unwrap();
+
+        // A concurrent settings edit lands after the verdict, before execution.
+        let mut edited = read_app_state_or_skip(&p).await.unwrap();
+        edited.settings.local_socks_port = Some(21080);
+        seed_app_state(&p, &edited).await.unwrap();
+        drop(release);
+
+        let out = task
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("apply still commits the refresh");
+        let failure = out.restart_failure.expect("stale install is surfaced");
+        assert!(
+            failure.contains("advanced"),
+            "revision mismatch must abort loudly: {failure}"
+        );
+        assert!(
+            lc.installed.lock().unwrap().is_empty(),
+            "the unjudged build must never install"
+        );
+        assert!(
+            lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("install-stale:")),
+            "{:?}",
+            lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetch_matching_the_running_build_restarts_nothing() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+
+        // The core already runs the build this fetch produces (its port
+        // change was saved and started earlier): saved-vs-saved differs,
+        // running-vs-proposed does not, so there is no churn.
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let mut already = read_app_state_or_skip(&p).await.unwrap();
+        already.profiles = vec![fetched.clone()];
+        let baseline = baseline_for(&p, &already, &id).await;
+
+        let lc = RecordingLifecycle::running(&id)
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+        assert!(lc.installed.lock().unwrap().is_empty());
+        assert!(
+            !lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("restart:")),
+            "{:?}",
+            lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_restart_installs_exactly_the_judged_artifact() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline = baseline_for(&p, &seeded, &id).await;
+
+        let lc = RecordingLifecycle::running(&id)
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+
+        let installed = lc.installed.lock().unwrap().clone();
+        assert_eq!(installed.len(), 1, "one judged install: {installed:?}");
+        assert_eq!(installed[0].0, out.revision);
+        // The installed hash is the semantic hash of the build the committed
+        // state produces — the exact artifact, not a later rebuild.
+        let committed = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = crate::lifecycle::build_judged_artifact(
+            &p,
+            &committed.state,
+            ActiveTarget::profile(&id),
+            committed.revision,
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed[0].1, expected.config_hash());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_replacement_keeps_the_running_core() {
+        let (p, _d) = TestPlatform::new();
+        // The refreshed build references a geo asset this host does not
+        // have, so preflight rejects it before any teardown.
+        let id = "p1".to_string();
+        let mut profile = crate::testutil::vless_at(443);
+        profile.meta_mut().id = id.clone();
+        profile.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![profile];
+        state.active_id = Some(id.clone());
+        state.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
+        let rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "geo rule".into(),
+            enabled: true,
+            outbound_tag: "direct".into(),
+            target: None,
+            domain: Some(vec!["geosite:ru".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        seed_app_state(&p, &state).await.unwrap();
+        let stored = sub("s1", "u");
+
+        let lc = RecordingLifecycle::running(&id).with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("the refresh itself commits");
+        let failure = out.restart_failure.expect("invalid build is surfaced");
+        assert!(failure.contains("invalid"), "{failure}");
+        assert!(lc.installed.lock().unwrap().is_empty());
+        assert!(
+            !lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "stop" || c.starts_with("restart:")),
+            "the old core is never touched: {:?}",
+            lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_restart_failure_returns_the_committed_state() {
+        let (p, _d) = TestPlatform::new();
+        let (base, _requests) = serve(vec![
+            reality("a1.sni.example.com", "aaaa", 443),
+            reality("a1.sni.example.com", "aaaa", 8443),
+        ])
+        .await;
+        let mut state = default_app_state();
+        state.subscriptions = vec![Subscription {
+            allow_provider_configs: true,
+            ..sub("s1", &format!("{base}/s"))
+        }];
+        seed_app_state(&p, &state).await.unwrap();
+        let mut state = update(&p).await;
+        let running = state.profiles[0].meta().id.clone();
+        state.active_id = Some(running.clone());
+        seed_app_state(&p, &state).await.unwrap();
+
+        let mut lc = RecordingLifecycle::running(&running).with_platform(p.sibling());
+        lc.fail_install = true;
+        let err = update_subscription(
+            &p,
+            &lc,
+            &Mutex::new(()),
+            &StateWriteLock::new(),
+            &jar(),
+            "s1",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, CommandErrorCode::RestartFailed, "{err}");
+
+        // The committed refresh is on disk and adoptable; nothing was
+        // recorded against the subscription as a fetch failure.
+        let after = read_app_state_or_skip(&p).await.unwrap();
+        assert_ne!(after, state, "the refresh committed");
+        let sub = after.subscriptions.iter().find(|s| s.id == "s1").unwrap();
+        assert!(sub.last_error.is_none(), "{sub:?}");
+        assert!(lc.installed.lock().unwrap().is_empty());
     }
 }
