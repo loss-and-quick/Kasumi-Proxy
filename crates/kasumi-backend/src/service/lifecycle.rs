@@ -25,6 +25,10 @@ pub(super) enum LifecycleCmd {
     Start(Option<String>),
     Stop,
     Restart(Option<String>),
+    /// Restart one named proxy group as the root, whatever the saved
+    /// selection currently is (a subscription-refresh verdict judged for
+    /// that group must not be retargeted by an edit landing in the gap).
+    RestartGroup(String),
     ReloadAppFilter,
 }
 
@@ -89,125 +93,16 @@ impl Service {
         let verb = match &cmd {
             LifecycleCmd::Start(_) => "start",
             LifecycleCmd::Stop => "stop",
-            LifecycleCmd::Restart(_) => "restart",
+            LifecycleCmd::Restart(_) | LifecycleCmd::RestartGroup(_) => "restart",
             LifecycleCmd::ReloadAppFilter => "reload-app-filter",
         };
         ks_info!(AREA, "{verb} requested");
         match cmd {
             LifecycleCmd::Start(id) | LifecycleCmd::Restart(id) => {
-                {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    // Clear any previously-set OS proxy before tearing down the old
-                    // data path so a failed stop or config build never leaves the OS
-                    // pointed at a dead port.
-                    if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(SERVICE_AREA, "OS proxy clear before start failed: {e}");
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                }
-                self.platform
-                    .stop_data_path(StopDataPath {
-                        keep_service_state: true,
-                    })
-                    .await
-                    .map_err(|e| err(e.to_string()))?;
-                // Nothing runs until the new start lands, so nothing can be stale:
-                // an edit made just before (a profile switch) or during this start
-                // must not raise "restart to apply" over the restart itself.
-                self.note_data_path_stopped();
-                let (built, root) = match resolve_and_write_config(
-                    &*self.platform,
-                    id.as_deref(),
-                    Some(&self.state_write),
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // blocked stays true: the OS proxy is already cleared and no
-                        // data path is running.
-                        return Err(e);
-                    }
-                };
-                ks_info!(
-                    AREA,
-                    "{verb}: root={root:?} mode={:?} engine={:?}",
-                    built.plan.mode,
-                    built.plan.engine,
-                );
-                if let Err(e) = self.platform.start_data_path(&built.plan).await {
-                    ks_error!(AREA, "{verb} failed: {e}");
-                    // A failed bring-up must not leave a previously-set OS proxy
-                    // pointing at a dead port.
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    if let Err(clear_err) = self.platform.clear_os_proxy().await {
-                        ks_warn!(
-                            SERVICE_AREA,
-                            "OS proxy clear after failed start failed: {clear_err}"
-                        );
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                    drop(blocked);
-                    self.note_data_path_stopped();
-                    // A typed cause survives the platform boundary: the code is what
-                    // tells a retrying caller this was the document, not the start.
-                    return Err(match e.downcast::<StateReadError>() {
-                        Ok(state_err) => crate::commands::state_error(state_err),
-                        Err(other) => err(other.to_string()),
-                    });
-                }
-                // With the data-path up, align the OS proxy with the mode (set for
-                // system/pac, cleared otherwise — covers mode switches).
-                let os_proxy_applied = {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = false;
-                    // Supersede live actions captured for the replaced data path.
-                    self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
-                    let os_proxy_applied = match self
-                        .platform
-                        .set_os_proxy(built.plan.mode, &built.plan)
-                        .await
-                    {
-                        Ok(()) => true,
-                        Err(e) => {
-                            ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
-                            false
-                        }
-                    };
-                    let applied_mode = built.plan.mode;
-                    // Publish baseline and validity while still holding `os_proxy_blocked`
-                    // so a concurrent live action cannot observe/publish a newer invalid
-                    // state that this earlier start result would overwrite.
-                    self.note_data_path_started(built, root);
-                    if os_proxy_applied {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    } else {
-                        // The new apply failed. It may have written some OS settings before
-                        // failing, so the live OS state is unknown. Keep `applied_mode` as the
-                        // baseline so a later selection of another mode re-applies (including a
-                        // clear for ProxyOnly).
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                        if applied_mode != ProxyMode::ProxyOnly {
-                            self.pending_restart.store(true, Ordering::SeqCst);
-                        } else {
-                            // ProxyOnly means "no OS proxy", which matches the cleared state.
-                            self.pending_restart.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    drop(blocked);
-                    os_proxy_applied
-                };
-                if os_proxy_applied {
-                    self.settle_pending_restart().await;
-                }
-                ks_info!(AREA, "{verb} complete");
-                Ok(())
+                self.start_data_path(id.as_deref(), None, verb).await
+            }
+            LifecycleCmd::RestartGroup(group_id) => {
+                self.start_data_path(None, Some(&group_id), verb).await
             }
             LifecycleCmd::Stop => {
                 {
@@ -241,6 +136,125 @@ impl Service {
                 Box::pin(self.run_lifecycle(LifecycleCmd::Restart(None))).await
             }
         }
+    }
+
+    /// Build and preflight the replacement config first, and only then tear
+    /// down the running data path: a build that fails (a refresh left the
+    /// target unbuildable) leaves the working core running untouched instead\n    /// of stopping it into a failed start.
+    async fn start_data_path(
+        &self,
+        profile_id: Option<&str>,
+        forced_group: Option<&str>,
+        verb: &str,
+    ) -> Result<(), CommandError> {
+        let (built, root) = resolve_and_write_config(
+            &*self.platform,
+            profile_id,
+            forced_group,
+            Some(&self.state_write),
+        )
+        .await?;
+        {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            // Clear any previously-set OS proxy before tearing down the old
+            // data path so a failed stop never leaves the OS pointed at a
+            // dead port. (A failed build above never reaches here: the old
+            // core and its OS proxy both stay as they were.)
+            if let Err(e) = self.platform.clear_os_proxy().await {
+                ks_warn!(SERVICE_AREA, "OS proxy clear before start failed: {e}");
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+        }
+        self.platform
+            .stop_data_path(StopDataPath {
+                keep_service_state: true,
+            })
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        // Nothing runs until the new start lands, so nothing can be stale:
+        // an edit made just before (a profile switch) or during this start
+        // must not raise "restart to apply" over the restart itself.
+        self.note_data_path_stopped();
+
+        ks_info!(
+            AREA,
+            "{verb}: root={root:?} mode={:?} engine={:?}",
+            built.plan.mode,
+            built.plan.engine,
+        );
+        if let Err(e) = self.platform.start_data_path(&built.plan).await {
+            ks_error!(AREA, "{verb} failed: {e}");
+            // A failed bring-up must not leave a previously-set OS proxy
+            // pointing at a dead port.
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "OS proxy clear after failed start failed: {clear_err}"
+                );
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+            drop(blocked);
+            self.note_data_path_stopped();
+            // A typed cause survives the platform boundary: the code is what
+            // tells a retrying caller this was the document, not the start.
+            return Err(match e.downcast::<StateReadError>() {
+                Ok(state_err) => crate::commands::state_error(state_err),
+                Err(other) => err(other.to_string()),
+            });
+        }
+        // With the data-path up, align the OS proxy with the mode (set for
+        // system/pac, cleared otherwise — covers mode switches).
+        let os_proxy_applied = {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = false;
+            // Supersede live actions captured for the replaced data path.
+            self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
+            let os_proxy_applied = match self
+                .platform
+                .set_os_proxy(built.plan.mode, &built.plan)
+                .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
+                    false
+                }
+            };
+            let applied_mode = built.plan.mode;
+            // Publish baseline and validity while still holding `os_proxy_blocked`
+            // so a concurrent live action cannot observe/publish a newer invalid
+            // state that this earlier start result would overwrite.
+            self.note_data_path_started(built, root);
+            if os_proxy_applied {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            } else {
+                // The new apply failed. It may have written some OS settings before
+                // failing, so the live OS state is unknown. Keep `applied_mode` as the
+                // baseline so a later selection of another mode re-applies (including a
+                // clear for ProxyOnly).
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+                if applied_mode != ProxyMode::ProxyOnly {
+                    self.pending_restart.store(true, Ordering::SeqCst);
+                } else {
+                    // ProxyOnly means "no OS proxy", which matches the cleared state.
+                    self.pending_restart.store(false, Ordering::SeqCst);
+                }
+            }
+            drop(blocked);
+            os_proxy_applied
+        };
+        if os_proxy_applied {
+            self.settle_pending_restart().await;
+        }
+        ks_info!(AREA, "{verb} complete");
+        Ok(())
     }
 
     async fn data_path_up(&self) -> bool {
@@ -531,6 +545,11 @@ impl LifecycleControl for Service {
     }
     async fn running_group_id(&self) -> Option<String> {
         Service::running_group_id(self)
+    }
+    async fn restart_group(&self, group_id: &str) -> Result<(), String> {
+        self.run_lifecycle(LifecycleCmd::RestartGroup(group_id.to_string()))
+            .await
+            .map_err(|e| e.message)
     }
     async fn note_assets_changed(&self) {
         if !self.assets_stale.swap(true, Ordering::SeqCst) {

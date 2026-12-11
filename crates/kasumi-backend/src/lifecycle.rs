@@ -19,7 +19,9 @@ use kasumi_core::singbox_config::build_singbox_bridge_config;
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config, build_state_config, err, state_error};
+use crate::commands::{
+    CommandError, build_group_config, build_profile_config, build_state_config, err, state_error,
+};
 use crate::fs::{
     create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
     write_text,
@@ -139,6 +141,7 @@ impl RunningRoot {
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
+    forced_group: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, RunningRoot), CommandError> {
     let paths = platform.paths();
@@ -148,30 +151,36 @@ pub async fn resolve_and_write_config(
     }
     .map_err(state_error)?
     .ok_or_else(|| err("app-state not found"))?;
-    let id = profile_id
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| state.active_id.clone())
-        .unwrap_or_default();
+    let id = if forced_group.is_some() {
+        String::new()
+    } else {
+        profile_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| state.active_id.clone())
+            .unwrap_or_default()
+    };
     // No profile id means the active target is a proxy group: build it from
     // the state with no profile override (the group has no single profile
-    // for the plan to name; per-group runtime status is a later stage).
-    let group_id = if id.is_empty() {
-        match &state.active_target {
+    // for the plan to name; per-group runtime status is a later stage). A
+    // forced group (a judged refresh restart) builds that group whatever the
+    // saved selection now is.
+    let group_id: Option<String> = match forced_group {
+        Some(id) => Some(id.to_string()),
+        None if id.is_empty() => match &state.active_target {
             Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) => Some(id.clone()),
             _ => None,
-        }
-    } else {
-        None
+        },
+        None => None,
     };
     let root = match &group_id {
         Some(id) => RunningRoot::ProxyGroup(id.clone()),
         None => RunningRoot::Profile(id.clone()),
     };
-    let built = if group_id.is_some() {
-        build_state_config(platform, &state, None)?
-    } else {
-        build_profile_config(platform, &state, &id)?
+    let built = match &group_id {
+        Some(gid) if forced_group.is_some() => build_group_config(platform, &state, gid)?,
+        Some(_) => build_state_config(platform, &state, None)?,
+        None => build_profile_config(platform, &state, &id)?,
     };
     // The plan names the profile it runs, so the shell records it with the data path
     // and a later process can tell what the core dials. A group root names no
@@ -694,7 +703,9 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None, None)
+            .await
+            .unwrap_err();
         assert!(err.message.contains("not valid JSON"), "{err}");
         assert!(!err.message.contains("app-state not found"), "{err}");
     }
@@ -738,7 +749,9 @@ mod tests {
             .unwrap();
 
         // No explicit id → uses active_id.
-        let (built, built_id) = resolve_and_write_config(&p, None, None).await.unwrap();
+        let (built, built_id) = resolve_and_write_config(&p, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(built_id.profile_id(), Some(id.as_str()));
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
@@ -917,13 +930,15 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_and_write_config(&p, None, None).await.unwrap_err();
+        let err = resolve_and_write_config(&p, None, None, None)
+            .await
+            .unwrap_err();
         assert!(err.message.contains("geosite.dat"));
 
         // If the geo file exists, it succeeds.
         tokio::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo")
             .await
             .unwrap();
-        assert!(resolve_and_write_config(&p, None, None).await.is_ok());
+        assert!(resolve_and_write_config(&p, None, None, None).await.is_ok());
     }
 }

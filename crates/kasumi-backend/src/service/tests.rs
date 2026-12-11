@@ -317,6 +317,49 @@ async fn starting_a_group_root_records_a_group_running_root() {
         .unwrap();
     assert!(cfg.contains("\"balancers\""), "{cfg}");
     assert!(cfg.contains("group:pg1"), "{cfg}");
+    // A known group root's probe verdict is nobody's profile: even after the
+    // saved selection moves to profile `b`, diagnostics started against the
+    // running group must not be attributed to it.
+    assert_eq!(svc.probed_profile().await, None);
+}
+
+/// The saved state after a subscription refresh broke the active profile's
+/// build: a restart must fail its preflight build before any teardown, so
+/// the previously started core keeps running untouched.
+#[tokio::test]
+async fn a_failed_replacement_build_leaves_the_running_core_untouched() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    // Break the saved active profile's build (a custom config that is not
+    // JSON) and restart: the build fails before clear/stop are reached.
+    let bad: kasumi_core::profile::Profile = serde_json::from_value(serde_json::json!({
+        "protocol": "custom",
+        "meta": { "id": "bad", "remarks": "Bad", "groupId": "g-main" },
+        "raw": "{not json",
+    }))
+    .unwrap();
+    let mut broken = default_app_state();
+    broken.profiles = vec![bad];
+    broken.active_id = Some("bad".into());
+    crate::state::seed_app_state(&*platform, &broken)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    let r = svc.dispatch(Command::Restart { profile_id: None }).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(platform.running.load(Ordering::SeqCst));
+    assert!(
+        platform.calls.lock().unwrap().is_empty(),
+        "teardown calls: {:?}",
+        platform.calls.lock().unwrap()
+    );
 }
 
 /// The lifecycle calls a running data-path gets for one uplink change.

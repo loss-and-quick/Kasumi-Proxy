@@ -283,12 +283,13 @@ impl Service {
 
     /// The profile a probe started now measures: the one this process started the
     /// running core with, else (a core still coming up, or one that outlived the
-    /// process that started it) the saved active one.
-    async fn probed_profile(&self) -> Option<String> {
-        match self.running_profile_id() {
-            Some(id) => Some(id),
-            // The verdict then names no profile, which status reads as "says nothing
-            // about the active one" — the conservative answer, not a guessed profile.
+    /// process that started it) the saved active one. A known group root names
+    /// no profile: its probe verdict must not be attributed to whatever profile
+    /// the saved selection happens to name instead.
+    pub(super) async fn probed_profile(&self) -> Option<String> {
+        let running = self.running_config.lock().unwrap().clone();
+        match &running {
+            Some(path) => path.profile_id().map(str::to_owned),
             None => match self.cached_state_shell().await {
                 Ok(state) => state.and_then(|s| s.active_id),
                 Err(e) => {

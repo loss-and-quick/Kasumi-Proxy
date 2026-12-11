@@ -52,6 +52,15 @@ pub trait LifecycleControl: Send + Sync {
     async fn running_group_id(&self) -> Option<String> {
         None
     }
+    /// Restart one named proxy group as the root, whatever the saved
+    /// selection now is. Used when a refresh verdict was judged for that
+    /// group: an edit landing between verdict and restart must not retarget
+    /// the restart at a different active target.
+    async fn restart_group(&self, group_id: &str) -> Result<(), String> {
+        Err(format!(
+            "restarting proxy group {group_id} is not supported by this lifecycle"
+        ))
+    }
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

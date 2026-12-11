@@ -496,32 +496,73 @@ pub(crate) fn build_state_config(
     state: &AppState,
     profile_override: Option<&str>,
 ) -> Result<CoreConfig, CommandError> {
-    let paths = platform.paths();
+    build_with_tune(
+        platform,
+        state,
+        profile_override,
+        None,
+        kasumi_core::core_config::build_core_config_for_state(
+            state,
+            profile_override,
+            platform.paths().srs_dir.to_str().unwrap_or(""),
+            platform.host_traits(),
+        ),
+    )
+}
+
+/// Build the launch config for one named proxy group as the root, whatever
+/// the saved selection is (forced group restart after a subscription refresh).
+pub(crate) fn build_group_config(
+    platform: &dyn Platform,
+    state: &AppState,
+    group_id: &str,
+) -> Result<CoreConfig, CommandError> {
+    build_with_tune(
+        platform,
+        state,
+        None,
+        Some(group_id),
+        kasumi_core::core_config::build_core_config_for_group(
+            state,
+            group_id,
+            platform.paths().srs_dir.to_str().unwrap_or(""),
+            platform.host_traits(),
+        ),
+    )
+}
+
+/// Refuse unavailable protocols over the launch root and every reachable
+/// group member (and their chains), then tune the built config. Only
+/// reachable groups are checked — an unrelated group never blocks a launch.
+fn build_with_tune(
+    platform: &dyn Platform,
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+    built: Result<CoreConfig, String>,
+) -> Result<CoreConfig, CommandError> {
     let profiles = &state.profiles;
+    let unavailable = platform.unavailable_protocols();
     if let Some(id) = profile_override {
         let profile = profiles
             .iter()
             .find(|p| p.meta().id == id)
             .ok_or_else(|| err(format!("profile not found: {id}")))?;
-        kasumi_core::readiness::refuse_unavailable(
-            profile,
-            profiles,
-            platform.unavailable_protocols(),
-        )
-        .map_err(err)?;
+        kasumi_core::readiness::refuse_unavailable(profile, profiles, unavailable).map_err(err)?;
     }
-    let srs_dir = paths.srs_dir.to_str().unwrap_or("");
-    let settings = &state.settings;
-    let host = platform.host_traits();
-    // The plan normalizes the proxy mode for the host, so a non-tun mode restored
-    // from a desktop backup still builds the tun an Android data path needs.
-    let mut built = kasumi_core::core_config::build_core_config_for_state(
+    let members = kasumi_core::core_config::reachable_group_member_profiles(
         state,
         profile_override,
-        srs_dir,
-        host,
+        forced_group,
     )
     .map_err(err)?;
+    for member in &members {
+        kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable).map_err(err)?;
+    }
+    let settings = &state.settings;
+    // The plan normalizes the proxy mode for the host, so a non-tun mode restored
+    // from a desktop backup still builds the tun an Android data path needs.
+    let mut built = built.map_err(err)?;
     tune_built_config(platform, settings, built.engine(), &mut built.config);
     Ok(built)
 }
@@ -1873,6 +1914,57 @@ mod tests {
                 e.message
             );
         }
+    }
+
+    // Reachable group members are launch inputs like the root: an unavailable
+    // member protocol refuses a group-root launch and a profile launch whose
+    // rules target the group, but an unreferenced group never blocks either.
+    #[test]
+    fn launching_with_an_unavailable_group_member_says_why() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin,
+        };
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[Protocol::Naive]);
+        let mut naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
+        naive.meta_mut().id = "n".into();
+        let mut ok = vless();
+        ok.meta_mut().id = "ok".into();
+        let member = |key: &str, prof: &kasumi_core::profile::Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(prof.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(prof),
+            source_tag: None,
+        };
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k1", &naive), member("k2", &ok)],
+            selected_member_key: Some("k2".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![naive.clone(), ok.clone()];
+        state.proxy_groups = vec![group];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        let e = build_state_config(&p, &state, None).unwrap_err();
+        assert!(
+            e.message.contains("Naive isn't available on Android"),
+            "{}",
+            e.message
+        );
+
+        // Unreferenced now: the same group must not block a profile launch.
+        state.active_target = Some(ActiveTarget::profile("ok"));
+        state.active_id = Some("ok".into());
+        assert!(build_profile_config(&p, &state, "ok").is_ok());
     }
 
     /// The build must come from the state the caller passes in, not from whatever

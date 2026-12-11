@@ -57,7 +57,7 @@ use crate::sub_cookies::SubCookies;
 use crate::sub_meta;
 use crate::targets::SUB as AREA;
 use crate::updater::{self, LifecycleControl, now_ms};
-use kasumi_log::{ks_info, ks_warn};
+use kasumi_log::{ks_error, ks_info, ks_warn};
 
 /// One warning per outage while the saved state cannot be read.
 static STATE_READ_WARN: crate::state::OutageWarn = crate::state::OutageWarn::new();
@@ -978,9 +978,9 @@ async fn apply(
     enum RefreshAction {
         Nothing,
         RestartProfile(String),
-        /// Restart whatever the (refreshed) state now selects — used when the
-        /// running root is that same active proxy group.
-        RestartActive,
+        /// Restart this named proxy group as the root, whatever the saved
+        /// selection is by the time the restart runs.
+        RestartGroup(String),
         Stop,
     }
     let action = if let Some(group_id) = lifecycle.running_group_id().await {
@@ -993,11 +993,26 @@ async fn apply(
             &next.active_target,
             Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) if *id == group_id
         );
-        if still_active && group_config_changed(&current, &next, &group_id, platform.host_traits())
-        {
-            RefreshAction::RestartActive
-        } else {
+        if !still_active {
             RefreshAction::Nothing
+        } else {
+            match group_refresh_verdict(&current, &next, &group_id, platform.host_traits()) {
+                GroupRefreshVerdict::Changed => RefreshAction::RestartGroup(group_id),
+                GroupRefreshVerdict::Unchanged => RefreshAction::Nothing,
+                GroupRefreshVerdict::ReplacementInvalid(error) => {
+                    // The refreshed group no longer builds. Keep the working
+                    // core running (the reconcile below flags the restart
+                    // pending) instead of tearing it down into a failed
+                    // start, and say so plainly.
+                    ks_error!(
+                        AREA,
+                        "subscription refresh left the running proxy group \
+                         \"{group_id}\" untouched: the refreshed config does \
+                         not build: {error} (restart pending)"
+                    );
+                    RefreshAction::Nothing
+                }
+            }
         }
     } else {
         match lifecycle.running_profile_id().await {
@@ -1039,12 +1054,18 @@ async fn apply(
     };
     drop(write);
     lifecycle.reconcile_committed(&committed).await;
-    let _ = match action {
+    // Build-before-teardown in the lifecycle means a failed replacement
+    // build leaves the working core running; surface the failure instead
+    // of reporting the refresh as applied with no core behind it.
+    let action_result = match action {
         RefreshAction::Nothing => Ok(()),
         RefreshAction::RestartProfile(id) => lifecycle.restart(Some(id)).await,
-        RefreshAction::RestartActive => lifecycle.restart(None).await,
+        RefreshAction::RestartGroup(group_id) => lifecycle.restart_group(&group_id).await,
         RefreshAction::Stop => lifecycle.stop().await,
     };
+    if let Err(e) = action_result {
+        ks_error!(AREA, "subscription refresh restart failed: {e}");
+    }
     Ok(Some(committed))
 }
 
@@ -1072,20 +1093,34 @@ fn config_changed(
     }
 }
 
-/// Whether the running proxy group's build differs before/after a refresh:
-/// the same group built from each state, so an unchanged re-fetch must not
-/// churn the connection and a changed member set must restart it.
-fn group_config_changed(
+/// How a refresh treats the running proxy group: its build changed and must
+/// restart, it is unchanged, or the refreshed group no longer builds at all
+/// (the working core stays up and the restart stays pending instead of
+/// tearing it down into a failed start).
+enum GroupRefreshVerdict {
+    Changed,
+    Unchanged,
+    ReplacementInvalid(String),
+}
+
+/// Compare the running group's build before/after a refresh: the same group
+/// built from each state, so an unchanged re-fetch must not churn the
+/// connection and a changed member set must restart it.
+fn group_refresh_verdict(
     prev: &AppState,
     next: &AppState,
     group_id: &str,
     host: HostTraits,
-) -> bool {
-    let prev_cfg = build_core_config_for_group(prev, group_id, "", host);
-    let next_cfg = build_core_config_for_group(next, group_id, "", host);
-    match (prev_cfg, next_cfg) {
-        (Ok(a), Ok(b)) => active_config_changed(&a, &b),
-        _ => true, // a build failed → don't risk leaving a stale config
+) -> GroupRefreshVerdict {
+    let next_cfg = match build_core_config_for_group(next, group_id, "", host) {
+        Ok(cfg) => cfg,
+        Err(e) => return GroupRefreshVerdict::ReplacementInvalid(e),
+    };
+    match build_core_config_for_group(prev, group_id, "", host) {
+        Ok(prev_cfg) if !active_config_changed(&prev_cfg, &next_cfg) => {
+            GroupRefreshVerdict::Unchanged
+        }
+        _ => GroupRefreshVerdict::Changed,
     }
 }
 
@@ -1240,6 +1275,10 @@ mod tests {
         running: Option<String>,
         /// The proxy group the core is running from, when it runs a group root.
         running_group: Option<String>,
+        /// When set, reconciliation first persists this state — a selection
+        /// change landing in the gap between refresh verdict and restart.
+        gap_platform: Option<std::sync::Arc<TestPlatform>>,
+        gap_state: Option<AppState>,
     }
 
     impl RecordingLifecycle {
@@ -1248,6 +1287,8 @@ mod tests {
                 calls: StdMutex::new(vec![]),
                 running: None,
                 running_group: None,
+                gap_platform: None,
+                gap_state: None,
             }
         }
 
@@ -1263,6 +1304,22 @@ mod tests {
         fn running_group(id: &str) -> Self {
             Self {
                 running_group: Some(id.into()),
+                ..Self::new()
+            }
+        }
+
+        /// A group-root lifecycle that, at reconciliation time (after the
+        /// refresh verdict, before its restart runs), persists `gap_state`
+        /// as the saved selection.
+        fn running_group_with_gap(
+            id: &str,
+            platform: std::sync::Arc<TestPlatform>,
+            gap_state: AppState,
+        ) -> Self {
+            Self {
+                running_group: Some(id.into()),
+                gap_platform: Some(platform),
+                gap_state: Some(gap_state),
                 ..Self::new()
             }
         }
@@ -1282,6 +1339,13 @@ mod tests {
             self.calls.lock().unwrap().push(format!("restart:{id:?}"));
             Ok(())
         }
+        async fn restart_group(&self, group_id: &str) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("restart-group:{group_id}"));
+            Ok(())
+        }
         async fn reload_app_filter(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("reload".into());
             Ok(())
@@ -1293,6 +1357,11 @@ mod tests {
             self.running_group.clone()
         }
         async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
+            if let (Some(platform), Some(state)) = (&self.gap_platform, &self.gap_state) {
+                crate::state::seed_app_state(platform.as_ref(), state)
+                    .await
+                    .unwrap();
+            }
             let active = committed.state.active_id.as_deref().unwrap_or("-");
             self.calls
                 .lock()
@@ -1619,7 +1688,7 @@ mod tests {
         // Restarted as the active target — never stopped as a vanished profile.
         assert_eq!(
             *lc.calls.lock().unwrap(),
-            ["reconciled:SubscriptionApply:-", "restart:None"]
+            ["reconciled:SubscriptionApply:-", "restart-group:pg1"]
         );
         assert!(matches!(
             next.active_target,
@@ -1651,6 +1720,67 @@ mod tests {
         assert_eq!(
             *lc.calls.lock().unwrap(),
             ["reconciled:SubscriptionApply:-"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_breaking_a_running_group_keeps_the_working_core() {
+        let (p, _d) = TestPlatform::new();
+        let (state, stored) = group_root_state();
+        seed_app_state(&p, &state).await.unwrap();
+
+        // The refresh empties the subscription: the group's member is gone
+        // and the refreshed group no longer builds. The working core must
+        // not be torn down into that failed restart.
+        let lc = RecordingLifecycle::running_group("pg1");
+        apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:-"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_selection_change_in_the_gap_does_not_retarget_the_group_restart() {
+        let (p, _d) = TestPlatform::new();
+        let (state, stored) = group_root_state();
+        seed_app_state(&p, &state).await.unwrap();
+        let platform = std::sync::Arc::new(p);
+        // In the gap after the verdict, the saved selection switches to the
+        // other profile: an active-target restart would start that instead
+        // of the judged group.
+        let mut gap_state = state.clone();
+        gap_state.active_target = None;
+        gap_state.active_id = Some("other".into());
+        let lc = RecordingLifecycle::running_group_with_gap("pg1", platform.clone(), gap_state);
+        apply(
+            &*platform,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![refreshed_member("other")],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:-", "restart-group:pg1"]
         );
     }
 
