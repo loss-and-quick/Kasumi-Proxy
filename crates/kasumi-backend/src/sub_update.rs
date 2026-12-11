@@ -301,7 +301,15 @@ pub(crate) async fn update_subscription(
             .await;
             drop(_g);
             match applied {
-                Ok(Some(committed)) => Ok(SubscriptionOutcome::Committed(committed)),
+                Ok(Some(out)) => {
+                    if let Some(failure) = out.restart_failure {
+                        return Err(CommandError {
+                            code: CommandErrorCode::RestartFailed,
+                            message: format!("subscription refreshed, but {failure}"),
+                        });
+                    }
+                    Ok(SubscriptionOutcome::Committed(out.committed))
+                }
                 Ok(None) => {
                     // Nothing was committed by this call: report the current
                     // snapshot as-is, under the write lock so the revision
@@ -810,6 +818,28 @@ fn same_fetch_source(current: &Subscription, fetched: &Subscription) -> bool {
 /// failed, in which case nothing else is committed). Runs inside the serializer: the fetch took
 /// seconds, so re-read the state the UI may have rewritten meanwhile.
 /// `outcome` carries the provider meta to apply and the sub-meta entry to store.
+/// What an apply committed, plus the automatic restart's outcome: a failed
+/// proxy-group restart is a distinct runtime failure alongside the committed
+/// snapshot (the refreshed state is on disk either way), never a fetch failure.
+#[derive(Debug)]
+pub(crate) struct ApplyOutcome {
+    committed: crate::state::CommittedState,
+    restart_failure: Option<String>,
+}
+
+impl ApplyOutcome {
+    pub(crate) fn into_committed(self) -> crate::state::CommittedState {
+        self.committed
+    }
+}
+
+impl std::ops::Deref for ApplyOutcome {
+    type Target = crate::state::CommittedState;
+    fn deref(&self) -> &Self::Target {
+        &self.committed
+    }
+}
+
 async fn apply(
     platform: &dyn Platform,
     lifecycle: &dyn LifecycleControl,
@@ -818,7 +848,7 @@ async fn apply(
     mapped: Vec<Profile>,
     outcome: Option<Outcome>,
     require_enabled: bool,
-) -> Result<Option<crate::state::CommittedState>, CommandError> {
+) -> Result<Option<ApplyOutcome>, CommandError> {
     // The read-modify-write below runs under the state-write lock `Mutate` holds, so a
     // concurrent edit (a revocation mid-fetch) cannot land between the read and the
     // write and be silently overwritten. `serialize` is already held: the same
@@ -1083,7 +1113,35 @@ async fn apply(
                     RefreshAction::Nothing
                 }
             }
-            None => RefreshAction::Nothing,
+            None => {
+                // Nothing runs (a previous group restart tore the old core
+                // down, then failed): recover the interrupted group only when
+                // its retry marker is still recorded and it remains the
+                // selected target — ordinary stopped refreshes stay inactive.
+                let selected_group = match &next.active_target {
+                    Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) => {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                };
+                match selected_group {
+                    Some(gid) if lifecycle.group_refresh_retry_pending(&gid).await => {
+                        match group_refresh_verdict(
+                            &current,
+                            &next,
+                            &gid,
+                            platform.host_traits(),
+                            &refreshed,
+                            None,
+                            true,
+                        ) {
+                            GroupRefreshVerdict::Changed => RefreshAction::RestartGroup(gid),
+                            _ => RefreshAction::Nothing,
+                        }
+                    }
+                    _ => RefreshAction::Nothing,
+                }
+            }
         }
     };
     drop(write);
@@ -1097,26 +1155,24 @@ async fn apply(
         RefreshAction::RestartGroup(group_id) => lifecycle.restart_group(group_id).await,
         RefreshAction::Stop => lifecycle.stop().await,
     };
+    let mut restart_failure = None;
     if let Err(e) = &action_result {
         ks_error!(AREA, "subscription refresh restart failed: {e}");
         // A failed automatic group restart is a runtime outcome distinct
         // from the fetch/commit (which succeeded and is on disk): record the
-        // retry marker so the next refresh retries it, and surface it as
-        // OutcomeUnknown rather than a fetch failure or silent success.
+        // retry marker so the next refresh retries it, and carry the failure
+        // alongside the committed snapshot for the caller to report.
         if let RefreshAction::RestartGroup(group_id) = &action {
             lifecycle.mark_group_refresh_retry(group_id).await;
-            return Err(CommandError {
-                code: CommandErrorCode::OutcomeUnknown,
-                message: format!(
-                    "subscription refreshed, but restarting proxy group \"{group_id}\" \
-                     failed: {e}"
-                ),
-            });
+            restart_failure = Some(format!("restarting proxy group \"{group_id}\" failed: {e}"));
         }
     } else if let RefreshAction::RestartGroup(group_id) = &action {
         lifecycle.clear_group_refresh_retry(group_id).await;
     }
-    Ok(Some(committed))
+    Ok(Some(ApplyOutcome {
+        committed,
+        restart_failure,
+    }))
 }
 
 /// Rebuild the active profile's config before/after the update and report whether
@@ -1394,9 +1450,14 @@ fn group_refresh_verdict(
         Err(_) => true,
     };
     if changed_by_fetch {
+        // The candidate is already running (a save moved the selection back
+        // to what runs): restarting onto it would only churn the connection.
+        if running.is_some_and(|running| !active_config_changed(running, &next_cfg)) {
+            return GroupRefreshVerdict::Unchanged;
+        }
         return GroupRefreshVerdict::Changed;
     }
-    if retry_pending && running.is_some_and(|running| active_config_changed(running, &next_cfg)) {
+    if retry_pending && running.is_none_or(|running| active_config_changed(running, &next_cfg)) {
         return GroupRefreshVerdict::Changed;
     }
     GroupRefreshVerdict::Unchanged
@@ -1808,6 +1869,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
 
         // The core keeps dialing `running`: the saved switch stays the user's.
@@ -1868,6 +1930,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
 
         // The restart names the profile the core dials, not the saved one.
@@ -1961,6 +2024,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
 
         // Restarted as the active target — never stopped as a vanished profile.
@@ -2139,6 +2203,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
 
         // The running profile's replacement is started, not stopped.
@@ -2187,6 +2252,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply returns the new state")
+        .into_committed()
         .state;
         assert_eq!(next.subscriptions[0].count, 1);
 
@@ -3497,6 +3563,7 @@ mod tests {
         .await
         .unwrap()
         .expect("first apply succeeds")
+        .into_committed()
         .state;
         assert_eq!(after_first.profiles.len(), 1);
         assert_eq!(after_first.profiles[0].meta().group_id, "g-new");
@@ -3519,6 +3586,7 @@ mod tests {
         .await
         .unwrap()
         .expect("second apply succeeds")
+        .into_committed()
         .state;
         assert_eq!(after_second.profiles.len(), 1);
         assert_eq!(after_second.profiles[0].meta().remarks, "Second");
@@ -3564,6 +3632,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         assert_eq!(
             after
@@ -3724,6 +3793,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .expect("apply succeeds")
+            .into_committed()
             .state;
         assert_eq!(
             applied.settings.app_log_level,
@@ -4076,6 +4146,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let chained = after
             .profiles
@@ -4123,6 +4194,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
 
         let wasm = kasumi_wasm::dispatch_json_str(
@@ -4220,6 +4292,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         assert_eq!(next.profiles.len(), 1);
         assert_eq!(next.profiles[0].meta().remarks, "Home");
@@ -4266,6 +4339,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let ids: Vec<&str> = after
             .profiles
@@ -4311,6 +4385,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let manual0 = next0
             .profiles
@@ -4339,6 +4414,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let manual1 = next1
             .profiles
@@ -4371,6 +4447,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let manual2 = next2
             .profiles
@@ -4403,6 +4480,7 @@ mod tests {
         .await
         .unwrap()
         .expect("apply succeeds")
+        .into_committed()
         .state;
         let manual3 = next3
             .profiles

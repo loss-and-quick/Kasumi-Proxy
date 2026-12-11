@@ -93,6 +93,10 @@ pub enum CommandErrorCode {
     /// against the subscription by id.
     ErrorSaveFailed,
     OutcomeUnknown,
+    /// The subscription committed, but the automatic proxy-group restart
+    /// failed: the refreshed state is on disk and must be adopted, while the
+    /// restart failure is reported distinctly (not as a fetch failure).
+    RestartFailed,
 }
 
 impl fmt::Display for CommandErrorCode {
@@ -104,6 +108,7 @@ impl fmt::Display for CommandErrorCode {
             CommandErrorCode::Superseded => "superseded",
             CommandErrorCode::ErrorSaveFailed => "error-save-failed",
             CommandErrorCode::OutcomeUnknown => "outcome-unknown",
+            CommandErrorCode::RestartFailed => "restart-failed",
         };
         write!(f, "{name}")
     }

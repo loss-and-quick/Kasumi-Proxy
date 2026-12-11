@@ -629,19 +629,23 @@ pub fn compile_proxy_groups(
             seeds.push(pid);
         }
         for rule in rules.iter().filter(|r| r.enabled) {
-            match &rule.target {
+            // Same fallback decision as the builders: a fallback-only target
+            // resolves to proxy and emits neither its outbound nor its hops.
+            let seed = match &rule.target {
                 Some(RouteTarget::Profile { id }) => {
-                    if by_id.contains_key(id.as_str()) {
-                        seeds.push(id.as_str());
-                    }
+                    by_id.contains_key(id.as_str()).then_some(id.as_str())
                 }
-                Some(_) => {}
+                Some(_) => None,
                 None => {
                     let tag = rule.outbound_tag.trim();
-                    if by_id.contains_key(tag) {
-                        seeds.push(tag);
-                    }
+                    by_id.contains_key(tag).then_some(tag)
                 }
+            };
+            if let Some(pid) = seed
+                && let Some(profile) = by_id.get(pid)
+                && crate::core::rule_target_fallback(profile, engine, &state.profiles).is_none()
+            {
+                seeds.push(pid);
             }
         }
         for pid in seeds {

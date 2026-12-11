@@ -117,17 +117,23 @@ pub fn fixup_dangling_via(state: &mut AppState) {
     }
     for group in &state.proxy_groups {
         for member in &group.members {
-            if let Some(pid) = member.profile_id.as_deref() {
+            // Explicit resolver order: a stored profile id that still exists
+            // wins; identity matching is the fallback for absent/stale ids.
+            // Protect whichever profile resolution would pick, so cleanup
+            // cannot clear its dangling via and admit it direct.
+            let resolved = member
+                .profile_id
+                .as_deref()
+                .filter(|pid| vias.contains_key(pid))
+                .or_else(|| {
+                    state
+                        .profiles
+                        .iter()
+                        .find(|p| member.identity.matches_profile(p))
+                        .map(|p| p.meta().id.as_str())
+                });
+            if let Some(pid) = resolved {
                 protect(pid, &vias, &mut protected, &mut stack);
-            } else if let Some(p) = state
-                .profiles
-                .iter()
-                .find(|p| member.identity.matches_profile(p))
-            {
-                // An Explicit member without a stored profile id re-resolves
-                // by identity at compile time; protect that profile's chain
-                // the same way so cleanup cannot silently admit it direct.
-                protect(p.meta().id.as_str(), &vias, &mut protected, &mut stack);
             }
         }
         // Dynamic sources too: a candidate whose chain is already broken is

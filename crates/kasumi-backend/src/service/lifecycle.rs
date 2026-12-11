@@ -184,15 +184,16 @@ impl Service {
             discard_staged_config(&*self.platform, &staged).await;
             return Err(err(e.to_string()));
         }
+        // Publish the starting root before advancing the probe generation:
+        // while the old core could still answer probes it stayed attributed
+        // to the old root; from here the replacement core is the only one
+        // that can answer, and probes observing the new generation must also
+        // observe the replacement root.
+        *self.starting_root.lock().await = Some(root.clone());
         // Nothing runs until the new start lands, so nothing can be stale:
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
-        // Publish the starting root only now: while the old core could still
-        // answer probes it stayed attributed to the old root; from here the
-        // replacement core is the only one that can answer, and probes must
-        // attribute to it, not to a profile saved in the meantime.
-        *self.starting_root.lock().await = Some(root.clone());
         // Install only now that teardown succeeded: a pre-rename failure
         // leaves the live file at the previous generation (reported as an
         // error), while a post-rename sync failure is a logged warning.
