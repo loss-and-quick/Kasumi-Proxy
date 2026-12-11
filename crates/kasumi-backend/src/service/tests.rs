@@ -264,6 +264,61 @@ async fn start_stops_first_then_writes_config_and_starts() {
     assert!(cfg.contains("outbounds"));
 }
 
+#[tokio::test]
+async fn starting_a_group_root_records_a_group_running_root() {
+    use kasumi_core::proxy_group::{
+        ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+        ProxyGroupMode, ProxyGroupOrigin,
+    };
+    let (platform, _d) = RecordingPlatform::new();
+    let mut a = sample_vless();
+    a.meta_mut().id = "a".into();
+    a.meta_mut().remarks = "A".into();
+    let mut b = sample_vless();
+    b.meta_mut().id = "b".into();
+    b.meta_mut().remarks = "B".into();
+    let member = |key: &str, p: &kasumi_core::profile::Profile| ProxyGroupMember {
+        key: key.into(),
+        profile_id: Some(p.meta().id.clone()),
+        identity: ProfileIdentity::from_profile(p),
+        source_tag: None,
+    };
+    let mut state = default_app_state();
+    state.profiles = vec![a.clone(), b.clone()];
+    state.proxy_groups = vec![ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine: CoreEngine::Xray,
+        origin: ProxyGroupOrigin::User,
+        mode: ProxyGroupMode::Manual,
+        membership: ProxyGroupMembership::Explicit,
+        members: vec![member("k-a", &a), member("k-b", &b)],
+        selected_member_key: Some("k-a".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    }];
+    state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let r = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(r, Response::Ok));
+    // The running root is the group: no profile is dialed, and later refresh
+    // verdicts must not read that as a vanished profile.
+    assert_eq!(svc.running_profile_id(), None);
+    assert_eq!(svc.running_group_id().as_deref(), Some("pg1"));
+    let cfg = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
+    assert!(cfg.contains("\"balancers\""), "{cfg}");
+    assert!(cfg.contains("group:pg1"), "{cfg}");
+}
+
 /// The lifecycle calls a running data-path gets for one uplink change.
 async fn calls_on_uplink_change(restarts: bool) -> Vec<String> {
     let (platform, _d) = RecordingPlatform::new();

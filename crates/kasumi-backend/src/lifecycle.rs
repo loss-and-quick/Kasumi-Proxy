@@ -103,18 +103,44 @@ pub fn orphaned_tun_rules(listing: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Build the config for `profile_id` (else the active profile) from one state
+/// What a running core was started from: one profile, or one proxy group.
+/// A group root has no single profile to name — recording an empty profile
+/// id instead would make every later comparison (subscription-refresh
+/// restart verdicts, status) read the running group as a vanished profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningRoot {
+    Profile(String),
+    ProxyGroup(String),
+}
+
+impl RunningRoot {
+    pub fn profile_id(&self) -> Option<&str> {
+        match self {
+            Self::Profile(id) => Some(id.as_str()),
+            Self::ProxyGroup(_) => None,
+        }
+    }
+
+    pub fn group_id(&self) -> Option<&str> {
+        match self {
+            Self::Profile(_) => None,
+            Self::ProxyGroup(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// Build the config for `profile_id` (else the active target) from one state
 /// snapshot, write it, and return the exact [`CoreConfig`] that was written, whose
 /// plan the platform starts — the in-memory baseline a running data path is later
-/// diffed against (the on-disk file may be tuned further after start) — and the id
-/// of the profile it was built from. The active id and the built config come from
+/// diffed against (the on-disk file may be tuned further after start) — and the
+/// root it was built from. The active id and the built config come from
 /// the same snapshot so a concurrent mutation cannot invalidate the selection
 /// between them.
 pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
-) -> Result<(CoreConfig, String), CommandError> {
+) -> Result<(CoreConfig, RunningRoot), CommandError> {
     let paths = platform.paths();
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
@@ -129,18 +155,27 @@ pub async fn resolve_and_write_config(
         .unwrap_or_default();
     // No profile id means the active target is a proxy group: build it from
     // the state with no profile override (the group has no single profile
-    // for the plan to name; runtime status for groups is a later stage).
-    let built = if id.is_empty()
-        && matches!(
-            state.active_target,
-            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. })
-        ) {
+    // for the plan to name; per-group runtime status is a later stage).
+    let group_id = if id.is_empty() {
+        match &state.active_target {
+            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) => Some(id.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let root = match &group_id {
+        Some(id) => RunningRoot::ProxyGroup(id.clone()),
+        None => RunningRoot::Profile(id.clone()),
+    };
+    let built = if group_id.is_some() {
         build_state_config(platform, &state, None)?
     } else {
         build_profile_config(platform, &state, &id)?
     };
     // The plan names the profile it runs, so the shell records it with the data path
-    // and a later process can tell what the core dials.
+    // and a later process can tell what the core dials. A group root names no
+    // profile in the plan.
     let built = if id.is_empty() {
         built
     } else {
@@ -159,7 +194,7 @@ pub async fn resolve_and_write_config(
     write_text_atomic(platform, cfg_path, &cfg_text)
         .await
         .map_err(|e| err(e.to_string()))?;
-    Ok((built, id))
+    Ok((built, root))
 }
 
 // ---------- geo assets (geodat2srs) ----------
@@ -704,7 +739,7 @@ mod tests {
 
         // No explicit id → uses active_id.
         let (built, built_id) = resolve_and_write_config(&p, None, None).await.unwrap();
-        assert_eq!(built_id, id);
+        assert_eq!(built_id.profile_id(), Some(id.as_str()));
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
         assert_eq!(

@@ -14,7 +14,9 @@ use happ_sub::{MergeMode, MetaMap, RoutingAction};
 use tokio::sync::Mutex;
 
 use kasumi_core::contract::SubAppliedEvent;
-use kasumi_core::core_config::{active_config_changed, build_core_config_for_state};
+use kasumi_core::core_config::{
+    active_config_changed, build_core_config_for_group, build_core_config_for_state,
+};
 use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
 use kasumi_core::mutate::rename_owned_group;
@@ -973,47 +975,76 @@ async fn apply(
     // The restart is about the core, not about the selection: a switch the user
     // saved but has not started stays theirs, and a refresh that leaves the
     // running profile as it was must not interrupt it.
-    let restart_to = match lifecycle.running_profile_id().await {
-        Some(running_id) => {
-            // Where the profile the core dials points after the refresh: the same map
-            // that renames this subscription's re-created profiles, so an equivalent
-            // fetch moves the core to the replacement instead of leaving it on an id
-            // that is gone.
-            let next_id = refreshed
-                .get(&running_id)
-                .cloned()
-                .unwrap_or_else(|| Some(running_id.clone()))
-                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
-            // A replacement under a new id is a restart even when the build is
-            // identical — the core has to be started from the profile that now stands
-            // for it — unless that profile is the selection, which the status hands
-            // the running core to without a reconnect.
-            let moved = next_id.as_deref() != Some(running_id.as_str())
-                && current.active_id.as_deref() != Some(running_id.as_str());
-            if moved
-                || config_changed(
-                    &current,
-                    &running_id,
-                    &next,
-                    next_id.as_deref(),
-                    platform.host_traits(),
-                )
-            {
-                Some(next_id)
-            } else {
-                None
-            }
+    enum RefreshAction {
+        Nothing,
+        RestartProfile(String),
+        /// Restart whatever the (refreshed) state now selects — used when the
+        /// running root is that same active proxy group.
+        RestartActive,
+        Stop,
+    }
+    let action = if let Some(group_id) = lifecycle.running_group_id().await {
+        // A running group root names no profile, so the profile verdict below
+        // must not read it as a vanished profile and stop the core. Compare
+        // the running group's own build before/after instead, and restart
+        // only while that group is still the active target — a saved switch
+        // away from it stays the user's to start, as with profiles.
+        let still_active = matches!(
+            &next.active_target,
+            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) if *id == group_id
+        );
+        if still_active && group_config_changed(&current, &next, &group_id, platform.host_traits())
+        {
+            RefreshAction::RestartActive
+        } else {
+            RefreshAction::Nothing
         }
-        None => None,
+    } else {
+        match lifecycle.running_profile_id().await {
+            Some(running_id) => {
+                // Where the profile the core dials points after the refresh: the same map
+                // that renames this subscription's re-created profiles, so an equivalent
+                // fetch moves the core to the replacement instead of leaving it on an id
+                // that is gone.
+                let next_id = refreshed
+                    .get(&running_id)
+                    .cloned()
+                    .unwrap_or_else(|| Some(running_id.clone()))
+                    .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+                // A replacement under a new id is a restart even when the build is
+                // identical — the core has to be started from the profile that now stands
+                // for it — unless that profile is the selection, which the status hands
+                // the running core to without a reconnect.
+                let moved = next_id.as_deref() != Some(running_id.as_str())
+                    && current.active_id.as_deref() != Some(running_id.as_str());
+                if moved
+                    || config_changed(
+                        &current,
+                        &running_id,
+                        &next,
+                        next_id.as_deref(),
+                        platform.host_traits(),
+                    )
+                {
+                    match next_id {
+                        Some(id) => RefreshAction::RestartProfile(id),
+                        None => RefreshAction::Stop,
+                    }
+                } else {
+                    RefreshAction::Nothing
+                }
+            }
+            None => RefreshAction::Nothing,
+        }
     };
     drop(write);
     lifecycle.reconcile_committed(&committed).await;
-    if let Some(next_id) = restart_to {
-        let _ = match &next_id {
-            Some(id) => lifecycle.restart(Some(id.clone())).await,
-            None => lifecycle.stop().await,
-        };
-    }
+    let _ = match action {
+        RefreshAction::Nothing => Ok(()),
+        RefreshAction::RestartProfile(id) => lifecycle.restart(Some(id)).await,
+        RefreshAction::RestartActive => lifecycle.restart(None).await,
+        RefreshAction::Stop => lifecycle.stop().await,
+    };
     Ok(Some(committed))
 }
 
@@ -1035,6 +1066,23 @@ fn config_changed(
     // launch path builds them; an unchanged group config must not churn.
     let prev_cfg = build_core_config_for_state(prev, Some(prev_id), "", host);
     let next_cfg = build_core_config_for_state(next, next_id, "", host);
+    match (prev_cfg, next_cfg) {
+        (Ok(a), Ok(b)) => active_config_changed(&a, &b),
+        _ => true, // a build failed → don't risk leaving a stale config
+    }
+}
+
+/// Whether the running proxy group's build differs before/after a refresh:
+/// the same group built from each state, so an unchanged re-fetch must not
+/// churn the connection and a changed member set must restart it.
+fn group_config_changed(
+    prev: &AppState,
+    next: &AppState,
+    group_id: &str,
+    host: HostTraits,
+) -> bool {
+    let prev_cfg = build_core_config_for_group(prev, group_id, "", host);
+    let next_cfg = build_core_config_for_group(next, group_id, "", host);
     match (prev_cfg, next_cfg) {
         (Ok(a), Ok(b)) => active_config_changed(&a, &b),
         _ => true, // a build failed → don't risk leaving a stale config
@@ -1190,6 +1238,8 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         /// The profile the core is dialing, as the real service knows it.
         running: Option<String>,
+        /// The proxy group the core is running from, when it runs a group root.
+        running_group: Option<String>,
     }
 
     impl RecordingLifecycle {
@@ -1197,6 +1247,7 @@ mod tests {
             Self {
                 calls: StdMutex::new(vec![]),
                 running: None,
+                running_group: None,
             }
         }
 
@@ -1204,6 +1255,14 @@ mod tests {
         fn running(id: &str) -> Self {
             Self {
                 running: Some(id.into()),
+                ..Self::new()
+            }
+        }
+
+        /// A lifecycle over a core running the proxy group `id`.
+        fn running_group(id: &str) -> Self {
+            Self {
+                running_group: Some(id.into()),
                 ..Self::new()
             }
         }
@@ -1229,6 +1288,9 @@ mod tests {
         }
         async fn running_profile_id(&self) -> Option<String> {
             self.running.clone()
+        }
+        async fn running_group_id(&self) -> Option<String> {
+            self.running_group.clone()
         }
         async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
             let active = committed.state.active_id.as_deref().unwrap_or("-");
@@ -1470,6 +1532,126 @@ mod tests {
             ]
         );
         assert_eq!(next.active_id.as_deref(), Some("saved"));
+    }
+
+    /// A state whose active target is a manual Xray proxy group with one
+    /// subscription member (`m`) and one manual member, for the group-root
+    /// refresh verdicts below.
+    fn group_root_state() -> (AppState, Subscription) {
+        use kasumi_core::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin,
+        };
+        let mut member = sample_vless();
+        member.meta_mut().id = "m".into();
+        member.meta_mut().remarks = "Member".into();
+        member.meta_mut().sub_id = Some("s1".into());
+        member.meta_mut().group_id = BASE_GROUP_ID.into();
+        let mut other = sample_vless();
+        other.meta_mut().id = "other".into();
+        other.meta_mut().remarks = "Other".into();
+        other.meta_mut().group_id = BASE_GROUP_ID.into();
+        let member_of = |key: &str, p: &kasumi_core::profile::Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(p.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(p),
+            source_tag: None,
+        };
+        let mut state = default_app_state();
+        let stored = sub("s1", "u");
+        state.subscriptions = vec![stored.clone()];
+        state.profiles = vec![member.clone(), other.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: kasumi_core::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member_of("k-m", &member), member_of("k-other", &other)],
+            selected_member_key: Some("k-m".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        (state, stored)
+    }
+
+    /// The subscription member as re-fetched: same endpoint identity, the
+    /// given SNI (`s` in the stored copy).
+    fn refreshed_member(sni: &str) -> kasumi_core::profile::Profile {
+        let mut p = kasumi_core::share::parse_share_link(
+        &format!(
+            "vless://11111111-1111-1111-1111-111111111111@e.example:443?type=tcp&security=tls&sni={sni}#Member"
+        ),
+        None,
+    )
+    .unwrap();
+        p.meta_mut().id = "m".into();
+        p.meta_mut().group_id = BASE_GROUP_ID.into();
+        p
+    }
+
+    #[tokio::test]
+    async fn a_refresh_changing_a_running_group_member_restarts_the_group() {
+        let (p, _d) = TestPlatform::new();
+        let (mut state, stored) = group_root_state();
+        state.active_id = None;
+        seed_app_state(&p, &state).await.unwrap();
+
+        // The core runs the group root: it names no profile. The refresh
+        // changes a member's SNI, so the group's build changes.
+        let lc = RecordingLifecycle::running_group("pg1");
+        let next = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![refreshed_member("other")],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds")
+        .state;
+
+        // Restarted as the active target — never stopped as a vanished profile.
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:-", "restart:None"]
+        );
+        assert!(matches!(
+            next.active_target,
+            Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id }) if id == "pg1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_leaving_a_running_group_unchanged_never_restarts_or_stops() {
+        let (p, _d) = TestPlatform::new();
+        let (state, stored) = group_root_state();
+        seed_app_state(&p, &state).await.unwrap();
+
+        // Identical re-fetch of the group member: the build is unchanged.
+        let lc = RecordingLifecycle::running_group("pg1");
+        apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![refreshed_member("s")],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+
+        assert_eq!(
+            *lc.calls.lock().unwrap(),
+            ["reconciled:SubscriptionApply:-"]
+        );
     }
 
     #[tokio::test]

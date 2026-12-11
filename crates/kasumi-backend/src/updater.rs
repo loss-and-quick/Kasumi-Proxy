@@ -46,6 +46,12 @@ pub trait LifecycleControl: Send + Sync {
     async fn running_profile_id(&self) -> Option<String> {
         None
     }
+    /// The proxy group the running core was started from, when it runs one
+    /// instead of a profile. `None` while nothing runs, a profile runs, or a
+    /// core outlived the process which started it.
+    async fn running_group_id(&self) -> Option<String> {
+        None
+    }
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

@@ -8,7 +8,7 @@ use kasumi_core::data_path_plan::DataPathPlan;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::resolve_and_write_config;
+use crate::lifecycle::{RunningRoot, resolve_and_write_config};
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -32,7 +32,17 @@ pub(super) enum LifecycleCmd {
 #[derive(Debug, Clone)]
 pub(super) struct RunningPath {
     pub config: CoreConfig,
-    pub profile_id: String,
+    pub root: RunningRoot,
+}
+
+impl RunningPath {
+    pub(super) fn profile_id(&self) -> Option<&str> {
+        self.root.profile_id()
+    }
+
+    pub(super) fn group_id(&self) -> Option<&str> {
+        self.root.group_id()
+    }
 }
 
 /// A live OS-proxy re-point computed while holding `state_write`, to be applied
@@ -108,7 +118,7 @@ impl Service {
                 // an edit made just before (a profile switch) or during this start
                 // must not raise "restart to apply" over the restart itself.
                 self.note_data_path_stopped();
-                let (built, profile_id) = match resolve_and_write_config(
+                let (built, root) = match resolve_and_write_config(
                     &*self.platform,
                     id.as_deref(),
                     Some(&self.state_write),
@@ -124,7 +134,7 @@ impl Service {
                 };
                 ks_info!(
                     AREA,
-                    "{verb}: profile={profile_id} mode={:?} engine={:?}",
+                    "{verb}: root={root:?} mode={:?} engine={:?}",
                     built.plan.mode,
                     built.plan.engine,
                 );
@@ -174,7 +184,7 @@ impl Service {
                     // Publish baseline and validity while still holding `os_proxy_blocked`
                     // so a concurrent live action cannot observe/publish a newer invalid
                     // state that this earlier start result would overwrite.
-                    self.note_data_path_started(built, profile_id);
+                    self.note_data_path_started(built, root);
                     if os_proxy_applied {
                         self.os_proxy_valid.store(true, Ordering::SeqCst);
                     } else {
@@ -243,8 +253,8 @@ impl Service {
     /// Record a successful data-path start: the given build and profile
     /// become the baseline mutations are diffed against, and nothing is pending
     /// anymore.
-    fn note_data_path_started(&self, config: CoreConfig, profile_id: String) {
-        *self.running_config.lock().unwrap() = Some(RunningPath { config, profile_id });
+    fn note_data_path_started(&self, config: CoreConfig, root: RunningRoot) {
+        *self.running_config.lock().unwrap() = Some(RunningPath { config, root });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
     }
@@ -382,9 +392,10 @@ impl Service {
         let effect = mutation_effect(&running.config, &next_cfg);
         if effect != MutationEffect::SetPending(true)
             && let Some(id) = active_id
-            && running.profile_id != id
+            && let Some(running_id) = running.profile_id()
+            && running_id != id
         {
-            self.adopt_active_id(&running.profile_id, id);
+            self.adopt_active_id(running_id, id);
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
@@ -484,9 +495,10 @@ impl Service {
     /// otherwise the status would wait for a restart that nothing asks for.
     fn adopt_active_id(&self, running_id: &str, active_id: &str) {
         if let Some(running) = self.running_config.lock().unwrap().as_mut()
-            && running.profile_id == running_id
+            && let RunningRoot::Profile(id) = &mut running.root
+            && id == running_id
         {
-            running.profile_id = active_id.to_owned();
+            *id = active_id.to_owned();
         }
         self.reassign_verdict(running_id, active_id);
     }
@@ -516,6 +528,9 @@ impl LifecycleControl for Service {
     }
     async fn running_profile_id(&self) -> Option<String> {
         Service::running_profile_id(self)
+    }
+    async fn running_group_id(&self) -> Option<String> {
+        Service::running_group_id(self)
     }
     async fn note_assets_changed(&self) {
         if !self.assets_stale.swap(true, Ordering::SeqCst) {

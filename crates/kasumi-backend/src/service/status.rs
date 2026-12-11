@@ -299,13 +299,23 @@ impl Service {
         }
     }
 
-    /// The profile the running core was started with, `None` while nothing runs.
+    /// The profile the running core was started with, `None` while nothing
+    /// runs or while a proxy group is running (a group names no profile).
     pub(super) fn running_profile_id(&self) -> Option<String> {
         self.running_config
             .lock()
             .unwrap()
             .as_ref()
-            .map(|r| r.profile_id.clone())
+            .and_then(|r| r.profile_id().map(str::to_owned))
+    }
+
+    /// The proxy group the running core was started from, when it runs one.
+    pub(super) fn running_group_id(&self) -> Option<String> {
+        self.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.group_id().map(str::to_owned))
     }
 
     /// Forget the last verdict (the data path went down or is being replaced). Bumps
