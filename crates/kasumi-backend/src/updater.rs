@@ -67,6 +67,15 @@ pub trait LifecycleControl: Send + Sync {
     async fn running_config(&self) -> Option<kasumi_core::core_config::CoreConfig> {
         None
     }
+    /// Record that an automatic group restart after a refresh failed, so the
+    /// next refresh retries it even when its fetch changes nothing else.
+    async fn mark_group_refresh_retry(&self, _group_id: &str) {}
+    /// Whether a group refresh restart is still owed (see above).
+    async fn group_refresh_retry_pending(&self, _group_id: &str) -> bool {
+        false
+    }
+    /// Clear the retry marker after the group's restart lands.
+    async fn clear_group_refresh_retry(&self, _group_id: &str) {}
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

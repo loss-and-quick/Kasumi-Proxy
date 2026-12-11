@@ -1003,6 +1003,7 @@ async fn apply(
                 platform.host_traits(),
                 &refreshed,
                 lifecycle.running_config().await.as_ref(),
+                lifecycle.group_refresh_retry_pending(&group_id).await,
             ) {
                 GroupRefreshVerdict::Changed => RefreshAction::RestartGroup(group_id),
                 GroupRefreshVerdict::Unchanged => RefreshAction::Nothing,
@@ -1090,14 +1091,30 @@ async fn apply(
     // Build-before-teardown in the lifecycle means a failed replacement
     // build leaves the working core running; surface the failure instead
     // of reporting the refresh as applied with no core behind it.
-    let action_result = match action {
+    let action_result = match &action {
         RefreshAction::Nothing => Ok(()),
-        RefreshAction::RestartProfile(id) => lifecycle.restart(Some(id)).await,
-        RefreshAction::RestartGroup(group_id) => lifecycle.restart_group(&group_id).await,
+        RefreshAction::RestartProfile(id) => lifecycle.restart(Some(id.clone())).await,
+        RefreshAction::RestartGroup(group_id) => lifecycle.restart_group(group_id).await,
         RefreshAction::Stop => lifecycle.stop().await,
     };
-    if let Err(e) = action_result {
+    if let Err(e) = &action_result {
         ks_error!(AREA, "subscription refresh restart failed: {e}");
+        // A failed automatic group restart is a runtime outcome distinct
+        // from the fetch/commit (which succeeded and is on disk): record the
+        // retry marker so the next refresh retries it, and surface it as
+        // OutcomeUnknown rather than a fetch failure or silent success.
+        if let RefreshAction::RestartGroup(group_id) = &action {
+            lifecycle.mark_group_refresh_retry(group_id).await;
+            return Err(CommandError {
+                code: CommandErrorCode::OutcomeUnknown,
+                message: format!(
+                    "subscription refreshed, but restarting proxy group \"{group_id}\" \
+                     failed: {e}"
+                ),
+            });
+        }
+    } else if let RefreshAction::RestartGroup(group_id) = &action {
+        lifecycle.clear_group_refresh_retry(group_id).await;
     }
     Ok(Some(committed))
 }
@@ -1188,20 +1205,29 @@ fn lost_required_hop(
         .unwrap_or_default();
     let counterpart_of = |p_prev: &Profile| -> Option<&Profile> {
         let pid = p_prev.meta().id.as_str();
+        let by_identity_among_members = |p_prev: &Profile| {
+            let wanted = kasumi_core::proxy_group::ProfileIdentity::from_profile(p_prev);
+            next.profiles.iter().find(|p| {
+                next_member_ids.contains(p.meta().id.as_str())
+                    && kasumi_core::proxy_group::ProfileIdentity::from_profile(p) == wanted
+            })
+        };
         match refreshed.get(pid) {
-            Some(Some(new_id)) => next.profiles.iter().find(|p| p.meta().id == *new_id),
+            // Mapped to a replacement id: use it when it survived; when
+            // deduplication folded it into another member, that survivor
+            // (a next-group member with the same identity) is the counterpart
+            // whose chain must be checked — a true removal maps to None.
+            Some(Some(new_id)) => next
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == *new_id)
+                .or_else(|| by_identity_among_members(p_prev)),
             Some(None) => None,
             None => next
                 .profiles
                 .iter()
                 .find(|p| p.meta().id == pid)
-                .or_else(|| {
-                    let wanted = kasumi_core::proxy_group::ProfileIdentity::from_profile(p_prev);
-                    next.profiles.iter().find(|p| {
-                        next_member_ids.contains(p.meta().id.as_str())
-                            && kasumi_core::proxy_group::ProfileIdentity::from_profile(p) == wanted
-                    })
-                }),
+                .or_else(|| by_identity_among_members(p_prev)),
         }
     };
     let mut reachable: Vec<String> = resolved
@@ -1341,6 +1367,7 @@ fn group_refresh_verdict(
     host: HostTraits,
     refreshed: &HashMap<String, Option<String>>,
     running: Option<&CoreConfig>,
+    retry_pending: bool,
 ) -> GroupRefreshVerdict {
     // The root group and every default-route group compiled into the same
     // launch must keep their required hops — whether this refresh removed
@@ -1357,24 +1384,22 @@ fn group_refresh_verdict(
         Ok(cfg) => cfg,
         Err(e) => return GroupRefreshVerdict::ReplacementInvalid(e),
     };
-    // Compare against the recorded running build when there is one: if a
-    // previous refresh saved this replacement but its restart never applied,
-    // prev and next already agree while the running core still differs —
-    // that is Changed (retry), not Unchanged. After a successful restart
-    // the running build equals next's, so an identical fetch stays Unchanged.
-    if let Some(running) = running {
-        return if active_config_changed(running, &next_cfg) {
-            GroupRefreshVerdict::Changed
-        } else {
-            GroupRefreshVerdict::Unchanged
-        };
+    // A change this fetch introduced always restarts. A difference from the
+    // running build alone does not: it can be an unrelated pending settings
+    // edit the user has not started yet. It retries only a recorded refresh
+    // restart that never applied (marker set when that restart failed), so
+    // an identical re-fetch after a successful restart stays Unchanged.
+    let changed_by_fetch = match build_core_config_for_group(prev, group_id, "", host) {
+        Ok(prev_cfg) => active_config_changed(&prev_cfg, &next_cfg),
+        Err(_) => true,
+    };
+    if changed_by_fetch {
+        return GroupRefreshVerdict::Changed;
     }
-    match build_core_config_for_group(prev, group_id, "", host) {
-        Ok(prev_cfg) if !active_config_changed(&prev_cfg, &next_cfg) => {
-            GroupRefreshVerdict::Unchanged
-        }
-        _ => GroupRefreshVerdict::Changed,
+    if retry_pending && running.is_some_and(|running| active_config_changed(running, &next_cfg)) {
+        return GroupRefreshVerdict::Changed;
     }
+    GroupRefreshVerdict::Unchanged
 }
 
 async fn record_error(
@@ -4532,7 +4557,7 @@ mod tests {
         next.profiles.retain(|p| p.meta().id != "h");
         next.profiles[0].meta_mut().via = None;
         assert!(matches!(
-            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None),
+            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None, false),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
         // A later refresh compares against the already-cleared state: the
@@ -4547,14 +4572,15 @@ mod tests {
                 "pg1",
                 host,
                 &HashMap::new(),
-                None
+                None,
+                false
             ),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
         // Rebinding the hop (via points at a present profile) proceeds.
         let rebound = prev.clone();
         assert!(matches!(
-            group_refresh_verdict(&prev, &rebound, "pg1", host, &HashMap::new(), None),
+            group_refresh_verdict(&prev, &rebound, "pg1", host, &HashMap::new(), None, false),
             GroupRefreshVerdict::Unchanged
         ));
         assert!(!has_dangling_hop(&rebound, "pg1"));
@@ -4634,7 +4660,8 @@ mod tests {
                 "pg1",
                 host,
                 &HashMap::new(),
-                None
+                None,
+                false
             ),
             GroupRefreshVerdict::Unchanged
         ));
@@ -4649,7 +4676,7 @@ mod tests {
                 .any(|g| g == "pg2")
         );
         assert!(matches!(
-            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None),
+            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None, false),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
     }

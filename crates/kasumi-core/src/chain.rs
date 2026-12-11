@@ -119,6 +119,15 @@ pub fn fixup_dangling_via(state: &mut AppState) {
         for member in &group.members {
             if let Some(pid) = member.profile_id.as_deref() {
                 protect(pid, &vias, &mut protected, &mut stack);
+            } else if let Some(p) = state
+                .profiles
+                .iter()
+                .find(|p| member.identity.matches_profile(p))
+            {
+                // An Explicit member without a stored profile id re-resolves
+                // by identity at compile time; protect that profile's chain
+                // the same way so cleanup cannot silently admit it direct.
+                protect(p.meta().id.as_str(), &vias, &mut protected, &mut stack);
             }
         }
         // Dynamic sources too: a candidate whose chain is already broken is

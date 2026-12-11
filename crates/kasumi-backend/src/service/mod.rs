@@ -89,6 +89,9 @@ pub struct Service {
     /// profile saved in the meantime. Cleared once the running baseline is
     /// published (or the start fails).
     starting_root: Mutex<Option<crate::lifecycle::RunningRoot>>,
+    /// Groups whose automatic refresh restart failed and is owed a retry on
+    /// the next refresh (their saved replacement is not running yet).
+    refresh_retry_groups: Mutex<std::collections::HashSet<String>>,
     /// Whether the running data path no longer matches the saved settings (one
     /// restart applies them). Recomputed on mutations and lifecycle edges only;
     /// `current_status` just reports it.
@@ -161,6 +164,7 @@ impl Service {
             stored_probe_seq: AtomicU64::new(0),
             running_config: StdMutex::new(None),
             starting_root: Mutex::new(None),
+            refresh_retry_groups: Mutex::new(std::collections::HashSet::new()),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),

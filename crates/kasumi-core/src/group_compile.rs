@@ -514,19 +514,25 @@ pub fn compile_proxy_groups(
                 queue.push((pid, true));
             }
             for rule in rules.iter().filter(|r| r.enabled) {
-                match &rule.target {
+                // Only targets the builder actually emits count: a profile
+                // the fallback decision resolves away (to proxy) never
+                // becomes an outbound, so neither it nor its unused hops can
+                // collide with a generated tag.
+                let seed = match &rule.target {
                     Some(RouteTarget::Profile { id }) => {
-                        if by_id.contains_key(id.as_str()) {
-                            queue.push((id.as_str(), false));
-                        }
+                        by_id.contains_key(id.as_str()).then_some(id.as_str())
                     }
-                    Some(_) => {}
+                    Some(_) => None,
                     None => {
                         let tag = rule.outbound_tag.trim();
-                        if by_id.contains_key(tag) {
-                            queue.push((tag, false));
-                        }
+                        by_id.contains_key(tag).then_some(tag)
                     }
+                };
+                if let Some(pid) = seed
+                    && let Some(profile) = by_id.get(pid)
+                    && crate::core::rule_target_fallback(profile, engine, &state.profiles).is_none()
+                {
+                    queue.push((pid, false));
                 }
             }
             let mut visited: HashSet<&str> = HashSet::new();

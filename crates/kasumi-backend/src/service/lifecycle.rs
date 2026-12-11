@@ -158,10 +158,6 @@ impl Service {
             Some(&self.state_write),
         )
         .await?;
-        // Publish the starting root before any teardown/bring-up await: a
-        // probe reaching the starting core must attribute to this root, not
-        // fall back to whatever profile the saved selection names meanwhile.
-        *self.starting_root.lock().await = Some(root.clone());
         {
             let mut blocked = self.os_proxy_blocked.lock().await;
             *blocked = true;
@@ -186,13 +182,17 @@ impl Service {
             // Teardown failed: the live config still holds the previous
             // generation; drop the staged replacement untouched.
             discard_staged_config(&*self.platform, &staged).await;
-            *self.starting_root.lock().await = None;
             return Err(err(e.to_string()));
         }
         // Nothing runs until the new start lands, so nothing can be stale:
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
+        // Publish the starting root only now: while the old core could still
+        // answer probes it stayed attributed to the old root; from here the
+        // replacement core is the only one that can answer, and probes must
+        // attribute to it, not to a profile saved in the meantime.
+        *self.starting_root.lock().await = Some(root.clone());
         // Install only now that teardown succeeded: a pre-rename failure
         // leaves the live file at the previous generation (reported as an
         // error), while a post-rename sync failure is a logged warning.
@@ -207,6 +207,10 @@ impl Service {
                     SERVICE_AREA,
                     "finalize stop after install failure failed: {stop_err}"
                 );
+            } else {
+                // Stopped is final on this path, as on a normal Stop: asset
+                // staleness must not survive into the published frame.
+                self.assets_stale.store(false, Ordering::SeqCst);
             }
             self.emit_status().await;
             return Err(e);
@@ -586,6 +590,18 @@ impl LifecycleControl for Service {
             .unwrap()
             .as_ref()
             .map(|r| r.config.clone())
+    }
+    async fn mark_group_refresh_retry(&self, group_id: &str) {
+        self.refresh_retry_groups
+            .lock()
+            .await
+            .insert(group_id.to_string());
+    }
+    async fn group_refresh_retry_pending(&self, group_id: &str) -> bool {
+        self.refresh_retry_groups.lock().await.contains(group_id)
+    }
+    async fn clear_group_refresh_retry(&self, group_id: &str) {
+        self.refresh_retry_groups.lock().await.remove(group_id);
     }
     async fn restart_group(&self, group_id: &str) -> Result<(), String> {
         let result = self

@@ -134,18 +134,35 @@ impl Service {
             } else {
                 let verdict = self.connectivity.lock().unwrap().clone();
                 // A verdict on another profile's core says nothing about this one.
-                // An anonymous (group) verdict is trusted while a group is the
-                // running root — even after the saved selection switched to a
-                // profile — but its latency is never attributed to that profile.
-                let running_group = self
-                    .running_config
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|r| r.group_id().is_some());
+                // An anonymous (group) verdict is trusted while a group owns the
+                // probed data-path generation — the starting root during bring-up,
+                // else the running baseline — even after the saved selection
+                // switched, but its latency is never attributed to that profile.
+                let starting = self.starting_root.lock().await.clone();
+                let generation_profile: Option<String> = match &starting {
+                    Some(root) => root.profile_id().map(str::to_owned),
+                    None => self.running_profile_id(),
+                };
+                let generation_group = match &starting {
+                    Some(root) => root.group_id().is_some(),
+                    None => self
+                        .running_config
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|r| r.group_id().is_some()),
+                };
+                // A profile verdict counts only for the saved selection it
+                // measured (a saved switch does not inherit its state); an
+                // anonymous verdict belongs to the generation that owns the
+                // probed data path (starting root during bring-up, else the
+                // running baseline) — a group generation counts even after
+                // the saved selection switched to a profile.
                 let verdict_applies = match &verdict.profile_id {
                     Some(id) => active_id.as_deref() == Some(id.as_str()),
-                    None => running_group || active_id.is_none(),
+                    None => {
+                        generation_group || (generation_profile.is_none() && active_id.is_none())
+                    }
                 };
                 if verdict_applies {
                     match verdict.connectivity {
@@ -154,7 +171,12 @@ impl Service {
                             checked_at_ms,
                         } => {
                             service.state = RunState::Connected;
-                            if verdict.profile_id.is_some() {
+                            // Latency is attributed only to the saved active
+                            // profile it measured (never to a generation the
+                            // saved selection has since moved away from).
+                            if verdict.profile_id.is_some()
+                                && verdict.profile_id.as_deref() == active_id.as_deref()
+                            {
                                 latency_ms = Some(ms);
                                 latency_checked_at_ms = Some(checked_at_ms);
                             }
