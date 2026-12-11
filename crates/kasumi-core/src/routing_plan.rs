@@ -23,9 +23,10 @@ use std::time::Duration;
 use crate::contract::TargetFallback;
 use crate::core::rule_target_fallback_indexed;
 use crate::enums::CoreEngine;
+use crate::profile::Profile;
 use crate::proxy_group::{
     ActiveTarget, PROXY_GROUP_TAG_PREFIX, ProxyGroup, ProxyGroupMode, RouteTarget,
-    member_incompatibility_reason, resolve_proxy_group_members, resolve_route_target,
+    member_incompatibility_reason_indexed, resolve_proxy_group_members, resolve_route_target,
     validated_probe_options,
 };
 use crate::state::{AppState, RoutingRule};
@@ -519,6 +520,17 @@ fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
     let domain_present = rule.domain.as_ref().is_some_and(|d| !d.is_empty());
     let ip_present = rule.ip.as_ref().is_some_and(|ip| !ip.is_empty());
     let domain_valid = usable(&rule.domain, true);
+    // Sing-box's domain parser rejects `ext:`/`ext-domain:` entries outright
+    // (they produce no matcher), so they never count as usable domains there.
+    let domain_valid_singbox = rule.domain.as_ref().is_some_and(|entries| {
+        entries.iter().any(|e| {
+            let t = e.trim();
+            !t.is_empty()
+                && !t.starts_with('#')
+                && !t.starts_with("ext:")
+                && !t.starts_with("ext-domain:")
+        })
+    });
     let other = rule.port.as_ref().is_some_and(|p| !p.is_empty())
         || rule.network.is_some()
         || rule.protocol.as_ref().is_some_and(|p| !p.is_empty())
@@ -532,7 +544,7 @@ fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
             domain_valid || usable(&rule.ip, true) || other
         }
         CoreEngine::SingBox => {
-            if domain_valid || usable(&rule.ip, false) {
+            if domain_valid_singbox || usable(&rule.ip, false) {
                 return true;
             }
             if domain_present || ip_present {
@@ -697,7 +709,9 @@ pub fn compile_routing_plan(
         _ => None,
     };
 
-    // 3. Compile the reachable groups.
+    // 3. Compile the reachable groups. One profile index serves every group:
+    // member lookup/admission must not rebuild it per member.
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut compiled: Vec<CompiledProxyGroup> = Vec::new();
     let mut shared_probe_xray: Option<(String, Duration)> = None;
     let mut shared_probe_by_tag: HashMap<String, Option<(String, Duration)>> = HashMap::new();
@@ -728,7 +742,7 @@ pub fn compile_routing_plan(
                 actual: group.engine,
             });
         }
-        let compiled_group = compile_group(state, group, engine, root_group_id.as_deref())?;
+        let compiled_group = compile_group(state, group, engine, root_group_id.as_deref(), &by_id)?;
         if engine == CoreEngine::SingBox && compiled_group.mode == ProxyGroupMode::AutoLatency {
             let options = (
                 compiled_group.probe_url.clone(),
@@ -952,6 +966,7 @@ fn compile_group(
     group: &ProxyGroup,
     engine: CoreEngine,
     root_group_id: Option<&str>,
+    by_id: &std::collections::HashMap<&str, &Profile>,
 ) -> Result<CompiledProxyGroup, GroupBuildError> {
     let outcome = resolve_proxy_group_members(state, group).map_err(|reason| {
         GroupBuildError::MembershipResolution {
@@ -979,13 +994,13 @@ fn compile_group(
                 member_key: member.key.clone(),
             });
         };
-        let Some(profile) = state.profiles.iter().find(|p| p.meta().id == profile_id) else {
+        let Some(profile) = by_id.get(profile_id.as_str()).copied() else {
             return Err(GroupBuildError::UnavailableMember {
                 id: group.id.clone(),
                 member_key: member.key.clone(),
             });
         };
-        if let Some(reason) = member_incompatibility_reason(profile, &state.profiles, engine) {
+        if let Some(reason) = member_incompatibility_reason_indexed(profile, by_id, engine) {
             return Err(GroupBuildError::IncompatibleMember {
                 id: group.id.clone(),
                 member_key: member.key.clone(),

@@ -616,7 +616,7 @@ fn build_rule_object(
     rule: &RoutingRule,
     dest: Option<&ResolvedDestination>,
     resolve: &dyn Fn(&str) -> String,
-    profiles: &[Profile],
+    profile_ids: &std::collections::HashSet<String>,
 ) -> Option<Value> {
     let mut m = Map::new();
     m.insert("type".into(), "field".into());
@@ -667,9 +667,7 @@ fn build_rule_object(
             m.insert("outboundTag".into(), dest.outbound().to_string().into());
         }
     } else {
-        let profile_ids: std::collections::HashSet<String> =
-            profiles.iter().map(|p| p.meta().id.clone()).collect();
-        let target = rule.route_target_in(&profile_ids);
+        let target = rule.route_target_in(profile_ids);
         m.insert("outboundTag".into(), resolve(&target.legacy_tag()).into());
     }
     Some(Value::Object(m))
@@ -969,6 +967,12 @@ fn build_routing(
     prefix_rules.push(dns_rule);
 
     if s.routing_mode == crate::state::RoutingMode::Rules && !routing_rules.is_empty() {
+        // Built once for the plan-less path; the plan path never reads it.
+        let profile_ids: std::collections::HashSet<String> = if plan.is_none() {
+            profiles.iter().map(|p| p.meta().id.clone()).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut rules: Vec<Value> = prefix_rules;
         // xray can't tell which Android package opened a connection. Dropping just
         // the package condition would widen the rule to every app, so a rule that
@@ -983,7 +987,7 @@ fn build_routing(
                         r,
                         plan.and_then(|p| p.destination_for(routing_rules, r)),
                         resolve,
-                        profiles,
+                        &profile_ids,
                     )
                 })
                 .filter(|r| r.as_object().is_some_and(xray_rule_has_condition)),

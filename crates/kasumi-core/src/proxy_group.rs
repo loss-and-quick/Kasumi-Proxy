@@ -407,7 +407,7 @@ pub fn member_incompatibility_reason(
 
 /// [`member_incompatibility_reason`] over a caller-built profile index, so
 /// resolving/validating many members builds the index once per pass.
-fn member_incompatibility_reason_indexed(
+pub(crate) fn member_incompatibility_reason_indexed(
     profile: &Profile,
     by_id: &HashMap<&str, &Profile>,
     engine: CoreEngine,
@@ -1089,6 +1089,14 @@ pub fn resolve_route_target(
     legacy: &str,
     profile_ids: &HashSet<String>,
 ) -> RouteTarget {
+    // An exact raw projection match preserves the typed target untouched
+    // (matching sync_typed_targets): trimming first could retarget a
+    // whitespace-carrying id to a different stored profile.
+    if let Some(target) = typed
+        && target.legacy_tag() == legacy
+    {
+        return target.clone();
+    }
     let legacy = legacy.trim();
     match typed {
         Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
