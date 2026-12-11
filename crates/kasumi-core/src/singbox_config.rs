@@ -840,6 +840,7 @@ fn build_singbox_dns(
     routing_rules: &[RoutingRule],
     extra_rule_set_tags: &mut Tags,
     plan: Option<&CompiledRoutingPlan>,
+    profiles: &[Profile],
 ) -> Value {
     let remotes = split_list(s.remote_dns.as_deref().unwrap_or(""), &DEFAULT_REMOTE_DNS);
     let domestic = split_list(s.domestic_dns.as_deref().unwrap_or(""), &["223.5.5.5"])[0].clone();
@@ -884,6 +885,8 @@ fn build_singbox_dns(
         servers.push(json!({ "type": "fakeip", "tag": "fakeip", "inet4_range": FAKEIP_INET4_RANGE, "inet6_range": "fc00::/18" }));
         rules.push(json!({ "query_type": ["A", "AAAA"], "server": "fakeip" }));
     }
+    let profile_ids: std::collections::HashSet<String> =
+        profiles.iter().map(|p| p.meta().id.clone()).collect();
     if s.routing_mode == RoutingMode::Rules {
         for r in routing_rules {
             if !r.enabled {
@@ -896,7 +899,7 @@ fn build_singbox_dns(
             let target = plan
                 .and_then(|p| p.destination_for(routing_rules, r))
                 .map(|d| d.target.clone())
-                .unwrap_or_else(|| r.route_target());
+                .unwrap_or_else(|| r.route_target_in(&profile_ids));
             let server = match target {
                 RouteTarget::Direct => "local",
                 RouteTarget::Active => "remote",
@@ -1518,9 +1521,15 @@ fn build_singbox_profile_targets(
                 }
             }
         } else {
+            // Plan-less path: resolve with the stored-profile context so a
+            // legacy-only tag naming a stored profile (`direct`, `active`,
+            // `group:<id>`) agrees with the compiled plan instead of the
+            // context-free decode.
+            let profile_ids: std::collections::HashSet<String> =
+                profiles.iter().map(|p| p.meta().id.clone()).collect();
             for r in routing_rules {
                 if r.enabled
-                    && let RouteTarget::Profile { id } = r.route_target()
+                    && let RouteTarget::Profile { id } = r.route_target_in(&profile_ids)
                     && !referenced.contains(&id)
                 {
                     referenced.push(id);
@@ -1860,12 +1869,14 @@ pub fn build_singbox_config_rooted(
         }
     }
     let mut shared_rule_set_tags = Tags::new();
-    let dns = build_singbox_dns(s, routing_rules, &mut shared_rule_set_tags, plan);
+    let dns = build_singbox_dns(s, routing_rules, &mut shared_rule_set_tags, plan, profiles);
 
     // Destinations come from the plan (index-aligned via pointer identity
-    // with the compiled slice); the plan-less path resolves the typed
-    // target, with a typed group failing closed above rather than falling
-    // back to `proxy`.
+    // with the compiled slice); the plan-less path resolves with the
+    // stored-profile context (the shared resolver), with a group target
+    // failing closed above rather than falling back to `proxy`.
+    let profile_ids: std::collections::HashSet<String> =
+        profiles.iter().map(|p| p.meta().id.clone()).collect();
     let resolve = |rule: &RoutingRule| -> Option<String> {
         if let Some(dest) = plan.and_then(|p| p.destination_for(routing_rules, rule)) {
             return match dest.target {
@@ -1873,7 +1884,7 @@ pub fn build_singbox_config_rooted(
                 _ => Some(dest.outbound().to_string()),
             };
         }
-        match rule.route_target() {
+        match rule.route_target_in(&profile_ids) {
             RouteTarget::Block => None,
             RouteTarget::Direct => Some("direct".into()),
             RouteTarget::Active => Some("proxy".into()),
@@ -2089,7 +2100,7 @@ mod tests {
             routing_mode: RoutingMode::Rules,
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, std::slice::from_ref(&rule), &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, std::slice::from_ref(&rule), &mut Tags::new(), None, &[]);
         let dr = dns["rules"]
             .as_array()
             .unwrap()
@@ -2628,7 +2639,7 @@ mod tests {
             dns_via_proxy: true,
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         let remote = dns["servers"]
             .as_array()
             .unwrap()
@@ -2646,7 +2657,7 @@ mod tests {
             dns_via_proxy: true,
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         let servers = dns["servers"].as_array().unwrap();
         let tags: Vec<&str> = servers.iter().map(|x| x["tag"].as_str().unwrap()).collect();
         assert_eq!(tags, ["remote", "remote-2", "remote-3", "local"]);
@@ -2674,7 +2685,7 @@ mod tests {
             remote_dns: Some("1.1.1.1".into()),
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         let rules = dns["rules"].as_array().unwrap();
         assert!(rules.iter().all(|r| r.get("tag").is_none()));
         assert_eq!(dns["servers"].as_array().unwrap().len(), 2);
@@ -2688,7 +2699,7 @@ mod tests {
                 dns_hosts: Some("example.com=1.2.3.4\nother.test=5.6.7.8".into()),
                 ..Default::default()
             };
-            let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+            let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
             let rules = dns["rules"].as_array().unwrap();
             assert_eq!(rules[0], json!({ "action": "evaluate", "server": "hosts" }));
             assert_eq!(
@@ -2706,7 +2717,7 @@ mod tests {
             dns_hosts: Some("{}".into()),
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         assert_eq!(dns["rules"][0]["server"], "hosts");
     }
 
@@ -2717,7 +2728,7 @@ mod tests {
             remote_dns: Some("1.1.1.1".into()),
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         let rules = dns["rules"].as_array().unwrap();
         assert_eq!(
             rules[rules.len() - 2],
@@ -2734,7 +2745,7 @@ mod tests {
             remote_dns: Some("1.1.1.1".into()),
             ..Default::default()
         };
-        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None);
+        let dns = build_singbox_dns(&s, &[], &mut Tags::new(), None, &[]);
         let rules = dns["rules"].as_array().unwrap();
         assert!(rules.iter().all(|r| r["action"] != "respond"), "{rules:?}");
     }
@@ -2767,7 +2778,7 @@ mod tests {
                     package_name: None,
                     source_ip: None,
                 };
-                let dns = build_singbox_dns(&s, &[rule], &mut Tags::new(), None);
+                let dns = build_singbox_dns(&s, &[rule], &mut Tags::new(), None, &[]);
                 for r in dns["rules"].as_array().unwrap() {
                     if r["match_response"] == json!(true) {
                         continue;

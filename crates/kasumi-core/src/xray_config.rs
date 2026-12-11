@@ -616,6 +616,7 @@ fn build_rule_object(
     rule: &RoutingRule,
     dest: Option<&ResolvedDestination>,
     resolve: &dyn Fn(&str) -> String,
+    profiles: &[Profile],
 ) -> Option<Value> {
     let mut m = Map::new();
     m.insert("type".into(), "field".into());
@@ -657,8 +658,8 @@ fn build_rule_object(
         m.insert("sourceIP".into(), json!(source));
     }
     // The plan destination renders when present (group destinations are
-    // balancers); otherwise the typed target's legacy projection resolves,
-    // with a typed group naming its balancer — never a decoded string.
+    // balancers); otherwise the destination resolves through the shared
+    // resolver with the stored-profile context, never a context-free decode.
     if let Some(dest) = dest {
         if dest.is_group() {
             m.insert("balancerTag".into(), dest.outbound().to_string().into());
@@ -666,7 +667,9 @@ fn build_rule_object(
             m.insert("outboundTag".into(), dest.outbound().to_string().into());
         }
     } else {
-        let target = rule.route_target();
+        let profile_ids: std::collections::HashSet<String> =
+            profiles.iter().map(|p| p.meta().id.clone()).collect();
+        let target = rule.route_target_in(&profile_ids);
         m.insert("outboundTag".into(), resolve(&target.legacy_tag()).into());
     }
     Some(Value::Object(m))
@@ -705,9 +708,12 @@ fn build_profile_outbounds(
                 }
             }
         } else {
+            // Plan-less path: shared resolver with stored-profile context.
+            let profile_ids: std::collections::HashSet<String> =
+                profiles.iter().map(|p| p.meta().id.clone()).collect();
             for r in routing_rules {
                 if r.enabled
-                    && let RouteTarget::Profile { id } = r.route_target()
+                    && let RouteTarget::Profile { id } = r.route_target_in(&profile_ids)
                     && !referenced.contains(&id)
                 {
                     referenced.push(id);
@@ -949,6 +955,7 @@ fn build_routing(
     resolve: &dyn Fn(&str) -> String,
     provider_rules: &[Value],
     plan: Option<&CompiledRoutingPlan>,
+    profiles: &[Profile],
 ) -> Value {
     let domain_strategy = wire(&s.domain_strategy);
     // Bypass-geo rule for the always-on `force-in` inbound — pushed first so traffic
@@ -976,6 +983,7 @@ fn build_routing(
                         r,
                         plan.and_then(|p| p.destination_for(routing_rules, r)),
                         resolve,
+                        profiles,
                     )
                 })
                 .filter(|r| r.as_object().is_some_and(xray_rule_has_condition)),
@@ -1425,6 +1433,7 @@ fn build_config(
         &resolve,
         &provider_rules,
         plan,
+        profiles,
     );
     if !balancers.is_empty() {
         routing["balancers"] = balancers.into();

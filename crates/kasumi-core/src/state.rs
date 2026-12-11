@@ -480,6 +480,24 @@ impl RoutingRule {
             .unwrap_or_else(|| crate::proxy_group::RouteTarget::from_legacy_tag(&self.outbound_tag))
     }
 
+    /// The destination under the shared typed-vs-legacy precedence with
+    /// stored-profile context (`profile_ids`): a legacy-only tag naming a
+    /// stored profile (`direct`, `active`, `group:<id>`) keeps its profile
+    /// meaning instead of decoding context-free into a special/group target.
+    /// Builder paths without a compiled plan resolve through this so they
+    /// agree with the plan; [`Self::route_target`] remains for context-free
+    /// callers (export/analysis) that have no profile set.
+    pub fn route_target_in(
+        &self,
+        profile_ids: &std::collections::HashSet<String>,
+    ) -> crate::proxy_group::RouteTarget {
+        crate::proxy_group::resolve_route_target(
+            self.target.as_ref(),
+            &self.outbound_tag,
+            profile_ids,
+        )
+    }
+
     /// Set the typed destination and its legacy string projection together.
     pub fn set_route_target(&mut self, target: crate::proxy_group::RouteTarget) {
         self.outbound_tag = target.legacy_tag();

@@ -388,7 +388,17 @@ fn rules_of_route(state: &AppState, route: &Route) -> Vec<RoutingRule> {
         .filter_map(|b| state.rule_blocks.iter().find(|x| x.id == b.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .collect();
-    let target = route.final_target_value();
+    // The catch-all is synthesized on the compile path, so resolve the
+    // final destination here with the shared profile-aware precedence: an
+    // unsynced legacy-only final naming a stored profile (`active`,
+    // `group:<id>`) stays that profile instead of becoming the proxy/group.
+    let profile_ids: std::collections::HashSet<String> =
+        state.profiles.iter().map(|p| p.meta().id.clone()).collect();
+    let target = crate::proxy_group::resolve_route_target(
+        route.final_target.as_ref(),
+        &route.final_outbound,
+        &profile_ids,
+    );
     if target != crate::proxy_group::RouteTarget::Active {
         rules.push(catch_all_rule(&target));
     }
