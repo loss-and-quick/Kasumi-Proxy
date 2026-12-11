@@ -239,8 +239,24 @@ fn validate_ipv4_host(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Normalize an accepted probe URL: trim surrounding whitespace, then emit
+/// the parsed form (lowercased scheme/host, default port dropped) with any
+/// userinfo and fragment removed, so credentials never reach a built config
+/// or a diagnostic message. `None` when the URL is not an accepted probe URL.
+pub fn normalized_probe_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut u = Url::parse(trimmed).ok()?;
+    if !u.username().is_empty() || u.password().is_some() {
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+    }
+    u.set_fragment(None);
+    let normalized = u.to_string();
+    validate_probe_url(&normalized).then_some(normalized)
+}
+
 pub fn validate_probe_url(raw: &str) -> bool {
-    let Ok(u) = Url::parse(raw) else {
+    let Ok(u) = Url::parse(raw.trim()) else {
         return false;
     };
     if u.scheme() != "http" && u.scheme() != "https" {

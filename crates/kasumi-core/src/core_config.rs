@@ -13,9 +13,11 @@ use crate::core::{
 use crate::data_path_plan::{DataPathPlan, HostTraits, TunPlan};
 use crate::enums::{CoreEngine, TunEngine};
 use crate::profile::Profile;
-use crate::singbox_config::{SingboxBuildOpts, build_singbox_config};
-use crate::state::{AdvancedSettings, ProxyMode, RoutingRule};
-use crate::xray_config::build_xray_config;
+use crate::proxy_group::ActiveTarget;
+use crate::routing_plan::{CompiledRoutingPlan, compile_routing_plan};
+use crate::singbox_config::{SingboxBuildOpts, SingboxRoot, build_singbox_config_rooted};
+use crate::state::{AdvancedSettings, AppState, ProxyMode, RoutingRule};
+use crate::xray_config::{XrayRoot, build_xray_config_grouped};
 
 /// The data-path plan and config JSON for a profile, mirroring what the core is
 /// launched with.
@@ -38,6 +40,10 @@ impl CoreConfig {
 
 /// Build the launch config for a profile. `srs_dir` is the platform's rule-set
 /// directory (sing-box only); pass `""` when only diffing configs.
+///
+/// This profile-only entry point has no compiled routing plan: a rule
+/// targeting a proxy group fails closed in the builders. Launches that may
+/// reference groups go through [`build_core_config_for_state`].
 pub fn build_core_config(
     profile: &Profile,
     settings: &AdvancedSettings,
@@ -46,43 +52,265 @@ pub fn build_core_config(
     srs_dir: &str,
     host: HostTraits,
 ) -> Result<CoreConfig, String> {
-    // Structured rules are only consumed in Rules mode; saved group rules
-    // must not fail Global/Custom builds that never read them, nor the
-    // user-Custom raw path (provider-origin Customs still validate rules).
-    if settings.routing_mode == crate::state::RoutingMode::Rules
-        && !matches!(profile, Profile::Custom(c) if c.origin == crate::profile::CustomOrigin::User)
-    {
-        crate::proxy_group::ensure_no_group_targets(routing_rules)?;
-    }
     let engine = resolve_core(profile, settings, profiles).map_err(|e| e.to_string())?;
-    let plan = DataPathPlan::resolve(engine, settings, host);
+    build_with_root(
+        Root::Profile(profile),
+        None,
+        engine,
+        settings,
+        routing_rules,
+        profiles,
+        srs_dir,
+        host,
+    )
+}
+
+/// Build the launch config for a state's active target: the active profile,
+/// or the active proxy group when one is selected. `profile_override` builds
+/// one named profile instead (config dumps, diagnostics), compiling only the
+/// groups that profile's rules reference.
+///
+/// Reachability is decided here: only the root group and groups the chosen
+/// route's rules target are compiled (structured rules count only in Rules
+/// mode, matching where the builders consume them), so an unrelated broken
+/// group never blocks the launch.
+pub fn build_core_config_for_state(
+    state: &AppState,
+    profile_override: Option<&str>,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    build_for_state(state, profile_override, None, srs_dir, host)
+}
+
+/// Build the launch config for one named proxy group as the root, whatever
+/// the state's active target is.
+pub fn build_core_config_for_group(
+    state: &AppState,
+    group_id: &str,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    build_for_state(state, None, Some(group_id), srs_dir, host)
+}
+
+struct SelectedRoot<'a> {
+    root: Root<'a>,
+    engine: CoreEngine,
+    rules: Vec<RoutingRule>,
+    compile_active: Option<ActiveTarget>,
+}
+
+enum Root<'a> {
+    Profile(&'a Profile),
+    Group(String),
+}
+
+fn select_root<'a>(
+    state: &'a AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+) -> Result<SelectedRoot<'a>, String> {
+    let settings = &state.settings;
+    let active = forced_group
+        .map(ActiveTarget::proxy_group)
+        .or_else(|| state.active_target.clone())
+        .or_else(|| state.active_id.clone().map(ActiveTarget::profile));
+    let (root, engine, rules, compile_active) = if let Some(id) = profile_override {
+        let profile = state
+            .profiles
+            .iter()
+            .find(|p| p.meta().id == id)
+            .ok_or_else(|| format!("profile not found: {id}"))?;
+        let engine = resolve_core(profile, settings, &state.profiles).map_err(|e| e.to_string())?;
+        let rules = crate::route::resolve_route(state, profile);
+        (
+            Root::Profile(profile),
+            engine,
+            rules,
+            Some(ActiveTarget::profile(id.to_string())),
+        )
+    } else {
+        match &active {
+            Some(ActiveTarget::ProxyGroup { id }) => {
+                let group = crate::routing_plan::active_group(state, active.as_ref())
+                    .ok_or_else(|| format!("active target targets a missing proxy group: {id}"))?;
+                let rules = crate::route::resolve_default_route(state);
+                (Root::Group(id.clone()), group.engine, rules, active.clone())
+            }
+            Some(ActiveTarget::Profile { id }) => {
+                let profile = state
+                    .profiles
+                    .iter()
+                    .find(|p| p.meta().id == *id)
+                    .ok_or_else(|| format!("active profile not found: {id}"))?;
+                let engine =
+                    resolve_core(profile, settings, &state.profiles).map_err(|e| e.to_string())?;
+                let rules = crate::route::resolve_route(state, profile);
+                (Root::Profile(profile), engine, rules, active.clone())
+            }
+            None => return Err("no active profile or proxy group".to_string()),
+        }
+    };
+    Ok(SelectedRoot {
+        root,
+        engine,
+        rules,
+        compile_active,
+    })
+}
+
+fn compile_for(
+    state: &AppState,
+    selected: &SelectedRoot,
+) -> Result<Option<CompiledRoutingPlan>, String> {
+    let settings = &state.settings;
+    let user_custom = matches!(
+        &selected.root,
+        Root::Profile(p) if matches!(p, Profile::Custom(c) if c.origin == crate::profile::CustomOrigin::User)
+    );
+    let rules_consumed = settings.routing_mode == crate::state::RoutingMode::Rules;
+    if rules_consumed && !user_custom {
+        let compiled = compile_routing_plan(
+            state,
+            selected.engine,
+            selected.compile_active.as_ref(),
+            &selected.rules,
+        )
+        .map_err(|e| e.to_string())?;
+        if !compiled.is_empty()
+            && matches!(&selected.root, Root::Profile(p) if matches!(p, Profile::Custom(_)))
+        {
+            return Err("proxy groups can't be combined with a custom profile launch".to_string());
+        }
+        return Ok(Some(compiled));
+    }
+    if matches!(selected.root, Root::Group(_)) {
+        return Ok(Some(
+            compile_routing_plan(
+                state,
+                selected.engine,
+                selected.compile_active.as_ref(),
+                &[],
+            )
+            .map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(None)
+}
+
+/// The profiles of every proxy-group member the selected launch would
+/// compile in — the reachable set only, so an unrelated group never needs
+/// its members checked.
+pub fn reachable_group_member_profiles(
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+) -> Result<Vec<Profile>, String> {
+    let selected = select_root(state, profile_override, forced_group)?;
+    let Some(plan) = compile_for(state, &selected)? else {
+        return Ok(Vec::new());
+    };
+    Ok(plan
+        .groups
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter_map(|m| {
+            state
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == m.profile_id)
+                .cloned()
+        })
+        .collect())
+}
+
+fn build_for_state(
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    let settings = &state.settings;
+    let selected = select_root(state, profile_override, forced_group)?;
+    let plan = compile_for(state, &selected)?;
+    let SelectedRoot {
+        root,
+        engine,
+        rules,
+        ..
+    } = selected;
+    build_with_root(
+        root,
+        plan.as_ref(),
+        engine,
+        settings,
+        &rules,
+        &state.profiles,
+        srs_dir,
+        host,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_root(
+    root: Root,
+    plan: Option<&CompiledRoutingPlan>,
+    engine: CoreEngine,
+    settings: &AdvancedSettings,
+    routing_rules: &[RoutingRule],
+    profiles: &[Profile],
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    let path_plan = DataPathPlan::resolve(engine, settings, host);
     let config = match engine {
-        CoreEngine::SingBox => build_singbox_config(
-            profile,
-            settings,
-            routing_rules,
-            profiles,
-            SingboxBuildOpts {
-                // Only the native tun lives in the core's config; an external
-                // engine or a non-tun mode leaves sing-box socks-only.
-                no_tun: !matches!(plan.tun, TunPlan::Native { .. }),
-                force_tun: matches!(
-                    plan.tun,
-                    TunPlan::Native {
-                        force_tun: true,
-                        ..
-                    }
+        CoreEngine::SingBox => {
+            let sb_root = match &root {
+                Root::Profile(p) => SingboxRoot::Profile(p),
+                Root::Group(id) => SingboxRoot::Group(
+                    plan.and_then(|plan| plan.groups.by_id(id))
+                        .expect("group root is compiled into the plan"),
                 ),
-                loopback_only: false,
-                no_private_bypass: !matches!(plan.tun, TunPlan::None) && !settings.tun_bypass_lan,
-                srs_dir,
-            },
-        )?,
-        CoreEngine::Xray => build_xray_config(profile, settings, routing_rules, profiles)?,
+            };
+            build_singbox_config_rooted(
+                sb_root,
+                settings,
+                routing_rules,
+                profiles,
+                SingboxBuildOpts {
+                    no_tun: !matches!(path_plan.tun, TunPlan::Native { .. }),
+                    force_tun: matches!(
+                        path_plan.tun,
+                        TunPlan::Native {
+                            force_tun: true,
+                            ..
+                        }
+                    ),
+                    loopback_only: false,
+                    no_private_bypass: !matches!(path_plan.tun, TunPlan::None)
+                        && !settings.tun_bypass_lan,
+                    srs_dir,
+                },
+                plan,
+            )?
+        }
+        CoreEngine::Xray => {
+            let x_root = match &root {
+                Root::Profile(p) => XrayRoot::Profile(p),
+                Root::Group(id) => XrayRoot::Group(
+                    plan.and_then(|plan| plan.groups.by_id(id))
+                        .expect("group root is compiled into the plan"),
+                ),
+            };
+            build_xray_config_grouped(x_root, settings, routing_rules, profiles, plan)?
+        }
     };
     Ok(CoreConfig {
         tun: crate::core::resolve_tun(engine, settings),
-        plan,
+        plan: path_plan,
         config,
     })
 }

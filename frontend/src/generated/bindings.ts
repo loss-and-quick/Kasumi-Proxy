@@ -1777,6 +1777,13 @@ export type ProxyGroup_Deserialize = {
 	members?: ProxyGroupMember_Deserialize[],
 	/**  Manual only. `None` on an AutoLatency group, always. */
 	selectedMemberKey?: string | null,
+	/**
+	 *  AutoLatency only: latency-probe URL override. `None` probes the
+	 *  shared default used by the manual delay test.
+	 */
+	probeUrl?: string | null,
+	/**  AutoLatency only: probe interval in seconds, `None` for the default. */
+	probeIntervalSecs?: number | null,
 };
 
 /**  A native proxy group bound to one engine. */
@@ -1790,6 +1797,13 @@ export type ProxyGroup_Serialize = {
 	members: ProxyGroupMember_Serialize[],
 	/**  Manual only. `None` on an AutoLatency group, always. */
 	selectedMemberKey?: string | null,
+	/**
+	 *  AutoLatency only: latency-probe URL override. `None` probes the
+	 *  shared default used by the manual delay test.
+	 */
+	probeUrl?: string | null,
+	/**  AutoLatency only: probe interval in seconds, `None` for the default. */
+	probeIntervalSecs?: number | null,
 };
 
 /**

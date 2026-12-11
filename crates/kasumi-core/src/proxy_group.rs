@@ -310,6 +310,55 @@ pub struct ProxyGroup {
     /// Manual only. `None` on an AutoLatency group, always.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_member_key: Option<String>,
+    /// AutoLatency only: latency-probe URL override. `None` probes the
+    /// shared default used by the manual delay test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_url: Option<String>,
+    /// AutoLatency only: probe interval in seconds, `None` for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_interval_secs: Option<u64>,
+}
+
+/// The probe a group without explicit options runs: the same URL the delay
+/// test defaults to, on a one-minute cadence both engines accept.
+pub const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
+
+/// Resolve a group's effective probe options (defaults filled, URL in its
+/// normalized accepted form) or the reason they are invalid. Probe options
+/// exist only on AutoLatency groups. Diagnostics never echo the raw URL:
+/// it may carry credentials.
+pub fn validated_probe_options(
+    group: &ProxyGroup,
+) -> Result<(String, std::time::Duration), String> {
+    if group.mode == ProxyGroupMode::Manual
+        && (group.probe_url.is_some() || group.probe_interval_secs.is_some())
+    {
+        return Err("manual proxy group can't have probe options".into());
+    }
+    let raw_url = group
+        .probe_url
+        .as_deref()
+        .unwrap_or(crate::state::DEFAULT_DELAY_TEST_URL);
+    let url = crate::provider_graph::normalized_probe_url(raw_url)
+        .ok_or_else(|| "invalid probe URL".to_string())?;
+    let secs = group
+        .probe_interval_secs
+        .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
+    const MAX_PROBE_INTERVAL_SECS: u64 = 9_223_372_036;
+    if secs > MAX_PROBE_INTERVAL_SECS {
+        return Err(format!(
+            "probe interval {secs}s exceeds the maximum {MAX_PROBE_INTERVAL_SECS}s"
+        ));
+    }
+    let interval = std::time::Duration::from_secs(secs);
+    if interval < crate::provider_graph::MIN_PROBE_INTERVAL {
+        return Err(format!(
+            "probe interval {}s is below the {}s minimum",
+            secs,
+            crate::provider_graph::MIN_PROBE_INTERVAL.as_secs()
+        ));
+    }
+    Ok((url, interval))
 }
 
 impl ProxyGroup {
@@ -723,6 +772,7 @@ pub fn validate_proxy_group(
     if group.mode == ProxyGroupMode::AutoLatency && group.selected_member_key.is_some() {
         return Err("auto-latency proxy group cannot have a selected member".into());
     }
+    validated_probe_options(group)?;
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<&str> = HashSet::new();
     for member in &group.members {
@@ -880,6 +930,9 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                 group.id
             ));
         }
+        if let Err(e) = validated_probe_options(group) {
+            errors.push(format!("proxy group \"{}\": {e}", group.id));
+        }
         for member in &group.members {
             match resolve_member_profile(state, member) {
                 None => errors.push(format!(
@@ -925,6 +978,7 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
             }
         }
     }
+    let profile_ids: HashSet<String> = state.profiles.iter().map(|p| p.meta().id.clone()).collect();
     for rule in state
         .rule_blocks
         .iter()
@@ -936,7 +990,8 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         if !rule.enabled {
             continue;
         }
-        if let RouteTarget::ProxyGroup { id } = rule.route_target()
+        if let RouteTarget::ProxyGroup { id } =
+            resolve_route_target(rule.target.as_ref(), &rule.outbound_tag, &profile_ids)
             && !state.proxy_groups.iter().any(|g| g.id == *id)
         {
             errors.push(format!(
@@ -946,8 +1001,11 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         }
     }
     for route in &state.routes {
-        if let RouteTarget::ProxyGroup { id } = route.final_target_value()
-            && !state.proxy_groups.iter().any(|g| g.id == *id)
+        if let RouteTarget::ProxyGroup { id } = resolve_route_target(
+            route.final_target.as_ref(),
+            &route.final_outbound,
+            &profile_ids,
+        ) && !state.proxy_groups.iter().any(|g| g.id == *id)
         {
             errors.push(format!(
                 "route \"{}\" targets a missing proxy group: {id}",
@@ -1017,6 +1075,34 @@ pub fn repoint_members_after_dedup(
 /// `active`, matching the v5 builders (which looked the tag up as a profile
 /// first).
 pub(crate) fn derived_target(profile_ids: &HashSet<String>, legacy: &str) -> RouteTarget {
+    resolve_legacy_target(profile_ids, legacy)
+}
+
+/// The one typed-vs-legacy precedence every destination consumer shares
+/// (state sync, mutation fixups, the compiled routing plan, export/sub
+/// helpers): a non-empty legacy projection that disagrees with the typed
+/// target is the later edit and wins, decoded with stored-profile precedence
+/// over the reserved encodings; an empty projection leaves the typed target
+/// authoritative; with no typed target the legacy string derives the same way.
+pub fn resolve_route_target(
+    typed: Option<&RouteTarget>,
+    legacy: &str,
+    profile_ids: &HashSet<String>,
+) -> RouteTarget {
+    let legacy = legacy.trim();
+    match typed {
+        Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => {
+            resolve_legacy_target(profile_ids, legacy)
+        }
+        Some(target) => target.clone(),
+        None => resolve_legacy_target(profile_ids, legacy),
+    }
+}
+
+/// Legacy decoding with stored-profile precedence: a tag naming a stored
+/// profile keeps that meaning even when it collides with the reserved
+/// `group:<id>` encoding or the special `active`.
+pub fn resolve_legacy_target(profile_ids: &HashSet<String>, legacy: &str) -> RouteTarget {
     let tag = legacy.trim();
     if profile_ids.contains(tag)
         && (tag == "active" || tag.strip_prefix(PROXY_GROUP_TAG_PREFIX).is_some())
@@ -1187,6 +1273,8 @@ mod tests {
             membership: ProxyGroupMembership::Explicit,
             members,
             selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
         }
     }
 
@@ -1438,7 +1526,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("can't be built yet"), "{err}");
+        assert!(err.contains("targets a missing proxy group"), "{err}");
         rule.set_route_target(RouteTarget::Direct);
         assert!(ensure_no_group_targets(std::slice::from_ref(&rule)).is_ok());
     }
