@@ -531,6 +531,14 @@ fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
                 && !t.starts_with("ext-domain:")
         })
     });
+    // Sing-box's IP parser likewise rejects `ext:`/`ext-ip:` entries: they
+    // produce no matcher and must not count as usable IP entries.
+    let ip_usable_singbox = rule.ip.as_ref().is_some_and(|entries| {
+        entries.iter().any(|e| {
+            let t = e.trim();
+            !t.is_empty() && !t.starts_with("ext:") && !t.starts_with("ext-ip:")
+        })
+    });
     let other = rule.port.as_ref().is_some_and(|p| !p.is_empty())
         || rule.network.is_some()
         || rule.protocol.as_ref().is_some_and(|p| !p.is_empty())
@@ -544,7 +552,7 @@ fn rule_renderable_on(rule: &RoutingRule, engine: CoreEngine) -> bool {
             domain_valid || usable(&rule.ip, true) || other
         }
         CoreEngine::SingBox => {
-            if domain_valid_singbox || usable(&rule.ip, false) {
+            if domain_valid_singbox || ip_usable_singbox {
                 return true;
             }
             if domain_present || ip_present {

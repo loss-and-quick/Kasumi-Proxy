@@ -730,6 +730,15 @@ fn build_profile_outbounds(
                 resolved.insert(id, "proxy".to_string());
                 continue;
             }
+            // No-plan path: a typed profile named after a built-in outbound
+            // would emit a duplicate tag beside it; fail closed instead.
+            // Legacy direct/block rules resolve to the specials, never here.
+            if plan.is_none() && (id == "direct" || id == "block") {
+                return Err(format!(
+                    "a rule targets profile \"{id}\", whose outbound tag collides \
+                     with the built-in {id} outbound"
+                ));
+            }
             // A compiled member builds below under its namespaced tag; a
             // direct rule target naming the same profile resolves to it.
             if let Some(tag) = plan
