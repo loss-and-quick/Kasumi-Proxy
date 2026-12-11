@@ -137,6 +137,7 @@ async function simStart(
   }
   if (persistSelection) {
     state.activeId = profileId;
+    state.activeTarget = { kind: "profile", id: profileId };
   }
   serviceState = {
     ...serviceState,

@@ -801,9 +801,12 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
                 // profile destination stays a typed Profile after the remap,
                 // instead of being re-decoded from its new id.
                 match RouteTarget::from_legacy_tag(&route.final_outbound) {
-                    RouteTarget::Profile { id } => {
-                        route.final_outbound =
-                            refreshed(&id).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    RouteTarget::Profile { .. } => {
+                        // Lookup by the exact stored tag (no trimming): a
+                        // profile id with surrounding whitespace must match
+                        // its own refreshed mapping key.
+                        route.final_outbound = refreshed(&route.final_outbound)
+                            .unwrap_or_else(|| PROXY_OUTBOUND.into());
                     }
                     _ => {
                         if let Some(next) = refreshed(&route.final_outbound) {
@@ -839,8 +842,9 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
                 // routes above); a rule whose profile is gone falls back to
                 // the proxy, as the builders already treat a missing profile.
                 match RouteTarget::from_legacy_tag(&rule.outbound_tag) {
-                    RouteTarget::Profile { id } => {
-                        rule.outbound_tag = refreshed(&id).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    RouteTarget::Profile { .. } => {
+                        rule.outbound_tag =
+                            refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
                     }
                     _ => {
                         rule.outbound_tag =
