@@ -138,6 +138,9 @@ async function simStart(
   if (persistSelection) {
     state.activeId = profileId;
     state.activeTarget = { kind: "profile", id: profileId };
+    // The selection changed: the next snapshot must carry a newer revision
+    // than the state it replaces, per the store's ordering contract.
+    revision += 1;
   }
   serviceState = {
     ...serviceState,
