@@ -230,9 +230,18 @@ pub struct Route {
     #[serde(default)]
     pub blocks: Vec<RouteBlockRef>,
     /// Where traffic no rule matched goes: `proxy`, `direct`, `block` or a
-    /// profile id.
-    #[serde(default = "proxy_outbound")]
+    /// profile id. Legacy string projection of `final_target`. Empty when
+    /// omitted on the wire: deserialization must not invent a `proxy` legacy
+    /// edit over a supplied typed target (see [`Route::final_target_value`]);
+    /// sync derives the projection from the typed target, and with neither
+    /// field present the destination is the active proxy.
+    #[serde(default)]
     pub final_outbound: String,
+    /// Typed form of `final_outbound`; domain logic reads this (see
+    /// [`Route::final_target_value`]). Omitted from the persisted shape
+    /// when absent, as `RoutingRule::target` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_target: Option<crate::proxy_group::RouteTarget>,
     /// The subscription whose provider routing this route was imported from.
     #[serde(default)]
     pub source_sub_id: Option<String>,
@@ -256,7 +265,24 @@ pub fn default_route() -> Route {
         groups: Vec::new(),
         blocks: Vec::new(),
         final_outbound: PROXY_OUTBOUND.into(),
+        final_target: None,
         source_sub_id: None,
+    }
+}
+
+impl Route {
+    /// The typed final destination: the stored typed target when present,
+    /// otherwise decoded from the legacy `final_outbound` projection.
+    pub fn final_target_value(&self) -> crate::proxy_group::RouteTarget {
+        self.final_target.clone().unwrap_or_else(|| {
+            crate::proxy_group::RouteTarget::from_legacy_tag(&self.final_outbound)
+        })
+    }
+
+    /// Set the typed final destination and its legacy projection together.
+    pub fn set_final_target(&mut self, target: crate::proxy_group::RouteTarget) {
+        self.final_outbound = target.legacy_tag();
+        self.final_target = Some(target);
     }
 }
 
@@ -347,20 +373,24 @@ pub fn resolve_route(state: &AppState, profile: &Profile) -> Vec<RoutingRule> {
         .filter_map(|b| state.rule_blocks.iter().find(|x| x.id == b.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .collect();
-    let last = route.final_outbound.trim();
-    if !last.is_empty() && last != PROXY_OUTBOUND {
-        rules.push(catch_all_rule(last));
+    let target = route.final_target_value();
+    if target != crate::proxy_group::RouteTarget::Active {
+        rules.push(catch_all_rule(&target));
     }
     rules
 }
 
 /// A rule that every connection matches: both transports, no other condition.
-fn catch_all_rule(outbound: &str) -> RoutingRule {
+/// Takes the typed target directly: its legacy tag alone is ambiguous (a
+/// profile can be named `group:<id>` or `active`), and re-decoding it would
+/// retarget the catch-all.
+fn catch_all_rule(target: &crate::proxy_group::RouteTarget) -> RoutingRule {
     RoutingRule {
         id: FINAL_RULE_ID.into(),
         remarks: String::new(),
         enabled: true,
-        outbound_tag: outbound.into(),
+        outbound_tag: target.legacy_tag(),
+        target: Some(target.clone()),
         domain: None,
         ip: None,
         port: None,
@@ -541,6 +571,18 @@ pub fn is_special_outbound(tag: &str) -> bool {
     SPECIAL_OUTBOUNDS.contains(&tag)
 }
 
+/// The portable form of a typed destination, by variant: only Direct and
+/// Block survive sharing; every profile/group target flattens to the proxy —
+/// including a profile literally named `direct`, whose legacy tag would
+/// otherwise be mistaken for the special outbound.
+fn portable_target(target: &crate::proxy_group::RouteTarget) -> String {
+    match target {
+        crate::proxy_group::RouteTarget::Direct => "direct".into(),
+        crate::proxy_group::RouteTarget::Block => "block".into(),
+        _ => PROXY_OUTBOUND.into(),
+    }
+}
+
 pub fn portable_outbound(tag: &str) -> String {
     if is_special_outbound(tag) {
         tag.to_string()
@@ -551,26 +593,16 @@ pub fn portable_outbound(tag: &str) -> String {
 
 /// Whether sharing the route turns some profile outbound into the proxy.
 pub fn route_names_profiles(route: &Route, blocks: &[RuleBlock]) -> bool {
-    let final_tag = route.final_outbound.trim();
-    let final_tag = if final_tag.is_empty() {
-        PROXY_OUTBOUND
-    } else {
-        final_tag
-    };
-    if !is_special_outbound(final_tag) {
+    // By destination variant, not legacy tag: a typed Profile named `direct`
+    // still exports to the proxy, while genuine Direct/Block stay exempt.
+    if !route.final_target_value().is_special() {
         return true;
     }
     route.blocks.iter().any(|r_ref| {
         blocks
             .iter()
             .find(|b| b.id == r_ref.block_id)
-            .map(|b| {
-                b.rules.iter().any(|r| {
-                    let tag = r.outbound_tag.trim();
-                    let tag = if tag.is_empty() { PROXY_OUTBOUND } else { tag };
-                    !is_special_outbound(tag)
-                })
-            })
+            .map(|b| b.rules.iter().any(|r| !r.route_target().is_special()))
             .unwrap_or(false)
     })
 }
@@ -586,6 +618,16 @@ struct SerializedRoutePackage {
     blocks: Vec<PackageBlock>,
 }
 
+/// Rewrite a rule for a portable package: the destination becomes its legacy
+/// string (a profile or group target names nothing on another device, so it
+/// becomes the proxy) and the typed target is cleared, so the exported JSON
+/// never carries a typed group target next to a `proxy` string for a later
+/// legacy-wins sync to flip.
+fn portable_rule(r: &mut RoutingRule) {
+    r.outbound_tag = portable_target(&r.route_target());
+    r.target = None;
+}
+
 /// Export a route and its referenced blocks into a portable JSON package string.
 pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
     let package_blocks: Vec<PackageBlock> = route
@@ -598,7 +640,7 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
                 .iter()
                 .cloned()
                 .map(|mut r| {
-                    r.outbound_tag = portable_outbound(&r.outbound_tag);
+                    portable_rule(&mut r);
                     r
                 })
                 .collect();
@@ -613,7 +655,8 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
     let export = SerializedRoutePackage {
         version: PACKAGE_VERSION,
         name: route.name.clone(),
-        final_outbound: portable_outbound(&route.final_outbound),
+        // The effective (typed) destination, not the legacy projection.
+        final_outbound: portable_target(&route.final_target_value()),
         blocks: package_blocks,
     };
 
@@ -629,14 +672,17 @@ pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
         .filter_map(|r_ref| blocks.iter().find(|b| b.id == r_ref.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .map(|mut r| {
-            r.outbound_tag = portable_outbound(&r.outbound_tag);
+            portable_rule(&mut r);
             r
         })
         .collect();
 
-    let last = portable_outbound(&route.final_outbound);
-    if last != PROXY_OUTBOUND {
-        rules.push(catch_all_rule(&last));
+    // The effective (typed) final destination: profile/group destinations
+    // flatten to the proxy catch-all the portable form already ends with;
+    // only Direct/Block need an explicit final rule.
+    let target = route.final_target_value();
+    if portable_target(&target) != PROXY_OUTBOUND {
+        rules.push(catch_all_rule(&target));
     }
 
     serde_json::to_string_pretty(&rules).unwrap_or_default()
@@ -653,7 +699,7 @@ pub fn parse_route_package(text: &str) -> Option<RoutePackage> {
         .into_iter()
         .map(|mut b| {
             for rule in &mut b.rules {
-                rule.outbound_tag = portable_outbound(&rule.outbound_tag);
+                portable_rule(rule);
             }
             b
         })
@@ -730,16 +776,51 @@ pub fn set_profile_route(state: &mut AppState, profile_id: &str, route_id: Optio
 /// refresh gave its profiles new ids. `refreshed` maps an old id to its new one
 /// (or `None` when the profile is gone); ids it doesn't know are kept.
 pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Option<String>) {
+    use crate::proxy_group::RouteTarget;
     for route in &mut state.routes {
         route.profiles = route
             .profiles
             .iter()
             .filter_map(|id| refreshed(id))
             .collect();
-        if let Some(next) = refreshed(&route.final_outbound) {
-            route.final_outbound = next;
-        } else {
-            route.final_outbound = PROXY_OUTBOUND.into();
+        // Only a typed Profile destination is remapped (both fields written
+        // from the result); decoding other typed destinations again could
+        // turn a Profile named `active`/`group:x` into Active/ProxyGroup or
+        // vice versa. Direct/Block/Active/ProxyGroup pass through unchanged,
+        // and a removed profile falls back to the proxy.
+        match &route.final_target {
+            Some(RouteTarget::Profile { id }) => {
+                let next = refreshed(id)
+                    .map(RouteTarget::profile)
+                    .unwrap_or(RouteTarget::Active);
+                route.set_final_target(next);
+            }
+            Some(_) => {}
+            None => {
+                // Classify the ORIGINAL destination before remapping: a legacy
+                // profile destination stays a typed Profile after the remap,
+                // instead of being re-decoded from its new id.
+                match RouteTarget::from_legacy_tag(&route.final_outbound) {
+                    RouteTarget::Profile { .. } => {
+                        // Lookup by the exact stored tag (no trimming): a
+                        // profile id with surrounding whitespace must match
+                        // its own refreshed mapping key.
+                        route.final_outbound = refreshed(&route.final_outbound)
+                            .unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    }
+                    _ => {
+                        if let Some(next) = refreshed(&route.final_outbound) {
+                            route.final_outbound = next;
+                        } else {
+                            route.final_outbound = PROXY_OUTBOUND.into();
+                        }
+                        let derived = RouteTarget::from_legacy_tag(&route.final_outbound);
+                        if derived.is_group() {
+                            route.final_target = Some(derived);
+                        }
+                    }
+                }
+            }
         }
     }
     for rule in state
@@ -747,9 +828,35 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
         .iter_mut()
         .flat_map(|b| b.rules.iter_mut())
     {
-        // A rule whose profile is gone falls back to the proxy, as the builders
-        // already treat a missing profile.
-        rule.outbound_tag = refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+        match &rule.target {
+            Some(RouteTarget::Profile { id }) => {
+                let next = refreshed(id)
+                    .map(RouteTarget::profile)
+                    .unwrap_or(RouteTarget::Active);
+                rule.outbound_tag = next.legacy_tag();
+                rule.target = Some(next);
+            }
+            Some(_) => {}
+            None => {
+                // Classify the ORIGINAL destination before remapping (as for
+                // routes above); a rule whose profile is gone falls back to
+                // the proxy, as the builders already treat a missing profile.
+                match RouteTarget::from_legacy_tag(&rule.outbound_tag) {
+                    RouteTarget::Profile { .. } => {
+                        rule.outbound_tag =
+                            refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    }
+                    _ => {
+                        rule.outbound_tag =
+                            refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                        let derived = RouteTarget::from_legacy_tag(&rule.outbound_tag);
+                        if derived.is_group() {
+                            rule.target = Some(derived);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -852,6 +959,7 @@ mod tests {
             remarks: id.into(),
             enabled: true,
             outbound_tag: outbound.into(),
+            target: None,
             domain: Some(vec![format!("{id}.example")]),
             ip: None,
             port: None,
@@ -1149,6 +1257,60 @@ mod tests {
         assert!(parse_route_package(&missing_key).is_none());
         let invalid_version = format!(r#"{{"{PACKAGE_KEY}": 99}}"#);
         assert!(parse_route_package(&invalid_version).is_none());
+    }
+
+    #[test]
+    fn portable_export_never_carries_a_typed_group_target() {
+        // A group-targeted rule exported to a portable package becomes the
+        // proxy with no typed target beside it, so re-importing it cannot
+        // flip the destination through the legacy-wins sync.
+        let mut r = route("r1", &["ads"]);
+        r.final_outbound = "group:pg1".into();
+        r.final_target = Some(crate::proxy_group::RouteTarget::proxy_group("pg1"));
+        let mut blocks = vec![block("ads", &["ad"])];
+        blocks[0].rules[0].outbound_tag = "group:pg1".into();
+        blocks[0].rules[0].target = Some(crate::proxy_group::RouteTarget::proxy_group("pg1"));
+
+        let payload = build_route_share(&r, &blocks);
+        assert!(
+            !payload.export_json.contains("proxyGroup"),
+            "{}",
+            payload.export_json
+        );
+        assert!(
+            !payload.export_json.contains("group:pg1"),
+            "{}",
+            payload.export_json
+        );
+        assert!(
+            !payload.flat_json.contains("proxyGroup"),
+            "{}",
+            payload.flat_json
+        );
+
+        let parsed = parse_route_package(&payload.export_json).expect("valid package");
+        assert_eq!(parsed.final_outbound, "proxy");
+        assert_eq!(parsed.blocks[0].rules[0].outbound_tag, "proxy");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            crate::proxy_group::RouteTarget::Active
+        );
+
+        // A hand-crafted payload pairing a typed group target with the proxy
+        // string is normalized the same way on parse.
+        let crafted = r#"{
+            "kasumiRoute": 1, "name": "X", "finalOutbound": "proxy",
+            "blocks": [{ "name": "B", "enabled": true, "rules": [{
+                "id": "rx", "remarks": "", "enabled": true,
+                "outboundTag": "proxy",
+                "target": { "kind": "proxyGroup", "id": "pg1" }
+            }] }]
+        }"#;
+        let parsed = parse_route_package(crafted).expect("valid crafted package");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            crate::proxy_group::RouteTarget::Active
+        );
     }
 
     #[test]

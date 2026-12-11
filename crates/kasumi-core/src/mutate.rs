@@ -17,6 +17,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{CustomOrigin, Profile};
+use crate::proxy_group::{
+    ActiveTarget, ProxyGroup, ProxyGroupMode, RouteTarget, validate_active_target,
+    validate_proxy_group, validate_route_target,
+};
 use crate::route::{
     DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
     reuse_equivalent_folded_block, same_block, set_profile_route, unique_block_id, unique_route_id,
@@ -124,6 +128,57 @@ pub enum MutationIntent {
     ReorderGroups {
         from: u32,
         to: u32,
+    },
+
+    // ---- proxy groups ----
+    /// Add or replace a proxy group (by `id`). Explicit members are stored as
+    /// given and re-resolved by the write fixups; dynamic membership is
+    /// derived from the folder/subscription it names.
+    UpsertProxyGroup {
+        group: Box<ProxyGroup>,
+    },
+    /// Remove a user-owned proxy group. Targets that referenced it stay as
+    /// explicit unresolved references; they never fall back silently.
+    RemoveProxyGroup {
+        id: String,
+    },
+    /// Copy a proxy group into a fresh user-owned one (`new_id`, `name`),
+    /// inserted right after the source.
+    #[serde(rename_all = "camelCase")]
+    CloneProxyGroup {
+        id: String,
+        new_id: String,
+        name: String,
+    },
+    /// Reorder by index.
+    ReorderProxyGroups {
+        from: u32,
+        to: u32,
+    },
+    /// Set (or clear) a Manual group's selected member, by stable member key.
+    #[serde(rename_all = "camelCase")]
+    SetProxyGroupMemberSelection {
+        group_id: String,
+        #[serde(default)]
+        member_key: Option<String>,
+    },
+    /// Set (or clear) the typed active target: a profile or a proxy group.
+    SetActiveTarget {
+        #[serde(default)]
+        target: Option<ActiveTarget>,
+    },
+    /// Point a routing rule at a typed target (profile or proxy group).
+    #[serde(rename_all = "camelCase")]
+    SetRoutingRuleTarget {
+        block_id: String,
+        rule_id: String,
+        target: RouteTarget,
+    },
+    /// Point a route's final destination at a typed target.
+    #[serde(rename_all = "camelCase")]
+    SetRouteFinalTarget {
+        route_id: String,
+        target: RouteTarget,
     },
 
     // ---- subscriptions ----
@@ -348,6 +403,34 @@ fn group_by_name<'a>(state: &'a AppState, name: &str) -> Option<&'a Group> {
         .find(|g| g.name.trim().to_lowercase() == key)
 }
 
+/// Group/member limits for a wholesale incoming group list (backup import,
+/// state replace). Over-limit input is rejected here, at the mutation
+/// boundary, instead of being silently truncated by a later fixup.
+fn validate_proxy_group_limits(groups: &[ProxyGroup]) -> Result<(), String> {
+    if groups.len() > crate::proxy_group::MAX_PROXY_GROUPS {
+        return Err(format!(
+            "proxy group count {} exceeds the limit of {}",
+            groups.len(),
+            crate::proxy_group::MAX_PROXY_GROUPS
+        ));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for group in groups {
+        if !seen.insert(group.id.as_str()) {
+            return Err(format!("duplicate proxy group id: {}", group.id));
+        }
+        if group.members.len() > crate::proxy_group::MAX_PROXY_GROUP_MEMBERS {
+            return Err(format!(
+                "proxy group \"{}\" has {} members, over the limit of {}",
+                group.id,
+                group.members.len(),
+                crate::proxy_group::MAX_PROXY_GROUP_MEMBERS
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_new_group_id(state: &AppState, id: &str, name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -362,6 +445,27 @@ fn validate_new_group_id(state: &AppState, id: &str, name: &str) -> Result<(), S
     Ok(())
 }
 
+/// The destination write fixup will actually persist for a typed/legacy pair,
+/// mirroring `sync_typed_targets`: a non-empty legacy projection that disagrees
+/// with the typed target wins (it is the later edit), an empty one leaves the
+/// typed target authoritative, and with no typed target the legacy string
+/// derives (with stored-profile precedence over the reserved encodings).
+fn effective_saved_target(
+    state: &AppState,
+    typed: &Option<crate::proxy_group::RouteTarget>,
+    legacy: &str,
+) -> crate::proxy_group::RouteTarget {
+    let legacy = legacy.trim();
+    let profile_ids: std::collections::HashSet<String> =
+        state.profiles.iter().map(|p| p.meta().id.clone()).collect();
+    let derived = crate::proxy_group::derived_target(&profile_ids, legacy);
+    match typed {
+        Some(target) if target.legacy_tag() != legacy && !legacy.is_empty() => derived,
+        Some(target) => target.clone(),
+        None => derived,
+    }
+}
+
 /// Validate invariants that must reject an invalid [`MutationIntent`] before
 /// applying or persisting it.
 pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
@@ -371,6 +475,146 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             create_group: Some(spec),
             ..
         } => validate_new_group_id(state, &spec.id, &spec.name),
+        MutationIntent::UpsertProxyGroup { group } => {
+            let previous = state.proxy_groups.iter().find(|g| g.id == group.id);
+            validate_proxy_group(state, group, previous)
+        }
+        MutationIntent::RemoveProxyGroup { id } => {
+            if let Some(group) = state.proxy_groups.iter().find(|g| g.id == *id)
+                && group.is_subscription_owned()
+            {
+                return Err(format!(
+                    "subscription-owned proxy group cannot be removed directly: {id}"
+                ));
+            }
+            Ok(())
+        }
+        MutationIntent::CloneProxyGroup { id, new_id, name } => {
+            if state.proxy_groups.iter().any(|g| g.id == *new_id) {
+                return Err(format!("duplicate proxy group id: {new_id}"));
+            }
+            if new_id.trim().is_empty()
+                || new_id.chars().count() > crate::proxy_group::MAX_PROXY_GROUP_KEY_LEN
+            {
+                return Err("proxy group id is empty or too long".into());
+            }
+            if new_id != new_id.trim() {
+                return Err("proxy group id cannot have surrounding whitespace".into());
+            }
+            if name.trim().is_empty() {
+                return Err("proxy group name cannot be empty".into());
+            }
+            if name.chars().count() > crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN {
+                return Err(format!(
+                    "proxy group name exceeds {} characters",
+                    crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN
+                ));
+            }
+            if state.proxy_groups.len() >= crate::proxy_group::MAX_PROXY_GROUPS {
+                return Err(format!(
+                    "proxy group count limit of {} reached",
+                    crate::proxy_group::MAX_PROXY_GROUPS
+                ));
+            }
+            let source = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == *id)
+                .ok_or_else(|| format!("proxy group not found: {id}"))?;
+            if source.members.len() > crate::proxy_group::MAX_PROXY_GROUP_MEMBERS {
+                return Err(format!(
+                    "proxy group \"{id}\" has {} members, over the limit of {}",
+                    source.members.len(),
+                    crate::proxy_group::MAX_PROXY_GROUP_MEMBERS
+                ));
+            }
+            Ok(())
+        }
+        MutationIntent::SetProxyGroupMemberSelection {
+            group_id,
+            member_key,
+        } => {
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == *group_id)
+                .ok_or_else(|| format!("proxy group not found: {group_id}"))?;
+            if group.mode == ProxyGroupMode::AutoLatency && member_key.is_some() {
+                return Err(format!(
+                    "auto-latency proxy group cannot have a selected member: {group_id}"
+                ));
+            }
+            if let Some(key) = member_key
+                && group.member_by_key(key).is_none()
+            {
+                return Err(format!("selected member not found: {key}"));
+            }
+            Ok(())
+        }
+        MutationIntent::SetActiveTarget {
+            target: Some(target),
+        } => validate_active_target(state, target),
+        MutationIntent::SetRoutingRuleTarget {
+            block_id,
+            rule_id,
+            target,
+        } => {
+            if !state
+                .rule_blocks
+                .iter()
+                .any(|b| b.id == *block_id && b.rules.iter().any(|r| r.id == *rule_id))
+            {
+                return Err(format!("routing rule not found: {block_id}/{rule_id}"));
+            }
+            validate_route_target(state, target)
+        }
+        MutationIntent::SetRouteFinalTarget { route_id, target } => {
+            if !state.routes.iter().any(|r| r.id == *route_id) {
+                return Err(format!("route not found: {route_id}"));
+            }
+            validate_route_target(state, target)
+        }
+        MutationIntent::UpsertRoutingRule { block_id, rule } => {
+            // Validate the destination fixup will save, not just the typed
+            // field: a legacy `group:<missing>` with no typed target is saved
+            // as that group, and a typed group a conflicting legacy string
+            // replaces must not be validated in its place. A rule already
+            // stored with the same unresolved destination stays editable.
+            let effective = effective_saved_target(state, &rule.target, &rule.outbound_tag);
+            if effective.is_group() {
+                let unchanged = state
+                    .rule_blocks
+                    .iter()
+                    .find(|b| b.id == *block_id)
+                    .and_then(|b| b.rules.iter().find(|r| r.id == rule.id))
+                    .is_some_and(|prev| {
+                        effective_saved_target(state, &prev.target, &prev.outbound_tag) == effective
+                    });
+                if !unchanged {
+                    return validate_route_target(state, &effective);
+                }
+            }
+            Ok(())
+        }
+        MutationIntent::UpsertRoute { route } => {
+            let effective =
+                effective_saved_target(state, &route.final_target, &route.final_outbound);
+            if effective.is_group() {
+                let unchanged =
+                    state
+                        .routes
+                        .iter()
+                        .find(|r| r.id == route.id)
+                        .is_some_and(|prev| {
+                            effective_saved_target(state, &prev.final_target, &prev.final_outbound)
+                                == effective
+                        });
+                if !unchanged {
+                    return validate_route_target(state, &effective);
+                }
+            }
+            Ok(())
+        }
         MutationIntent::CloneProfile { new_id, .. } => {
             if state.profiles.iter().any(|p| p.meta().id == *new_id) {
                 return Err(format!("duplicate profile id: {new_id}"));
@@ -410,7 +654,7 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                         return Err(format!("duplicate profile id: {id}"));
                     }
                 }
-                Ok(())
+                validate_proxy_group_limits(&incoming.proxy_groups)
             }
             // A merge discards every incoming row that resolves to a profile already
             // stored here, by id or by identity, so a repeated id is only a problem
@@ -441,6 +685,29 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     }
                     resolved.insert(id, kept);
                 }
+                validate_proxy_group_limits(&incoming.proxy_groups)?;
+                // The merged total must also fit: incoming groups matched to a
+                // kept one (the same `matched_ids` mapping `merge_backup`
+                // inserts with) are not added on top of it.
+                let proxy_groups = matched_ids(
+                    &state.proxy_groups,
+                    &incoming.proxy_groups,
+                    |a, b| a.id == b.id || (a.name == b.name && a.engine == b.engine),
+                    |g| &g.id,
+                    true,
+                );
+                let unmatched = incoming
+                    .proxy_groups
+                    .iter()
+                    .filter(|g| !proxy_groups.contains_key(&g.id))
+                    .count();
+                if state.proxy_groups.len() + unmatched > crate::proxy_group::MAX_PROXY_GROUPS {
+                    return Err(format!(
+                        "proxy group count {} exceeds the limit of {}",
+                        state.proxy_groups.len() + unmatched,
+                        crate::proxy_group::MAX_PROXY_GROUPS
+                    ));
+                }
                 Ok(())
             }
         },
@@ -452,7 +719,7 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                     return Err(format!("duplicate profile id: {id}"));
                 }
             }
-            Ok(())
+            validate_proxy_group_limits(&replacement.proxy_groups)
         }
         _ => Ok(()),
     }
@@ -604,6 +871,63 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 return;
             }
             move_item_by_index(&mut state.groups, from, (*to as usize).max(pinned));
+        }
+
+        MutationIntent::UpsertProxyGroup { group } => {
+            let mut group = (**group).clone();
+            if group.mode == ProxyGroupMode::AutoLatency {
+                group.selected_member_key = None;
+            }
+            upsert_by_id(&mut state.proxy_groups, group);
+        }
+        MutationIntent::RemoveProxyGroup { id } => {
+            state.proxy_groups.retain(|g| g.id != *id);
+        }
+        MutationIntent::CloneProxyGroup { id, new_id, name } => {
+            if let Some(idx) = state.proxy_groups.iter().position(|g| g.id == *id) {
+                let mut copy = state.proxy_groups[idx].clone();
+                copy.id = new_id.clone();
+                copy.name = name.clone();
+                copy.origin = crate::proxy_group::ProxyGroupOrigin::User;
+                state.proxy_groups.insert(idx + 1, copy);
+            }
+        }
+        MutationIntent::ReorderProxyGroups { from, to } => {
+            move_item_by_index(&mut state.proxy_groups, *from as usize, *to as usize);
+        }
+        MutationIntent::SetProxyGroupMemberSelection {
+            group_id,
+            member_key,
+        } => {
+            if let Some(group) = state.proxy_groups.iter_mut().find(|g| g.id == *group_id) {
+                group.selected_member_key = member_key.clone();
+            }
+        }
+        MutationIntent::SetActiveTarget { target } => {
+            state.active_target = target.clone();
+            state.active_id = target
+                .as_ref()
+                .and_then(ActiveTarget::profile_id)
+                .map(str::to_string);
+        }
+        MutationIntent::SetRoutingRuleTarget {
+            block_id,
+            rule_id,
+            target,
+        } => {
+            if let Some(rule) = state
+                .rule_blocks
+                .iter_mut()
+                .find(|b| b.id == *block_id)
+                .and_then(|b| b.rules.iter_mut().find(|r| r.id == *rule_id))
+            {
+                rule.set_route_target(target.clone());
+            }
+        }
+        MutationIntent::SetRouteFinalTarget { route_id, target } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
+                route.set_final_target(target.clone());
+            }
         }
 
         MutationIntent::UpsertSub {
@@ -809,6 +1133,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 groups: Vec::new(),
                 blocks: block_refs,
                 final_outbound: package.final_outbound.clone(),
+                final_target: Some(RouteTarget::from_legacy_tag(&package.final_outbound)),
                 source_sub_id: None,
             };
             state.routes.push(route);
@@ -830,6 +1155,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         }
         MutationIntent::SetActive { id } => {
             state.active_id = id.clone();
+            state.active_target = id.clone().map(ActiveTarget::profile);
         }
 
         MutationIntent::ImportBackup { incoming, mode } => match mode {
@@ -887,24 +1213,37 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         &incoming.groups,
         |a, b| a.id == b.id || a.name == b.name,
         |g| &g.id,
+        false,
     );
     let subs = matched_ids(
         &state.subscriptions,
         &incoming.subscriptions,
         |a, b| a.id == b.id || (!a.url.is_empty() && a.url == b.url),
         |s| &s.id,
+        false,
     );
     let assets = matched_ids(
         &state.asset_files,
         &incoming.asset_files,
         |a, b| a.id == b.id || (!a.url.is_empty() && a.url == b.url),
         |a| &a.id,
+        false,
     );
     let profiles = matched_ids(
         &state.profiles,
         &incoming.profiles,
         |a, b| a.meta().id == b.meta().id || crate::sub_apply::same_profile_identity(a, b),
         |p| &p.meta().id,
+        false,
+    );
+    // Name+engine is not an identity (distinct groups can share both), so
+    // exact-id matches reserve their group against the fallback.
+    let proxy_groups = matched_ids(
+        &state.proxy_groups,
+        &incoming.proxy_groups,
+        |a, b| a.id == b.id || (a.name == b.name && a.engine == b.engine),
+        |g| &g.id,
+        true,
     );
     let follow = |map: &std::collections::HashMap<String, String>, id: &mut String| {
         if let Some(kept) = map.get(id.as_str()) {
@@ -936,6 +1275,88 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             .source_sub_id
             .iter_mut()
             .for_each(|s| follow(&subs, s));
+    }
+    // Proxy groups: remap folder/subscription sources and member profiles,
+    // and follow group references in typed targets to the kept group. Member
+    // keys and Manual selections are stable within a group, so they carry
+    // over unchanged; an Auto group never carries a selection.
+    for group in &mut incoming.proxy_groups {
+        match &mut group.origin {
+            crate::proxy_group::ProxyGroupOrigin::User => {}
+            crate::proxy_group::ProxyGroupOrigin::Subscription { sub_id, .. } => {
+                follow(&subs, sub_id);
+            }
+        }
+        match &mut group.membership {
+            crate::proxy_group::ProxyGroupMembership::Explicit => {}
+            crate::proxy_group::ProxyGroupMembership::Folder { folder_id, .. } => {
+                follow(&groups, folder_id);
+            }
+            crate::proxy_group::ProxyGroupMembership::Subscription { sub_id, .. } => {
+                follow(&subs, sub_id);
+            }
+        }
+        for member in &mut group.members {
+            member
+                .profile_id
+                .iter_mut()
+                .for_each(|p| follow(&profiles, p));
+        }
+        if group.mode == ProxyGroupMode::AutoLatency {
+            group.selected_member_key = None;
+        }
+    }
+    let follow_target = |target: &mut RouteTarget| {
+        if let RouteTarget::ProxyGroup { id } = target {
+            follow(&proxy_groups, id);
+        }
+    };
+    for rule in incoming
+        .rule_blocks
+        .iter_mut()
+        .flat_map(|b| b.rules.iter_mut())
+        .chain(incoming.routing_rules.iter_mut())
+    {
+        // A legacy-only `group:<id>` string (no typed target) remaps too:
+        // derive the typed target from the string, follow it to the kept
+        // group, and write both projections back.
+        if rule.target.is_none()
+            && let RouteTarget::ProxyGroup { id } = RouteTarget::from_legacy_tag(&rule.outbound_tag)
+        {
+            match proxy_groups.get(&id) {
+                Some(kept) => {
+                    rule.set_route_target(RouteTarget::proxy_group(kept.clone()));
+                }
+                None => {
+                    rule.target = Some(RouteTarget::proxy_group(id));
+                }
+            }
+            continue;
+        }
+        if let Some(target) = &mut rule.target {
+            follow_target(target);
+            rule.outbound_tag = target.legacy_tag();
+        }
+    }
+    for route in &mut incoming.routes {
+        if route.final_target.is_none()
+            && let RouteTarget::ProxyGroup { id } =
+                RouteTarget::from_legacy_tag(&route.final_outbound)
+        {
+            match proxy_groups.get(&id) {
+                Some(kept) => {
+                    route.set_final_target(RouteTarget::proxy_group(kept.clone()));
+                }
+                None => {
+                    route.final_target = Some(RouteTarget::proxy_group(id));
+                }
+            }
+            continue;
+        }
+        if let Some(target) = &mut route.final_target {
+            follow_target(target);
+            route.final_outbound = target.legacy_tag();
+        }
     }
     crate::route::repoint_profile_ids(&mut incoming, &|id| {
         Some(profiles.get(id).cloned().unwrap_or_else(|| id.to_owned()))
@@ -972,27 +1393,74 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             .filter(|p| !profiles.contains_key(&p.meta().id))
             .cloned(),
     );
+    state.proxy_groups.extend(
+        incoming
+            .proxy_groups
+            .iter()
+            .filter(|g| !proxy_groups.contains_key(&g.id))
+            .cloned(),
+    );
     merge_routes(state, &incoming);
 }
 
 /// Each incoming item that matches a current one, keyed by its id, mapped to the
-/// id of the current item it matches.
+/// id of the current item it matches. Exact-id matches are resolved first; the
+/// `same` fallback then only claims a still-unclaimed item, and only when it is
+/// the unambiguous one. With `exact_reserves`, an exact-id match also removes
+/// its item from fallback eligibility: two distinct incoming items must never
+/// be merged into (or redirected to) the same kept item. That matters where
+/// the fallback key is not an identity (a proxy group's name+engine, which
+/// distinct groups can share); where it is one (a subscription/asset URL, a
+/// profile identity), many-to-one fallback dedup is the merge contract.
 fn matched_ids<T>(
     current: &[T],
     incoming: &[T],
     same: impl Fn(&T, &T) -> bool,
     id: impl Fn(&T) -> &String,
+    exact_reserves: bool,
 ) -> std::collections::HashMap<String, String> {
-    incoming
-        .iter()
-        .filter_map(|new| {
-            let kept = current
-                .iter()
-                .find(|old| id(old) == id(new))
-                .or_else(|| current.iter().find(|old| same(old, new)))?;
-            Some((id(new).clone(), id(kept).clone()))
-        })
-        .collect()
+    if !exact_reserves {
+        // Identity-keyed categories (subscription/asset URLs, profile
+        // identity): independent first-match per incoming item, many-to-one
+        // dedup as before — equivalent incoming rows are discarded, not added.
+        return incoming
+            .iter()
+            .filter_map(|new| {
+                let kept = current
+                    .iter()
+                    .find(|old| id(old) == id(new))
+                    .or_else(|| current.iter().find(|old| same(old, new)))?;
+                Some((id(new).clone(), id(kept).clone()))
+            })
+            .collect();
+    }
+    let mut exact_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut fallback_claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut matched: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for new in incoming {
+        if let Some(pos) = current.iter().position(|old| id(old) == id(new))
+            && exact_claimed.insert(pos)
+        {
+            matched.insert(id(new).clone(), id(&current[pos]).clone());
+        }
+    }
+    for new in incoming {
+        if matched.contains_key(id(new)) {
+            continue;
+        }
+        let mut candidates = current.iter().enumerate().filter(|(pos, old)| {
+            !fallback_claimed.contains(pos)
+                && (!exact_reserves || !exact_claimed.contains(pos))
+                && same(old, new)
+        });
+        if let Some((pos, kept)) = candidates.next()
+            && candidates.next().is_none()
+        {
+            fallback_claimed.insert(pos);
+            matched.insert(id(new).clone(), id(kept).clone());
+        }
+    }
+    matched
 }
 
 /// Add a backup's blocks and routes to the current ones. Its default route's
@@ -1237,6 +1705,11 @@ impl HasId for RuleBlock {
     }
 }
 impl HasId for AssetFile {
+    fn entity_id(&self) -> &str {
+        &self.id
+    }
+}
+impl HasId for ProxyGroup {
     fn entity_id(&self) -> &str {
         &self.id
     }
@@ -2002,6 +2475,7 @@ mod tests {
             remarks: id.into(),
             enabled: true,
             outbound_tag: "proxy".into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -2496,18 +2970,29 @@ mod tests {
     #[test]
     fn importing_a_current_backup_changes_nothing() {
         let stamped = current_backup();
-        // The Backup screen has never written `schemaVersion`.
-        let mut unstamped = stamped.clone();
-        unstamped.as_object_mut().unwrap().remove("schemaVersion");
+        // A stamped current-schema backup deserializes directly: the
+        // expectation must not be derived through migration, or a migration
+        // that wrongly rewrites a current field would stay invisible here.
         let expected: AppState = serde_json::from_value(stamped.clone()).unwrap();
-        for backup in [stamped, unstamped] {
-            let MutationIntent::ImportBackup { incoming, .. } =
-                import_intent(&backup, "replace").unwrap()
-            else {
-                panic!("not an import");
-            };
-            assert_eq!(*incoming, expected);
-        }
+        let MutationIntent::ImportBackup { incoming, .. } =
+            import_intent(&stamped, "replace").unwrap()
+        else {
+            panic!("not an import");
+        };
+        assert_eq!(*incoming, expected);
+
+        // The Backup screen has never written `schemaVersion`: the unstamped
+        // document is expected to gain only the current schema stamp.
+        let mut unstamped = stamped;
+        unstamped.as_object_mut().unwrap().remove("schemaVersion");
+        let mut unstamped_expected: AppState = serde_json::from_value(unstamped.clone()).unwrap();
+        unstamped_expected.schema_version = crate::migrate::SCHEMA_VERSION;
+        let MutationIntent::ImportBackup { incoming, .. } =
+            import_intent(&unstamped, "replace").unwrap()
+        else {
+            panic!("not an import");
+        };
+        assert_eq!(*incoming, unstamped_expected);
     }
 
     #[test]
@@ -2889,6 +3374,270 @@ mod tests {
             validate_mutation(&s, &dup_backup)
                 .unwrap_err()
                 .contains("b-dup")
+        );
+    }
+
+    #[test]
+    fn merge_backup_remaps_group_targets_to_the_kept_group() {
+        use crate::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin, RouteTarget,
+        };
+        let member = |key: &str, pid: &str| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(pid.into()),
+            identity: ProfileIdentity {
+                protocol: crate::profile::Protocol::Trojan,
+                address: "a.com".into(),
+                port: Some(443),
+                remarks: "A".into(),
+            },
+            source_tag: None,
+        };
+        let group = |id: &str| ProxyGroup {
+            id: id.into(),
+            name: "Group".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k1", "p1")],
+            selected_member_key: Some("k1".into()),
+        };
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p1", "g-main")];
+        s.proxy_groups = vec![group("pg-cur")];
+        s.active_target = Some(ActiveTarget::proxy_group("pg-cur"));
+
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![group("pg-old")];
+        let mut rule = rule("win");
+        rule.set_route_target(RouteTarget::proxy_group("pg-old"));
+        incoming.rule_blocks = vec![RuleBlock {
+            id: "b-new".into(),
+            name: "New".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(next.proxy_groups.len(), 1);
+        assert_eq!(next.proxy_groups[0].id, "pg-cur");
+        assert_eq!(
+            next.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k1")
+        );
+        let rules = &next
+            .rule_blocks
+            .iter()
+            .find(|b| b.id == "b-new")
+            .unwrap()
+            .rules;
+        assert_eq!(rules[0].outbound_tag, "group:pg-cur");
+        assert_eq!(rules[0].route_target(), RouteTarget::proxy_group("pg-cur"));
+    }
+
+    fn pg_value(id: &str, members: usize) -> ProxyGroup {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "engine": "xray",
+            "origin": { "kind": "user" }, "mode": "manual",
+            "membership": { "kind": "explicit" },
+            "members": (0..members).map(|i| serde_json::json!({
+                "key": format!("k{i}"),
+                "identity": { "protocol": "trojan", "address": "a.com", "port": 443, "remarks": "A" }
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clone_proxy_group_enforces_limits_before_mutation() {
+        // At the group-count limit, cloning is rejected rather than applied
+        // and silently truncated by a fixup.
+        let mut s = base();
+        s.proxy_groups = (0..crate::proxy_group::MAX_PROXY_GROUPS)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg0".into(),
+                new_id: "pg-new".into(),
+                name: "New".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("count limit"), "{err}");
+
+        // Over-long clone names are rejected too.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value("pg1", 0)];
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg1".into(),
+                new_id: "pg2".into(),
+                name: "x".repeat(crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN + 1),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("name exceeds"), "{err}");
+
+        // A source already over the member limit cannot be cloned.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value(
+            "pg1",
+            crate::proxy_group::MAX_PROXY_GROUP_MEMBERS + 1,
+        )];
+        let err = run_mutation_in_memory(
+            &s,
+            &MutationIntent::CloneProxyGroup {
+                id: "pg1".into(),
+                new_id: "pg2".into(),
+                name: "Two".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("members, over the limit"), "{err}");
+        assert_eq!(s.proxy_groups.len(), 1, "nothing was applied");
+    }
+
+    #[test]
+    fn backup_and_replace_reject_over_limit_group_lists() {
+        let too_many: Vec<ProxyGroup> = (0..crate::proxy_group::MAX_PROXY_GROUPS + 1)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = too_many.clone();
+        for mode in [ImportMode::Replace, ImportMode::Merge] {
+            let err = validate_mutation(
+                &base(),
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(incoming.clone()),
+                    mode,
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeds the limit"), "{mode:?}: {err}");
+        }
+        // One group over the member limit is rejected on replace too.
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![pg_value(
+            "pg1",
+            crate::proxy_group::MAX_PROXY_GROUP_MEMBERS + 1,
+        )];
+        let err = validate_mutation(
+            &base(),
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Replace,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("members, over the limit"), "{err}");
+
+        // Merge whose unmatched groups would push the total over the limit.
+        let mut s = base();
+        s.proxy_groups = (0..crate::proxy_group::MAX_PROXY_GROUPS)
+            .map(|i| pg_value(&format!("pg{i}"), 0))
+            .collect();
+        // pg_value names groups by id, so a fresh id is unmatched.
+        let mut incoming = default_app_state();
+        incoming.proxy_groups = vec![pg_value("pg-brand-new", 0)];
+        let err = validate_mutation(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        // ReplaceState applies the same limits.
+        let mut replacement = default_app_state();
+        replacement.proxy_groups = too_many;
+        let err = validate_mutation(
+            &base(),
+            &MutationIntent::ReplaceState {
+                state: Box::new(replacement),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds the limit"), "{err}");
+    }
+
+    #[test]
+    fn merge_backup_remaps_legacy_group_targets_without_typed_field() {
+        use crate::proxy_group::{ProxyGroupMode, RouteTarget};
+        // Current group pg-cur; the backup's pg-old matches it by name+engine.
+        // Its references exist only as legacy `group:pg-old` strings.
+        let mut s = base();
+        s.proxy_groups = vec![pg_value("pg-cur", 0)];
+        s.proxy_groups[0].name = "Group".into();
+
+        let mut incoming = default_app_state();
+        let mut old = pg_value("pg-old", 0);
+        old.name = "Group".into();
+        old.mode = ProxyGroupMode::Manual;
+        incoming.proxy_groups = vec![old];
+        let mut legacy_rule = rule("win");
+        legacy_rule.outbound_tag = "group:pg-old".into();
+        legacy_rule.target = None;
+        incoming.rule_blocks = vec![RuleBlock {
+            id: "b-new".into(),
+            name: "New".into(),
+            rules: vec![legacy_rule],
+            source_sub_id: None,
+        }];
+        let mut work = crate::route::default_route();
+        work.id = "work".into();
+        work.name = "Work".into();
+        work.final_outbound = "group:pg-old".into();
+        work.final_target = None;
+        incoming.routes = vec![work];
+
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(next.proxy_groups.len(), 1);
+        assert_eq!(next.proxy_groups[0].id, "pg-cur");
+        let merged = next.rule_blocks.iter().find(|b| b.id == "b-new").unwrap();
+        assert_eq!(merged.rules[0].outbound_tag, "group:pg-cur");
+        assert_eq!(
+            merged.rules[0].route_target(),
+            RouteTarget::proxy_group("pg-cur")
+        );
+        let work = next.routes.iter().find(|r| r.id == "work").unwrap();
+        assert_eq!(work.final_outbound, "group:pg-cur");
+        assert_eq!(
+            work.final_target_value(),
+            RouteTarget::proxy_group("pg-cur")
+        );
+        // No dangling reference to the matched-away id survives the fixups.
+        assert!(
+            !crate::proxy_group::proxy_group_target_errors(&next)
+                .iter()
+                .any(|e| e.contains("pg-old")),
+            "{:?}",
+            crate::proxy_group::proxy_group_target_errors(&next)
         );
     }
 

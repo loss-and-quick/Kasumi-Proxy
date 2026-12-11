@@ -802,6 +802,7 @@ fn test_emitted_config_virtual_tag_collision_and_scoping() {
         remarks: "User Direct".into(),
         enabled: true,
         outbound_tag: "direct".into(),
+        target: None,
         domain: Some(vec!["blocked.example".into()]),
         ip: None,
         port: None,

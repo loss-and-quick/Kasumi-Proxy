@@ -7,6 +7,7 @@
 
 import type {
   Route,
+  Route_Serialize,
   RouteBlockRef,
   RoutePackage_Serialize,
   RoutingRule,
@@ -33,7 +34,7 @@ export const routeEnabled = (route: Route) => route.enabled ?? true;
 export const refEnabled = (ref: RouteBlockRef) => ref.enabled ?? true;
 export const routeFinal = (route: Route) => route.finalOutbound || PROXY_OUTBOUND;
 
-export function newRoute(id: string, name: string): Route {
+export function newRoute(id: string, name: string): Route_Serialize {
   return {
     id,
     name,
@@ -42,6 +43,7 @@ export function newRoute(id: string, name: string): Route {
     groups: [],
     blocks: [],
     finalOutbound: PROXY_OUTBOUND,
+    sourceSubId: null,
   };
 }
 

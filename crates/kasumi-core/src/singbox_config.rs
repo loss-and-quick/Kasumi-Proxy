@@ -1620,6 +1620,11 @@ pub fn build_singbox_config(
     profiles: &[Profile],
     opts: SingboxBuildOpts,
 ) -> Result<Value, String> {
+    // Structured rules are only consumed in Rules mode (see core_config.rs);
+    // guard exactly where they are used.
+    if s.routing_mode == crate::state::RoutingMode::Rules {
+        crate::proxy_group::ensure_no_group_targets(routing_rules)?;
+    }
     if matches!(p, Profile::Custom(_)) {
         return Err("custom profiles run on Xray, not sing-box".to_string());
     }
@@ -1775,6 +1780,7 @@ mod tests {
             remarks: "r".into(),
             enabled: true,
             outbound_tag: outbound.into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -2546,6 +2552,7 @@ mod tests {
                     remarks: "direct".into(),
                     enabled: true,
                     outbound_tag: "direct".into(),
+                    target: None,
                     domain: Some(vec!["blocked.test".into()]),
                     ip: None,
                     port: None,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildRouteGraph } from "../../features/routes/graph";
-import type { Route, RoutingRule } from "../../generated/bindings";
+import type { Route_Serialize, RoutingRule } from "../../generated/bindings";
 import { mergeSettings } from "../../store/defaults";
 import type { AppState } from "../bridge";
 import { applyMutation, buildRouteShare, parseRoutePackage } from "../kasumi-wasm";
@@ -16,13 +16,17 @@ const rule = (id: string, fields: Partial<RoutingRule> = {}): RoutingRule => ({
   ...fields,
 });
 
-const route = (id: string, blocks: string[], fields: Partial<Route> = {}): Route => ({
+const route = (
+  id: string,
+  blocks: string[],
+  fields: Partial<Route_Serialize> = {},
+): Route_Serialize => ({
   ...newRoute(id, id),
   blocks: blocks.map((blockId) => ({ blockId, enabled: true })),
   ...fields,
 });
 
-const baseState = (routes: Route[], profileIds: string[] = []): AppState => {
+const baseState = (routes: Route_Serialize[], profileIds: string[] = []): AppState => {
   const template = emptyProfile("vless") as ProfileOf<"vless">;
   return {
     profiles: profileIds.map((id) => ({

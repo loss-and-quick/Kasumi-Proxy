@@ -30,6 +30,7 @@ const MIGRATIONS: &[MigrationStep] = &[
     migrate_v2_to_v3,
     migrate_v3_to_v4,
     migrate_v4_to_v5,
+    migrate_v5_to_v6,
 ];
 
 /// The schema version the current code writes (the length of the ladder).
@@ -189,6 +190,109 @@ fn migrate_v3_to_v4(v: &mut Value) {
 fn migrate_v4_to_v5(v: &mut Value) {
     if let Some(settings) = v.get_mut("settings").and_then(Value::as_object_mut) {
         settings.remove("singboxStack");
+    }
+}
+
+/// v5 → v6: typed proxy-group targets. `activeId` gains its typed
+/// `activeTarget` form. Rules and routes gain `target`/`finalTarget` when
+/// their legacy outbound string encodes a proxy group (`group:<id>`); other
+/// destinations stay represented by their legacy strings, from which the
+/// typed accessor derives them, so configurations without proxy groups keep
+/// their previous persisted shape. `proxyGroups` starts empty (the typed
+/// deserializer defaults it).
+fn migrate_v5_to_v6(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    // Destinations that already name a stored profile keep that meaning even
+    // when the profile id collides with the reserved encodings (`group:<id>`
+    // or the special `active`): v5 builders looked the tag up as a profile
+    // first. Collect ids before mutating (flat legacy entries carry a
+    // top-level `id`, typed ones `meta.id`).
+    let profile_ids: std::collections::HashSet<String> = obj
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|profiles| {
+            profiles
+                .iter()
+                .filter_map(|p| {
+                    p.get("id")
+                        .or_else(|| p.get("meta").and_then(|m| m.get("id")))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // The typed target JSON for a legacy tag, or `None` to leave the legacy
+    // string authoritative. A v5 document predates proxy groups, so a
+    // `group:`-prefixed tag could only ever have named a profile literally;
+    // the prefix alone is not a group reference here. Materialize it (and an
+    // `active` naming a stored profile) as the typed Profile it always was.
+    let typed_for_tag = |tag: &str| -> Option<Value> {
+        if (tag == "active" && profile_ids.contains(tag))
+            || tag
+                .strip_prefix(crate::proxy_group::PROXY_GROUP_TAG_PREFIX)
+                .is_some_and(|id| !id.is_empty())
+        {
+            Some(json!({ "kind": "profile", "id": tag }))
+        } else {
+            None
+        }
+    };
+    if obj.get("activeTarget").is_none()
+        && let Some(id) = obj.get("activeId").and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        obj.insert(
+            "activeTarget".into(),
+            json!({ "kind": "profile", "id": id }),
+        );
+    }
+    let rule_target = |rule: &mut Value| {
+        let Some(rule_obj) = rule.as_object_mut() else {
+            return;
+        };
+        if rule_obj.get("target").is_some() {
+            return;
+        }
+        let tag = rule_obj
+            .get("outboundTag")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let Some(target) = typed_for_tag(&tag) {
+            rule_obj.insert("target".into(), target);
+        }
+    };
+    if let Some(rules) = obj.get_mut("routingRules").and_then(Value::as_array_mut) {
+        for rule in rules {
+            rule_target(rule);
+        }
+    }
+    if let Some(blocks) = obj.get_mut("ruleBlocks").and_then(Value::as_array_mut) {
+        for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(rules) = block.get_mut("rules").and_then(Value::as_array_mut) {
+                for rule in rules {
+                    rule_target(rule);
+                }
+            }
+        }
+    }
+    if let Some(routes) = obj.get_mut("routes").and_then(Value::as_array_mut) {
+        for route in routes.iter_mut().filter_map(Value::as_object_mut) {
+            if route.get("finalTarget").is_some() {
+                continue;
+            }
+            let tag = route
+                .get("finalOutbound")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if let Some(target) = typed_for_tag(&tag) {
+                route.insert("finalTarget".into(), target);
+            }
+        }
     }
 }
 
@@ -617,8 +721,8 @@ mod tests {
             }]
         });
         migrate_app_state(&mut doc);
-        assert_eq!(SCHEMA_VERSION, 5);
-        assert_eq!(doc["schemaVersion"], json!(5));
+        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(doc["schemaVersion"], json!(6));
         assert_eq!(doc["profiles"][0]["transport"]["kind"], "ws");
         assert!(doc["profiles"][0]["meta"].is_object());
 
@@ -640,7 +744,7 @@ mod tests {
             { "id": "c", "remarks": "", "url": "https://sub.example.org/s/3" },
         ]));
         migrate_app_state(&mut doc);
-        assert_eq!(doc["schemaVersion"], json!(5));
+        assert_eq!(doc["schemaVersion"], json!(6));
         let manual: Vec<&Value> = doc["subscriptions"]
             .as_array()
             .unwrap()
@@ -863,10 +967,58 @@ mod tests {
                 "settings": { "singboxStack": legacy, "tunMtu": 9000 },
             });
             migrate_app_state(&mut doc);
-            assert_eq!(doc["schemaVersion"], json!(5));
+            assert_eq!(doc["schemaVersion"], json!(6));
             assert!(doc["settings"].get("singboxStack").is_none(), "{legacy}");
             assert_eq!(doc["settings"]["tunMtu"], json!(9000));
         }
+    }
+
+    #[test]
+    fn v5_to_v6_migrates_active_and_group_targets() {
+        let mut doc = serde_json::to_value(crate::state::default_app_state()).unwrap();
+        doc["schemaVersion"] = json!(5);
+        doc["activeId"] = json!("p1");
+        doc["routingRules"] = json!([
+            { "id": "r1", "remarks": "", "enabled": true, "outboundTag": "group:pg1" },
+            { "id": "r2", "remarks": "", "enabled": true, "outboundTag": "p1" },
+            { "id": "r3", "remarks": "", "enabled": true, "outboundTag": "direct" },
+        ]);
+        doc["routes"] = json!([
+            { "id": "route-default", "name": "Default", "finalOutbound": "group:pg2" },
+            { "id": "work", "name": "Work", "finalOutbound": "direct" },
+        ]);
+        migrate_app_state(&mut doc);
+        assert_eq!(doc["schemaVersion"], json!(6));
+        assert_eq!(
+            doc["activeTarget"],
+            json!({ "kind": "profile", "id": "p1" })
+        );
+        // v5 had no proxy groups: a `group:` tag named a profile literally.
+        assert_eq!(
+            doc["routingRules"][0]["target"],
+            json!({ "kind": "profile", "id": "group:pg1" })
+        );
+        assert!(doc["routingRules"][1].get("target").is_none());
+        assert_eq!(
+            doc["routes"][0]["finalTarget"],
+            json!({ "kind": "profile", "id": "group:pg2" })
+        );
+        assert!(doc["routes"][1].get("finalTarget").is_none());
+
+        let state: crate::state::AppState = serde_json::from_value(doc).unwrap();
+        assert_eq!(
+            state.active_target,
+            Some(crate::proxy_group::ActiveTarget::profile("p1"))
+        );
+        assert_eq!(
+            state.routing_rules[0].route_target(),
+            crate::proxy_group::RouteTarget::profile("group:pg1")
+        );
+        assert_eq!(
+            state.routing_rules[1].route_target(),
+            crate::proxy_group::RouteTarget::profile("p1")
+        );
+        assert_eq!(state.proxy_groups.len(), 0);
     }
 
     #[test]

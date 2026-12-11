@@ -137,6 +137,10 @@ async function simStart(
   }
   if (persistSelection) {
     state.activeId = profileId;
+    state.activeTarget = { kind: "profile", id: profileId };
+    // The selection changed: the next snapshot must carry a newer revision
+    // than the state it replaces, per the store's ordering contract.
+    revision += 1;
   }
   serviceState = {
     ...serviceState,
@@ -242,9 +246,16 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      const activeId = state.activeId ?? serviceState.runningId;
+      // A selected proxy group can't be built yet: reject like the backend
+      // instead of falling back to the running profile and overwriting the
+      // saved group selection.
+      if (state.activeTarget?.kind === "proxyGroup") {
+        throw new Error(`proxy group "${state.activeTarget.id}" can't be built yet`);
+      }
+      // Restart runs the saved profile selection without persisting it.
+      const runningId = state.activeId ?? serviceState.runningId;
       await simStop();
-      return activeId ? simStart(activeId) : cloneServiceStatus();
+      return runningId ? simStart(runningId, { persistSelection: false }) : cloneServiceStatus();
     });
   },
 

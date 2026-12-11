@@ -112,6 +112,28 @@ fn begin_readiness(
     profile_id: Option<&str>,
     supports_proxy_modes: bool,
 ) -> (Option<Profile>, ReadinessCheck) {
+    // A group active target is never silently read as "no active profile":
+    // report it explicitly (compilation is a later stage).
+    if profile_id.is_none_or(|s| s.is_empty())
+        && let Some(crate::proxy_group::ActiveTarget::ProxyGroup { id }) = &state.active_target
+    {
+        let message = if state.proxy_groups.iter().any(|g| g.id == *id) {
+            format!(
+                "active proxy group \"{id}\" can't be started yet: \
+                 proxy-group config compilation isn't wired up"
+            )
+        } else {
+            format!("active proxy group not found: {id}")
+        };
+        return (
+            None,
+            ReadinessCheck {
+                profile_id: None,
+                engine: None,
+                issues: vec![ReadinessIssue::ConfigError { message }],
+            },
+        );
+    }
     let id = profile_id
         .filter(|s| !s.is_empty())
         .or(state.active_id.as_deref());
@@ -566,6 +588,7 @@ mod tests {
                 remarks: "geo".into(),
                 enabled: true,
                 outbound_tag: "direct".into(),
+                target: None,
                 domain: Some(vec!["geosite:ru".into()]),
                 ip: None,
                 port: None,

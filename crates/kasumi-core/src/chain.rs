@@ -20,8 +20,9 @@ pub fn chain_hops<'a>(p: &Profile, profiles: &'a [Profile]) -> Result<Vec<&'a Pr
 }
 
 /// Index profiles by id, first occurrence winning — the same pick a linear
-/// `find` would make.
-fn index_profiles<'a>(
+/// `find` would make. Shared by callers that walk many profiles' chains
+/// (proxy-group resolution) so the index is built once, not per member.
+pub(crate) fn index_profiles<'a>(
     profiles: impl Iterator<Item = &'a Profile>,
 ) -> HashMap<&'a str, &'a Profile> {
     let mut by_id = HashMap::new();
@@ -31,7 +32,7 @@ fn index_profiles<'a>(
     by_id
 }
 
-fn hops_indexed<'a>(
+pub(crate) fn hops_indexed<'a>(
     p: &Profile,
     by_id: &HashMap<&str, &'a Profile>,
 ) -> Result<Vec<&'a Profile>, String> {

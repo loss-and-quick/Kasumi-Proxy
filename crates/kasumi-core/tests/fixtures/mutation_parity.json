@@ -445,6 +445,7 @@
           { "id": "g-other", "name": "Other" }
         ],
         "activeId": "p2",
+        "activeTarget": { "kind": "profile", "id": "p2" },
         "profiles": [
           {
             "protocol": "trojan",
@@ -483,6 +484,7 @@
           { "id": "g-other", "name": "Other" }
         ],
         "activeId": "p2",
+        "activeTarget": { "kind": "profile", "id": "p2" },
         "profiles": [
           {
             "protocol": "trojan",
@@ -628,6 +630,7 @@
                 "remarks": "use hop",
                 "enabled": true,
                 "outboundTag": "survivor",
+                "target": { "kind": "profile", "id": "survivor" },
                 "domain": [
                   "example.com"
                 ]
@@ -664,7 +667,8 @@
                 "enabled": true
               }
             ],
-            "finalOutbound": "survivor"
+            "finalOutbound": "survivor",
+            "finalTarget": { "kind": "profile", "id": "survivor" }
           }
         ]
       }
@@ -808,7 +812,8 @@
             "profiles": [],
             "groups": [],
             "blocks": [],
-            "finalOutbound": "survivor"
+            "finalOutbound": "survivor",
+            "finalTarget": { "kind": "profile", "id": "survivor" }
           }
         ]
       }
@@ -844,7 +849,8 @@
             "password": "pw"
           }
         ],
-        "activeId": "p1"
+        "activeId": "p1",
+        "activeTarget": { "kind": "profile", "id": "p1" }
       },
       "expectedSubOwnership": {
         "subId": "s1",
@@ -1115,7 +1121,8 @@
             "uuid": "u1"
           }
         ],
-        "activeId": "c-prov"
+        "activeId": "c-prov",
+        "activeTarget": { "kind": "profile", "id": "c-prov" }
       },
       "expectedSubOwnership": {
         "subId": "s1",
@@ -1205,7 +1212,8 @@
             "origin": "provider"
           }
         ],
-        "activeId": "c-prov"
+        "activeId": "c-prov",
+        "activeTarget": { "kind": "profile", "id": "c-prov" }
       },
       "intent": {
         "kind": "withdrawProviderConfigs",
@@ -1241,7 +1249,8 @@
             "origin": "provider"
           }
         ],
-        "activeId": "c-moved"
+        "activeId": "c-moved",
+        "activeTarget": { "kind": "profile", "id": "c-moved" }
       }
     },
     {
@@ -1849,7 +1858,8 @@
             "uuid": "u1"
           }
         ],
-        "activeId": "p-cur"
+        "activeId": "p-cur",
+        "activeTarget": { "kind": "profile", "id": "p-cur" }
       },
       "intent": {
         "kind": "importBackup",
@@ -1881,6 +1891,7 @@
           "assetFiles": [],
           "settings": {},
           "activeId": "p-gone",
+          "activeTarget": { "kind": "profile", "id": "p-gone" },
           "schemaVersion": 5
         }
       },
@@ -2606,7 +2617,8 @@
             "uuid": "u1"
           }
         ],
-        "activeId": "c1"
+        "activeId": "c1",
+        "activeTarget": { "kind": "profile", "id": "c1" }
       },
       "intent": {
         "kind": "upsertSub",
@@ -3080,7 +3092,8 @@
             "uuid": "u1"
           }
         ],
-        "activeId": "p-cur"
+        "activeId": "p-cur",
+        "activeTarget": { "kind": "profile", "id": "p-cur" }
       },
       "intent": {
         "kind": "importBackup",
@@ -3151,7 +3164,8 @@
             "password": "pw"
           }
         ],
-        "activeId": "p-cur"
+        "activeId": "p-cur",
+        "activeTarget": { "kind": "profile", "id": "p-cur" }
       },
       "intent": {
         "kind": "importBackup",
@@ -3263,6 +3277,1201 @@
         }
       },
       "expectedError": "ports are both 10808"
+    },
+    {
+      "name": "upsertProxyGroup stores an explicit manual group with stable member keys",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertProxyGroup",
+        "group": {
+          "id": "pg1",
+          "name": "Group",
+          "engine": "xray",
+          "origin": {
+            "kind": "user"
+          },
+          "mode": "manual",
+          "membership": {
+            "kind": "explicit"
+          },
+          "members": [
+            {
+              "key": "k-a",
+              "profileId": "p-a",
+              "identity": {
+                "protocol": "trojan",
+                "address": "a.example",
+                "port": 443,
+                "remarks": "A"
+              }
+            },
+            {
+              "key": "k-b",
+              "profileId": "p-b",
+              "identity": {
+                "protocol": "trojan",
+                "address": "b.example",
+                "port": 443,
+                "remarks": "B"
+              }
+            }
+          ],
+          "selectedMemberKey": "k-b"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ]
+      }
+    },
+    {
+      "name": "setProxyGroupMemberSelection changes a manual selection by member key",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setProxyGroupMemberSelection",
+        "groupId": "pg1",
+        "memberKey": "k-a"
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-a"
+          }
+        ]
+      }
+    },
+    {
+      "name": "setProxyGroupMemberSelection rejects a selection on an auto-latency group",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "autoLatency",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              }
+            ],
+            "selectedMemberKey": null
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setProxyGroupMemberSelection",
+        "groupId": "pg1",
+        "memberKey": "k-a"
+      },
+      "expectedError": "auto-latency proxy group cannot have a selected member"
+    },
+    {
+      "name": "setActiveTarget makes a proxy group the active target without an active profile",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setActiveTarget",
+        "target": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ],
+        "activeId": null,
+        "activeTarget": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      }
+    },
+    {
+      "name": "setActiveTarget rejects a missing proxy group",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setActiveTarget",
+        "target": {
+          "kind": "proxyGroup",
+          "id": "pg-gone"
+        }
+      },
+      "expectedError": "active proxy group not found"
+    },
+    {
+      "name": "removeProxyGroup leaves the active group target unresolved instead of falling back",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ],
+        "activeId": null,
+        "activeTarget": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      },
+      "intent": {
+        "kind": "removeProxyGroup",
+        "id": "pg1"
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [],
+        "activeId": null,
+        "activeTarget": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      }
+    },
+    {
+      "name": "setRoutingRuleTarget points a rule at a proxy group",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "b1",
+            "name": "B1",
+            "rules": [
+              {
+                "id": "r1",
+                "remarks": "R",
+                "enabled": true,
+                "outboundTag": "direct",
+                "domain": [
+                  "x.example"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setRoutingRuleTarget",
+        "blockId": "b1",
+        "ruleId": "r1",
+        "target": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ],
+        "ruleBlocks": [
+          {
+            "id": "b1",
+            "name": "B1",
+            "rules": [
+              {
+                "id": "r1",
+                "remarks": "R",
+                "enabled": true,
+                "outboundTag": "group:pg1",
+                "domain": [
+                  "x.example"
+                ],
+                "target": {
+                  "kind": "proxyGroup",
+                  "id": "pg1"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "setRouteFinalTarget points a route final at a proxy group",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "setRouteFinalTarget",
+        "routeId": "route-default",
+        "target": {
+          "kind": "proxyGroup",
+          "id": "pg1"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k-a",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "k-b",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": "k-b"
+          }
+        ],
+        "routes": [
+          {
+            "id": "route-default",
+            "name": "Default",
+            "enabled": true,
+            "profiles": [],
+            "groups": [],
+            "blocks": [],
+            "finalOutbound": "group:pg1",
+            "sourceSubId": null,
+            "finalTarget": {
+              "kind": "proxyGroup",
+              "id": "pg1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "upsertProxyGroup folder membership resolves members deterministically",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertProxyGroup",
+        "group": {
+          "id": "pg-f",
+          "name": "Group",
+          "engine": "xray",
+          "origin": {
+            "kind": "user"
+          },
+          "mode": "manual",
+          "membership": {
+            "kind": "folder",
+            "folderId": "g-main"
+          },
+          "members": [],
+          "selectedMemberKey": null
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          },
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-b",
+              "remarks": "B",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "b.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg-f",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "folder",
+              "folderId": "g-main"
+            },
+            "members": [
+              {
+                "key": "dyn-d7cc7e95f01ab5c5",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              },
+              {
+                "key": "dyn-759a370c2eca939a",
+                "profileId": "p-b",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "b.example",
+                  "port": 443,
+                  "remarks": "B"
+                }
+              }
+            ],
+            "selectedMemberKey": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "importBackup merge remaps proxy group member profiles by identity",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "importBackup",
+        "mode": "merge",
+        "incoming": {
+          "groups": [
+            {
+              "id": "g-main",
+              "name": "Main"
+            }
+          ],
+          "subscriptions": [],
+          "profiles": [
+            {
+              "protocol": "trojan",
+              "meta": {
+                "id": "p-old",
+                "remarks": "A",
+                "groupId": "g-main"
+              },
+              "endpoint": {
+                "address": "a.example",
+                "port": 443
+              },
+              "password": "pw"
+            }
+          ],
+          "routingRules": [],
+          "ruleBlocks": [],
+          "routes": [],
+          "assetFiles": [],
+          "settings": {},
+          "activeId": "p-old",
+          "schemaVersion": 5,
+          "proxyGroups": [
+            {
+              "id": "pg-old",
+              "name": "Group",
+              "engine": "xray",
+              "origin": {
+                "kind": "user"
+              },
+              "mode": "manual",
+              "membership": {
+                "kind": "explicit"
+              },
+              "members": [
+                {
+                  "key": "k1",
+                  "profileId": "p-old",
+                  "identity": {
+                    "protocol": "trojan",
+                    "address": "a.example",
+                    "port": 443,
+                    "remarks": "A"
+                  }
+                }
+              ],
+              "selectedMemberKey": "k1"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-a",
+              "remarks": "A",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "a.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg-old",
+            "name": "Group",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k1",
+                "profileId": "p-a",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      }
     }
   ]
 }

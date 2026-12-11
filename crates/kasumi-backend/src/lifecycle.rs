@@ -840,6 +840,7 @@ mod tests {
             remarks: "geo rule".into(),
             enabled: true,
             outbound_tag: "direct".into(),
+            target: None,
             domain: Some(vec!["geosite:ru".into()]),
             ip: None,
             port: None,

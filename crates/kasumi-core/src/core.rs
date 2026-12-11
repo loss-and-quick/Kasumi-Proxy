@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::chain::{chain_candidates, chain_hops};
+use crate::chain::chain_candidates;
 use crate::config_shared::decode_cert_pin_32;
 use crate::contract::{CoreConflict, HopConflict, TargetFallback, XrayOnlySetting};
 use crate::custom_sanitize::{has_unpinned_allow_insecure, sanitize_provider_xray};
@@ -229,13 +229,24 @@ pub fn rule_target_fallback(
     core: CoreEngine,
     profiles: &[Profile],
 ) -> Option<TargetFallback> {
+    let by_id = crate::chain::index_profiles(profiles.iter());
+    rule_target_fallback_indexed(target, core, &by_id)
+}
+
+/// [`rule_target_fallback`] over a caller-built profile index, so resolving
+/// many members does not rebuild the index per member.
+pub(crate) fn rule_target_fallback_indexed(
+    target: &Profile,
+    core: CoreEngine,
+    by_id: &std::collections::HashMap<&str, &Profile>,
+) -> Option<TargetFallback> {
     if let Profile::Custom(_) = target {
         return Some(TargetFallback::CustomConfig);
     }
-    if let Err(conflict) = chain_forced_core(target, profiles) {
+    if let Err(conflict) = chain_forced_core_indexed(target, by_id) {
         return Some(TargetFallback::CantStart { conflict });
     }
-    let hops = chain_hops(target, profiles).unwrap_or_default();
+    let hops = crate::chain::hops_indexed(target, by_id).unwrap_or_default();
     let members = || std::iter::once(target).chain(hops.iter().copied());
     if let Some(conflict) = members().filter_map(singbox_admission_conflict).next() {
         return Some(TargetFallback::CantStart { conflict });
@@ -428,7 +439,16 @@ pub fn chain_forced_core<'a>(
     p: &'a Profile,
     profiles: &'a [Profile],
 ) -> Result<Option<(CoreEngine, &'a Profile)>, CoreConflict> {
-    let hops = chain_hops(p, profiles).unwrap_or_default();
+    let by_id = crate::chain::index_profiles(profiles.iter());
+    chain_forced_core_indexed(p, &by_id)
+}
+
+/// [`chain_forced_core`] over a caller-built profile index.
+pub(crate) fn chain_forced_core_indexed<'a>(
+    p: &'a Profile,
+    by_id: &std::collections::HashMap<&str, &'a Profile>,
+) -> Result<Option<(CoreEngine, &'a Profile)>, CoreConflict> {
+    let hops = crate::chain::hops_indexed(p, by_id).unwrap_or_default();
     let (mut xray, mut sing_box) = (None, None);
     for q in std::iter::once(p).chain(hops) {
         match forced_core(q) {

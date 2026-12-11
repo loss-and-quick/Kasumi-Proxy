@@ -423,6 +423,11 @@ pub struct RoutingRule {
     pub remarks: String,
     pub enabled: bool,
     pub outbound_tag: String,
+    /// Typed form of `outbound_tag`. Rust domain logic reads this (see
+    /// [`RoutingRule::route_target`]); the string is its legacy projection,
+    /// kept in sync by the core fixups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::proxy_group::RouteTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub domain: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -446,6 +451,22 @@ pub struct RoutingRule {
     /// Source addresses/CIDRs, e.g. LAN clients using the shared proxy port.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub source_ip: Option<Vec<String>>,
+}
+
+impl RoutingRule {
+    /// The typed destination: the stored typed target when present, otherwise
+    /// decoded from the legacy `outbound_tag` projection.
+    pub fn route_target(&self) -> crate::proxy_group::RouteTarget {
+        self.target
+            .clone()
+            .unwrap_or_else(|| crate::proxy_group::RouteTarget::from_legacy_tag(&self.outbound_tag))
+    }
+
+    /// Set the typed destination and its legacy string projection together.
+    pub fn set_route_target(&mut self, target: crate::proxy_group::RouteTarget) {
+        self.outbound_tag = target.legacy_tag();
+        self.target = Some(target);
+    }
 }
 
 /// A downloadable asset (geoip/geosite) the daemon keeps current (`AssetFileSchema`).
@@ -811,8 +832,18 @@ pub struct AppState {
     #[serde(default)]
     pub asset_files: Vec<AssetFile>,
     pub settings: AdvancedSettings,
-    /// Active profile id, or `null` (required + nullable).
+    /// Active profile id, or `null` (required + nullable). Legacy projection
+    /// of `active_target`: the profile id when the active target is a
+    /// profile, `null` when it is a proxy group or nothing is active. Kept in
+    /// sync by the core fixups; domain logic reads `active_target`.
     pub active_id: Option<String>,
+    /// Typed active target (profile or proxy group). Absent on pre-v6 state
+    /// until the first fixup derives it from `active_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_target: Option<crate::proxy_group::ActiveTarget>,
+    /// Native proxy groups, distinct from the organizational `groups` above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_groups: Vec<crate::proxy_group::ProxyGroup>,
     /// Module version that last wrote this state; absent on legacy state.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub version: Option<String>,
@@ -840,6 +871,8 @@ pub fn default_app_state() -> AppState {
         asset_files: Vec::new(),
         settings: AdvancedSettings::default(),
         active_id: None,
+        active_target: None,
+        proxy_groups: Vec::new(),
         version: None,
         schema_version: crate::migrate::SCHEMA_VERSION,
     }
@@ -851,10 +884,17 @@ pub fn default_app_state() -> AppState {
 /// a backup restore), clear `active_id` when it no longer points at a live profile.
 /// Pure; idempotent.
 pub fn fixup_active_id(state: &mut AppState) {
-    if let Some(id) = &state.active_id
-        && !state.profiles.iter().any(|p| p.meta().id == *id)
-    {
-        state.active_id = None;
+    crate::proxy_group::sync_typed_targets(state);
+    match &state.active_target {
+        Some(crate::proxy_group::ActiveTarget::Profile { id })
+            if !state.profiles.iter().any(|p| p.meta().id == *id) =>
+        {
+            state.active_target = None;
+            state.active_id = None;
+        }
+        // A proxy-group target stays even when its group is gone: it is a
+        // visible unresolved reference, never a silent fallback.
+        _ => {}
     }
 }
 
@@ -897,12 +937,16 @@ pub fn fixup_dangling_groups(state: &mut AppState) {
 }
 
 /// Run every write-side state invariant in dependency order:
-/// dangling groups -> dangling active_id -> dangling via -> route normalization.
+/// dangling groups -> dangling active_id -> dangling via -> proxy groups ->
+/// route normalization. Proxy-group membership resolves after chains are
+/// repaired, so stored members reflect the repaired profiles.
 pub fn apply_write_fixups(state: &mut AppState) {
     fixup_dangling_groups(state);
     fixup_active_id(state);
     crate::chain::fixup_dangling_via(state);
+    crate::proxy_group::fixup_proxy_groups(state);
     crate::route::normalize_routes(state);
+    crate::proxy_group::sync_typed_targets(state);
 }
 
 #[cfg(test)]

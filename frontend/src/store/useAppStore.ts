@@ -6,7 +6,13 @@
 // ============================================================
 
 import { create } from "zustand";
-import type { AppState_Serialize, Profile, Route, TestKind } from "../generated/bindings";
+import type {
+  AppState_Serialize,
+  Profile,
+  Route,
+  Route_Serialize,
+  TestKind,
+} from "../generated/bindings";
 import { SCHEMA_VERSION } from "../generated/defaults";
 import { translateCurrent } from "../i18n";
 import type {
@@ -392,8 +398,8 @@ interface Store extends AppState {
   removeRuleBlock: (id: string) => Promise<void>;
   /** Give `routeId` its own copy of a shared block; other routes keep the original. */
   forkRuleBlock: (blockId: string, routeId: string) => Promise<string>;
-  saveRoute: (route: Route) => Promise<void>;
-  addRoute: (name: string, init?: Partial<Route>) => Promise<string>;
+  saveRoute: (route: Route_Serialize) => Promise<void>;
+  addRoute: (name: string, init?: Partial<Route_Serialize>) => Promise<string>;
   removeRoute: (id: string) => Promise<void>;
   /** Run a profile with `routeId`; `null` leaves it to its group's route or the default. */
   setProfileRoute: (profileId: string, routeId: string | null) => Promise<void>;
@@ -504,6 +510,8 @@ export const useAppStore = create<Store>((set, get) => {
         assetFiles: next.assetFiles,
         settings: mergeSettings(next.settings),
         activeId: next.activeId,
+        activeTarget: next.activeTarget ?? null,
+        proxyGroups: next.proxyGroups ?? [],
         version: next.version ?? __MODULE_VERSION__,
         testResults,
       };
@@ -869,6 +877,8 @@ export const useAppStore = create<Store>((set, get) => {
     assetFiles: [],
     settings: EMPTY_SETTINGS,
     activeId: null,
+    activeTarget: null,
+    proxyGroups: [],
     hydrated: false,
     hydrateError: null,
     busy: false,
@@ -965,6 +975,10 @@ export const useAppStore = create<Store>((set, get) => {
         appliedRevision = snapshot.revision;
         set({
           ...state,
+          // Omitted on the wire after removal: clear the previous values
+          // instead of letting the shallow merge keep them.
+          proxyGroups: state.proxyGroups ?? [],
+          activeTarget: state.activeTarget ?? null,
           assetFiles: assetFiles0,
           settings,
           version: __MODULE_VERSION__,

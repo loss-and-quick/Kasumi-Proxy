@@ -49,6 +49,7 @@ pub mod normalize;
 pub mod outbound_bind;
 pub mod profile;
 pub mod provider_graph;
+pub mod proxy_group;
 pub mod readiness;
 pub mod request_identity;
 pub mod route;

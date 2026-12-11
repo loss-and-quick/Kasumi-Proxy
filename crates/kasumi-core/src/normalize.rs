@@ -29,8 +29,12 @@ pub fn normalize_app_state(state: &mut AppState) {
     fixup_dangling_groups(state);
     strip_legacy_default_assets(state);
     fixup_active_id(state);
+    // Chains repaired first, so dynamic membership resolved below reflects
+    // the repaired profiles instead of excluding them for one pass.
     fixup_dangling_via(state);
+    crate::proxy_group::fixup_proxy_groups(state);
     normalize_routes(state);
+    crate::proxy_group::sync_typed_targets(state);
 }
 
 /// The `g-main` base group must always exist (the share-import / emptyProfile

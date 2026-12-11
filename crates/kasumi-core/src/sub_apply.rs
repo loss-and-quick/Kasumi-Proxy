@@ -440,8 +440,31 @@ pub fn dedup_profiles_in_state(
     if replaced.is_empty() {
         return;
     }
+    // Capture each destination's profile-aware reading BEFORE the dropped
+    // profiles leave the state: after deletion, a legacy tag naming a dropped
+    // profile (`group:p`, `active`) would classify as a group/active target
+    // instead of the profile it named.
+    let profile_ids_before: std::collections::HashSet<String> =
+        state.profiles.iter().map(|p| p.meta().id.clone()).collect();
+    let effective = |typed: &Option<crate::proxy_group::RouteTarget>, legacy: &str| {
+        typed
+            .clone()
+            .unwrap_or_else(|| crate::proxy_group::derived_target(&profile_ids_before, legacy))
+    };
+    let route_dests: Vec<crate::proxy_group::RouteTarget> = state
+        .routes
+        .iter()
+        .map(|r| effective(&r.final_target, &r.final_outbound))
+        .collect();
+    let rule_dests: Vec<crate::proxy_group::RouteTarget> = state
+        .rule_blocks
+        .iter()
+        .flat_map(|b| b.rules.iter())
+        .chain(state.routing_rules.iter())
+        .map(|rule| effective(&rule.target, &rule.outbound_tag))
+        .collect();
     state.profiles = kept;
-    repoint_dropped_profile_refs(state, &replaced);
+    repoint_dropped_profile_refs(state, &replaced, &route_dests, &rule_dests);
 }
 
 /// Repoint every profile-id reference in `state` that names a dropped duplicate to
@@ -458,7 +481,12 @@ pub fn dedup_profiles_in_state(
 /// the survivor instead of creating two routes pointing at the same profile. When
 /// the survivor is not pinned anywhere, the duplicate's pin is moved to the
 /// survivor.
-pub fn repoint_dropped_profile_refs(state: &mut AppState, replaced: &HashMap<String, String>) {
+pub fn repoint_dropped_profile_refs(
+    state: &mut AppState,
+    replaced: &HashMap<String, String>,
+    route_dests: &[crate::proxy_group::RouteTarget],
+    rule_dests: &[crate::proxy_group::RouteTarget],
+) {
     if replaced.is_empty() {
         return;
     }
@@ -497,26 +525,44 @@ pub fn repoint_dropped_profile_refs(state: &mut AppState, replaced: &HashMap<Str
         route.profiles = next;
     }
 
-    for route in &mut state.routes {
-        if let Some(kept) = replaced.get(&route.final_outbound) {
-            route.final_outbound = kept.clone();
+    // Repoint only destinations captured (before deletion) as naming a dropped
+    // profile: an explicitly typed group destination survives even when a
+    // dropped profile id equals its tag, and a repointed profile updates its
+    // typed target and legacy projection together so write fixup cannot
+    // resurrect the drop.
+    for (route, dest) in state.routes.iter_mut().zip(route_dests.iter()) {
+        if let crate::proxy_group::RouteTarget::Profile { id } = dest
+            && let Some(kept) = replaced.get(id)
+        {
+            route.set_final_target(crate::proxy_group::RouteTarget::profile(kept.clone()));
         }
     }
 
-    for rule in state
+    let mut all_rules: Vec<&mut crate::state::RoutingRule> = state
         .rule_blocks
         .iter_mut()
         .flat_map(|b| b.rules.iter_mut())
-    {
-        if let Some(kept) = replaced.get(&rule.outbound_tag) {
+        .chain(state.routing_rules.iter_mut())
+        .collect();
+    for (rule, dest) in all_rules.iter_mut().zip(rule_dests.iter()) {
+        if let crate::proxy_group::RouteTarget::Profile { id } = dest
+            && let Some(kept) = replaced.get(id)
+        {
             rule.outbound_tag = kept.clone();
+            rule.target = Some(crate::proxy_group::RouteTarget::profile(kept.clone()));
         }
     }
 
-    for rule in &mut state.routing_rules {
-        if let Some(kept) = replaced.get(&rule.outbound_tag) {
-            rule.outbound_tag = kept.clone();
-        }
+    crate::proxy_group::repoint_members_after_dedup(
+        &mut state.proxy_groups,
+        &state.profiles,
+        replaced,
+    );
+    if let Some(crate::proxy_group::ActiveTarget::Profile { id }) = &state.active_target
+        && let Some(kept) = replaced.get(id)
+    {
+        state.active_target = Some(crate::proxy_group::ActiveTarget::profile(kept.clone()));
+        state.active_id = Some(kept.clone());
     }
 }
 
@@ -1074,6 +1120,7 @@ mod tests {
                 enabled: true,
             }],
             final_outbound: final_outbound.into(),
+            final_target: None,
             source_sub_id: None,
         }
     }
@@ -1084,6 +1131,7 @@ mod tests {
             remarks: String::new(),
             enabled: true,
             outbound_tag: outbound_tag.into(),
+            target: None,
             domain: None,
             ip: None,
             port: None,
@@ -1637,6 +1685,7 @@ mod tests {
                 groups: vec![],
                 blocks: vec![],
                 final_outbound: "moved".into(),
+                final_target: None,
                 source_sub_id: None,
             }],
             rule_blocks: vec![RuleBlock {
@@ -1647,6 +1696,7 @@ mod tests {
                     remarks: "Rule".into(),
                     enabled: true,
                     outbound_tag: "moved".into(),
+                    target: None,
                     domain: Some(vec!["example.com".into()]),
                     ip: None,
                     port: None,
@@ -1899,6 +1949,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],
@@ -1957,6 +2008,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],
@@ -2023,6 +2075,7 @@ mod tests {
                     groups: vec![],
                     blocks: vec![],
                     final_outbound: "proxy".into(),
+                    final_target: None,
                     source_sub_id: None,
                 },
             ],
