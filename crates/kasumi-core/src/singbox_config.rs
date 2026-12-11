@@ -1544,18 +1544,6 @@ fn build_singbox_profile_targets(
             })
         };
         for id in referenced {
-            // A typed profile literally named `direct` would emit a second
-            // `direct` outbound beside the built-in one: reject the build
-            // (the state-aware compile path already rejects this collision).
-            // Legacy-only `direct` rules never reach this loop (they resolve
-            // to the Direct special, not a Profile reference).
-            if id == "direct" && active.is_none_or(|p| p.meta().id != id) {
-                return Err(
-                    "a rule targets profile \"direct\", whose outbound tag collides \
-                     with the built-in direct outbound"
-                        .into(),
-                );
-            }
             if active.is_some_and(|p| p.meta().id == id) {
                 resolved.insert(id, "proxy".to_string());
                 continue;
@@ -1571,6 +1559,18 @@ fn build_singbox_profile_targets(
             };
             match profiles.iter().find(|p| p.meta().id == id) {
                 Some(profile) if !falls_back => {
+                    // Only now, when the outbound will really be emitted, does
+                    // a typed profile named `direct` collide with the built-in
+                    // direct outbound: reject instead of duplicating its tag.
+                    // Fallback-only references keep the proxy fallback, and
+                    // legacy-only `direct` rules resolve to the special.
+                    if id == "direct" {
+                        return Err(
+                            "a rule targets profile \"direct\", whose outbound tag collides \
+                             with the built-in direct outbound"
+                                .into(),
+                        );
+                    }
                     let mut target = build_singbox_outbound(profile, s);
                     if let Some(o) = target.as_object_mut() {
                         o.insert("tag".into(), id.clone().into());
