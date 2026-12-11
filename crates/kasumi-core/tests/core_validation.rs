@@ -3216,3 +3216,133 @@ fn proxy_group_configs_validate_against_real_cores() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A non-root Xray group naming the active profile: the balancer (and the
+/// observatory, for Auto) must select the shared `proxy` outbound, since no
+/// second outbound is emitted for the active member. Single-member and mixed
+/// groups alike must be accepted by the real Xray core.
+#[test]
+fn xray_group_naming_the_active_profile_validates_against_real_cores() {
+    use kasumi_core::core_config::build_core_config_for_state;
+    use kasumi_core::proxy_group::{
+        ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+        ProxyGroupOrigin, RouteTarget,
+    };
+    use kasumi_core::route::{RouteBlockRef, RuleBlock};
+
+    let member_profile = |id: &str, addr: &str| {
+        let mut p = make(Protocol::Vless, None, Security::Tls, id).unwrap();
+        p.meta_mut().id = id.into();
+        p.meta_mut().core_type = Some(CoreEngine::Xray);
+        if let Some(ep) = p.endpoint_mut() {
+            ep.address = addr.into();
+        }
+        p
+    };
+    let xray_bin = find_core("KASUMI_XRAY_BIN", "xray");
+    let asset_dir = find_asset_dir();
+    let srs_dir = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for (mode, member_ids, selector) in [
+        (ProxyGroupMode::Manual, vec!["active"], vec!["proxy"]),
+        (
+            ProxyGroupMode::Manual,
+            vec!["active", "b"],
+            vec!["proxy", "b"],
+        ),
+        (
+            ProxyGroupMode::AutoLatency,
+            vec!["active", "b"],
+            vec!["proxy", "b"],
+        ),
+    ] {
+        let active = member_profile("active", "a.example");
+        let b = member_profile("b", "b.example");
+        let by_id = |id: &str| if id == "active" { &active } else { &b };
+        let mut state = kasumi_core::state::default_app_state();
+        state.profiles = vec![active.clone(), b.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode,
+            membership: ProxyGroupMembership::Explicit,
+            members: member_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let p = by_id(id);
+                    ProxyGroupMember {
+                        key: format!("k{i}"),
+                        profile_id: Some((*id).to_string()),
+                        identity: ProfileIdentity::from_profile(p),
+                        source_tag: None,
+                    }
+                })
+                .collect(),
+            selected_member_key: (mode == ProxyGroupMode::Manual).then(|| "k0".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        state.active_id = Some("active".into());
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "b1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        let name = format!("xray-group-active-member/{mode:?}/{}", member_ids.join("+"));
+        let built =
+            build_core_config_for_state(&state, None, &srs_dir.path().to_string_lossy(), HOST);
+        let built = match built {
+            Ok(built) => built,
+            Err(e) => {
+                failures.push(format!("[{name}] build failed: {e}"));
+                continue;
+            }
+        };
+        let balancers = built.config["routing"]["balancers"].as_array();
+        match balancers {
+            Some(b) if b.first().is_some_and(|b| b["selector"] == json!(selector)) => {}
+            other => failures.push(format!("[{name}] selector mismatch: {other:?}")),
+        }
+        if mode == ProxyGroupMode::AutoLatency
+            && built.config["observatory"]["subjectSelector"] != json!(selector)
+        {
+            failures.push(format!(
+                "[{name}] observatory subjects: {}",
+                built.config["observatory"]
+            ));
+        }
+        if let Some(bin) = &xray_bin {
+            let (_dir, path) = write_config(&built.config);
+            let (ok, output) = validate(CoreEngine::Xray, bin, &path, &asset_dir);
+            if !ok {
+                failures.push(format!("[{name}] core rejected the config:\n{output}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

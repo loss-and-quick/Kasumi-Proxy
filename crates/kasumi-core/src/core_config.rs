@@ -80,13 +80,36 @@ pub fn build_core_config_for_state(
     srs_dir: &str,
     host: HostTraits,
 ) -> Result<CoreConfig, String> {
+    build_for_state(state, profile_override, None, srs_dir, host)
+}
+
+/// Build the launch config for one named proxy group as the root, whatever
+/// the state's active target is: the running group a refresh must compare
+/// before/after, where the saved selection may already have moved on.
+pub fn build_core_config_for_group(
+    state: &AppState,
+    group_id: &str,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    build_for_state(state, None, Some(group_id), srs_dir, host)
+}
+
+fn build_for_state(
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
     let settings = &state.settings;
     let rules_consumed = settings.routing_mode == crate::state::RoutingMode::Rules;
     // The typed active target is authoritative; the legacy `active_id` is
-    // its profile projection (a group target projects to `None`).
-    let active = state
-        .active_target
-        .clone()
+    // its profile projection (a group target projects to `None`). A forced
+    // group root overrides the saved selection for this build only.
+    let active = forced_group
+        .map(ActiveTarget::proxy_group)
+        .or_else(|| state.active_target.clone())
         .or_else(|| state.active_id.clone().map(ActiveTarget::profile));
     let (root, engine, rules, compile_active) = if let Some(id) = profile_override {
         let profile = state

@@ -13,9 +13,11 @@
 //! Manual member as data for the runtime stage to apply and verify; the
 //! builders deliberately do not encode it (no sing-box `default`, no balancer
 //! reordering), so changing the Manual selection never changes the built
-//! config or looks like a pending restart. Random control ports/secrets are
-//! likewise launch-only materialization layered on later, not part of this
-//! plan.
+//! config or looks like a pending restart. Until that runtime stage exists,
+//! a persisted Manual selection is a request, not an applied state: nothing
+//! here makes the core's actual pick the selected member. Random control
+//! ports/secrets are likewise launch-only materialization layered on later,
+//! not part of this plan.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -61,9 +63,10 @@ pub struct CompiledProxyGroup {
     /// Resolved members in deterministic resolution order. The order is
     /// selection-independent: it is the semantic config order.
     pub members: Vec<CompiledGroupMember>,
-    /// Manual only: the member a launch must leave selected. Plan-only data
-    /// for the runtime stage; builders must not encode it in the semantic
-    /// config. The persisted selection when set, else the first member.
+    /// Manual only: the persisted selection (else the first member), carried
+    /// as a request for the runtime stage to apply and verify. It is not
+    /// encoded in the semantic config and is not claimed to be in effect in
+    /// the running core until that stage lands.
     pub initial_member_key: Option<String>,
     /// AutoLatency only: effective probe URL and interval (defaults filled).
     pub probe_url: Option<String>,
@@ -303,6 +306,21 @@ pub fn compile_proxy_groups(
     let mut compiled: Vec<CompiledProxyGroup> = Vec::new();
     let mut shared_probe: Option<(String, Duration)> = None;
     for reference in &refs {
+        // Duplicate ids in the source state (hand-edited or restored state
+        // bypasses mutation validation) make the reference ambiguous — fail
+        // before any lookup can silently pick the first copy. Checked on the
+        // raw state, per referenced id, so unreachable duplicates stay inert.
+        if state
+            .proxy_groups
+            .iter()
+            .filter(|g| g.id == reference.id)
+            .count()
+            > 1
+        {
+            return Err(GroupBuildError::DuplicateGroupId {
+                id: reference.id.clone(),
+            });
+        }
         let group = state
             .proxy_groups
             .iter()
@@ -311,11 +329,6 @@ pub fn compile_proxy_groups(
                 id: reference.id.clone(),
                 context: reference.context.clone(),
             })?;
-        if compiled.iter().any(|g| g.id == group.id) {
-            return Err(GroupBuildError::DuplicateGroupId {
-                id: group.id.clone(),
-            });
-        }
         if group.engine != engine {
             return Err(GroupBuildError::EngineMismatch {
                 id: group.id.clone(),
@@ -701,6 +714,43 @@ mod tests {
         assert!(
             matches!(err, GroupBuildError::IncompatibleMember { .. }),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_group_id_in_state_fails_closed() {
+        // Hand-edited/restored state bypasses mutation validation: two groups
+        // sharing the referenced id must not silently resolve to the first.
+        let (mut state, g) = two_member_state(CoreEngine::Xray, ProxyGroupMode::Manual);
+        state.proxy_groups.push(g);
+        let err = compile_proxy_groups(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err, GroupBuildError::DuplicateGroupId { id: "pg1".into() });
+
+        // An unreachable duplicate stays inert, like any unreachable group.
+        let (mut state, _) = two_member_state(CoreEngine::Xray, ProxyGroupMode::Manual);
+        let ghost = profile("ghost", "vless://u@g.example:443?type=tcp#G");
+        let dup = group(
+            "broken",
+            CoreEngine::SingBox,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &ghost)],
+        );
+        state.proxy_groups.push(dup.clone());
+        state.proxy_groups.push(dup);
+        assert!(
+            compile_proxy_groups(
+                &state,
+                CoreEngine::Xray,
+                Some(&ActiveTarget::proxy_group("pg1")),
+                &[],
+            )
+            .is_ok()
         );
     }
 
@@ -1265,5 +1315,96 @@ mod builder_tests {
             "{:?}",
             report.issues
         );
+    }
+
+    #[test]
+    fn xray_non_root_group_naming_the_active_profile_selects_proxy() {
+        // The active profile's outbound is the shared `proxy` one, so a group
+        // containing it must select `proxy` — never a profile-id tag that was
+        // never emitted. Covers the single-member group (its only candidate
+        // is the active outbound) and a mixed group (active must not drop).
+        for (mode, member_ids, selector, subjects) in [
+            (ProxyGroupMode::Manual, vec!["active"], vec!["proxy"], None),
+            (
+                ProxyGroupMode::Manual,
+                vec!["active", "b"],
+                vec!["proxy", "b"],
+                None,
+            ),
+            (
+                ProxyGroupMode::AutoLatency,
+                vec!["active", "b"],
+                vec!["proxy", "b"],
+                Some(vec!["proxy", "b"]),
+            ),
+        ] {
+            let active = profile("active", "trojan://pw@a.example:443#A");
+            let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+            let by_id = |id: &str| if id == "active" { &active } else { &b };
+            let mut state = default_app_state();
+            state.profiles = vec![active.clone(), b.clone()];
+            let mut g = group(
+                "pg1",
+                CoreEngine::Xray,
+                mode,
+                member_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| member(&format!("k{i}"), by_id(id)))
+                    .collect(),
+            );
+            if mode == ProxyGroupMode::Manual {
+                g.selected_member_key = Some("k0".into());
+            }
+            state.proxy_groups = vec![g];
+            state.active_id = Some("active".into());
+            state.settings.routing_mode = RoutingMode::Rules;
+            let mut rule = RoutingRule {
+                id: "r1".into(),
+                remarks: "to group".into(),
+                enabled: true,
+                outbound_tag: String::new(),
+                target: None,
+                domain: Some(vec!["x.example".into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            };
+            rule.set_route_target(RouteTarget::proxy_group("pg1"));
+            state.rule_blocks = vec![RuleBlock {
+                id: "b1".into(),
+                name: "b1".into(),
+                rules: vec![rule],
+                source_sub_id: None,
+            }];
+            state.routes[0].blocks = vec![RouteBlockRef {
+                block_id: "b1".into(),
+                enabled: true,
+            }];
+            let cfg = build(&state).unwrap();
+            let balancers = cfg.config["routing"]["balancers"].as_array().unwrap();
+            assert_eq!(balancers.len(), 1, "{mode:?}");
+            assert_eq!(
+                balancers[0]["selector"],
+                serde_json::json!(selector),
+                "{mode:?} {member_ids:?}"
+            );
+            let proxy_outbounds = outbounds(&cfg.config, "outbounds")
+                .iter()
+                .filter(|o| o["tag"] == "proxy")
+                .count();
+            assert_eq!(proxy_outbounds, 1, "{mode:?} {member_ids:?}");
+            if let Some(subjects) = subjects {
+                assert_eq!(
+                    cfg.config["observatory"]["subjectSelector"],
+                    serde_json::json!(subjects),
+                    "{mode:?}"
+                );
+            }
+        }
     }
 }

@@ -863,10 +863,28 @@ fn build_dns(s: &AdvancedSettings) -> Value {
 /// and verifies it against the live balancer instead — the semantic config
 /// must not change when only the selection does. Auto rides the shared
 /// observatory's latency picks via `leastPing`.
-fn group_balancer(group: &CompiledProxyGroup) -> Value {
+/// Member outbound tags as a balancer or observatory must name them: the
+/// active profile's outbound is the shared `proxy` one (its member outbound
+/// is not built a second time), every other member rides its profile-id tag.
+/// The same mapping the sing-box builder applies.
+fn group_member_tags(group: &CompiledProxyGroup, active_id: Option<&str>) -> Vec<String> {
+    group
+        .member_tags()
+        .into_iter()
+        .map(|pid| {
+            if Some(pid) == active_id {
+                "proxy".to_string()
+            } else {
+                pid.to_string()
+            }
+        })
+        .collect()
+}
+
+fn group_balancer(group: &CompiledProxyGroup, active_id: Option<&str>) -> Value {
     json!({
         "tag": group.tag,
-        "selector": group.member_tags(),
+        "selector": group_member_tags(group, active_id),
         "strategy": {
             "type": match group.mode {
                 ProxyGroupMode::Manual => "roundRobin",
@@ -1038,6 +1056,7 @@ fn build_config(
         XrayRoot::Profile(p) => Some(*p),
         XrayRoot::Group(_) => None,
     };
+    let active_id = profile_root.map(|p| p.meta().id.as_str());
     if let Some(Profile::Custom(_)) = profile_root
         && let Some(c) = core_conflict(profile_root.expect("checked above"))
     {
@@ -1112,7 +1131,7 @@ fn build_config(
                     "network": "tcp,udp",
                     "balancerTag": group.tag,
                 })],
-                balancers: vec![group_balancer(group)],
+                balancers: vec![group_balancer(group, None)],
                 target: Target::Balancer {
                     tag: group.tag.clone(),
                     members: group
@@ -1222,7 +1241,7 @@ fn build_config(
         };
         for group in &plan.groups {
             if Some(group.id.as_str()) != root_id {
-                balancers.push(group_balancer(group));
+                balancers.push(group_balancer(group, active_id));
             }
         }
     }
@@ -1234,9 +1253,18 @@ fn build_config(
         proxy_groups.and_then(|p| p.shared_probe_options()),
     ) {
         (None, Some((url, interval))) => Some(json!({
+            // Subjects name emitted outbounds: the active member rides the
+            // shared `proxy` outbound, like in the balancer selector.
             "subjectSelector": proxy_groups
                 .expect("shared probe options imply a plan")
-                .auto_member_tags(),
+                .auto_member_tags()
+                .into_iter()
+                .map(|pid| if Some(pid) == active_id {
+                    "proxy".to_string()
+                } else {
+                    pid.to_string()
+                })
+                .collect::<Vec<_>>(),
             "probeURL": url,
             "probeInterval": format!("{}s", interval.as_secs()),
         })),
