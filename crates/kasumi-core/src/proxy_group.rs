@@ -310,6 +310,50 @@ pub struct ProxyGroup {
     /// Manual only. `None` on an AutoLatency group, always.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_member_key: Option<String>,
+    /// AutoLatency only: latency-probe URL override. `None` probes the
+    /// shared default used by the manual delay test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_url: Option<String>,
+    /// AutoLatency only: probe interval in seconds, `None` for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_interval_secs: Option<u64>,
+}
+
+/// The probe a group without explicit options runs: the same URL the delay
+/// test defaults to, on a one-minute cadence both engines accept.
+pub const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
+
+/// Resolve a group's effective probe options (defaults filled in) or the
+/// reason they are invalid. Probe options exist only on AutoLatency groups:
+/// a Manual group has no core-side probing to configure, so carrying them is
+/// an error rather than silently ignored.
+pub fn validated_probe_options(
+    group: &ProxyGroup,
+) -> Result<(String, std::time::Duration), String> {
+    if group.mode == ProxyGroupMode::Manual
+        && (group.probe_url.is_some() || group.probe_interval_secs.is_some())
+    {
+        return Err("manual proxy group can't have probe options".into());
+    }
+    let url = group
+        .probe_url
+        .as_deref()
+        .unwrap_or(crate::state::DEFAULT_DELAY_TEST_URL);
+    if !crate::provider_graph::validate_probe_url(url) {
+        return Err(format!("invalid probe URL: {url}"));
+    }
+    let secs = group
+        .probe_interval_secs
+        .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
+    let interval = std::time::Duration::from_secs(secs);
+    if interval < crate::provider_graph::MIN_PROBE_INTERVAL {
+        return Err(format!(
+            "probe interval {}s is below the {}s minimum",
+            secs,
+            crate::provider_graph::MIN_PROBE_INTERVAL.as_secs()
+        ));
+    }
+    Ok((url.to_string(), interval))
 }
 
 impl ProxyGroup {
@@ -723,6 +767,7 @@ pub fn validate_proxy_group(
     if group.mode == ProxyGroupMode::AutoLatency && group.selected_member_key.is_some() {
         return Err("auto-latency proxy group cannot have a selected member".into());
     }
+    validated_probe_options(group)?;
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<&str> = HashSet::new();
     for member in &group.members {
@@ -880,6 +925,9 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                 group.id
             ));
         }
+        if let Err(e) = validated_probe_options(group) {
+            errors.push(format!("proxy group \"{}\": {e}", group.id));
+        }
         for member in &group.members {
             match resolve_member_profile(state, member) {
                 None => errors.push(format!(
@@ -956,25 +1004,6 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         }
     }
     errors
-}
-
-/// Fail closed when a rule set targets a proxy group. Config compilation for
-/// groups is a later stage; until then a group target is an explicit build
-/// error, never a silent direct/block/proxy fallback.
-pub fn ensure_no_group_targets(rules: &[crate::state::RoutingRule]) -> Result<(), String> {
-    // Only enabled rules reach a builder; a disabled group rule is inert.
-    if let Some(rule) = rules
-        .iter()
-        .find(|r| r.enabled && r.route_target().is_group())
-    {
-        let target = rule.route_target();
-        return Err(format!(
-            "routing rule \"{}\" targets proxy group \"{}\", which can't be built yet",
-            rule.id,
-            target.group_id().unwrap_or_default()
-        ));
-    }
-    Ok(())
 }
 
 /// Repoint member profile ids after profiles were replaced by kept ids
@@ -1187,6 +1216,8 @@ mod tests {
             membership: ProxyGroupMembership::Explicit,
             members,
             selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
         }
     }
 
@@ -1379,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn group_active_target_is_an_explicit_readiness_error_not_no_active() {
+    fn group_active_target_empty_group_is_a_readiness_error_not_no_active() {
         let mut state = default_app_state();
         state.proxy_groups = vec![explicit_group(vec![])];
         state.active_target = Some(ActiveTarget::proxy_group("pg1"));
@@ -1438,9 +1469,11 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("can't be built yet"), "{err}");
+        // The profile-only builder has no compiled plan, so the group target
+        // is a structured missing-group error, never a proxy fallback.
+        assert!(err.contains("targets a missing proxy group"), "{err}");
+        assert!(err.contains("pg1"), "{err}");
         rule.set_route_target(RouteTarget::Direct);
-        assert!(ensure_no_group_targets(std::slice::from_ref(&rule)).is_ok());
     }
 
     #[test]

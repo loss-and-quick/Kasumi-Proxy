@@ -3403,6 +3403,8 @@ mod tests {
             membership: ProxyGroupMembership::Explicit,
             members: vec![member("k1", "p1")],
             selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
         };
         let mut s = base();
         s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p1", "g-main")];

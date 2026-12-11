@@ -8,11 +8,10 @@ use regex::Regex;
 use crate::chain::chain_hops;
 use crate::contract::{ReadinessIssue, ReadinessReport};
 use crate::core::resolve_core;
-use crate::core_config::build_core_config;
+use crate::core_config::build_core_config_for_state;
 use crate::data_path_plan::HostTraits;
 use crate::enums::{CoreEngine, wire_value};
 use crate::profile::{Profile, Protocol};
-use crate::route::resolve_route;
 use crate::state::AppState;
 
 /// The geo asset `.dat` basenames a built core config requires to run.
@@ -105,32 +104,88 @@ impl ReadinessCheck {
     }
 }
 
-/// Resolve the profile and collect readiness issues that do not need a built
-/// config: missing profile, port collision, and core conflict.
+/// What a readiness check launches: one profile, or the active proxy group
+/// (its compiled member profiles, for the unavailable-protocol check; `None`
+/// when compilation already failed and recorded its error).
+enum ReadinessRoot {
+    None,
+    Profile(Box<Profile>),
+    Group { members: Option<Vec<Profile>> },
+}
+
+/// Resolve the launch root and collect readiness issues that do not need a
+/// built config: missing root, port collision, and core conflict. A group
+/// root resolves its engine from the group itself and compiles its reachable
+/// groups here so a broken reachable group fails readiness with the
+/// compiler's structured error; unreachable groups are never compiled.
 fn begin_readiness(
     state: &AppState,
     profile_id: Option<&str>,
     supports_proxy_modes: bool,
-) -> (Option<Profile>, ReadinessCheck) {
-    // A group active target is never silently read as "no active profile":
-    // report it explicitly (compilation is a later stage).
+) -> (ReadinessRoot, ReadinessCheck) {
+    let mut issues = Vec::new();
+    if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
+        issues.push(ReadinessIssue::PortCollision(c));
+    }
+    // A group active target is never silently read as "no active profile".
     if profile_id.is_none_or(|s| s.is_empty())
         && let Some(crate::proxy_group::ActiveTarget::ProxyGroup { id }) = &state.active_target
     {
-        let message = if state.proxy_groups.iter().any(|g| g.id == *id) {
-            format!(
-                "active proxy group \"{id}\" can't be started yet: \
-                 proxy-group config compilation isn't wired up"
-            )
+        let Some(group) = state.proxy_groups.iter().find(|g| g.id == *id) else {
+            issues.push(ReadinessIssue::ConfigError {
+                message: format!("active proxy group not found: {id}"),
+            });
+            return (
+                ReadinessRoot::None,
+                ReadinessCheck {
+                    profile_id: None,
+                    engine: None,
+                    issues,
+                },
+            );
+        };
+        let engine = group.engine;
+        let rules = if state.settings.routing_mode == crate::state::RoutingMode::Rules {
+            crate::route::resolve_default_route(state)
         } else {
-            format!("active proxy group not found: {id}")
+            Vec::new()
+        };
+        let root = match crate::group_compile::compile_proxy_groups(
+            state,
+            engine,
+            state.active_target.as_ref(),
+            &rules,
+        ) {
+            Ok(plan) => {
+                let members = plan
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.members.iter())
+                    .filter_map(|m| {
+                        state
+                            .profiles
+                            .iter()
+                            .find(|p| p.meta().id == m.profile_id)
+                            .cloned()
+                    })
+                    .collect();
+                ReadinessRoot::Group {
+                    members: Some(members),
+                }
+            }
+            Err(e) => {
+                issues.push(ReadinessIssue::ConfigError {
+                    message: e.to_string(),
+                });
+                ReadinessRoot::Group { members: None }
+            }
         };
         return (
-            None,
+            root,
             ReadinessCheck {
                 profile_id: None,
-                engine: None,
-                issues: vec![ReadinessIssue::ConfigError { message }],
+                engine: Some(engine),
+                issues,
             },
         );
     }
@@ -139,7 +194,7 @@ fn begin_readiness(
         .or(state.active_id.as_deref());
     let Some(id) = id else {
         return (
-            None,
+            ReadinessRoot::None,
             ReadinessCheck {
                 profile_id: None,
                 engine: None,
@@ -149,7 +204,7 @@ fn begin_readiness(
     };
     let Some(profile) = state.profiles.iter().find(|p| p.meta().id == id).cloned() else {
         return (
-            None,
+            ReadinessRoot::None,
             ReadinessCheck {
                 profile_id: Some(id.to_string()),
                 engine: None,
@@ -157,11 +212,6 @@ fn begin_readiness(
             },
         );
     };
-
-    let mut issues = Vec::new();
-    if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
-        issues.push(ReadinessIssue::PortCollision(c));
-    }
 
     let engine = match resolve_core(&profile, &state.settings, &state.profiles) {
         Ok(engine) => Some(engine),
@@ -172,7 +222,7 @@ fn begin_readiness(
     };
 
     (
-        Some(profile),
+        ReadinessRoot::Profile(Box::new(profile)),
         ReadinessCheck {
             profile_id: Some(id.to_string()),
             engine,
@@ -234,9 +284,50 @@ pub fn missing_geo_assets(
     missing
 }
 
-/// Run the full startup readiness check for `profile_id` (or `state.active_id`):
-/// profile resolution, port collision, core conflict, unavailable-protocol check,
-/// config build + platform tuning, and optional geo-asset presence check.
+/// Whether a resolved root still needs its config built, and as which
+/// state-builder override (`Some(id)` for a profile root, `None` for the
+/// active group). Refuses unavailable protocols over everything the launch
+/// runs — the profile, or every compiled group member — recording the
+/// refusal on `check`. A group whose compilation already failed in
+/// [`begin_readiness`] skips the build (its error is already recorded).
+enum RootBuild {
+    Skip,
+    Build(Option<String>),
+}
+
+fn root_disposition(
+    root: &ReadinessRoot,
+    profiles: &[Profile],
+    unavailable: &[Protocol],
+    check: &mut ReadinessCheck,
+) -> RootBuild {
+    let refused = |check: &mut ReadinessCheck, msg: String| {
+        check.set_config_error(msg);
+        RootBuild::Skip
+    };
+    match root {
+        ReadinessRoot::None => RootBuild::Skip,
+        ReadinessRoot::Profile(p) => match refuse_unavailable(p, profiles, unavailable) {
+            Err(msg) => refused(check, msg),
+            Ok(()) => RootBuild::Build(Some(p.meta().id.clone())),
+        },
+        ReadinessRoot::Group { members: None } => RootBuild::Skip,
+        ReadinessRoot::Group {
+            members: Some(members),
+        } => match members
+            .iter()
+            .find_map(|m| refuse_unavailable(m, profiles, unavailable).err())
+        {
+            Some(msg) => refused(check, msg),
+            None => RootBuild::Build(None),
+        },
+    }
+}
+
+/// Run the full startup readiness check for `profile_id` (or the state's
+/// active target): root resolution, port collision, core conflict,
+/// unavailable-protocol check, config build + platform tuning, and optional
+/// geo-asset presence check.
 pub fn check_readiness_with(
     state: &AppState,
     profile_id: Option<&str>,
@@ -246,31 +337,24 @@ pub fn check_readiness_with(
     tune: impl FnOnce(CoreEngine, &mut serde_json::Value),
     check_assets: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<ReadinessReport, String> {
-    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
-    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
-        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
-            check.set_config_error(msg);
-        } else {
-            let rules = resolve_route(state, profile);
-            match build_core_config(
-                profile,
-                &state.settings,
-                &rules,
-                &state.profiles,
-                srs_dir,
-                host,
-            ) {
-                Ok(mut built) => {
-                    tune(engine, &mut built.config);
-                    if let Some(has_asset) = check_assets {
-                        let cfg_text = serde_json::to_string_pretty(&built.config)
-                            .map_err(|e| e.to_string())?;
-                        check.set_missing_geo_assets(missing_geo_assets(
-                            engine, &cfg_text, has_asset,
-                        ));
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    if let Some(engine) = check.engine() {
+        match root_disposition(&root, &state.profiles, unavailable, &mut check) {
+            RootBuild::Skip => {}
+            RootBuild::Build(override_id) => {
+                match build_core_config_for_state(state, override_id.as_deref(), srs_dir, host) {
+                    Ok(mut built) => {
+                        tune(engine, &mut built.config);
+                        if let Some(has_asset) = check_assets {
+                            let cfg_text = serde_json::to_string_pretty(&built.config)
+                                .map_err(|e| e.to_string())?;
+                            check.set_missing_geo_assets(missing_geo_assets(
+                                engine, &cfg_text, has_asset,
+                            ));
+                        }
                     }
+                    Err(msg) => check.set_config_error(msg),
                 }
-                Err(msg) => check.set_config_error(msg),
             }
         }
     }
@@ -292,36 +376,29 @@ where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let (profile, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
-    if let (Some(profile), Some(engine)) = (profile.as_ref(), check.engine()) {
-        if let Err(msg) = refuse_unavailable(profile, &state.profiles, unavailable) {
-            check.set_config_error(msg);
-        } else {
-            let rules = resolve_route(state, profile);
-            match build_core_config(
-                profile,
-                &state.settings,
-                &rules,
-                &state.profiles,
-                srs_dir,
-                host,
-            ) {
-                Ok(mut built) => {
-                    tune(engine, &mut built.config);
-                    if let Some(has_asset) = check_assets.as_mut() {
-                        let cfg_text = serde_json::to_string_pretty(&built.config)
-                            .map_err(|e| e.to_string())?;
-                        let mut missing: Vec<String> = Vec::new();
-                        for asset in required_geo_assets(engine, &cfg_text) {
-                            if !has_asset(asset).await {
-                                missing.push(asset.to_owned());
+    let (root, mut check) = begin_readiness(state, profile_id, host.proxy_modes);
+    if let Some(engine) = check.engine() {
+        match root_disposition(&root, &state.profiles, unavailable, &mut check) {
+            RootBuild::Skip => {}
+            RootBuild::Build(override_id) => {
+                match build_core_config_for_state(state, override_id.as_deref(), srs_dir, host) {
+                    Ok(mut built) => {
+                        tune(engine, &mut built.config);
+                        if let Some(has_asset) = check_assets.as_mut() {
+                            let cfg_text = serde_json::to_string_pretty(&built.config)
+                                .map_err(|e| e.to_string())?;
+                            let mut missing: Vec<String> = Vec::new();
+                            for asset in required_geo_assets(engine, &cfg_text) {
+                                if !has_asset(asset).await {
+                                    missing.push(asset.to_owned());
+                                }
                             }
+                            missing.sort();
+                            check.set_missing_geo_assets(missing);
                         }
-                        missing.sort();
-                        check.set_missing_geo_assets(missing);
                     }
+                    Err(msg) => check.set_config_error(msg),
                 }
-                Err(msg) => check.set_config_error(msg),
             }
         }
     }
@@ -389,8 +466,8 @@ mod tests {
     #[test]
     fn begin_readiness_reports_no_active_profile() {
         let state = crate::state::default_app_state();
-        let (profile, check) = begin_readiness(&state, None, false);
-        assert!(profile.is_none());
+        let (root, check) = begin_readiness(&state, None, false);
+        assert!(matches!(root, ReadinessRoot::None));
         let report = check.finish();
         assert!(!report.ok);
         assert_eq!(report.profile_id, None);
@@ -416,8 +493,8 @@ mod tests {
         state.settings.local_socks_port = Some(10808);
         state.settings.local_http_port = Some(10808);
 
-        let (found, mut check) = begin_readiness(&state, Some(&id), false);
-        assert!(found.is_some());
+        let (root, mut check) = begin_readiness(&state, Some(&id), false);
+        assert!(matches!(root, ReadinessRoot::Profile(_)));
         assert!(check.engine().is_some());
         check.set_missing_geo_assets(vec!["geosite.dat".into()]);
         let report = check.finish();

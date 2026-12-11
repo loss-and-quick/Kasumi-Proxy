@@ -3124,3 +3124,95 @@ fn shadowsocks_plugin_tls_pins_are_prevented_from_emitting_unpinned_outbound() {
         );
     }
 }
+
+/// Compiled proxy-group launches (Manual/Auto on both engines, group as the
+/// active root) must be accepted by the real cores: sing-box `selector`/
+/// `urltest` outbounds, Xray balancers behind the loopback `proxy` alias,
+/// and the shared observatory for `leastPing`.
+#[test]
+fn proxy_group_configs_validate_against_real_cores() {
+    use kasumi_core::core_config::build_core_config_for_state;
+    use kasumi_core::proxy_group::{
+        ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+        ProxyGroupMode, ProxyGroupOrigin,
+    };
+
+    let member = |id: &str, addr: &str, engine: CoreEngine| {
+        let mut p = make(Protocol::Vless, None, Security::Tls, id).unwrap();
+        p.meta_mut().id = id.into();
+        p.meta_mut().core_type = Some(engine);
+        if let Some(ep) = p.endpoint_mut() {
+            ep.address = addr.into();
+        }
+        p
+    };
+    let group = |engine: CoreEngine, mode: ProxyGroupMode, members: &[Profile]| ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine,
+        origin: ProxyGroupOrigin::User,
+        mode,
+        membership: ProxyGroupMembership::Explicit,
+        members: members
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ProxyGroupMember {
+                key: format!("k{i}"),
+                profile_id: Some(p.meta().id.clone()),
+                identity: ProfileIdentity::from_profile(p),
+                source_tag: None,
+            })
+            .collect(),
+        selected_member_key: (mode == ProxyGroupMode::Manual).then(|| "k1".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    };
+    let xray_bin = find_core("KASUMI_XRAY_BIN", "xray");
+    let singbox_bin = find_core("KASUMI_SINGBOX_BIN", "sing-box");
+    let asset_dir = find_asset_dir();
+    let srs_dir = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
+        for mode in [ProxyGroupMode::Manual, ProxyGroupMode::AutoLatency] {
+            let a = member("m1", "a.example", engine);
+            let b = member("m2", "b.example", engine);
+            let mut state = kasumi_core::state::default_app_state();
+            state.profiles = vec![a.clone(), b.clone()];
+            state.proxy_groups = vec![group(engine, mode, &[a, b])];
+            state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+            let name = format!("proxy-group/{}/{}", wire(&engine), wire(&mode));
+            let built =
+                build_core_config_for_state(&state, None, &srs_dir.path().to_string_lossy(), HOST);
+            let mut built = match built {
+                Ok(built) => built,
+                Err(e) => {
+                    failures.push(format!("[{name}] build failed: {e}"));
+                    continue;
+                }
+            };
+            if built.engine() != engine {
+                failures.push(format!(
+                    "[{name}] engine {:?} != {:?}",
+                    built.engine(),
+                    engine
+                ));
+                continue;
+            }
+            if engine == CoreEngine::SingBox {
+                apply_singbox_cache_file(&mut built.config, "cache.db", &state.settings);
+            }
+            let bin = match engine {
+                CoreEngine::SingBox => &singbox_bin,
+                CoreEngine::Xray => &xray_bin,
+            };
+            if let Some(bin) = bin {
+                let (_dir, path) = write_config(&built.config);
+                let (ok, output) = validate(engine, bin, &path, &asset_dir);
+                if !ok {
+                    failures.push(format!("[{name}] core rejected the config:\n{output}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

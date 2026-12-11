@@ -16,9 +16,11 @@ use crate::custom_sanitize::drop_pinned_allow_insecure;
 use crate::custom_target::Target;
 use crate::enums::CoreEngine;
 use crate::enums::{Fingerprint, HeaderType, Security};
+use crate::group_compile::{CompiledProxyGroup, CompiledProxyGroups, GroupBuildError};
 use crate::mixins::{PinKind, Transport};
 use crate::profile::{CustomOrigin, Profile, WG_DEFAULT_LOCAL_ADDRESS};
 use crate::provider_graph::{ActiveOutbounds, compile_custom_profile};
+use crate::proxy_group::{PROXY_GROUP_TAG_PREFIX, ProxyGroupMode};
 use crate::state::{
     AdvancedSettings, DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_SOCKS_PORT, DEFAULT_REMOTE_DNS,
     FAKEIP_INET4_RANGE, RoutingRule, force_socks_port,
@@ -608,7 +610,11 @@ pub fn xray_rule_has_condition(rule: &Map<String, Value>) -> bool {
 
 /// `None` when the rule names domains or IPs but every entry is blank or a `#`
 /// comment: left with its port or network alone it would match far more.
-fn build_rule_object(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Option<Value> {
+fn build_rule_object(
+    rule: &RoutingRule,
+    resolve: &dyn Fn(&str) -> String,
+    resolve_balancer: &dyn Fn(&str) -> Option<String>,
+) -> Option<Value> {
     let mut m = Map::new();
     m.insert("type".into(), "field".into());
     for (key, list) in [("domain", &rule.domain), ("ip", &rule.ip)] {
@@ -648,7 +654,13 @@ fn build_rule_object(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Op
     {
         m.insert("sourceIP".into(), json!(source));
     }
-    m.insert("outboundTag".into(), resolve(&rule.outbound_tag).into());
+    // A group target is a balancer, named by `balancerTag`; Xray rules carry
+    // exactly one of the two tags.
+    if let Some(balancer) = resolve_balancer(&rule.outbound_tag) {
+        m.insert("balancerTag".into(), balancer.into());
+    } else {
+        m.insert("outboundTag".into(), resolve(&rule.outbound_tag).into());
+    }
     Some(Value::Object(m))
 }
 
@@ -658,11 +670,12 @@ struct ProfileOutbounds {
 }
 
 fn build_profile_outbounds(
-    active: &Profile,
+    active: Option<&Profile>,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
-) -> ProfileOutbounds {
+    proxy_groups: Option<&CompiledProxyGroups>,
+) -> Result<ProfileOutbounds, String> {
     let mut resolved = std::collections::HashMap::new();
     let mut outbounds = Vec::new();
     if s.routing_mode == crate::state::RoutingMode::Rules {
@@ -676,8 +689,19 @@ fn build_profile_outbounds(
             }
         }
         for id in referenced {
-            if id == active.meta().id {
+            if active.is_some_and(|p| p.meta().id == id) {
                 resolved.insert(id, "proxy".to_string());
+                continue;
+            }
+            // A compiled group's legacy tag is not a profile target: its
+            // members build below and rules name the balancer instead. A
+            // profile literally named `group:<id>` keeps profile meaning.
+            let profile_exists = profiles.iter().any(|p| p.meta().id == id);
+            if !profile_exists
+                && let Some(plan) = proxy_groups
+                && let Some(group_id) = id.strip_prefix(PROXY_GROUP_TAG_PREFIX)
+                && plan.by_id(group_id).is_some()
+            {
                 continue;
             }
             match profiles.iter().find(|p| p.meta().id == id) {
@@ -703,10 +727,37 @@ fn build_profile_outbounds(
             }
         }
     }
-    ProfileOutbounds {
+    // Group members the rules do not already build as targets still need
+    // their outbound: the balancer selects it by profile-id tag. Unlike a
+    // rule target (which keeps the legacy proxy fallback), a compiled member
+    // that cannot build fails the whole build closed.
+    if let Some(plan) = proxy_groups {
+        for member in plan.groups.iter().flat_map(|g| g.members.iter()) {
+            let pid = member.profile_id.as_str();
+            if active.is_some_and(|p| p.meta().id == pid) || resolved.contains_key(pid) {
+                continue;
+            }
+            let Some(profile) = profiles.iter().find(|p| p.meta().id == pid) else {
+                continue;
+            };
+            let mut ob = build_outbound(profile, s).ok_or_else(|| {
+                format!(
+                    "proxy group member \"{}\": {}",
+                    profile.meta().remarks,
+                    xray_refusal(profile)
+                )
+            })?;
+            if let Some(obj) = ob.as_object_mut() {
+                obj.insert("tag".into(), pid.into());
+            }
+            outbounds.push(ob);
+            resolved.insert(pid.to_string(), pid.to_string());
+        }
+    }
+    Ok(ProfileOutbounds {
         outbounds,
         resolved,
-    }
+    })
 }
 
 /// Make `ob` dial its server through the outbound tagged `via`.
@@ -806,6 +857,25 @@ fn build_dns(s: &AdvancedSettings) -> Value {
     m
 }
 
+/// One compiled group as an Xray routing balancer. Manual is a plain
+/// round-robin over the full member set: the selected member is *not*
+/// encoded by ordering or a pinned pick, because the runtime stage applies
+/// and verifies it against the live balancer instead — the semantic config
+/// must not change when only the selection does. Auto rides the shared
+/// observatory's latency picks via `leastPing`.
+fn group_balancer(group: &CompiledProxyGroup) -> Value {
+    json!({
+        "tag": group.tag,
+        "selector": group.member_tags(),
+        "strategy": {
+            "type": match group.mode {
+                ProxyGroupMode::Manual => "roundRobin",
+                ProxyGroupMode::AutoLatency => "leastPing",
+            },
+        },
+    })
+}
+
 /// `provider_rules` (internal context and loopback rules) precede user rules so
 /// internal transitions stay inside the provider connection graph.
 fn build_routing(
@@ -813,6 +883,7 @@ fn build_routing(
     dns_outbound_tag: &str,
     routing_rules: &[RoutingRule],
     resolve: &dyn Fn(&str) -> String,
+    resolve_balancer: &dyn Fn(&str) -> Option<String>,
     provider_rules: &[Value],
 ) -> Value {
     let domain_strategy = wire(&s.domain_strategy);
@@ -836,7 +907,7 @@ fn build_routing(
             routing_rules
                 .iter()
                 .filter(|r| r.enabled && r.package_name.as_ref().is_none_or(Vec::is_empty))
-                .filter_map(|r| build_rule_object(r, resolve))
+                .filter_map(|r| build_rule_object(r, resolve, resolve_balancer))
                 .filter(|r| r.as_object().is_some_and(xray_rule_has_condition)),
         );
         rules.push(final_rule);
@@ -878,6 +949,13 @@ pub enum BuildKind {
     Probe,
 }
 
+/// What an Xray launch routes to by default: one profile, or a compiled
+/// proxy group behind the loopback `proxy` alias.
+pub enum XrayRoot<'a> {
+    Profile(&'a Profile),
+    Group(&'a CompiledProxyGroup),
+}
+
 /// Build the full Xray config object from a profile + settings.
 pub fn build_xray_config(
     p: &Profile,
@@ -885,14 +963,46 @@ pub fn build_xray_config(
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
 ) -> Result<Value, String> {
+    build_xray_config_grouped(XrayRoot::Profile(p), s, routing_rules, profiles, None)
+}
+
+/// [`build_xray_config`] with a compiled proxy-group plan: a group root, and
+/// balancers for the groups the routing rules target.
+pub fn build_xray_config_grouped(
+    root: XrayRoot,
+    s: &AdvancedSettings,
+    routing_rules: &[RoutingRule],
+    profiles: &[Profile],
+    proxy_groups: Option<&CompiledProxyGroups>,
+) -> Result<Value, String> {
     // Structured rules are only consumed in Rules mode (see core_config.rs);
     // the user-Custom raw path returns its config without reading them.
-    if s.routing_mode == crate::state::RoutingMode::Rules
-        && !matches!(p, Profile::Custom(c) if c.origin == crate::profile::CustomOrigin::User)
-    {
-        crate::proxy_group::ensure_no_group_targets(routing_rules)?;
+    let user_custom = matches!(
+        &root,
+        XrayRoot::Profile(Profile::Custom(c)) if c.origin == CustomOrigin::User
+    );
+    if s.routing_mode == crate::state::RoutingMode::Rules && !user_custom {
+        crate::group_compile::ensure_rules_compiled(routing_rules, proxy_groups)
+            .map_err(|e| e.to_string())?;
     }
-    build_config(p, s, routing_rules, profiles, BuildKind::Runtime).map(|(config, _)| config)
+    if let XrayRoot::Group(group) = &root
+        && proxy_groups.is_none_or(|plan| plan.by_id(&group.id).is_none())
+    {
+        return Err(GroupBuildError::MissingGroup {
+            id: group.id.clone(),
+            context: "active target".into(),
+        }
+        .to_string());
+    }
+    build_config(
+        root,
+        s,
+        routing_rules,
+        profiles,
+        BuildKind::Runtime,
+        proxy_groups,
+    )
+    .map(|(config, _)| config)
 }
 
 /// Build the config a probe's test core runs: Kasumi's inbounds on the leased
@@ -905,37 +1015,57 @@ pub fn build_xray_probe_config(
     s: &AdvancedSettings,
     profiles: &[Profile],
 ) -> Result<ProbeConfig, String> {
-    let (config, target) = build_config(p, s, &[], profiles, BuildKind::Probe)?;
+    let (config, target) = build_config(
+        XrayRoot::Profile(p),
+        s,
+        &[],
+        profiles,
+        BuildKind::Probe,
+        None,
+    )?;
     Ok(ProbeConfig { config, target })
 }
 
 fn build_config(
-    p: &Profile,
+    root: XrayRoot,
     s: &AdvancedSettings,
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
     kind: BuildKind,
+    proxy_groups: Option<&CompiledProxyGroups>,
 ) -> Result<(Value, Target), String> {
-    if let Profile::Custom(_) = p
-        && let Some(c) = core_conflict(p)
+    let profile_root = match &root {
+        XrayRoot::Profile(p) => Some(*p),
+        XrayRoot::Group(_) => None,
+    };
+    if let Some(Profile::Custom(_)) = profile_root
+        && let Some(c) = core_conflict(profile_root.expect("checked above"))
     {
         return Err(c.to_string());
     }
-    let provider = match (p, kind) {
-        // A user's own config runs as written: nothing it says may be rewritten.
-        (Profile::Custom(c), BuildKind::Runtime) if c.origin == CustomOrigin::User => {
-            return match parse_json_safe(&c.raw) {
-                Some(mut v @ Value::Object(_)) => {
-                    // Runs as written, but for the key xray refuses that a pin makes moot.
-                    drop_pinned_allow_insecure(&mut v, "", &mut Vec::new());
-                    Ok((v, Target::Outbound("proxy".into())))
-                }
-                _ => Err("custom profile contains invalid JSON".to_string()),
-            };
-        }
+    // A user's own config runs as written: nothing it says may be rewritten.
+    if let Some(Profile::Custom(c)) = profile_root
+        && kind == BuildKind::Runtime
+        && c.origin == CustomOrigin::User
+    {
+        return match parse_json_safe(&c.raw) {
+            Some(mut v @ Value::Object(_)) => {
+                // Runs as written, but for the key xray refuses that a pin makes moot.
+                drop_pinned_allow_insecure(&mut v, "", &mut Vec::new());
+                Ok((v, Target::Outbound("proxy".into())))
+            }
+            _ => Err("custom profile contains invalid JSON".to_string()),
+        };
+    }
+    if matches!(profile_root, Some(Profile::Custom(_)))
+        && proxy_groups.is_some_and(|plan| !plan.is_empty())
+    {
+        return Err("proxy groups can't be combined with a custom profile launch".to_string());
+    }
+    let provider = match profile_root {
         // Sanitised on every build, not only at import: stored state can be edited.
-        (Profile::Custom(c), _) => compile_custom_profile(c, profiles, kind)?,
-        _ => ActiveOutbounds {
+        Some(Profile::Custom(c)) => compile_custom_profile(c, profiles, kind)?,
+        Some(p) => ActiveOutbounds {
             outbounds: vec![build_outbound(p, s).ok_or_else(|| xray_refusal(p))?],
             rules: Vec::new(),
             balancers: Vec::new(),
@@ -943,8 +1073,60 @@ fn build_config(
             observatory: None,
             burst_observatory: None,
         },
+        None => {
+            // The root group rides the provider-linker shape: a loopback
+            // `proxy` alias re-enters routing at `proxy-select`, where one
+            // rule hands off to the group's balancer. Every rule the builder
+            // emits against `proxy` (final, force-in, fakeip) keeps working
+            // unchanged, and a Manual switch later only retargets that one
+            // balancer — the rule set is never rewritten.
+            let group = match &root {
+                XrayRoot::Group(g) => *g,
+                XrayRoot::Profile(_) => unreachable!("profile root handled above"),
+            };
+            let mut head = vec![json!({
+                "tag": "proxy",
+                "protocol": "loopback",
+                "settings": { "inboundTag": "proxy-select" },
+            })];
+            for pid in group.member_tags() {
+                let mp = profiles
+                    .iter()
+                    .find(|x| x.meta().id == pid)
+                    .ok_or_else(|| {
+                        GroupBuildError::UnavailableMember {
+                            id: group.id.clone(),
+                            member_key: pid.to_string(),
+                        }
+                        .to_string()
+                    })?;
+                let mut ob = build_outbound(mp, s).ok_or_else(|| xray_refusal(mp))?;
+                ob["tag"] = pid.into();
+                head.push(ob);
+            }
+            ActiveOutbounds {
+                outbounds: head,
+                rules: vec![json!({
+                    "type": "field",
+                    "inboundTag": ["proxy-select"],
+                    "network": "tcp,udp",
+                    "balancerTag": group.tag,
+                })],
+                balancers: vec![group_balancer(group)],
+                target: Target::Balancer {
+                    tag: group.tag.clone(),
+                    members: group
+                        .member_tags()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                },
+                observatory: None,
+                burst_observatory: None,
+            }
+        }
     };
-    let po = build_profile_outbounds(p, s, routing_rules, profiles);
+    let po = build_profile_outbounds(profile_root, s, routing_rules, profiles, proxy_groups)?;
     let resolve = |tag: &str| -> String {
         if SPECIAL_OUTBOUND_TAGS.contains(&tag) {
             tag.to_string()
@@ -954,6 +1136,16 @@ fn build_config(
                 .cloned()
                 .unwrap_or_else(|| "proxy".into())
         }
+    };
+    // A group legacy tag resolves to its balancer (a profile literally named
+    // `group:<id>` keeps the profile meaning, as in the sing-box builder).
+    let resolve_balancer = |tag: &str| -> Option<String> {
+        let plan = proxy_groups?;
+        if profiles.iter().any(|p| p.meta().id == tag) {
+            return None;
+        }
+        let group_id = tag.strip_prefix(PROXY_GROUP_TAG_PREFIX)?;
+        plan.tag_for(group_id).map(str::to_string)
     };
 
     let socks_port = s.local_socks_port.unwrap_or(DEFAULT_LOCAL_SOCKS_PORT);
@@ -1016,19 +1208,77 @@ fn build_config(
     let ActiveOutbounds {
         outbounds: mut head,
         rules: provider_rules,
-        balancers,
+        mut balancers,
         target,
-        observatory,
+        observatory: provider_observatory,
         burst_observatory,
     } = provider;
+    // Non-root compiled groups join the provider's own balancers; the root
+    // group's balancer already rides in `provider` above.
+    if let Some(plan) = proxy_groups {
+        let root_id = match &root {
+            XrayRoot::Group(g) => Some(g.id.as_str()),
+            XrayRoot::Profile(_) => None,
+        };
+        for group in &plan.groups {
+            if Some(group.id.as_str()) != root_id {
+                balancers.push(group_balancer(group));
+            }
+        }
+    }
+    // One shared observatory probes every AutoLatency member; a provider
+    // config's own observatory can't coexist with it (custom roots reject
+    // groups above, so this only guards a hand-built plan).
+    let observatory = match (
+        provider_observatory,
+        proxy_groups.and_then(|p| p.shared_probe_options()),
+    ) {
+        (None, Some((url, interval))) => Some(json!({
+            "subjectSelector": proxy_groups
+                .expect("shared probe options imply a plan")
+                .auto_member_tags(),
+            "probeURL": url,
+            "probeInterval": format!("{}s", interval.as_secs()),
+        })),
+        (Some(_), Some(_)) => {
+            return Err("proxy groups can't be combined with a provider observatory".to_string());
+        }
+        (obs, None) => obs,
+    };
     let mut targets = po.outbounds.clone();
+    // Root-group members already ride in `head`; drop their duplicates from
+    // the rule-target outbounds so each tag is emitted once.
+    if matches!(root, XrayRoot::Group(_)) {
+        let head_tags: HashSet<String> = head
+            .iter()
+            .filter_map(|o| o["tag"].as_str().map(str::to_string))
+            .collect();
+        targets.retain(|o| o["tag"].as_str().is_none_or(|tag| !head_tags.contains(tag)));
+    }
     let mut hops: Vec<Value> = Vec::new();
     let mut emitted: HashSet<String> = targets
         .iter()
         .filter_map(|o| o["tag"].as_str().map(str::to_string))
         .collect();
-    for entry in chain_entries(&head, &target)? {
-        attach_chain(p, &mut head[entry], s, profiles, &mut hops, &mut emitted)?;
+    match &root {
+        XrayRoot::Profile(p) => {
+            for entry in chain_entries(&head, &target)? {
+                attach_chain(p, &mut head[entry], s, profiles, &mut hops, &mut emitted)?;
+            }
+        }
+        XrayRoot::Group(group) => {
+            // Each member's own `via` chain attaches to its own outbound;
+            // hops shared between members are emitted once.
+            for pid in group.member_tags() {
+                let Some(at) = head.iter().position(|o| o["tag"].as_str() == Some(pid)) else {
+                    continue;
+                };
+                let Some(mp) = profiles.iter().find(|x| x.meta().id == pid) else {
+                    continue;
+                };
+                attach_chain(mp, &mut head[at], s, profiles, &mut hops, &mut emitted)?;
+            }
+        }
     }
     for target in &mut targets {
         let id = target["tag"].as_str().unwrap_or_default().to_string();
@@ -1048,6 +1298,7 @@ fn build_config(
         dns_outbound_tag,
         routing_rules,
         &resolve,
+        &resolve_balancer,
         &provider_rules,
     );
     if !balancers.is_empty() {

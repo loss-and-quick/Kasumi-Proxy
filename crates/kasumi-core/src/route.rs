@@ -366,6 +366,21 @@ pub fn resolve_route(state: &AppState, profile: &Profile) -> Vec<RoutingRule> {
     let Some(route) = route_for(state, profile) else {
         return Vec::new();
     };
+    rules_of_route(state, route)
+}
+
+/// The flat rule list of the default route: what a launch with no profile of
+/// its own (a proxy-group root) runs with, since per-profile routes key off
+/// profiles and their organizational groups, neither of which a proxy group
+/// is.
+pub fn resolve_default_route(state: &AppState) -> Vec<RoutingRule> {
+    let Some(route) = state.routes.iter().find(|r| r.id == DEFAULT_ROUTE_ID) else {
+        return Vec::new();
+    };
+    rules_of_route(state, route)
+}
+
+fn rules_of_route(state: &AppState, route: &Route) -> Vec<RoutingRule> {
     let mut rules: Vec<RoutingRule> = route
         .blocks
         .iter()

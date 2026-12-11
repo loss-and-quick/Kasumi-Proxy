@@ -40,6 +40,7 @@ pub mod custom_target;
 pub mod data_path_plan;
 pub mod data_path_state;
 pub mod enums;
+pub mod group_compile;
 pub mod hev_config;
 pub mod import_input;
 pub mod migrate;
