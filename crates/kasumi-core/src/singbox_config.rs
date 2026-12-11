@@ -1501,7 +1501,7 @@ fn build_singbox_profile_targets(
     routing_rules: &[RoutingRule],
     profiles: &[Profile],
     plan: Option<&CompiledRoutingPlan>,
-) -> ProfileTargets {
+) -> Result<ProfileTargets, String> {
     let mut resolved = std::collections::HashMap::new();
     let mut outbounds = Vec::new();
     let mut endpoints = Vec::new();
@@ -1544,6 +1544,18 @@ fn build_singbox_profile_targets(
             })
         };
         for id in referenced {
+            // A typed profile literally named `direct` would emit a second
+            // `direct` outbound beside the built-in one: reject the build
+            // (the state-aware compile path already rejects this collision).
+            // Legacy-only `direct` rules never reach this loop (they resolve
+            // to the Direct special, not a Profile reference).
+            if id == "direct" && !active.is_some_and(|p| p.meta().id == id) {
+                return Err(
+                    "a rule targets profile \"direct\", whose outbound tag collides \
+                     with the built-in direct outbound"
+                        .into(),
+                );
+            }
             if active.is_some_and(|p| p.meta().id == id) {
                 resolved.insert(id, "proxy".to_string());
                 continue;
@@ -1576,11 +1588,11 @@ fn build_singbox_profile_targets(
             }
         }
     }
-    ProfileTargets {
+    Ok(ProfileTargets {
         outbounds,
         endpoints,
         resolved,
-    }
+    })
 }
 
 /// Point the active sing-box core at a persistent cache file. The core restarts on
@@ -1735,7 +1747,8 @@ pub fn build_singbox_config_rooted(
     }
     let mut proxy = profile_root.map(|p| build_singbox_outbound(p, s));
     let is_endpoint = profile_root.is_some_and(|p| matches!(p, Profile::Wireguard(_)));
-    let mut targets = build_singbox_profile_targets(profile_root, s, routing_rules, profiles, plan);
+    let mut targets =
+        build_singbox_profile_targets(profile_root, s, routing_rules, profiles, plan)?;
     let mut hop_outbounds: Vec<Value> = Vec::new();
     let mut hop_endpoints: Vec<Value> = Vec::new();
     let mut emitted: std::collections::HashSet<String> = targets
