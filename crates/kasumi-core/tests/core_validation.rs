@@ -3235,3 +3235,56 @@ fn proxy_group_configs_validate_against_real_cores() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// A raw profile whose id extends a generated Xray member tag
+/// (`ksg:00000000:m1-backup` vs member `ksg:00000000:m1`) is rejected by the
+/// compiler when emitted (unit-tested in `routing_plan`), but when it is
+/// never emitted the launch must still validate on the real Xray core.
+#[test]
+fn proxy_group_with_unemitted_prefix_extension_profile_validates_on_xray() {
+    use kasumi_core::core_config::build_core_config_for_state;
+    use kasumi_core::proxy_group::{
+        ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+        ProxyGroupMode, ProxyGroupOrigin,
+    };
+
+    let member = |id: &str, addr: &str| {
+        let mut p = make(Protocol::Vless, None, Security::Tls, id).unwrap();
+        p.meta_mut().id = id.into();
+        p.meta_mut().core_type = Some(CoreEngine::Xray);
+        if let Some(ep) = p.endpoint_mut() {
+            ep.address = addr.into();
+        }
+        p
+    };
+    let a = member("m1", "a.example");
+    let raw = member("ksg:00000000:m1-backup", "b.example");
+    let mut state = kasumi_core::state::default_app_state();
+    state.profiles = vec![a.clone(), raw];
+    state.proxy_groups = vec![ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine: CoreEngine::Xray,
+        origin: ProxyGroupOrigin::User,
+        mode: ProxyGroupMode::Manual,
+        membership: ProxyGroupMembership::Explicit,
+        members: vec![ProxyGroupMember {
+            key: "k0".into(),
+            profile_id: Some(a.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(&a),
+            source_tag: None,
+        }],
+        selected_member_key: Some("k0".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    }];
+    state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+    let built = build_core_config_for_state(&state, None, "", HOST).unwrap();
+    assert_eq!(built.engine(), CoreEngine::Xray);
+    if let Some(bin) = find_core("KASUMI_XRAY_BIN", "xray") {
+        let asset_dir = find_asset_dir();
+        let (_dir, path) = write_config(&built.config);
+        let (ok, output) = validate(CoreEngine::Xray, &bin, &path, &asset_dir);
+        assert!(ok, "xray rejected the config:\n{output}");
+    }
+}
