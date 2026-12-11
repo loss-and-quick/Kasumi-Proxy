@@ -4458,7 +4458,7 @@ mod tests {
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
         // Rebinding the hop (via points at a present profile) proceeds.
-        let mut rebound = prev.clone();
+        let rebound = prev.clone();
         assert!(matches!(
             group_refresh_verdict(&prev, &rebound, "pg1", host),
             GroupRefreshVerdict::Unchanged
