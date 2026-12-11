@@ -40,8 +40,10 @@ impl CoreConfig {
     /// A stable identity for this exact build: the engine, the resolved TUN
     /// engine, the plan and the config document, canonicalized. Two builds
     /// with the same hash are the same artifact; a verdict recorded against
-    /// one hash must never be executed as a different build.
-    pub fn semantic_hash(&self) -> String {
+    /// one hash must never be executed as a different build. A serialization
+    /// failure is an error, never an empty hash two different builds could
+    /// accidentally share.
+    pub fn semantic_hash(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         let canonical = serde_json::json!({
             "engine": self.engine(),
@@ -49,13 +51,20 @@ impl CoreConfig {
             "plan": self.plan,
             "config": self.config,
         });
-        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        let bytes = canonical_json_bytes(&canonical)?;
         let mut out = String::with_capacity(64);
         for b in Sha256::digest(&bytes) {
             out.push_str(&format!("{b:02x}"));
         }
-        out
+        Ok(out)
     }
+}
+
+/// Serialize a value for hashing. Split out so the failure channel is testable
+/// with a deliberately unserializable value: a real build's canonical form
+/// serializes today, but a hash of empty bytes must never pass for one.
+fn canonical_json_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(value).map_err(|e| format!("cannot serialize build for hashing: {e}"))
 }
 
 /// Build the launch config for a profile. `srs_dir` is the platform's rule-set
@@ -525,7 +534,7 @@ mod tests {
         let s = AdvancedSettings::default();
         let p = parse_share_link("vless://u@e.x:443?type=tcp&security=tls&sni=s", None).unwrap();
         let a = build_core_config(&p, &s, &[], std::slice::from_ref(&p), "", HOST).unwrap();
-        assert_eq!(a.semantic_hash().len(), 64);
+        assert_eq!(a.semantic_hash().unwrap().len(), 64);
         assert_eq!(a.semantic_hash(), a.clone().semantic_hash());
 
         let mut s2 = s.clone();
@@ -538,6 +547,18 @@ mod tests {
         let mut renamed = a.clone();
         renamed.plan = renamed.plan.for_profile("another-profile");
         assert_ne!(a.semantic_hash(), renamed.semantic_hash());
+    }
+
+    #[test]
+    fn canonical_json_bytes_surfaces_serialization_failure() {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("refusing to serialize"))
+            }
+        }
+        let err = canonical_json_bytes(&Unserializable).unwrap_err();
+        assert!(err.contains("cannot serialize"), "{err}");
     }
 
     #[test]

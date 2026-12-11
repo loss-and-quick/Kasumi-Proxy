@@ -9,7 +9,7 @@ use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::resolve_and_write_config;
+use crate::lifecycle::build_config_snapshot;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -104,20 +104,27 @@ impl Service {
                 // Build and preflight the replacement before any teardown: a
                 // build that fails leaves the working core and its OS proxy
                 // exactly as they were instead of stopping into a failed start.
-                let (built, profile_id) = resolve_and_write_config(
-                    &*self.platform,
-                    id.as_deref(),
-                    Some(&self.state_write),
-                )
-                .await?;
+                // Nothing is written to the canonical config path yet — that
+                // install happens inside bring_up only after the old core
+                // stopped, so a failed stop never leaves a new config beside
+                // the still-running old core.
+                let (built, profile_id) =
+                    build_config_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
+                        .await?;
                 ks_info!(
                     AREA,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",
                     built.plan.mode,
                     built.plan.engine,
                 );
+                // An explicit user start supersedes any judged refresh
+                // artifact still on record: it builds from saved state now,
+                // and the recorded artifact must not be resurrected later.
+                crate::lifecycle::clear_judged_record(&*self.platform).await;
+                let cfg_text =
+                    serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
                 let root = ActiveTarget::profile(profile_id);
-                let os_proxy_applied = self.bring_up(built, root, verb, None).await?;
+                let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
                 }
@@ -125,6 +132,11 @@ impl Service {
                 Ok(())
             }
             LifecycleCmd::Stop => {
+                // An explicit user stop invalidates any judged refresh
+                // artifact on record *first*: even if the platform stop then
+                // fails, a later recovery must never resurrect a core the
+                // user just stopped.
+                crate::lifecycle::clear_judged_record(&*self.platform).await;
                 {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
@@ -273,46 +285,51 @@ impl Service {
     }
 
     /// Install one judged artifact exactly as judged. The caller holds the
-    /// lifecycle serializer. Order matters: the saved-revision guard runs
-    /// before any visible side effect, the durable record lands before
-    /// teardown, and the running core only ever starts from the artifact's
-    /// own config text and plan — never a fresh snapshot rebuild. Any
-    /// failure after the record lands leaves it in place for recovery; a
-    /// stale revision leaves nothing recorded and the old core untouched.
+    /// lifecycle serializer. Order matters: the saved-revision guard and the
+    /// durable record land under one `state_write` hold, then the revision is
+    /// rechecked under a fresh hold immediately before the first visible
+    /// effect (the OS-proxy clear inside `bring_up`). That final recheck is
+    /// the linearization point: `state_write` is never held across external
+    /// OS-proxy/core operations, so a commit landing in the small window
+    /// after it cannot be started unjudged either — only this judged artifact
+    /// installs, and the newer edit becomes pending via its own
+    /// reconciliation. The running core only ever starts from the artifact's
+    /// own config text and plan — never a fresh snapshot rebuild. Any failure
+    /// after the record lands leaves it in place for recovery; a stale
+    /// revision at either check leaves the old core untouched (the first
+    /// check records nothing).
     pub(super) async fn install_judged_artifact(
         &self,
         artifact: &crate::lifecycle::JudgedArtifact,
     ) -> Result<(), CommandError> {
         #[cfg(test)]
         self.pause_before_judged_install(artifact.revision).await;
+        let hash = artifact.config_hash()?;
+        let cfg_text = artifact.config_text()?;
         {
             let _write = self.state_write.lock().await;
-            let snapshot = crate::state::try_read_state_snapshot(&*self.platform)
-                .await
-                .map_err(crate::commands::state_error)?
-                .ok_or_else(|| err("app-state not found"))?;
-            if snapshot.revision != artifact.revision {
-                return Err(err(format!(
-                    "saved state advanced to revision {} past the judged revision {}; \
-                     refusing to start an unjudged build",
-                    snapshot.revision, artifact.revision
-                )));
-            }
+            self.check_judged_revision(artifact).await?;
+            crate::lifecycle::write_judged_record(&*self.platform, artifact).await?;
         }
-        crate::lifecycle::write_judged_record(&*self.platform, artifact).await?;
+        {
+            let _write = self.state_write.lock().await;
+            self.check_judged_revision(artifact).await?;
+        }
+        #[cfg(test)]
+        self.pause_after_judged_check(artifact.revision).await;
         ks_info!(
             AREA,
             "restart: judged artifact root={:?} revision={} hash={}",
             artifact.root,
             artifact.revision,
-            &artifact.config_hash()[..8]
+            &hash[..8]
         );
         let os_proxy_applied = self
             .bring_up(
                 artifact.config.clone(),
                 artifact.root.clone(),
                 "restart",
-                Some(artifact.config_text()),
+                Some(cfg_text),
             )
             .await?;
         if !os_proxy_applied {
@@ -326,6 +343,45 @@ impl Service {
         self.settle_pending_restart().await;
         ks_info!(AREA, "restart complete");
         Ok(())
+    }
+
+    /// Refuse the judged artifact when the saved revision has advanced past
+    /// the judged one. Caller holds `state_write`.
+    async fn check_judged_revision(
+        &self,
+        artifact: &crate::lifecycle::JudgedArtifact,
+    ) -> Result<(), CommandError> {
+        let snapshot = crate::state::try_read_state_snapshot(&*self.platform)
+            .await
+            .map_err(crate::commands::state_error)?
+            .ok_or_else(|| err("app-state not found"))?;
+        if snapshot.revision != artifact.revision {
+            return Err(err(format!(
+                "saved state advanced to revision {} past the judged revision {}; \
+                 refusing to start an unjudged build",
+                snapshot.revision, artifact.revision
+            )));
+        }
+        Ok(())
+    }
+
+    /// Test seam: hold a judged install right after its final revision
+    /// recheck, so a test can commit an edit after the linearization point
+    /// and watch only the judged artifact install (the edit stays pending).
+    #[cfg(test)]
+    async fn pause_after_judged_check(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.judged_pause_after_check.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
     }
 
     /// Test seam: hold a judged install at its revision guard, so a test can
@@ -378,12 +434,10 @@ impl Service {
         }
         // Already running exactly this artifact with a valid OS proxy: the
         // record only outlived its clear. An invalid OS proxy still retries.
-        let already = self
-            .running_config
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|r| r.config.semantic_hash() == record.config_hash);
+        let already = match self.running_config.lock().unwrap().as_ref() {
+            Some(running) => running.config.semantic_hash().map_err(err)? == record.config_hash,
+            None => false,
+        };
         if already && self.os_proxy_valid.load(Ordering::SeqCst) {
             crate::lifecycle::clear_judged_record(&*self.platform).await;
             return Ok(JudgedRecovery::Installed);
@@ -407,6 +461,7 @@ impl Service {
         *self.running_config.lock().unwrap() = Some(RunningPath { config, root });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
+        *self.judged_recovery_error.lock().unwrap() = None;
     }
 
     /// Drop the running-config baseline: with nothing running there is nothing

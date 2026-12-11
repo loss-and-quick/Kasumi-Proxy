@@ -116,6 +116,29 @@ pub async fn resolve_and_write_config(
     state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
+    let (built, id) = build_config_snapshot(platform, profile_id, state_write).await?;
+    let engine = built.engine();
+    let cfg_path = match engine {
+        CoreEngine::SingBox => &paths.singbox_config,
+        CoreEngine::Xray => &paths.xray_config,
+    };
+    let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
+    write_text_atomic(platform, cfg_path, &cfg_text)
+        .await
+        .map_err(|e| err(e.to_string()))?;
+    Ok((built, id))
+}
+
+/// Build and geo-preflight the config for `profile_id` (else the active
+/// profile) from one state snapshot, without writing it anywhere. The caller
+/// decides when the canonical file may change (only once the old data path is
+/// stopped), so a failed teardown never leaves a new config beside a running
+/// old core.
+pub async fn build_config_snapshot(
+    platform: &dyn Platform,
+    profile_id: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
+) -> Result<(CoreConfig, String), CommandError> {
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
         None => crate::state::try_read_app_state(platform).await,
@@ -134,16 +157,8 @@ pub async fn resolve_and_write_config(
         plan: built.plan.for_profile(&id),
         ..built
     };
-    let engine = built.engine();
-    let cfg_path = match engine {
-        CoreEngine::SingBox => &paths.singbox_config,
-        CoreEngine::Xray => &paths.xray_config,
-    };
     let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
-    validate_geo_assets(platform, engine, &cfg_text).await?;
-    write_text_atomic(platform, cfg_path, &cfg_text)
-        .await
-        .map_err(|e| err(e.to_string()))?;
+    validate_geo_assets(platform, built.engine(), &cfg_text).await?;
     Ok((built, id))
 }
 
@@ -162,13 +177,13 @@ pub struct JudgedArtifact {
 impl JudgedArtifact {
     /// The semantic identity of the exact build (see
     /// [`CoreConfig::semantic_hash`]).
-    pub fn config_hash(&self) -> String {
-        self.config.semantic_hash()
+    pub fn config_hash(&self) -> Result<String, CommandError> {
+        self.config.semantic_hash().map_err(err)
     }
 
     /// The exact config document text a start writes for this artifact.
-    pub fn config_text(&self) -> String {
-        serde_json::to_string_pretty(&self.config.config).unwrap_or_default()
+    pub fn config_text(&self) -> Result<String, CommandError> {
+        serde_json::to_string_pretty(&self.config.config).map_err(|e| err(e.to_string()))
     }
 
     pub fn profile_id(&self) -> Option<&str> {
@@ -184,11 +199,12 @@ pub struct RunningBaseline {
     pub root: kasumi_core::proxy_group::ActiveTarget,
 }
 
-/// Build and preflight the artifact for `root` from one committed state
-/// snapshot: tune it, name its profile in the plan, and check the geo assets
-/// its config references are present — all before anything is torn down, so
-/// an invalid replacement leaves a working core and its OS proxy untouched.
-pub async fn build_judged_artifact(
+/// Build the candidate artifact for `root` from one committed state snapshot
+/// (tuned, plan naming its profile) without the geo-asset preflight. A
+/// verdict compares candidates first and preflights only a restart it will
+/// actually perform, so an unchanged running build never fails on a geo
+/// asset that disappeared since it started.
+pub fn build_judged_candidate(
     platform: &dyn Platform,
     state: &kasumi_core::state::AppState,
     root: kasumi_core::proxy_group::ActiveTarget,
@@ -199,12 +215,33 @@ pub async fn build_judged_artifact(
         .ok_or_else(|| err("a judged refresh artifact needs a profile root"))?;
     let mut built = build_profile_config(platform, state, profile_id)?;
     built.plan = built.plan.for_profile(profile_id);
-    let artifact = JudgedArtifact {
+    Ok(JudgedArtifact {
         config: built,
         root,
         revision,
-    };
-    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()).await?;
+    })
+}
+
+/// Preflight a candidate: the geo assets its config references must be
+/// present. Runs before any teardown, so an invalid replacement leaves a
+/// working core and its OS proxy untouched.
+pub async fn preflight_judged_artifact(
+    platform: &dyn Platform,
+    artifact: &JudgedArtifact,
+) -> Result<(), CommandError> {
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await
+}
+
+/// Build and preflight the artifact for `root` from one committed state
+/// snapshot (candidate + geo preflight).
+pub async fn build_judged_artifact(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    root: kasumi_core::proxy_group::ActiveTarget,
+    revision: u64,
+) -> Result<JudgedArtifact, CommandError> {
+    let artifact = build_judged_candidate(platform, state, root, revision)?;
+    preflight_judged_artifact(platform, &artifact).await?;
     Ok(artifact)
 }
 
@@ -225,18 +262,18 @@ pub struct JudgedRecord {
 }
 
 impl JudgedRecord {
-    pub fn of(artifact: &JudgedArtifact) -> Self {
-        Self {
+    pub fn of(artifact: &JudgedArtifact) -> Result<Self, CommandError> {
+        Ok(Self {
             revision: artifact.revision,
-            config_hash: artifact.config_hash(),
+            config_hash: artifact.config_hash()?,
             root: artifact.root.clone(),
             plan: artifact.config.plan.clone(),
             tun: artifact.config.tun,
-        }
+        })
     }
 
-    pub fn matches(&self, artifact: &JudgedArtifact) -> bool {
-        self.revision == artifact.revision && self.config_hash == artifact.config_hash()
+    pub fn matches(&self, artifact: &JudgedArtifact) -> Result<bool, CommandError> {
+        Ok(self.revision == artifact.revision && self.config_hash == artifact.config_hash()?)
     }
 }
 
@@ -251,11 +288,11 @@ pub async fn write_judged_record(
     platform
         .write_file_atomic(
             &paths.judged_refresh_staged(),
-            artifact.config_text().as_bytes(),
+            artifact.config_text()?.as_bytes(),
         )
         .await
         .map_err(|e| err(format!("staging the judged config failed: {e}")))?;
-    let record = JudgedRecord::of(artifact);
+    let record = JudgedRecord::of(artifact)?;
     let bytes = serde_json::to_vec(&record).map_err(|e| err(e.to_string()))?;
     platform
         .write_file_atomic(&paths.judged_refresh_record(), &bytes)
@@ -314,12 +351,12 @@ pub async fn load_judged_artifact(
         root: record.root.clone(),
         revision: record.revision,
     };
-    if artifact.config_hash() != record.config_hash {
+    if artifact.config_hash()? != record.config_hash {
         return Err(err(
             "staged judged config does not match its recorded hash; refusing to install it",
         ));
     }
-    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()).await?;
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await?;
     Ok(artifact)
 }
 
@@ -1068,10 +1105,13 @@ mod tests {
         write_judged_record(&p, &artifact).await.unwrap();
 
         let record = read_judged_record(&p).await.unwrap().unwrap();
-        assert!(record.matches(&artifact));
+        assert!(record.matches(&artifact).unwrap());
         assert_eq!(record.root, root);
         let loaded = load_judged_artifact(&p, &record).await.unwrap();
-        assert_eq!(loaded.config_hash(), artifact.config_hash());
+        assert_eq!(
+            loaded.config_hash().unwrap(),
+            artifact.config_hash().unwrap()
+        );
         assert_eq!(loaded.revision, 7);
 
         // A staged document that no longer hashes to the record is refused,

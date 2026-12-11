@@ -83,6 +83,14 @@ impl Service {
                 return None;
             }
         };
+        // A failed boot recovery of a judged refresh artifact is published
+        // here beside process liveness: the core it names is not running and
+        // no fallback build was started in its place.
+        if service.error.is_none()
+            && let Some(msg) = self.judged_recovery_error.lock().unwrap().clone()
+        {
+            service.error = Some(msg);
+        }
         // Status is answered from process truth, so an unreadable saved state does not
         // stop it: the state-derived parts fall away and the failure itself is reported
         // in `state_error`, so a client can tell "nothing selected" from "cannot read".

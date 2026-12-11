@@ -31,11 +31,8 @@ use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
 
-use kasumi_log::ks_warn;
-
 use self::lifecycle::{LifecycleCmd, RunningPath};
 use self::status::ProbeVerdict;
-use crate::targets::SERVICE as SERVICE_AREA;
 
 const EVENT_CHANNEL_CAP: usize = 64;
 
@@ -128,6 +125,15 @@ pub struct Service {
     /// in the verdict→execution gap.
     #[cfg(test)]
     judged_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the other pauses: holds a judged install right
+    /// after its final revision recheck.
+    #[cfg(test)]
+    judged_pause_after_check: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Why boot recovery of a judged refresh artifact failed, when it did.
+    /// While set, no boot auto-start may fall back to the newest saved build;
+    /// status surfaces it beside process liveness. Cleared by the next
+    /// successful start.
+    judged_recovery_error: StdMutex<Option<String>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -174,6 +180,9 @@ impl Service {
             watermark_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             judged_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            judged_pause_after_check: std::sync::Mutex::new(None),
+            judged_recovery_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
@@ -381,16 +390,7 @@ impl Service {
         tokio::spawn(async move {
             {
                 let _g = this.serialize.lock().await;
-                // A judged refresh artifact whose install never landed is
-                // recovered first — exactly as recorded, without a fetch.
-                // Only when nothing is running does the boot auto-start apply.
-                match this.recover_judged_refresh().await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
-                    }
-                }
-                this.maybe_auto_start().await;
+                this.recover_then_auto_start().await;
             }
             this.emit_status().await;
         });

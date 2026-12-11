@@ -99,15 +99,39 @@ impl Service {
             .is_none_or(|s| s.settings.connectivity_check))
     }
 
+    /// Boot sequence under the lifecycle lock: recover a judged refresh
+    /// artifact first — exactly as recorded, without a fetch — and only a
+    /// clean recovery (or no record) may fall through to the boot auto-start.
+    /// A recovery error is fail-closed: the claim is spent, the error is
+    /// published in status, and the newest saved build is never started as a
+    /// fallback under the record's name.
+    pub(super) async fn recover_then_auto_start(&self) {
+        match self.recover_judged_refresh().await {
+            Ok(_) => {
+                self.maybe_auto_start().await;
+            }
+            Err(e) => {
+                ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                // Spend the boot claim so no later trigger (uplink change,
+                // resume) retries the auto-start past the failed recovery.
+                self.auto_started.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
-        // A recovery (or any start) already brought a data path up in this
-        // process: the boot start must not churn it with a fresh rebuild.
-        if self.running_config.lock().unwrap().is_some() {
+        if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        if self.auto_started.swap(true, Ordering::SeqCst) {
+        // A recovery (or any start) already brought a data path up in this
+        // process: the boot start must not churn it with a fresh rebuild.
+        // The claim is already spent above, so a later stop cannot make a
+        // deferred boot start fire.
+        if self.running_config.lock().unwrap().is_some() {
             return;
         }
         // The boot start is a single attempt: a document that cannot be read right now

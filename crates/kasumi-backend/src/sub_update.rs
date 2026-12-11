@@ -1050,11 +1050,16 @@ enum RefreshVerdict {
 
 /// Judge a committed refresh against the build that actually runs.
 ///
-/// The proposed replacement is built and preflighted from the committed
-/// `next` snapshot and bound to its revision. It is installed only when it
+/// The candidate replacement is built from the committed `next` snapshot and
+/// bound to its revision, but geo preflight runs only when a restart is
+/// actually decided — an unchanged running build is `Nothing` even if a geo
+/// asset vanished since it started. A durable judged record is consulted
+/// first and independently of the running baseline: when root, hash and
+/// revision all match the candidate, the recorded artifact is owed a retry
+/// even if the core already runs it (OS-proxy failure) or nothing runs at
+/// all (start failure). Otherwise the candidate installs only when it
 /// differs from the running baseline *and* this fetch introduced the
-/// difference (or a durable judged record already owes exactly this
-/// artifact): a fetch-only difference that already runs restarts nothing,
+/// difference: a fetch-only difference that already runs restarts nothing,
 /// and an unrelated pending edit is never applied by a refresh.
 async fn judge_refresh(
     platform: &dyn Platform,
@@ -1064,56 +1069,99 @@ async fn judge_refresh(
     refreshed: &HashMap<String, Option<String>>,
     revision: u64,
 ) -> RefreshVerdict {
-    let Some(running_id) = lifecycle.running_profile_id().await else {
-        return RefreshVerdict::Nothing;
+    let record = crate::lifecycle::read_judged_record(platform)
+        .await
+        .ok()
+        .flatten();
+    let running_id = lifecycle.running_profile_id().await;
+    // The candidate root: where the running profile points after the refresh
+    // (the same map that renames re-created profiles), or — with nothing
+    // running — the root the durable record names, if that profile is still
+    // in the refreshed state.
+    let (next_id, moved, prev_id) = match &running_id {
+        Some(running_id) => {
+            let next_id = refreshed
+                .get(running_id)
+                .cloned()
+                .unwrap_or_else(|| Some(running_id.clone()))
+                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+            let Some(next_id) = next_id else {
+                return RefreshVerdict::Stop;
+            };
+            // A replacement under a new id is a restart even when the build
+            // is identical — the core has to be started from the profile
+            // that now stands for it — unless that profile is the selection,
+            // which the status hands the running core to without a reconnect.
+            let moved =
+                next_id != *running_id && prev.active_id.as_deref() != Some(running_id.as_str());
+            (next_id, moved, Some(running_id.clone()))
+        }
+        None => {
+            let Some(record) = &record else {
+                return RefreshVerdict::Nothing;
+            };
+            let Some(pid) = record
+                .root
+                .profile_id()
+                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id))
+            else {
+                return RefreshVerdict::Nothing;
+            };
+            (pid.to_owned(), false, None)
+        }
     };
-    // Where the profile the core dials points after the refresh: the same map
-    // that renames this subscription's re-created profiles, so an equivalent
-    // fetch moves the core to the replacement instead of leaving it on an id
-    // that is gone.
-    let next_id = refreshed
-        .get(&running_id)
-        .cloned()
-        .unwrap_or_else(|| Some(running_id.clone()))
-        .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
-    let Some(next_id) = next_id else {
-        return RefreshVerdict::Stop;
-    };
-    // A replacement under a new id is a restart even when the build is
-    // identical — the core has to be started from the profile that now stands
-    // for it — unless that profile is the selection, which the status hands
-    // the running core to without a reconnect.
-    let moved = next_id != running_id && prev.active_id.as_deref() != Some(running_id.as_str());
-    let artifact = match crate::lifecycle::build_judged_artifact(
+    let candidate = match crate::lifecycle::build_judged_candidate(
         platform,
         next,
         ActiveTarget::profile(next_id.clone()),
         revision,
-    )
-    .await
-    {
-        Ok(artifact) => artifact,
+    ) {
+        Ok(candidate) => candidate,
+        Err(e) => {
+            // A build failure matters only when this fetch introduced it: if
+            // the previous saved build fails the same way, nothing the fetch
+            // did needs a restart decision.
+            let prev_also_fails = prev_id.as_ref().is_some_and(|pid| {
+                crate::commands::build_profile_config(platform, prev, pid).is_err()
+            });
+            return if prev_also_fails {
+                RefreshVerdict::Nothing
+            } else {
+                RefreshVerdict::Invalid(e.message)
+            };
+        }
+    };
+    let candidate_hash = match candidate.config_hash() {
+        Ok(hash) => hash,
         Err(e) => return RefreshVerdict::Invalid(e.message),
     };
-    let fetch_changed = match crate::commands::build_profile_config(platform, prev, &running_id) {
-        Ok(prev_cfg) => active_config_changed(&prev_cfg, &artifact.config),
-        // The previous saved build no longer builds: treat as changed so the
-        // verdict follows the running comparison instead of stalling.
-        Err(_) => true,
+    let retry_owed = record.as_ref().is_some_and(|record| {
+        record.root == candidate.root
+            && record.config_hash == candidate_hash
+            && record.revision <= revision
+    });
+    let fetch_changed = match &prev_id {
+        Some(pid) => {
+            match crate::commands::build_profile_config(platform, prev, pid) {
+                Ok(prev_cfg) => active_config_changed(&prev_cfg, &candidate.config),
+                // The previous saved build no longer builds: treat as changed
+                // so the verdict follows the running comparison instead of stalling.
+                Err(_) => true,
+            }
+        }
+        None => false,
     };
     let running_differs = match lifecycle.running_baseline().await {
-        Some(baseline) => active_config_changed(&baseline.config, &artifact.config),
+        Some(baseline) => active_config_changed(&baseline.config, &candidate.config),
         None => fetch_changed,
     };
-    let retry_owed = crate::lifecycle::read_judged_record(platform)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|record| record.config_hash == artifact.config_hash());
-    if moved || (running_differs && (fetch_changed || retry_owed)) {
-        RefreshVerdict::Install(artifact)
-    } else {
-        RefreshVerdict::Nothing
+    if !(moved || retry_owed || (running_differs && fetch_changed)) {
+        return RefreshVerdict::Nothing;
+    }
+    // A restart is really needed: only now does preflight get a say.
+    match crate::lifecycle::preflight_judged_artifact(platform, &candidate).await {
+        Ok(()) => RefreshVerdict::Install(candidate),
+        Err(e) => RefreshVerdict::Invalid(e.message),
     }
 }
 
@@ -1403,12 +1451,19 @@ mod tests {
                 }
             }
             if self.fail_install {
+                // A real install records the artifact durably before it can
+                // fail; mirror that so retry verdicts see the same record.
+                if let Some(platform) = &self.platform {
+                    crate::lifecycle::write_judged_record(platform, &artifact)
+                        .await
+                        .map_err(|e| e.message)?;
+                }
                 return Err("install failed".into());
             }
             self.installed
                 .lock()
                 .unwrap()
-                .push((artifact.revision, artifact.config_hash()));
+                .push((artifact.revision, artifact.config_hash().unwrap()));
             let id = artifact.profile_id().map(str::to_owned);
             self.calls.lock().unwrap().push(format!("restart:{id:?}"));
             Ok(())
@@ -4326,7 +4381,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(installed[0].1, expected.config_hash());
+        assert_eq!(installed[0].1, expected.config_hash().unwrap());
     }
 
     #[tokio::test]
@@ -4441,5 +4496,187 @@ mod tests {
         let sub = after.subscriptions.iter().find(|s| s.id == "s1").unwrap();
         assert!(sub.last_error.is_none(), "{sub:?}");
         assert!(lc.installed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_refresh_does_not_fail_on_missing_geo_assets() {
+        let (p, _d) = TestPlatform::new();
+        // Seed a geo-referencing rules state (asset absent on this host) with
+        // the running profile; the baseline is its candidate build.
+        let id = "p1".to_string();
+        let mut profile = crate::testutil::vless_at(443);
+        profile.meta_mut().id = id.clone();
+        profile.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![profile];
+        state.active_id = Some(id.clone());
+        state.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
+        let rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "geo rule".into(),
+            enabled: true,
+            outbound_tag: "direct".into(),
+            target: None,
+            domain: Some(vec!["geosite:ru".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        seed_app_state(&p, &state).await.unwrap();
+        let candidate =
+            crate::lifecycle::build_judged_candidate(&p, &state, ActiveTarget::profile(&id), 0)
+                .unwrap();
+        let baseline = crate::lifecycle::RunningBaseline {
+            config: candidate.config,
+            root: ActiveTarget::profile(&id),
+        };
+
+        let lc = RecordingLifecycle::running(&id)
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &sub("s1", "u"),
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        // Unchanged running build: Nothing — the missing geo asset is only
+        // preflighted when a restart is actually needed.
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+        assert!(lc.installed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_artifact_retries_even_when_the_baseline_already_matches() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline443 = baseline_for(&p, &seeded, &id).await;
+
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+
+        // First refresh: the install fails after recording the artifact
+        // (the OS-proxy/start failure analogue).
+        let mut lc1 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline443.clone())
+            .with_platform(p.sibling());
+        lc1.fail_install = true;
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched.clone()],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("first apply commits");
+        assert!(out1.restart_failure.is_some(), "first install failed");
+
+        // The core now runs the judged build but the install still owes a
+        // retry (e.g. its OS-proxy apply failed): baseline == candidate.
+        let committed = read_app_state_or_skip(&p).await.unwrap();
+        let baseline8443 = baseline_for(&p, &committed, &id).await;
+        let lc2 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline8443)
+            .with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second apply commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert_eq!(
+            lc2.installed.lock().unwrap().len(),
+            1,
+            "durable record retries the same artifact without a fetch change"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_artifact_retries_with_no_running_core() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline443 = baseline_for(&p, &seeded, &id).await;
+
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+
+        // First refresh: install fails (dead-core start failure analogue)
+        // after recording the artifact; nothing ends up running.
+        let mut lc1 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline443)
+            .with_platform(p.sibling());
+        lc1.fail_install = true;
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched.clone()],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("first apply commits");
+        assert!(out1.restart_failure.is_some(), "first install failed");
+
+        // Next refresh with no running profile at all: the durable record
+        // alone (root+hash+revision) drives the retry.
+        let lc2 = RecordingLifecycle::new().with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second apply commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert_eq!(lc2.installed.lock().unwrap().len(), 1);
     }
 }

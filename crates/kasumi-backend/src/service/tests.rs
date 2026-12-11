@@ -2599,7 +2599,7 @@ async fn judged_install_starts_the_exact_artifact_and_clears_the_record() {
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    let expected_hash = artifact.config_hash();
+    let expected_hash = artifact.config_hash().unwrap();
 
     svc.install_judged_artifact(&artifact).await.unwrap();
 
@@ -2608,9 +2608,9 @@ async fn judged_install_starts_the_exact_artifact_and_clears_the_record() {
     let text = read_text(&*platform, &platform.paths.xray_config)
         .await
         .unwrap();
-    assert_eq!(text, artifact.config_text());
+    assert_eq!(text, artifact.config_text().unwrap());
     let baseline = svc.running_config.lock().unwrap().clone().unwrap();
-    assert_eq!(baseline.config.semantic_hash(), expected_hash);
+    assert_eq!(baseline.config.semantic_hash().unwrap(), expected_hash);
     assert_eq!(
         baseline.root,
         kasumi_core::proxy_group::ActiveTarget::profile(baseline.profile_id().unwrap().to_owned())
@@ -2643,7 +2643,8 @@ async fn judged_install_aborts_when_the_saved_revision_advances_in_the_gap() {
         .as_ref()
         .unwrap()
         .config
-        .semantic_hash();
+        .semantic_hash()
+        .unwrap();
     platform.calls.lock().unwrap().clear();
 
     // Hold the install at its revision guard, commit a ports edit inside the
@@ -2693,7 +2694,8 @@ async fn judged_install_aborts_when_the_saved_revision_advances_in_the_gap() {
             .as_ref()
             .unwrap()
             .config
-            .semantic_hash(),
+            .semantic_hash()
+            .unwrap(),
         baseline_hash
     );
     // The intervening edit is the pending one now (a new verdict's business).
@@ -2745,7 +2747,7 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    let expected_hash = artifact.config_hash();
+    let expected_hash = artifact.config_hash().unwrap();
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
 
     let err = svc.install_judged_artifact(&artifact).await.unwrap_err();
@@ -2780,7 +2782,7 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
         read_text(&*platform, &platform.paths.xray_config)
             .await
             .unwrap(),
-        artifact.config_text()
+        artifact.config_text().unwrap()
     );
     assert_eq!(
         restarted
@@ -2790,7 +2792,8 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
             .as_ref()
             .unwrap()
             .config
-            .semantic_hash(),
+            .semantic_hash()
+            .unwrap(),
         expected_hash
     );
 }
@@ -2910,4 +2913,279 @@ async fn recovery_of_an_already_running_artifact_only_clears_the_record() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn boot_recovery_failure_blocks_auto_start_and_publishes_the_error() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    // The staged config no longer matches the record: recovery fails closed.
+    std::fs::write(platform.paths.judged_refresh_staged(), "{}").unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.recover_then_auto_start().await;
+    }
+    // No fallback start of the newest saved build, and the claim is spent so
+    // a later trigger cannot retry past the failed recovery either.
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "tampered record must block auto-start: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
+    let status = svc.current_status().await.unwrap();
+    assert!(
+        status
+            .service
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("recovery failed")),
+        "status must surface the recovery error: {:?}",
+        status.service.error
+    );
+    svc.maybe_auto_start().await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:"))
+    );
+}
+
+#[tokio::test]
+async fn boot_auto_start_proceeds_when_the_record_is_stale() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    // A newer save supersedes the record: dropping it is the whole policy,
+    // and the ordinary boot auto-start applies to the saved state.
+    let mut newer = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    newer.settings.local_socks_port = Some(21081);
+    crate::state::seed_app_state(&*platform, &newer)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    {
+        let _g = svc.serialize.lock().await;
+        svc.recover_then_auto_start().await;
+    }
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "stale record must not block the boot auto-start"
+    );
+    assert!(svc.running_config.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn user_stop_invalidates_the_judged_record_even_when_platform_stop_fails() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_some(),
+        "failed install keeps the record"
+    );
+
+    // The user stops — and the platform stop itself fails. The record is
+    // still invalidated first, so a reboot cannot resurrect the core.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "user stop must clear the judged record before any platform stop"
+    );
+
+    // A fresh process over the same dir finds nothing to recover.
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    platform.fail_os_proxy.store(false, Ordering::SeqCst);
+    let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let outcome = {
+        let _g = restarted.serialize.lock().await;
+        restarted.recover_judged_refresh().await.unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
+}
+
+#[tokio::test]
+async fn manual_start_supersedes_a_recorded_judged_artifact() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // An explicit user start builds from saved state now and replaces the
+    // recorded artifact outright.
+    platform.fail_os_proxy.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "manual start must clear the superseded judged record"
+    );
+}
+
+#[tokio::test]
+async fn auto_start_claim_is_spent_when_a_data_path_is_already_up() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A boot-start attempt while something already runs consumes the claim…
+    svc.maybe_auto_start().await;
+    svc.dispatch(Command::Stop).await.unwrap();
+    platform.calls.lock().unwrap().clear();
+    // …so a later stop cannot make a deferred auto-start fire.
+    svc.maybe_auto_start().await;
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "no deferred auto-start after stop: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert!(!platform.running.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn an_edit_after_the_final_revision_check_never_starts_unjudged() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Arc::new(Service::new(platform.clone() as Arc<dyn Platform>).await);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    let expected_hash = artifact.config_hash().unwrap();
+
+    // Hold the install right after its final revision recheck (the
+    // linearization point), then commit a ports edit.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *svc.judged_pause_after_check.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+        revision: artifact.revision,
+        reached,
+        release: release_rx,
+    });
+    let task = {
+        let svc = Arc::clone(&svc);
+        let artifact = artifact.clone();
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("install reaches the post-check seam")
+        .unwrap();
+    set_settings(&svc, |s| s.local_socks_port = Some(21082)).await;
+    drop(release);
+
+    // The judged artifact installs exactly; the later edit is not started
+    // with it and stays pending for its own verdict.
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        read_text(&*platform, &platform.paths.xray_config)
+            .await
+            .unwrap(),
+        artifact.config_text().unwrap()
+    );
+    assert_eq!(
+        svc.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .config
+            .semantic_hash()
+            .unwrap(),
+        expected_hash
+    );
+    assert!(pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn a_failed_stop_leaves_the_canonical_config_at_the_running_build() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let (artifact, before) = judged_artifact_at_port(&platform, 9443).await;
+    assert_ne!(artifact.config_text().unwrap(), before);
+
+    // The replacement builds fine, but stopping the old core fails: the
+    // canonical file must still hold the running (old) build, byte for byte.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(
+        svc.dispatch(Command::Restart { profile_id: None })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_text(&*platform, &platform.paths.xray_config)
+            .await
+            .unwrap(),
+        before,
+        "canonical config must not advance past a still-running old core"
+    );
+    assert!(platform.running.load(Ordering::SeqCst));
 }
