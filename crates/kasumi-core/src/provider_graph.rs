@@ -270,15 +270,23 @@ pub fn validate_probe_url(raw: &str) -> bool {
             }
         }
         Some(url::Host::Ipv6(ip)) => {
-            if ip.is_loopback() || ip.is_unspecified() {
+            // IPv4-mapped addresses are judged by the IPv4 rules (a mapped
+            // loopback/private address is not loopback in IPv6 form).
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                if !validate_ipv4_host(mapped) {
+                    return false;
+                }
+            } else if ip.is_loopback() || ip.is_unspecified() {
                 return false;
             }
-            let segs = ip.segments();
-            if (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xff00) == 0xff00
-            {
-                return false;
+            if ip.to_ipv4_mapped().is_none() {
+                let segs = ip.segments();
+                if (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xff00) == 0xff00
+                {
+                    return false;
+                }
             }
         }
         Some(url::Host::Domain(host_str)) => {
