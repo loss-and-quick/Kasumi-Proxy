@@ -892,7 +892,7 @@ fn build_singbox_dns(
             if domain.is_empty() {
                 continue;
             }
-            let server = match r.outbound_tag.as_str() {
+            let server = match r.route_target().legacy_tag().as_str() {
                 "direct" => "local",
                 "proxy" => "remote",
                 _ => continue,
@@ -999,15 +999,14 @@ fn push_source_matchers(rule: &RoutingRule, out: &mut Value) {
 }
 
 fn build_base_singbox_rule(rule: &RoutingRule, resolve: &dyn Fn(&str) -> String) -> Value {
-    let mut out = if rule.outbound_tag == "block" {
+    // The effective typed target renders, not the legacy string: a restored
+    // rule may carry a typed group/profile/block target with an empty or
+    // stale legacy projection.
+    let effective = rule.route_target().legacy_tag();
+    let mut out = if effective == "block" {
         json!({ "action": "reject" })
     } else {
-        let tag = if rule.outbound_tag.is_empty() {
-            "proxy"
-        } else {
-            &rule.outbound_tag
-        };
-        json!({ "outbound": resolve(tag) })
+        json!({ "outbound": resolve(&effective) })
     };
     if let Some(port) = rule.port.as_deref().filter(|p| !p.trim().is_empty()) {
         for item in split_csv(port).unwrap_or_default() {
@@ -1496,11 +1495,14 @@ fn build_singbox_profile_targets(
     if s.routing_mode == RoutingMode::Rules {
         let mut referenced: Vec<String> = Vec::new();
         for r in routing_rules {
+            // Effective typed target, not the legacy projection (see
+            // `build_base_singbox_rule`).
+            let effective = r.route_target().legacy_tag();
             if r.enabled
-                && !SPECIAL_OUTBOUND_TAGS.contains(&r.outbound_tag.as_str())
-                && !referenced.contains(&r.outbound_tag)
+                && !SPECIAL_OUTBOUND_TAGS.contains(&effective.as_str())
+                && !referenced.contains(&effective)
             {
-                referenced.push(r.outbound_tag.clone());
+                referenced.push(effective);
             }
         }
         for id in referenced {
@@ -1643,7 +1645,8 @@ fn validate_group_rules(
     routing_rules: &[RoutingRule],
     plan: Option<&CompiledProxyGroups>,
 ) -> Result<(), String> {
-    crate::group_compile::ensure_rules_compiled(routing_rules, plan).map_err(|e| e.to_string())
+    crate::group_compile::ensure_rules_compiled(routing_rules, plan, CoreEngine::SingBox)
+        .map_err(|e| e.to_string())
 }
 
 pub fn build_singbox_config(
@@ -1818,9 +1821,15 @@ pub fn build_singbox_config_rooted(
                         }
                         .to_string());
                     };
+                    // An interval past sing-box's 30m default idle timeout
+                    // would let cached results expire between probes, so the
+                    // idle timeout follows the interval when it exceeds the
+                    // default instead of silently expiring every round.
+                    let idle_secs = interval.as_secs().max(1800);
                     json!({
                         "type": "urltest", "tag": group.tag, "outbounds": tags,
                         "url": url, "interval": format!("{}s", interval.as_secs()),
+                        "idle_timeout": format!("{idle_secs}s"),
                     })
                 }
             };

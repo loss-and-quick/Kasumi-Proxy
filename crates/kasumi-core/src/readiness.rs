@@ -104,13 +104,19 @@ impl ReadinessCheck {
     }
 }
 
-/// What a readiness check launches: one profile, or the active proxy group
-/// (its compiled member profiles, for the unavailable-protocol check; `None`
-/// when compilation already failed and recorded its error).
+/// What a readiness check launches: one profile (plus the reachable group
+/// members its rules compile in), or the active proxy group. Member lists
+/// cover the unavailable-protocol check; `None` when compilation already
+/// failed and recorded its error.
 enum ReadinessRoot {
     None,
-    Profile(Box<Profile>),
-    Group { members: Option<Vec<Profile>> },
+    Profile {
+        profile: Box<Profile>,
+        group_members: Option<Vec<Profile>>,
+    },
+    Group {
+        members: Option<Vec<Profile>>,
+    },
 }
 
 /// Resolve the launch root and collect readiness issues that do not need a
@@ -221,8 +227,26 @@ fn begin_readiness(
         }
     };
 
+    // Reachable group members join the unavailable-protocol check below:
+    // a rule-referenced group dials through its members' protocols too.
+    // Only compiled when an engine resolved (a core conflict already fails
+    // the check without a build).
+    let group_members = if engine.is_some() {
+        match crate::core_config::reachable_group_member_profiles(state, Some(id), None) {
+            Ok(members) => Some(members),
+            Err(e) => {
+                issues.push(ReadinessIssue::ConfigError { message: e });
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
     (
-        ReadinessRoot::Profile(Box::new(profile)),
+        ReadinessRoot::Profile {
+            profile: Box::new(profile),
+            group_members,
+        },
         ReadinessCheck {
             profile_id: Some(id.to_string()),
             engine,
@@ -307,10 +331,29 @@ fn root_disposition(
     };
     match root {
         ReadinessRoot::None => RootBuild::Skip,
-        ReadinessRoot::Profile(p) => match refuse_unavailable(p, profiles, unavailable) {
+        ReadinessRoot::Profile {
+            profile: p,
+            group_members: None,
+        } => match refuse_unavailable(p, profiles, unavailable) {
             Err(msg) => refused(check, msg),
-            Ok(()) => RootBuild::Build(Some(p.meta().id.clone())),
+            // Compilation already failed and recorded its error.
+            Ok(()) => RootBuild::Skip,
         },
+        ReadinessRoot::Profile {
+            profile: p,
+            group_members: Some(members),
+        } => {
+            if let Err(msg) = refuse_unavailable(p, profiles, unavailable) {
+                refused(check, msg)
+            } else if let Some(msg) = members
+                .iter()
+                .find_map(|m| refuse_unavailable(m, profiles, unavailable).err())
+            {
+                refused(check, msg)
+            } else {
+                RootBuild::Build(Some(p.meta().id.clone()))
+            }
+        }
         ReadinessRoot::Group { members: None } => RootBuild::Skip,
         ReadinessRoot::Group {
             members: Some(members),
@@ -494,7 +537,7 @@ mod tests {
         state.settings.local_http_port = Some(10808);
 
         let (root, mut check) = begin_readiness(&state, Some(&id), false);
-        assert!(matches!(root, ReadinessRoot::Profile(_)));
+        assert!(matches!(root, ReadinessRoot::Profile { .. }));
         assert!(check.engine().is_some());
         check.set_missing_geo_assets(vec!["geosite.dat".into()]);
         let report = check.finish();

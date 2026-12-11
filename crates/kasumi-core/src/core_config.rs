@@ -95,15 +95,21 @@ pub fn build_core_config_for_group(
     build_for_state(state, None, Some(group_id), srs_dir, host)
 }
 
-fn build_for_state(
-    state: &AppState,
+/// The resolved launch root for a state build: what runs, on which engine,
+/// with which rules, and the target group compilation reaches from.
+struct SelectedRoot<'a> {
+    root: Root<'a>,
+    engine: CoreEngine,
+    rules: Vec<RoutingRule>,
+    compile_active: Option<ActiveTarget>,
+}
+
+fn select_root<'a>(
+    state: &'a AppState,
     profile_override: Option<&str>,
     forced_group: Option<&str>,
-    srs_dir: &str,
-    host: HostTraits,
-) -> Result<CoreConfig, String> {
+) -> Result<SelectedRoot<'a>, String> {
     let settings = &state.settings;
-    let rules_consumed = settings.routing_mode == crate::state::RoutingMode::Rules;
     // The typed active target is authoritative; the legacy `active_id` is
     // its profile projection (a group target projects to `None`). A forced
     // group root overrides the saved selection for this build only.
@@ -147,6 +153,78 @@ fn build_for_state(
             None => return Err("no active profile or proxy group".to_string()),
         }
     };
+    Ok(SelectedRoot {
+        root,
+        engine,
+        rules,
+        compile_active,
+    })
+}
+
+/// The profiles of every proxy-group member the launch selected by
+/// `profile_override`/`forced_group` would compile in — the reachable set
+/// only, so an unrelated group never needs its members checked. Readiness
+/// and backend launch run their unavailable-protocol refusal over these
+/// (and each member's chain) before building.
+pub fn reachable_group_member_profiles(
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+) -> Result<Vec<Profile>, String> {
+    let selected = select_root(state, profile_override, forced_group)?;
+    let settings = &state.settings;
+    let user_custom = matches!(
+        &selected.root,
+        Root::Profile(p) if matches!(p, Profile::Custom(c) if c.origin == crate::profile::CustomOrigin::User)
+    );
+    let rules_consumed = settings.routing_mode == crate::state::RoutingMode::Rules;
+    let plan = if rules_consumed && !user_custom {
+        compile_proxy_groups(
+            state,
+            selected.engine,
+            selected.compile_active.as_ref(),
+            &selected.rules,
+        )
+    } else if matches!(selected.root, Root::Group(_)) {
+        compile_proxy_groups(
+            state,
+            selected.engine,
+            selected.compile_active.as_ref(),
+            &[],
+        )
+    } else {
+        return Ok(Vec::new());
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(plan
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter_map(|m| {
+            state
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == m.profile_id)
+                .cloned()
+        })
+        .collect())
+}
+
+fn build_for_state(
+    state: &AppState,
+    profile_override: Option<&str>,
+    forced_group: Option<&str>,
+    srs_dir: &str,
+    host: HostTraits,
+) -> Result<CoreConfig, String> {
+    let settings = &state.settings;
+    let SelectedRoot {
+        root,
+        engine,
+        rules,
+        compile_active,
+    } = select_root(state, profile_override, forced_group)?;
+    let rules_consumed = settings.routing_mode == crate::state::RoutingMode::Rules;
     // A user-Custom root runs its raw config as written and never reads the
     // structured rules, so no group is reachable through it.
     let user_custom = matches!(

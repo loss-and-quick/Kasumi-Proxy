@@ -3214,6 +3214,30 @@ fn proxy_group_configs_validate_against_real_cores() {
             }
         }
     }
+    // Root group whose first member dials via the second: the hop member's
+    // outbound must be emitted once (Xray rejects duplicate tags).
+    {
+        let mut a = member("via-a", "a.example", CoreEngine::Xray);
+        a.meta_mut().via = Some("via-b".into());
+        let b = member("via-b", "b.example", CoreEngine::Xray);
+        let mut state = kasumi_core::state::default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        state.proxy_groups = vec![group(CoreEngine::Xray, ProxyGroupMode::Manual, &[a, b])];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        let name = "proxy-group/xray/manual-via-member";
+        match build_core_config_for_state(&state, None, &srs_dir.path().to_string_lossy(), HOST) {
+            Ok(built) => {
+                if let Some(bin) = &xray_bin {
+                    let (_dir, path) = write_config(&built.config);
+                    let (ok, output) = validate(CoreEngine::Xray, bin, &path, &asset_dir);
+                    if !ok {
+                        failures.push(format!("[{name}] core rejected the config:\n{output}"));
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("[{name}] build failed: {e}")),
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -3248,12 +3272,12 @@ fn xray_group_naming_the_active_profile_validates_against_real_cores() {
         (
             ProxyGroupMode::Manual,
             vec!["active", "b"],
-            vec!["proxy", "b"],
+            vec!["proxy", "ksg:00000001:b"],
         ),
         (
             ProxyGroupMode::AutoLatency,
             vec!["active", "b"],
-            vec!["proxy", "b"],
+            vec!["proxy", "ksg:00000001:b"],
         ),
     ] {
         let active = member_profile("active", "a.example");

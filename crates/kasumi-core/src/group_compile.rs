@@ -42,13 +42,24 @@ pub fn group_tag(id: &str) -> String {
 /// Tags a routing rule may name that are never a member outbound.
 const SPECIAL_TAGS: [&str; 3] = ["proxy", "direct", "block"];
 
-/// One compiled member: its stable key and the profile it resolved to. The
-/// member's outbound in a built config is tagged with the profile id, the
-/// same tag rule targets and chain hops use.
+/// Reserved prefix of generated Xray member outbound tags.
+pub const XRAY_MEMBER_TAG_PREFIX: &str = "ksg:";
+
+/// One compiled member: its stable key and the profile it resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledGroupMember {
     pub key: String,
     pub profile_id: String,
+    /// The member outbound's tag in a built config. On sing-box (exact tag
+    /// matching) this is the profile id, like rule targets and chain hops.
+    /// On Xray it is a namespaced `ksg:<fixed-width index>:<profile id>`
+    /// tag: Xray balancer selectors and observatory subjects match by
+    /// prefix, so a raw profile id (`node`) would silently also select a
+    /// non-member outbound (`node-backup`). The fixed-width index makes no
+    /// member tag a prefix of another, and the reserved prefix keeps raw
+    /// profile outbound tags out of the namespace. The runtime stage maps
+    /// member key → profile id → this tag.
+    pub tag: String,
 }
 
 /// One reachable proxy group, lowered to a launch plan.
@@ -88,8 +99,8 @@ impl CompiledProxyGroup {
     pub fn member_tags(&self) -> Vec<&str> {
         let mut tags: Vec<&str> = Vec::new();
         for member in &self.members {
-            if !tags.contains(&member.profile_id.as_str()) {
-                tags.push(member.profile_id.as_str());
+            if !tags.contains(&member.tag.as_str()) {
+                tags.push(member.tag.as_str());
             }
         }
         tags
@@ -266,8 +277,15 @@ struct GroupRef {
 }
 
 /// Reachable group references: the active root first, then each enabled
-/// routing rule's group target in rule order, duplicates dropped.
-fn reachable_refs(active: Option<&ActiveTarget>, rules: &[RoutingRule]) -> Vec<GroupRef> {
+/// routing rule's group target in rule order, duplicates dropped. A rule
+/// naming Android packages never reaches an Xray config (the Xray builder
+/// drops package-scoped rules wholesale, since it cannot match them), so on
+/// Xray it makes no group reachable; sing-box does emit package rules.
+fn reachable_refs(
+    active: Option<&ActiveTarget>,
+    rules: &[RoutingRule],
+    engine: CoreEngine,
+) -> Vec<GroupRef> {
     let mut refs: Vec<GroupRef> = Vec::new();
     let push = |id: &str, context: String, refs: &mut Vec<GroupRef>| {
         if !refs.iter().any(|r| r.id == id) {
@@ -282,6 +300,14 @@ fn reachable_refs(active: Option<&ActiveTarget>, rules: &[RoutingRule]) -> Vec<G
     }
     for rule in rules {
         if !rule.enabled {
+            continue;
+        }
+        if engine == CoreEngine::Xray
+            && rule
+                .package_name
+                .as_ref()
+                .is_some_and(|packages| !packages.is_empty())
+        {
             continue;
         }
         if let RouteTarget::ProxyGroup { id } = rule.route_target() {
@@ -301,7 +327,7 @@ pub fn compile_proxy_groups(
     active: Option<&ActiveTarget>,
     rules: &[RoutingRule],
 ) -> Result<CompiledProxyGroups, GroupBuildError> {
-    let refs = reachable_refs(active, rules);
+    let refs = reachable_refs(active, rules, engine);
     let root_group_id = active.and_then(|t| t.group_id()).map(str::to_string);
     let mut compiled: Vec<CompiledProxyGroup> = Vec::new();
     let mut shared_probe: Option<(String, Duration)> = None;
@@ -337,7 +363,10 @@ pub fn compile_proxy_groups(
             });
         }
         let compiled_group = compile_group(state, group, engine, root_group_id.as_deref())?;
-        if compiled_group.mode == ProxyGroupMode::AutoLatency {
+        // Only Xray shares one observatory across Auto groups, so only there
+        // must their probe options agree; sing-box urltests each carry their
+        // own validated options.
+        if engine == CoreEngine::Xray && compiled_group.mode == ProxyGroupMode::AutoLatency {
             let options = compiled_group.shared_probe_options();
             match (&shared_probe, &options) {
                 (None, Some(options)) => shared_probe = Some(options.clone()),
@@ -353,6 +382,33 @@ pub fn compile_proxy_groups(
             }
         }
         compiled.push(compiled_group);
+    }
+    // Xray member tags get the collision-resistant namespace (see
+    // `CompiledGroupMember::tag`): fixed-width index per distinct member
+    // profile in first-seen order, so no selector entry is a prefix of
+    // another member's tag or of a raw profile outbound.
+    if engine == CoreEngine::Xray {
+        let mut index_by_pid: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for group in compiled.iter_mut() {
+            for member in group.members.iter_mut() {
+                let next = index_by_pid.len();
+                let index = *index_by_pid
+                    .entry(member.profile_id.clone())
+                    .or_insert(next);
+                member.tag = format!("ksg:{index:08x}:{}", member.profile_id);
+            }
+        }
+        // A profile id inside the reserved namespace could collide with a
+        // generated member tag (or be prefix-matched by one); reject it.
+        for profile in &state.profiles {
+            if profile.meta().id.starts_with(XRAY_MEMBER_TAG_PREFIX) {
+                return Err(GroupBuildError::TagCollision {
+                    tag: profile.meta().id.clone(),
+                    reason: "profile id uses the reserved proxy-group member tag prefix".into(),
+                });
+            }
+        }
     }
     // Tags share one namespace with profile outbounds (tagged by profile id)
     // and the special outbounds; a collision would silently merge two
@@ -376,11 +432,11 @@ pub fn compile_proxy_groups(
             });
         }
         for member in &group.members {
-            if SPECIAL_TAGS.contains(&member.profile_id.as_str())
-                || compiled.iter().any(|g| g.tag == member.profile_id)
+            if SPECIAL_TAGS.contains(&member.tag.as_str())
+                || compiled.iter().any(|g| g.tag == member.tag)
             {
                 return Err(GroupBuildError::TagCollision {
-                    tag: member.profile_id.clone(),
+                    tag: member.tag.clone(),
                     reason: format!(
                         "member of proxy group \"{}\" collides with a group or special outbound",
                         group.id
@@ -456,11 +512,21 @@ fn compile_group(
         }
         members.push(CompiledGroupMember {
             key: member.key.clone(),
+            tag: profile_id.clone(),
             profile_id,
         });
     }
     let (initial_member_key, probe_url, probe_interval) = match group.mode {
         ProxyGroupMode::Manual => {
+            // Stored probe fields on a Manual group are invalid state, not
+            // silently discarded options: the same rejection the mutation
+            // boundary applies on upsert.
+            validated_probe_options(group).map_err(|reason| {
+                GroupBuildError::InvalidProbeOptions {
+                    id: group.id.clone(),
+                    reason,
+                }
+            })?;
             let initial = match group.selected_member_key.as_deref() {
                 Some(key) => {
                     let matches: Vec<&CompiledGroupMember> =
@@ -530,8 +596,17 @@ fn compile_group(
 pub fn ensure_rules_compiled(
     rules: &[RoutingRule],
     plan: Option<&CompiledProxyGroups>,
+    engine: CoreEngine,
 ) -> Result<(), GroupBuildError> {
-    for rule in rules.iter().filter(|r| r.enabled) {
+    for rule in rules.iter().filter(|r| {
+        r.enabled
+            // Mirror `reachable_refs`: package-scoped rules never reach an
+            // Xray config, so they demand no compiled group there.
+            && !(engine == CoreEngine::Xray
+                && r.package_name
+                    .as_ref()
+                    .is_some_and(|packages| !packages.is_empty()))
+    }) {
         if let RouteTarget::ProxyGroup { id } = rule.route_target()
             && plan.is_none_or(|plan| plan.by_id(&id).is_none())
         {
@@ -751,6 +826,106 @@ mod tests {
                 &[],
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn manual_group_with_probe_fields_is_rejected() {
+        // A restored Manual group carrying probe fields: the same rejection
+        // the upsert boundary applies, never a silent discard.
+        let (mut state, _) = two_member_state(CoreEngine::Xray, ProxyGroupMode::Manual);
+        state.proxy_groups[0].probe_url = Some("https://probe.example/check".into());
+        let err = compile_proxy_groups(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::InvalidProbeOptions { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn probe_option_agreement_is_only_required_for_the_shared_xray_observatory() {
+        // Two Auto groups with different valid intervals: sing-box urltests
+        // carry their own options; Xray's one observatory cannot.
+        let a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        let mut g1 = group(
+            "pg1",
+            CoreEngine::SingBox,
+            ProxyGroupMode::AutoLatency,
+            vec![member("k1", &a)],
+        );
+        g1.probe_interval_secs = Some(60);
+        let mut g2 = group(
+            "pg2",
+            CoreEngine::SingBox,
+            ProxyGroupMode::AutoLatency,
+            vec![member("k1", &b)],
+        );
+        g2.probe_interval_secs = Some(120);
+        state.proxy_groups = vec![g1, g2];
+        let rules = vec![rule("r1", RouteTarget::proxy_group("pg2"))];
+        assert!(
+            compile_proxy_groups(
+                &state,
+                CoreEngine::SingBox,
+                Some(&ActiveTarget::proxy_group("pg1")),
+                &rules,
+            )
+            .is_ok()
+        );
+        // The same disagreement on Xray (groups rebound to Xray) fails.
+        for g in &mut state.proxy_groups {
+            g.engine = CoreEngine::Xray;
+        }
+        let err = compile_proxy_groups(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &rules,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::InvalidProbeOptions { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn package_scoped_rule_reachability_is_engine_specific() {
+        // Xray drops package-scoped rules wholesale, so a group only they
+        // reference cannot block an Xray launch; sing-box emits them.
+        let (state, _) = two_member_state(CoreEngine::Xray, ProxyGroupMode::Manual);
+        let mut package_rule = rule("r1", RouteTarget::proxy_group("missing"));
+        package_rule.package_name = Some(vec!["com.example.app".into()]);
+        let compiled = compile_proxy_groups(
+            &state,
+            CoreEngine::Xray,
+            None,
+            std::slice::from_ref(&package_rule),
+        )
+        .unwrap();
+        assert!(compiled.is_empty());
+        let err = compile_proxy_groups(
+            &state,
+            CoreEngine::SingBox,
+            None,
+            std::slice::from_ref(&package_rule),
+        )
+        .unwrap_err();
+        assert!(matches!(err, GroupBuildError::MissingGroup { .. }), "{err}");
+        // The same rule without a package reaches both engines.
+        let plain = rule("r1", RouteTarget::proxy_group("missing"));
+        assert!(
+            compile_proxy_groups(&state, CoreEngine::Xray, None, std::slice::from_ref(&plain))
+                .is_err()
         );
     }
 
@@ -1050,6 +1225,7 @@ mod builder_tests {
         assert_eq!(urltest["outbounds"], serde_json::json!(["a", "b"]));
         assert_eq!(urltest["url"], crate::state::DEFAULT_DELAY_TEST_URL);
         assert_eq!(urltest["interval"], "60s");
+        assert_eq!(urltest["idle_timeout"], "1800s");
 
         state.proxy_groups[0].probe_url = Some("https://probe.example/check".into());
         state.proxy_groups[0].probe_interval_secs = Some(30);
@@ -1060,6 +1236,18 @@ mod builder_tests {
             .unwrap();
         assert_eq!(urltest["url"], "https://probe.example/check");
         assert_eq!(urltest["interval"], "30s");
+        assert_eq!(urltest["idle_timeout"], "1800s");
+
+        // Past sing-box's 30m idle default (1860s = 31m): the idle timeout
+        // follows the interval instead of expiring results between probes.
+        state.proxy_groups[0].probe_interval_secs = Some(1860);
+        let cfg = build(&state).unwrap();
+        let urltest = outbounds(&cfg.config, "outbounds")
+            .iter()
+            .find(|o| o["tag"] == "proxy")
+            .unwrap();
+        assert_eq!(urltest["interval"], "1860s");
+        assert_eq!(urltest["idle_timeout"], "1860s");
     }
 
     #[test]
@@ -1094,7 +1282,10 @@ mod builder_tests {
         let balancers = cfg.config["routing"]["balancers"].as_array().unwrap();
         assert_eq!(balancers.len(), 1);
         assert_eq!(balancers[0]["tag"], "group:pg1");
-        assert_eq!(balancers[0]["selector"], serde_json::json!(["a", "b"]));
+        assert_eq!(
+            balancers[0]["selector"],
+            serde_json::json!(["ksg:00000000:a", "ksg:00000001:b"])
+        );
         assert_eq!(balancers[0]["strategy"]["type"], "roundRobin");
         assert!(balancers[0].get("fallbackTag").is_none());
         // The loopback `proxy` alias re-enters routing, where the
@@ -1138,9 +1329,15 @@ mod builder_tests {
         let balancers = cfg.config["routing"]["balancers"].as_array().unwrap();
         assert_eq!(balancers[0]["strategy"]["type"], "leastPing");
         let obs = &cfg.config["observatory"];
-        assert_eq!(obs["subjectSelector"], serde_json::json!(["a", "b"]));
+        assert_eq!(
+            obs["subjectSelector"],
+            serde_json::json!(["ksg:00000000:a", "ksg:00000001:b"])
+        );
         assert_eq!(obs["probeURL"], crate::state::DEFAULT_DELAY_TEST_URL);
         assert_eq!(obs["probeInterval"], "45s");
+        // With no alive observation leastPing has no pick: the balancer must
+        // fail closed into the blackhole outbound, never direct or a member.
+        assert_eq!(balancers[0]["fallbackTag"], "block");
     }
 
     #[test]
@@ -1318,6 +1515,32 @@ mod builder_tests {
     }
 
     #[test]
+    fn readiness_refuses_an_unavailable_member_of_a_rule_targeted_group() {
+        // A profile root whose rules target a group with an unavailable member:
+        // readiness must refuse over the reachable members, not just the root.
+        let mut state = rule_group_state(
+            CoreEngine::SingBox,
+            "tuic://u:pw@a.example:443?sni=a.example#A",
+        );
+        let naive = profile("n", "naive+https://u:p@n.example:443#NaiveNode");
+        state.profiles.push(naive.clone());
+        state.proxy_groups[0].members = vec![member("k1", &naive)];
+        let report = readiness(&state, &[crate::profile::Protocol::Naive]);
+        assert!(!report.ok, "{:?}", report.issues);
+        assert!(report.issues.iter().any(|i| matches!(
+            i,
+            crate::contract::ReadinessIssue::ConfigError { message }
+            if message.contains("Naive")
+        )));
+
+        // The same group unreferenced by any rule: its unavailable member must
+        // not block the unrelated profile launch.
+        state.rule_blocks[0].rules[0].set_route_target(RouteTarget::Direct);
+        let report = readiness(&state, &[crate::profile::Protocol::Naive]);
+        assert!(report.ok, "{:?}", report.issues);
+    }
+
+    #[test]
     fn xray_non_root_group_naming_the_active_profile_selects_proxy() {
         // The active profile's outbound is the shared `proxy` one, so a group
         // containing it must select `proxy` — never a profile-id tag that was
@@ -1328,14 +1551,14 @@ mod builder_tests {
             (
                 ProxyGroupMode::Manual,
                 vec!["active", "b"],
-                vec!["proxy", "b"],
+                vec!["proxy", "ksg:00000001:b"],
                 None,
             ),
             (
                 ProxyGroupMode::AutoLatency,
                 vec!["active", "b"],
-                vec!["proxy", "b"],
-                Some(vec!["proxy", "b"]),
+                vec!["proxy", "ksg:00000001:b"],
+                Some(vec!["proxy", "ksg:00000001:b"]),
             ),
         ] {
             let active = profile("active", "trojan://pw@a.example:443#A");
@@ -1406,5 +1629,177 @@ mod builder_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn xray_root_member_via_another_member_emits_the_hop_once() {
+        // Root group {A via B, B}: B is both a member outbound (in head) and
+        // A's hop. Emitting it twice would duplicate the tag in one config.
+        let mut a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        a.meta_mut().via = Some("b".into());
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        let mut g = group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a), member("k2", &b)],
+        );
+        g.selected_member_key = Some("k1".into());
+        state.proxy_groups = vec![g];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        let cfg = build(&state).unwrap();
+        let tags: Vec<&str> = outbounds(&cfg.config, "outbounds")
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        let mut sorted = tags.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            tags.len(),
+            "duplicate outbound tags: {tags:?}"
+        );
+        let a_ob = outbounds(&cfg.config, "outbounds")
+            .iter()
+            .find(|o| o["tag"] == "ksg:00000000:a")
+            .unwrap();
+        assert_eq!(
+            a_ob["streamSettings"]["sockopt"]["dialerProxy"],
+            "ksg:00000001:b"
+        );
+    }
+
+    #[test]
+    fn xray_selector_prefix_never_selects_a_non_member() {
+        // Xray balancer selectors match by prefix: raw member tag `node`
+        // would also select the non-member outbound `node-backup`. The
+        // namespaced member tags must match exactly one outbound each.
+        let active = profile("active", "trojan://pw@a.example:443#A");
+        let node = profile("node", "vless://u@n.example:443?type=tcp#Node");
+        let backup = profile("node-backup", "vless://u@nb.example:443?type=tcp#Backup");
+        let mut state = default_app_state();
+        state.profiles = vec![active.clone(), node.clone(), backup.clone()];
+        let mut g = group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &node)],
+        );
+        g.selected_member_key = Some("k1".into());
+        state.proxy_groups = vec![g];
+        state.active_id = Some("active".into());
+        state.settings.routing_mode = RoutingMode::Rules;
+        let rule_to = |id: &str, domain: &str, target: RouteTarget| {
+            let mut rule = RoutingRule {
+                id: id.into(),
+                remarks: id.into(),
+                enabled: true,
+                outbound_tag: String::new(),
+                target: None,
+                domain: Some(vec![domain.into()]),
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            };
+            rule.set_route_target(target);
+            rule
+        };
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "b1".into(),
+            rules: vec![
+                rule_to("r1", "x.example", RouteTarget::proxy_group("pg1")),
+                rule_to("r2", "y.example", RouteTarget::profile("node-backup")),
+            ],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        let cfg = build(&state).unwrap();
+        let balancers = cfg.config["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(balancers.len(), 1);
+        let selector: Vec<String> = balancers[0]["selector"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(selector, vec!["ksg:00000000:node".to_string()]);
+        let outbound_tags: Vec<&str> = outbounds(&cfg.config, "outbounds")
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        for entry in &selector {
+            let matched: Vec<&&str> = outbound_tags
+                .iter()
+                .filter(|tag| tag.starts_with(entry.as_str()))
+                .collect();
+            assert_eq!(matched.len(), 1, "selector {entry} matched {matched:?}");
+            assert_eq!(*matched[0], entry.as_str());
+        }
+        assert!(outbound_tags.contains(&"node-backup"));
+    }
+
+    #[test]
+    fn typed_only_group_rule_renders_on_both_engines() {
+        // A restored rule whose typed target names the group but whose legacy
+        // projection is empty: both builders render the effective typed
+        // target, exactly as the compiler reaches it.
+        let mut sb_state = rule_group_state(
+            CoreEngine::SingBox,
+            "tuic://u:pw@a.example:443?sni=a.example#A",
+        );
+        sb_state.rule_blocks[0].rules[0].outbound_tag.clear();
+        let cfg = build(&sb_state).unwrap();
+        assert!(
+            cfg.config["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["outbound"] == "group:pg1"),
+            "{:?}",
+            cfg.config["route"]["rules"]
+        );
+
+        let mut xr_state = rule_group_state(CoreEngine::Xray, "trojan://pw@a.example:443#A");
+        xr_state.rule_blocks[0].rules[0].outbound_tag.clear();
+        let cfg = build(&xr_state).unwrap();
+        assert!(
+            cfg.config["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["balancerTag"] == "group:pg1"),
+            "{:?}",
+            cfg.config["routing"]["rules"]
+        );
+    }
+
+    #[test]
+    fn package_scoped_broken_group_blocks_only_sing_box() {
+        // A package-scoped rule targeting a missing group: sing-box emits the
+        // rule and fails closed; Xray drops the rule and launches.
+        let mut xr_state = rule_group_state(CoreEngine::Xray, "trojan://pw@a.example:443#A");
+        xr_state.rule_blocks[0].rules[0].set_route_target(RouteTarget::proxy_group("missing"));
+        xr_state.rule_blocks[0].rules[0].package_name = Some(vec!["com.example.app".into()]);
+        assert!(build(&xr_state).is_ok());
+
+        let mut sb_state = rule_group_state(
+            CoreEngine::SingBox,
+            "tuic://u:pw@a.example:443?sni=a.example#A",
+        );
+        sb_state.rule_blocks[0].rules[0].set_route_target(RouteTarget::proxy_group("missing"));
+        sb_state.rule_blocks[0].rules[0].package_name = Some(vec!["com.example.app".into()]);
+        let err = build(&sb_state).unwrap_err();
+        assert!(err.contains("missing proxy group"), "{err}");
     }
 }
