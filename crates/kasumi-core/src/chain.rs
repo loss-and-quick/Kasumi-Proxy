@@ -105,13 +105,50 @@ pub fn fixup_dangling_via(state: &mut AppState) {
     }
     let mut protected: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = Vec::new();
+    fn protect<'a>(
+        pid: &'a str,
+        vias: &HashMap<&'a str, Option<&'a str>>,
+        protected: &mut HashSet<&'a str>,
+        stack: &mut Vec<&'a str>,
+    ) {
+        if vias.contains_key(pid) && protected.insert(pid) {
+            stack.push(pid);
+        }
+    }
     for group in &state.proxy_groups {
         for member in &group.members {
-            if let Some(pid) = member.profile_id.as_deref()
-                && vias.contains_key(pid)
-                && protected.insert(pid)
-            {
-                stack.push(pid);
+            if let Some(pid) = member.profile_id.as_deref() {
+                protect(pid, &vias, &mut protected, &mut stack);
+            }
+        }
+        // Dynamic sources too: a candidate whose chain is already broken is
+        // excluded by resolution, so deriving protection from resolved
+        // members alone would leave its dangling via to be cleared here and
+        // silently admit it as a direct member on the next pass.
+        use crate::proxy_group::ProxyGroupMembership;
+        let compiled_filter = group
+            .membership
+            .filter()
+            .and_then(|f| crate::sub_apply::compile_subscription_filter(f).ok());
+        let candidates: Vec<&Profile> = match &group.membership {
+            ProxyGroupMembership::Folder { folder_id, .. } => state
+                .profiles
+                .iter()
+                .filter(|p| p.meta().group_id == *folder_id)
+                .collect(),
+            ProxyGroupMembership::Subscription { sub_id, .. } => state
+                .profiles
+                .iter()
+                .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
+                .collect(),
+            ProxyGroupMembership::Explicit => Vec::new(),
+        };
+        for p in candidates {
+            let filtered = compiled_filter
+                .as_ref()
+                .is_none_or(|f| crate::sub_apply::profile_matches_filter(p, f));
+            if filtered {
+                protect(p.meta().id.as_str(), &vias, &mut protected, &mut stack);
             }
         }
     }

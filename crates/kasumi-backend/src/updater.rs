@@ -61,6 +61,12 @@ pub trait LifecycleControl: Send + Sync {
             "restarting proxy group {group_id} is not supported by this lifecycle"
         ))
     }
+    /// The exact config the running core was started from, when this process
+    /// started it — the recorded running build a refresh verdict compares
+    /// against, so an unapplied replacement retries on the next refresh.
+    async fn running_config(&self) -> Option<kasumi_core::core_config::CoreConfig> {
+        None
+    }
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

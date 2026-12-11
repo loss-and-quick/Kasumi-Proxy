@@ -542,10 +542,16 @@ fn build_with_tune(
     built: Result<CoreConfig, String>,
 ) -> Result<CoreConfig, CommandError> {
     // Same host-aware collision check readiness runs (PAC only where the host
-    // runs it), before anything is written or the running core is stopped.
+    // runs it), against the resolved launch's actual listener set: sing-box
+    // binds SOCKS+HTTP as one mixed listener, Xray binds them separately.
+    // Before anything is written or the running core is stopped.
+    let mixed = matches!(
+        built.as_ref().map(|b| b.engine()),
+        Ok(kasumi_core::enums::CoreEngine::SingBox)
+    );
     if let Some(collision) = state
         .settings
-        .port_collision(platform.host_traits().proxy_modes)
+        .port_collision_for(platform.host_traits().proxy_modes, mixed)
     {
         return Err(err(collision.to_string()));
     }

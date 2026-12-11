@@ -302,6 +302,12 @@ impl Service {
     /// no profile: its probe verdict must not be attributed to whatever profile
     /// the saved selection happens to name instead.
     pub(super) async fn probed_profile(&self) -> Option<String> {
+        // A start in flight publishes its root first: probes reaching the
+        // starting core attribute to it (a group names no profile), never to
+        // whatever profile the saved selection currently names.
+        if let Some(starting) = self.starting_root.lock().await.clone() {
+            return starting.profile_id().map(str::to_owned);
+        }
         let running = self.running_config.lock().unwrap().clone();
         match &running {
             Some(path) => path.profile_id().map(str::to_owned),

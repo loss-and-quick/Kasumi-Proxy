@@ -158,6 +158,10 @@ impl Service {
             Some(&self.state_write),
         )
         .await?;
+        // Publish the starting root before any teardown/bring-up await: a
+        // probe reaching the starting core must attribute to this root, not
+        // fall back to whatever profile the saved selection names meanwhile.
+        *self.starting_root.lock().await = Some(root.clone());
         {
             let mut blocked = self.os_proxy_blocked.lock().await;
             *blocked = true;
@@ -182,6 +186,7 @@ impl Service {
             // Teardown failed: the live config still holds the previous
             // generation; drop the staged replacement untouched.
             discard_staged_config(&*self.platform, &staged).await;
+            *self.starting_root.lock().await = None;
             return Err(err(e.to_string()));
         }
         // Nothing runs until the new start lands, so nothing can be stale:
@@ -193,6 +198,17 @@ impl Service {
         // error), while a post-rename sync failure is a logged warning.
         if let Err(e) = install_staged_config(&*self.platform, &staged).await {
             ks_error!(AREA, "{verb} failed to install staged config: {e}");
+            // Terminal for this attempt: the old core is already down, so
+            // finalize the platform record as stopped and publish that,
+            // preserving the install error for the caller.
+            *self.starting_root.lock().await = None;
+            if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "finalize stop after install failure failed: {stop_err}"
+                );
+            }
+            self.emit_status().await;
             return Err(e);
         }
 
@@ -219,6 +235,7 @@ impl Service {
             }
             drop(blocked);
             self.note_data_path_stopped();
+            *self.starting_root.lock().await = None;
             // A typed cause survives the platform boundary: the code is what
             // tells a retrying caller this was the document, not the start.
             return Err(match e.downcast::<StateReadError>() {
@@ -241,6 +258,7 @@ impl Service {
             // profile saved in the meantime. Validity below still publishes
             // under the same lock, so no live action can overwrite it.
             self.note_data_path_started(built, root);
+            *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
                 Err(e) => {
@@ -561,6 +579,13 @@ impl LifecycleControl for Service {
     }
     async fn running_group_id(&self) -> Option<String> {
         Service::running_group_id(self)
+    }
+    async fn running_config(&self) -> Option<CoreConfig> {
+        self.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.config.clone())
     }
     async fn restart_group(&self, group_id: &str) -> Result<(), String> {
         let result = self

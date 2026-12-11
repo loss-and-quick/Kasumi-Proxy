@@ -131,9 +131,8 @@ fn begin_readiness(
     unavailable: &[Protocol],
 ) -> (ReadinessRoot, ReadinessCheck) {
     let mut issues = Vec::new();
-    if let Some(c) = state.settings.port_collision(supports_proxy_modes) {
-        issues.push(ReadinessIssue::PortCollision(c));
-    }
+    // Port collisions are checked against the resolved launch's listener set
+    // below (sing-box mixes SOCKS+HTTP on one listener; Xray binds both).
     // A group active target is never silently read as "no active profile".
     if profile_id.is_none_or(|s| s.is_empty())
         && let Some(crate::proxy_group::ActiveTarget::ProxyGroup { id }) = &state.active_target
@@ -152,6 +151,12 @@ fn begin_readiness(
             );
         };
         let engine = group.engine;
+        if let Some(c) = state.settings.port_collision_for(
+            supports_proxy_modes,
+            engine == crate::enums::CoreEngine::SingBox,
+        ) {
+            issues.push(ReadinessIssue::PortCollision(c));
+        }
         let rules = if state.settings.routing_mode == crate::state::RoutingMode::Rules {
             crate::route::resolve_default_route(state)
         } else {
@@ -196,8 +201,11 @@ fn begin_readiness(
             },
         );
     }
+    // Mirror the state builder's root selection: an explicit override wins,
+    // then the typed active Profile target, then the legacy active_id.
     let id = profile_id
         .filter(|s| !s.is_empty())
+        .or_else(|| state.active_target.as_ref().and_then(|t| t.profile_id()))
         .or(state.active_id.as_deref());
     let Some(id) = id else {
         return (
@@ -227,6 +235,12 @@ fn begin_readiness(
             None
         }
     };
+    if let Some(c) = state.settings.port_collision_for(
+        supports_proxy_modes,
+        engine == Some(crate::enums::CoreEngine::SingBox),
+    ) {
+        issues.push(ReadinessIssue::PortCollision(c));
+    }
 
     // Reachable group members join the unavailable-protocol check below:
     // a rule-referenced group dials through its members' protocols too.

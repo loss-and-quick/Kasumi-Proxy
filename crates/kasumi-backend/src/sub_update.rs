@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use kasumi_core::contract::SubAppliedEvent;
 use kasumi_core::core_config::{
-    active_config_changed, build_core_config_for_group, build_core_config_for_state,
+    CoreConfig, active_config_changed, build_core_config_for_group, build_core_config_for_state,
 };
 use kasumi_core::data_path_plan::HostTraits;
 use kasumi_core::import_input::{is_encrypted_url, subscription_fetch_url};
@@ -996,7 +996,14 @@ async fn apply(
         if !still_active {
             RefreshAction::Nothing
         } else {
-            match group_refresh_verdict(&current, &next, &group_id, platform.host_traits()) {
+            match group_refresh_verdict(
+                &current,
+                &next,
+                &group_id,
+                platform.host_traits(),
+                &refreshed,
+                lifecycle.running_config().await.as_ref(),
+            ) {
                 GroupRefreshVerdict::Changed => RefreshAction::RestartGroup(group_id),
                 GroupRefreshVerdict::Unchanged => RefreshAction::Nothing,
                 GroupRefreshVerdict::ReplacementInvalid(error) => {
@@ -1041,17 +1048,12 @@ async fn apply(
                     .iter()
                     .find(|p| p.meta().id == running_id)
                     .map(|running| {
-                        let mut gids: Vec<String> = Vec::new();
-                        for rule in kasumi_core::route::resolve_route(&current, running) {
-                            if let Some(gid) = rule.route_target().group_id()
-                                && !gids.iter().any(|g| g == gid)
-                            {
-                                gids.push(gid.to_string());
-                            }
-                        }
-                        gids.iter().any(|gid| {
-                            lost_required_hop(&current, &next, gid) || has_dangling_hop(&next, gid)
-                        })
+                        profile_reachable_group_ids(&current, running)
+                            .iter()
+                            .any(|gid| {
+                                lost_required_hop(&current, &next, gid, &refreshed)
+                                    || has_dangling_hop(&next, gid)
+                            })
                     })
                     .unwrap_or(false);
                 if lost_hop {
@@ -1069,6 +1071,7 @@ async fn apply(
                         &next,
                         next_id.as_deref(),
                         platform.host_traits(),
+                        &refreshed,
                     )
                 {
                     match next_id {
@@ -1107,6 +1110,7 @@ fn config_changed(
     next: &AppState,
     next_id: Option<&str>,
     host: HostTraits,
+    refreshed: &HashMap<String, Option<String>>,
 ) -> bool {
     let old = prev.profiles.iter().find(|p| p.meta().id == prev_id);
     let new = next_id.and_then(|id| next.profiles.iter().find(|p| p.meta().id == id));
@@ -1116,21 +1120,12 @@ fn config_changed(
     // Same lost-hop protection as the group-root verdict, for groups this
     // profile's rules target: report unchanged (no restart; reconciliation
     // flags the replacement pending) instead of rebuilding without the hop.
-    if let Some(old_profile) = old {
-        let mut group_ids: Vec<String> = Vec::new();
-        for rule in kasumi_core::route::resolve_route(prev, old_profile) {
-            if let Some(gid) = rule.route_target().group_id()
-                && !group_ids.iter().any(|g| g == gid)
-            {
-                group_ids.push(gid.to_string());
-            }
-        }
-        if group_ids
+    if let Some(old_profile) = old
+        && profile_reachable_group_ids(prev, old_profile)
             .iter()
-            .any(|gid| lost_required_hop(prev, next, gid))
-        {
-            return false;
-        }
+            .any(|gid| lost_required_hop(prev, next, gid, refreshed) || has_dangling_hop(next, gid))
+    {
+        return false;
     }
     // State-aware builds so reachable proxy groups compile the same way the
     // launch path builds them; an unchanged group config must not churn.
@@ -1163,12 +1158,51 @@ enum GroupRefreshVerdict {
 /// its next counterpart (same id, else same identity) and comparing `via`
 /// presence; a member that vanished entirely is a legitimate change, not a
 /// lost hop.
-fn lost_required_hop(prev: &AppState, next: &AppState, group_id: &str) -> bool {
+fn lost_required_hop(
+    prev: &AppState,
+    next: &AppState,
+    group_id: &str,
+    refreshed: &HashMap<String, Option<String>>,
+) -> bool {
     let Some(group) = prev.proxy_groups.iter().find(|g| g.id == group_id) else {
         return false;
     };
     let Ok(resolved) = kasumi_core::proxy_group::resolve_proxy_group_members(prev, group) else {
         return false;
+    };
+    // Counterparts are located through the refresh mapping first (a member
+    // re-created under a new id maps old -> new; a member the refresh dropped
+    // maps to None and is a legitimate removal, not a lost hop). Only when
+    // the mapping is silent does the same-id / identity search apply, and
+    // identity matches are restricted to the group's own next members so an
+    // unrelated standalone profile can never stand in as the counterpart.
+    let next_group = next.proxy_groups.iter().find(|g| g.id == group_id);
+    let next_member_ids: std::collections::HashSet<String> = next_group
+        .and_then(|g| kasumi_core::proxy_group::resolve_proxy_group_members(next, g).ok())
+        .map(|r| {
+            r.members
+                .iter()
+                .filter_map(|m| m.profile_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let counterpart_of = |p_prev: &Profile| -> Option<&Profile> {
+        let pid = p_prev.meta().id.as_str();
+        match refreshed.get(pid) {
+            Some(Some(new_id)) => next.profiles.iter().find(|p| p.meta().id == *new_id),
+            Some(None) => None,
+            None => next
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == pid)
+                .or_else(|| {
+                    let wanted = kasumi_core::proxy_group::ProfileIdentity::from_profile(p_prev);
+                    next.profiles.iter().find(|p| {
+                        next_member_ids.contains(p.meta().id.as_str())
+                            && kasumi_core::proxy_group::ProfileIdentity::from_profile(p) == wanted
+                    })
+                }),
+        }
     };
     let mut reachable: Vec<String> = resolved
         .members
@@ -1193,17 +1227,7 @@ fn lost_required_hop(prev: &AppState, next: &AppState, group_id: &str) -> bool {
         if p_prev.meta().via.is_none() {
             continue;
         }
-        let counterpart = next
-            .profiles
-            .iter()
-            .find(|p| p.meta().id == id)
-            .or_else(|| {
-                let wanted = kasumi_core::proxy_group::ProfileIdentity::from_profile(p_prev);
-                next.profiles
-                    .iter()
-                    .find(|p| kasumi_core::proxy_group::ProfileIdentity::from_profile(p) == wanted)
-            });
-        if let Some(n) = counterpart
+        if let Some(n) = counterpart_of(p_prev)
             && n.meta().via.is_none()
         {
             return true;
@@ -1212,11 +1236,6 @@ fn lost_required_hop(prev: &AppState, next: &AppState, group_id: &str) -> bool {
     false
 }
 
-/// Whether `state` itself carries a dangling required hop for `group_id`:
-/// a reachable member (or one of its chain hops) whose `via` names a profile
-/// that no longer exists. Unlike the diff-based check this survives the
-/// first clearing refresh, because fixup preserves dangling vias on group
-/// members — the condition stays detectable until the hop is repaired.
 fn has_dangling_hop(state: &AppState, group_id: &str) -> bool {
     let Some(group) = state.proxy_groups.iter().find(|g| g.id == group_id) else {
         return false;
@@ -1251,8 +1270,62 @@ fn has_dangling_hop(state: &AppState, group_id: &str) -> bool {
 /// into the same launch).
 fn refresh_guard_groups(next: &AppState, root_group_id: &str) -> Vec<String> {
     let mut ids = vec![root_group_id.to_string()];
-    for rule in kasumi_core::route::resolve_default_route(next) {
-        if let Some(gid) = rule.route_target().group_id()
+    let Some(root_group) = next.proxy_groups.iter().find(|g| g.id == root_group_id) else {
+        return ids;
+    };
+    let rules = if next.settings.routing_mode == kasumi_core::state::RoutingMode::Rules {
+        kasumi_core::route::resolve_default_route(next)
+    } else {
+        Vec::new()
+    };
+    // The compiler's own reachability (active target + enabled renderable
+    // rules for this engine), not flattened rules: disabled or unrenderable
+    // rules must not extend the guard to groups the launch never compiles.
+    if let Ok(plan) = kasumi_core::group_compile::compile_proxy_groups(
+        next,
+        root_group.engine,
+        next.active_target.as_ref(),
+        &rules,
+    ) {
+        for g in &plan.groups {
+            if !ids.contains(&g.id) {
+                ids.push(g.id.clone());
+            }
+        }
+    } else {
+        for rule in &rules {
+            if rule.enabled
+                && let Some(gid) = rule.route_target().group_id()
+                && !ids.iter().any(|g| g == gid)
+            {
+                ids.push(gid.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Groups reachable from `profile`'s route in `state`, by the compiler's own
+/// calculation (falling back to enabled flattened rule targets if the plan
+/// cannot compile against this state).
+fn profile_reachable_group_ids(state: &AppState, profile: &Profile) -> Vec<String> {
+    let rules = kasumi_core::route::resolve_route(state, profile);
+    if let Ok(engine) = kasumi_core::core::resolve_core(profile, &state.settings, &state.profiles)
+        && let Ok(plan) = kasumi_core::group_compile::compile_proxy_groups(
+            state,
+            engine,
+            Some(&kasumi_core::proxy_group::ActiveTarget::profile(
+                profile.meta().id.clone(),
+            )),
+            &rules,
+        )
+    {
+        return plan.groups.iter().map(|g| g.id.clone()).collect();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for rule in &rules {
+        if rule.enabled
+            && let Some(gid) = rule.route_target().group_id()
             && !ids.iter().any(|g| g == gid)
         {
             ids.push(gid.to_string());
@@ -1266,13 +1339,15 @@ fn group_refresh_verdict(
     next: &AppState,
     group_id: &str,
     host: HostTraits,
+    refreshed: &HashMap<String, Option<String>>,
+    running: Option<&CoreConfig>,
 ) -> GroupRefreshVerdict {
     // The root group and every default-route group compiled into the same
     // launch must keep their required hops — whether this refresh removed
     // one (diff) or an earlier one already did (dangling in `next` itself).
     if refresh_guard_groups(next, group_id)
         .iter()
-        .any(|gid| lost_required_hop(prev, next, gid) || has_dangling_hop(next, gid))
+        .any(|gid| lost_required_hop(prev, next, gid, refreshed) || has_dangling_hop(next, gid))
     {
         return GroupRefreshVerdict::ReplacementInvalid(format!(
             "proxy group \"{group_id}\" member lost a required chain hop"
@@ -1282,6 +1357,18 @@ fn group_refresh_verdict(
         Ok(cfg) => cfg,
         Err(e) => return GroupRefreshVerdict::ReplacementInvalid(e),
     };
+    // Compare against the recorded running build when there is one: if a
+    // previous refresh saved this replacement but its restart never applied,
+    // prev and next already agree while the running core still differs —
+    // that is Changed (retry), not Unchanged. After a successful restart
+    // the running build equals next's, so an identical fetch stays Unchanged.
+    if let Some(running) = running {
+        return if active_config_changed(running, &next_cfg) {
+            GroupRefreshVerdict::Changed
+        } else {
+            GroupRefreshVerdict::Unchanged
+        };
+    }
     match build_core_config_for_group(prev, group_id, "", host) {
         Ok(prev_cfg) if !active_config_changed(&prev_cfg, &next_cfg) => {
             GroupRefreshVerdict::Unchanged
@@ -4445,7 +4532,7 @@ mod tests {
         next.profiles.retain(|p| p.meta().id != "h");
         next.profiles[0].meta_mut().via = None;
         assert!(matches!(
-            group_refresh_verdict(&prev, &next, "pg1", host),
+            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
         // A later refresh compares against the already-cleared state: the
@@ -4454,13 +4541,20 @@ mod tests {
         dangling.profiles.retain(|p| p.meta().id != "h");
         assert!(has_dangling_hop(&dangling, "pg1"));
         assert!(matches!(
-            group_refresh_verdict(&dangling, &dangling.clone(), "pg1", host),
+            group_refresh_verdict(
+                &dangling,
+                &dangling.clone(),
+                "pg1",
+                host,
+                &HashMap::new(),
+                None
+            ),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
         // Rebinding the hop (via points at a present profile) proceeds.
         let rebound = prev.clone();
         assert!(matches!(
-            group_refresh_verdict(&prev, &rebound, "pg1", host),
+            group_refresh_verdict(&prev, &rebound, "pg1", host, &HashMap::new(), None),
             GroupRefreshVerdict::Unchanged
         ));
         assert!(!has_dangling_hop(&rebound, "pg1"));
@@ -4472,15 +4566,29 @@ mod tests {
             proxy_modes: false,
             app_routing: kasumi_core::data_path_plan::AppRouting::PerProcess,
         };
+        // pg1's member e1 rides hop h1 (kept); pg2's member e2 rides hop h2
+        // (removed by the refresh). Only pg2 loses its hop, so a verdict
+        // invalid result can only come from checking the routed group.
         let mut prev = group_with_hop_state();
-        // A second group targeted by a default-route rule also loses its hop.
+        let mut h2 = sample_vless();
+        h2.meta_mut().id = "h2".into();
+        let mut e2 = sample_vless();
+        e2.meta_mut().id = "e2".into();
+        e2.meta_mut().via = Some("h2".into());
+        prev.profiles.push(h2);
+        prev.profiles.push(e2.clone());
         let mut pg2 = prev.proxy_groups[0].clone();
         pg2.id = "pg2".into();
+        pg2.members = vec![kasumi_core::proxy_group::ProxyGroupMember {
+            key: "k-e2".into(),
+            profile_id: Some("e2".into()),
+            identity: kasumi_core::proxy_group::ProfileIdentity::from_profile(&e2),
+            source_tag: None,
+        }];
+        pg2.selected_member_key = Some("k-e2".into());
         prev.proxy_groups.push(pg2);
-        let mut next = prev.clone();
-        next.profiles.retain(|p| p.meta().id != "h");
-        next.profiles[0].meta_mut().via = None;
-        // Default route rule targeting pg2 (via a block on the default route).
+        prev.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
+        prev.active_target = Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
         let routing_rule = kasumi_core::state::RoutingRule {
             id: "r1".into(),
             remarks: "to pg2".into(),
@@ -4496,6 +4604,7 @@ mod tests {
             package_name: None,
             source_ip: None,
         };
+        let mut next = prev.clone();
         for state in [&mut prev, &mut next] {
             state.rule_blocks = vec![kasumi_core::route::RuleBlock {
                 id: "b1".into(),
@@ -4514,16 +4623,33 @@ mod tests {
                 }];
             }
         }
-        // Root pg1 is untouched in prev->next except the shared hop loss also
-        // affects it; target only pg2's loss by restoring pg1's hop presence:
-        // both groups share member e, so assert via the guard list directly.
+        // Control: with the rule disabled, pg2 is not reachable and the
+        // (unchanged) root verdict is Unchanged.
+        let mut no_rule = prev.clone();
+        no_rule.rule_blocks[0].rules[0].enabled = false;
+        assert!(matches!(
+            group_refresh_verdict(
+                &no_rule,
+                &no_rule.clone(),
+                "pg1",
+                host,
+                &HashMap::new(),
+                None
+            ),
+            GroupRefreshVerdict::Unchanged
+        ));
+        // The refresh removes only h2 (pg2's hop) and clears e2's via.
+        next.profiles.retain(|p| p.meta().id != "h2");
+        if let Some(e2_next) = next.profiles.iter_mut().find(|p| p.meta().id == "e2") {
+            e2_next.meta_mut().via = None;
+        }
         assert!(
             refresh_guard_groups(&next, "pg1")
                 .iter()
                 .any(|g| g == "pg2")
         );
         assert!(matches!(
-            group_refresh_verdict(&prev, &next, "pg1", host),
+            group_refresh_verdict(&prev, &next, "pg1", host, &HashMap::new(), None),
             GroupRefreshVerdict::ReplacementInvalid(_)
         ));
     }

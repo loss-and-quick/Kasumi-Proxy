@@ -1184,7 +1184,7 @@ fn build_config(
             }
         }
     };
-    let po = build_profile_outbounds(profile_root, s, routing_rules, profiles, proxy_groups)?;
+    let mut po = build_profile_outbounds(profile_root, s, routing_rules, profiles, proxy_groups)?;
     let resolve = |tag: &str| -> String {
         if SPECIAL_OUTBOUND_TAGS.contains(&tag) {
             tag.to_string()
@@ -1340,6 +1340,9 @@ fn build_config(
                         if let Some(obj) = dup.as_object_mut() {
                             obj.insert("tag".into(), member.tag.clone().into());
                         }
+                        // Register the clone so the chain pass below attaches
+                        // the active profile's hop to it like any member tag.
+                        po.by_tag.insert(member.tag.clone(), active_pid.to_string());
                         targets.push(dup);
                     }
                 }

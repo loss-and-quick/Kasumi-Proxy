@@ -486,60 +486,75 @@ pub fn compile_proxy_groups(
                 member.tag = format!("ksg:{index:08x}:{}", member.profile_id);
             }
         }
-        // A profile id inside the reserved namespace could collide with a
-        // generated member tag (or be prefix-matched by one); reject it only
-        // when this config actually emits member tags — an unrelated profile
-        // that never becomes an outbound cannot collide with anything.
+        // Only tags the builder actually emits can collide: check emitted
+        // tags after the rule-target/member mappings (members ride their
+        // generated tags; the root profile rides `proxy`; disabled rules
+        // emit nothing), and only when this config generates member tags.
         if compiled.iter().any(|g| !g.members.is_empty()) {
-            // Outbounds this config emits: the root profile (if any), every
-            // compiled member, and every hop reachable through their chains.
-            let mut emitted: HashSet<&str> = HashSet::new();
-            if let Some(pid) = active.and_then(|t| t.profile_id()) {
-                emitted.insert(pid);
-            }
             let by_id = crate::chain::index_profiles(state.profiles.iter());
-            let mut queue: Vec<&str> = compiled
+            let generated: HashSet<&str> = compiled
                 .iter()
-                .flat_map(|g| g.members.iter().map(|m| m.profile_id.as_str()))
+                .flat_map(|g| g.members.iter().map(|m| m.tag.as_str()))
+                .collect();
+            let member_tag_of: std::collections::HashMap<&str, &str> = compiled
+                .iter()
+                .flat_map(|g| {
+                    g.members
+                        .iter()
+                        .map(|m| (m.profile_id.as_str(), m.tag.as_str()))
+                })
+                .collect();
+            // (profile id, is-root): the root's own tag is `proxy`, every
+            // other visited profile emits its member tag or its raw id.
+            let mut queue: Vec<(&str, bool)> = compiled
+                .iter()
+                .flat_map(|g| g.members.iter().map(|m| (m.profile_id.as_str(), false)))
                 .collect();
             if let Some(pid) = active.and_then(|t| t.profile_id()) {
-                queue.push(pid);
+                queue.push((pid, true));
             }
-            // Rule-referenced profiles are emitted outbounds too (typed
-            // Profile targets, plus legacy tags naming a stored profile):
-            // their chains ride along via the closure below.
-            for rule in rules {
+            for rule in rules.iter().filter(|r| r.enabled) {
                 match &rule.target {
                     Some(RouteTarget::Profile { id }) => {
                         if by_id.contains_key(id.as_str()) {
-                            queue.push(id.as_str());
+                            queue.push((id.as_str(), false));
                         }
                     }
                     Some(_) => {}
                     None => {
                         let tag = rule.outbound_tag.trim();
                         if by_id.contains_key(tag) {
-                            queue.push(tag);
+                            queue.push((tag, false));
                         }
                     }
                 }
             }
-            while let Some(pid) = queue.pop() {
-                if !emitted.insert(pid) {
+            let mut visited: HashSet<&str> = HashSet::new();
+            while let Some((pid, is_root)) = queue.pop() {
+                if !visited.insert(pid) {
                     continue;
+                }
+                let emitted_tag = if is_root {
+                    "proxy"
+                } else if let Some(tag) = member_tag_of.get(pid) {
+                    tag
+                } else {
+                    pid
+                };
+                if emitted_tag.starts_with(XRAY_MEMBER_TAG_PREFIX)
+                    && !generated.contains(emitted_tag)
+                {
+                    return Err(GroupBuildError::TagCollision {
+                        tag: emitted_tag.to_string(),
+                        reason:
+                            "emitted outbound tag uses the reserved proxy-group member tag prefix"
+                                .into(),
+                    });
                 }
                 if let Some(profile) = by_id.get(pid)
                     && let Some(via) = profile.meta().via.as_deref()
                 {
-                    queue.push(via);
-                }
-            }
-            for pid in &emitted {
-                if pid.starts_with(XRAY_MEMBER_TAG_PREFIX) {
-                    return Err(GroupBuildError::TagCollision {
-                        tag: (*pid).to_string(),
-                        reason: "profile id uses the reserved proxy-group member tag prefix".into(),
-                    });
+                    queue.push((via, false));
                 }
             }
         }
@@ -591,6 +606,48 @@ pub fn compile_proxy_groups(
                             reason: format!(
                                 "chain hop of proxy group \"{}\" member \"{}\" collides with a special outbound",
                                 group.id, member.profile_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Rule-target and root profile chains emit hops under their raw ids too:
+    // a hop literally named with a reserved tag (above all `proxy`, the sing-box
+    // root alias) would silently merge with the built-in outbound on either
+    // engine. Reject only colliding hops; unrelated chains stay untouched.
+    {
+        let mut seeds: Vec<&str> = Vec::new();
+        if let Some(pid) = active.and_then(|t| t.profile_id()) {
+            seeds.push(pid);
+        }
+        for rule in rules.iter().filter(|r| r.enabled) {
+            match &rule.target {
+                Some(RouteTarget::Profile { id }) => {
+                    if by_id.contains_key(id.as_str()) {
+                        seeds.push(id.as_str());
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let tag = rule.outbound_tag.trim();
+                    if by_id.contains_key(tag) {
+                        seeds.push(tag);
+                    }
+                }
+            }
+        }
+        for pid in seeds {
+            if let Some(&seed_profile) = by_id.get(pid)
+                && let Ok(hops) = crate::chain::hops_indexed(seed_profile, &by_id)
+            {
+                for hop in hops {
+                    if SPECIAL_TAGS.contains(&hop.meta().id.as_str()) {
+                        return Err(GroupBuildError::TagCollision {
+                            tag: hop.meta().id.clone(),
+                            reason: format!(
+                                "chain hop of profile \"{pid}\" collides with a special outbound"
                             ),
                         });
                     }
