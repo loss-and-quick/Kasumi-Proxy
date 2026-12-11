@@ -1843,8 +1843,7 @@ pub fn build_singbox_config_rooted(
                     let idle_secs = interval
                         .as_secs()
                         .saturating_add(60)
-                        .min(9_223_372_036)
-                        .max(1800);
+                        .clamp(1800, 9_223_372_036);
                     json!({
                         "type": "urltest", "tag": group.tag, "outbounds": tags,
                         "url": url, "interval": format!("{}s", interval.as_secs()),
