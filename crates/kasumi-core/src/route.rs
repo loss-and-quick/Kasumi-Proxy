@@ -593,26 +593,16 @@ pub fn portable_outbound(tag: &str) -> String {
 
 /// Whether sharing the route turns some profile outbound into the proxy.
 pub fn route_names_profiles(route: &Route, blocks: &[RuleBlock]) -> bool {
-    let final_tag = route.final_outbound.trim();
-    let final_tag = if final_tag.is_empty() {
-        PROXY_OUTBOUND
-    } else {
-        final_tag
-    };
-    if !is_special_outbound(final_tag) {
+    // By destination variant, not legacy tag: a typed Profile named `direct`
+    // still exports to the proxy, while genuine Direct/Block stay exempt.
+    if !route.final_target_value().is_special() {
         return true;
     }
     route.blocks.iter().any(|r_ref| {
         blocks
             .iter()
             .find(|b| b.id == r_ref.block_id)
-            .map(|b| {
-                b.rules.iter().any(|r| {
-                    let tag = r.outbound_tag.trim();
-                    let tag = if tag.is_empty() { PROXY_OUTBOUND } else { tag };
-                    !is_special_outbound(tag)
-                })
-            })
+            .map(|b| b.rules.iter().any(|r| !r.route_target().is_special()))
             .unwrap_or(false)
     })
 }
@@ -807,14 +797,25 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
             }
             Some(_) => {}
             None => {
-                if let Some(next) = refreshed(&route.final_outbound) {
-                    route.final_outbound = next;
-                } else {
-                    route.final_outbound = PROXY_OUTBOUND.into();
-                }
-                let derived = RouteTarget::from_legacy_tag(&route.final_outbound);
-                if derived.is_group() {
-                    route.final_target = Some(derived);
+                // Classify the ORIGINAL destination before remapping: a legacy
+                // profile destination stays a typed Profile after the remap,
+                // instead of being re-decoded from its new id.
+                match RouteTarget::from_legacy_tag(&route.final_outbound) {
+                    RouteTarget::Profile { id } => {
+                        route.final_outbound =
+                            refreshed(&id).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    }
+                    _ => {
+                        if let Some(next) = refreshed(&route.final_outbound) {
+                            route.final_outbound = next;
+                        } else {
+                            route.final_outbound = PROXY_OUTBOUND.into();
+                        }
+                        let derived = RouteTarget::from_legacy_tag(&route.final_outbound);
+                        if derived.is_group() {
+                            route.final_target = Some(derived);
+                        }
+                    }
                 }
             }
         }
@@ -834,13 +835,21 @@ pub fn repoint_profile_ids(state: &mut AppState, refreshed: &dyn Fn(&str) -> Opt
             }
             Some(_) => {}
             None => {
-                // A rule whose profile is gone falls back to the proxy, as the
-                // builders already treat a missing profile.
-                rule.outbound_tag =
-                    refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
-                let derived = RouteTarget::from_legacy_tag(&rule.outbound_tag);
-                if derived.is_group() {
-                    rule.target = Some(derived);
+                // Classify the ORIGINAL destination before remapping (as for
+                // routes above); a rule whose profile is gone falls back to
+                // the proxy, as the builders already treat a missing profile.
+                match RouteTarget::from_legacy_tag(&rule.outbound_tag) {
+                    RouteTarget::Profile { id } => {
+                        rule.outbound_tag = refreshed(&id).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                    }
+                    _ => {
+                        rule.outbound_tag =
+                            refreshed(&rule.outbound_tag).unwrap_or_else(|| PROXY_OUTBOUND.into());
+                        let derived = RouteTarget::from_legacy_tag(&rule.outbound_tag);
+                        if derived.is_group() {
+                            rule.target = Some(derived);
+                        }
+                    }
                 }
             }
         }

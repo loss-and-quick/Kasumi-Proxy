@@ -48,9 +48,9 @@ pub fn build_core_config(
 ) -> Result<CoreConfig, String> {
     // Structured rules are only consumed in Rules mode; saved group rules
     // must not fail Global/Custom builds that never read them, nor the
-    // Custom-profile raw path (which returns its config untouched).
+    // user-Custom raw path (provider-origin Customs still validate rules).
     if settings.routing_mode == crate::state::RoutingMode::Rules
-        && !matches!(profile, Profile::Custom(_))
+        && !matches!(profile, Profile::Custom(c) if c.origin == crate::profile::CustomOrigin::User)
     {
         crate::proxy_group::ensure_no_group_targets(routing_rules)?;
     }

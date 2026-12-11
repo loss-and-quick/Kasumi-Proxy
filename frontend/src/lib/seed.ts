@@ -624,6 +624,7 @@ export function seedAppState(): AppState {
     assetFiles: [],
     settings: SETTINGS_SEED,
     activeId: PROFILES_SEED[0].meta.id,
+    activeTarget: { kind: "profile", id: PROFILES_SEED[0].meta.id },
     version: __MODULE_VERSION__,
   };
 }

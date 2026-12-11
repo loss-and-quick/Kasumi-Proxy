@@ -1125,11 +1125,22 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
                     // unresolved restore data until the resolver can match
                     // them (a Manual selection naming a suffixed twin key
                     // would otherwise dangle once the profile returns alone).
+                    // Only genuinely unresolved members (their profiles are not
+                    // in state at all) are preserved: a live profile that left
+                    // the subscription is dropped by this resolution, and
+                    // preserving it would keep stale membership alive across
+                    // repeated fixups.
+                    let all_unresolved = group.members.iter().all(|m| {
+                        m.profile_id
+                            .as_ref()
+                            .is_none_or(|id| !state.profiles.iter().any(|p| p.meta().id == *id))
+                    });
                     let preserve_unfetched = matches!(
                         &group.membership,
                         ProxyGroupMembership::Subscription { sub_id, .. }
                         if !group.members.is_empty()
                             && outcome.members.is_empty()
+                            && all_unresolved
                             && !state.profiles.iter().any(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
                     );
                     if !preserve_unfetched {
