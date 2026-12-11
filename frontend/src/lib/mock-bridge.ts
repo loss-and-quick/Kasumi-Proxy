@@ -243,9 +243,12 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      const activeId = state.activeId ?? serviceState.runningId;
+      // Restart runs the saved profile selection (or the running profile when
+      // a group is selected) without persisting it: simStart must not write a
+      // profile target over a saved group selection.
+      const runningId = state.activeId ?? serviceState.runningId;
       await simStop();
-      return activeId ? simStart(activeId) : cloneServiceStatus();
+      return runningId ? simStart(runningId, { persistSelection: false }) : cloneServiceStatus();
     });
   },
 
