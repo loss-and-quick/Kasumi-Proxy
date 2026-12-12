@@ -58,6 +58,8 @@ struct RecordingPlatform {
     fail_sync_dir: AtomicBool,
     /// An error the platform state probe reports, when set.
     state_error: StdMutex<Option<String>>,
+    /// Protocols `unavailable_protocols` reports; none unless a test sets them.
+    unavailable: StdMutex<&'static [kasumi_core::profile::Protocol]>,
 }
 
 impl RecordingPlatform {
@@ -101,6 +103,7 @@ impl RecordingPlatform {
                 fail_os_proxy: AtomicBool::new(false),
                 fail_sync_dir: AtomicBool::new(false),
                 state_error: StdMutex::new(None),
+                unavailable: StdMutex::new(&[]),
             }),
             dir,
         )
@@ -120,6 +123,9 @@ impl Platform for RecordingPlatform {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
         }
+    }
+    fn unavailable_protocols(&self) -> &'static [kasumi_core::profile::Protocol] {
+        *self.unavailable.lock().unwrap()
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
@@ -1501,6 +1507,114 @@ async fn pending_restart_diffs_a_running_group_root() {
         .unwrap();
     set_settings(&svc, |s| s.fragment = false).await;
     assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn a_restart_into_an_unavailable_rule_group_member_leaves_the_core_untouched() {
+    use kasumi_core::proxy_group::{
+        ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+        ProxyGroupOrigin, RouteTarget,
+    };
+    use kasumi_core::route::{RouteBlockRef, RuleBlock};
+    use kasumi_core::state::{RoutingMode, RoutingRule};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let mut root_profile =
+        kasumi_core::share::parse_share_link("tuic://u:pw@t.example:443?sni=t.example#Root", None)
+            .unwrap();
+    root_profile.meta_mut().id = "root".into();
+    let mut state = default_app_state();
+    state.profiles = vec![root_profile];
+    state.active_id = Some("root".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    // The saved state now routes to a group whose only member this platform
+    // cannot run (the Android/Naive shape): the replacement build must
+    // refuse before any teardown, judged candidate included.
+    *platform.unavailable.lock().unwrap() = &[kasumi_core::profile::Protocol::Naive];
+    let mut naive =
+        kasumi_core::share::parse_share_link("naive+https://u:p@n.example:443#NaiveNode", None)
+            .unwrap();
+    naive.meta_mut().id = "naive-member".into();
+    let mut changed = state.clone();
+    changed.profiles.push(naive.clone());
+    changed.proxy_groups = vec![ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine: CoreEngine::SingBox,
+        origin: ProxyGroupOrigin::User,
+        mode: ProxyGroupMode::Manual,
+        membership: ProxyGroupMembership::Explicit,
+        members: vec![ProxyGroupMember {
+            key: "k1".into(),
+            profile_id: Some("naive-member".into()),
+            identity: ProfileIdentity::from_profile(&naive),
+            source_tag: None,
+        }],
+        selected_member_key: Some("k1".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    }];
+    changed.settings.routing_mode = RoutingMode::Rules;
+    let mut rule = RoutingRule {
+        id: "r1".into(),
+        remarks: "to group".into(),
+        enabled: true,
+        outbound_tag: String::new(),
+        target: None,
+        domain: Some(vec!["x.example".into()]),
+        ip: None,
+        port: None,
+        network: None,
+        protocol: None,
+        process: None,
+        package_name: None,
+        source_ip: None,
+    };
+    rule.set_route_target(RouteTarget::proxy_group("pg1"));
+    changed.rule_blocks = vec![RuleBlock {
+        id: "b1".into(),
+        name: "block1".into(),
+        rules: vec![rule],
+        source_sub_id: None,
+    }];
+    changed.routes[0].blocks = vec![RouteBlockRef {
+        block_id: "b1".into(),
+        enabled: true,
+    }];
+    crate::state::seed_app_state(&*platform, &changed)
+        .await
+        .unwrap();
+
+    platform.calls.lock().unwrap().clear();
+    let err = svc
+        .dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("Naive isn't available on Android"),
+        "{err}"
+    );
+    // The refusal landed in the build, before bring-up's first visible
+    // effect: no OS-proxy clear, no stop, no start — the working core, its
+    // OS proxy and the running baseline are exactly as they were.
+    assert!(
+        platform.calls.lock().unwrap().is_empty(),
+        "{:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert!(platform.running.load(Ordering::SeqCst));
+    assert_eq!(
+        svc.running_config.lock().unwrap().clone().unwrap().root,
+        kasumi_core::proxy_group::ActiveTarget::profile("root")
+    );
 }
 
 #[tokio::test]

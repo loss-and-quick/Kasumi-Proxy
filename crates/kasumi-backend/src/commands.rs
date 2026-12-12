@@ -504,23 +504,27 @@ pub(crate) fn build_root_config(
             kasumi_core::readiness::refuse_unavailable(profile, profiles, unavailable)
                 .map_err(err)?;
         }
-        ActiveTarget::ProxyGroup { id } => {
-            // A group dials through its reachable members: refuse an
-            // unavailable member protocol (and its chain hops) at build time
-            // rather than as a core that dies on startup. Unreachable groups
-            // are not compiled, so their members are never consulted.
-            if !unavailable.is_empty() {
-                let members = kasumi_core::core_config::reachable_group_member_profiles(
-                    state,
-                    None,
-                    Some(id),
-                )
+        ActiveTarget::ProxyGroup { .. } => {}
+    }
+    // Both roots dial through every reachable group member — a group root's
+    // own members, or the groups a profile root's rules target: refuse an
+    // unavailable member protocol (and its chain hops) at build time rather
+    // than as a core that dies on startup. Unreachable groups are not
+    // compiled, so their members are never consulted.
+    if !unavailable.is_empty() {
+        let (profile_override, forced_group) = match root {
+            ActiveTarget::Profile { id } => (Some(id.as_str()), None),
+            ActiveTarget::ProxyGroup { id } => (None, Some(id.as_str())),
+        };
+        let members = kasumi_core::core_config::reachable_group_member_profiles(
+            state,
+            profile_override,
+            forced_group,
+        )
+        .map_err(err)?;
+        for member in &members {
+            kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable)
                 .map_err(err)?;
-                for member in &members {
-                    kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable)
-                        .map_err(err)?;
-                }
-            }
         }
     }
     let srs_dir = paths.srs_dir.to_str().unwrap_or("");
@@ -1936,6 +1940,101 @@ mod tests {
             panic!()
         };
         assert!(cfg.contains("group:pg1"), "{cfg}");
+    }
+
+    #[test]
+    fn a_profile_root_refuses_an_unavailable_member_of_its_rule_group() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        use kasumi_core::route::{RouteBlockRef, RuleBlock};
+        use kasumi_core::state::RoutingMode;
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[Protocol::Naive]);
+        let mut root_profile = kasumi_core::share::parse_share_link(
+            "tuic://u:pw@t.example:443?sni=t.example#Root",
+            None,
+        )
+        .unwrap();
+        root_profile.meta_mut().id = "root".into();
+        let root_id = root_profile.meta().id.clone();
+        let mut naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
+        naive.meta_mut().id = "naive-member".into();
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("naive-member".into()),
+                identity: ProfileIdentity::from_profile(&naive),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![root_profile, naive];
+        state.proxy_groups = vec![group];
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(kasumi_core::proxy_group::RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+
+        // The profile root itself runs an available protocol, but its rule
+        // reaches a group whose member this platform cannot run: the build
+        // (and with it the judged candidate a refresh would install) refuses
+        // with the member's reason, before any core is torn down.
+        let root = ActiveTarget::profile(root_id);
+        let err = build_root_config(&p, &state, &root).unwrap_err();
+        assert!(
+            err.message.contains("Naive isn't available on Android"),
+            "{err}"
+        );
+        let err =
+            crate::lifecycle::build_judged_candidate(&p, &state, root.clone(), 1).unwrap_err();
+        assert!(
+            err.message.contains("Naive isn't available on Android"),
+            "{err}"
+        );
+
+        // The same group stays inert while no rule reaches it: unreachable
+        // groups are never compiled, so their unavailable members refuse
+        // nothing.
+        let mut unrelated = state.clone();
+        unrelated.rule_blocks.clear();
+        unrelated.routes[0].blocks.clear();
+        unrelated.settings.routing_mode = RoutingMode::Global;
+        assert!(build_root_config(&p, &unrelated, &root).is_ok());
     }
 
     const NAIVE_LINK: &str = "naive+https://u:p@n.example:443#Naive";
