@@ -121,8 +121,8 @@ pub mod os {
             })
         }
 
-        fn attrs_ptr(&self) -> *mut std::ffi::c_void {
-            &self.attrs as *const _ as *mut std::ffi::c_void
+        fn attrs_ptr(&self) -> *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            &self.attrs
         }
     }
 
