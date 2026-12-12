@@ -1066,6 +1066,7 @@ async fn apply(
 }
 
 /// What one committed refresh decided about the running core.
+#[derive(Debug)]
 enum RefreshVerdict {
     Nothing,
     /// The replacement does not build; keep the running core and pend the restart.
@@ -1314,9 +1315,13 @@ async fn judge_refresh(
     let ports_pending_now = running_baseline.as_ref().is_some_and(|baseline| {
         candidate.config.plan.ports != baseline.config.plan.ports
             && match &prev_root {
+                // Previous build fails (e.g. an unresolved member from a bad
+                // refresh): previous ports cannot be established, so retain
+                // deferral rather than inferring authorization from the
+                // failure and installing the unstarted ports edit.
                 Some(root) => crate::commands::build_root_config(platform, prev, root)
                     .map(|prev_cfg| prev_cfg.plan.ports == candidate.config.plan.ports)
-                    .unwrap_or(false),
+                    .unwrap_or(true),
                 None => true,
             }
     });
@@ -4486,6 +4491,66 @@ mod tests {
                 .any(|c| c.starts_with("restart:") || c == "stop"),
             "{:?}",
             lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_ports_stay_deferred_when_the_previous_group_cannot_build() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let baseline = baseline_group_for(&p, &seeded).await;
+        let lc = RecordingLifecycle::new()
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+
+        // Previous saved state: an unstarted SOCKS edit (21080) plus an
+        // unresolved member (a prior bad refresh dropped its profile), so
+        // the previous group build fails. Next state restores the member.
+        let mut prev = seeded.clone();
+        prev.settings.local_socks_port = Some(21080);
+        // Unresolved member: dangling id AND an identity matching nothing,
+        // so the previous group build fails (a dangling id alone would be
+        // re-resolved from the stored identity snapshot).
+        let mut bogus = crate::testutil::vless_at(9999);
+        bogus.meta_mut().id = "ghost".into();
+        bogus.meta_mut().sub_id = Some("s1".into());
+        prev.proxy_groups[0].members[0].profile_id = Some("ghost".into());
+        prev.proxy_groups[0].members[0].identity =
+            kasumi_core::proxy_group::ProfileIdentity::from_profile(&bogus);
+        let mut next = prev.clone();
+        next.proxy_groups[0].members[0].profile_id = Some("m1".into());
+        next.proxy_groups[0].members[0].identity =
+            seeded.proxy_groups[0].members[0].identity.clone();
+
+        let candidate = crate::lifecycle::build_judged_candidate(
+            &p,
+            &next,
+            ActiveTarget::proxy_group("pg1"),
+            9,
+        );
+        assert!(candidate.is_ok(), "candidate builds: {candidate:?}");
+        let prev_build =
+            crate::commands::build_root_config(&p, &prev, &ActiveTarget::proxy_group("pg1"));
+        assert!(
+            prev_build.is_err(),
+            "previous group build fails: {prev_build:?}"
+        );
+        let verdict = judge_refresh(&p, &lc, &prev, &next, &Default::default(), 9).await;
+        assert!(
+            matches!(verdict, RefreshVerdict::Nothing),
+            "deferred, not installed: {verdict:?}"
+        );
+        assert!(
+            lc.installed.lock().unwrap().is_empty(),
+            "nothing installs while the ports edit is unproven"
+        );
+        let record = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .expect("candidate recorded for the deferred verdict");
+        assert!(
+            record.deferred_ports,
+            "the unstarted ports edit stays deferred when the previous build fails"
         );
     }
 
