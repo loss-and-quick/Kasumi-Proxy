@@ -221,6 +221,18 @@ impl Service {
     /// safety restart from saved state); ordinary uplink changes pass false
     /// and never authorize a deferred candidate.
     pub(super) async fn restart_if_up_locked(&self, authorize_deferred: bool) -> bool {
+        if !authorize_deferred
+            && !self.data_path_up_or_coming().await
+            && matches!(self.cached_state_shell().await, Ok(Some(state)) if !state.settings.auto_start)
+        {
+            // Ordinary uplink retry with nothing running and autoStart off:
+            // recovery must not launch a stopped core here (boot recovery
+            // skipped it for the same reason, and maybe_auto_start applies
+            // the same policy). The record stays for an explicit start or
+            // the resume path. Returning false lets the caller fall through
+            // to that policy check instead of treating recovery as handled.
+            return false;
+        }
         // A judged refresh artifact on record is recovered first, exactly as
         // recorded — never retried as a bare Restart(None) onto whatever is
         // saved now (which would also clear the record as a manual start).

@@ -4024,3 +4024,48 @@ async fn an_uplink_repin_does_not_authorize_a_deferred_record() {
         .expect("deferred record retained after the uplink change");
     assert!(record.deferred_ports);
 }
+
+#[tokio::test]
+async fn an_uplink_retry_respects_auto_start_off_for_a_stopped_core() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    // autoStart off, saved at the revision the artifact will be built at.
+    let mut off = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    off.settings.auto_start = false;
+    crate::state::seed_app_state(&*platform, &off)
+        .await
+        .unwrap();
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let handled = {
+        let _g = svc.serialize.lock().await;
+        svc.restart_if_up_locked(false).await
+    };
+    assert!(!handled, "falls through to the auto-start policy check");
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "uplink retry must not launch a stopped core when autoStart is off: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_some(),
+        "the retry record is preserved when startup is disabled"
+    );
+}
