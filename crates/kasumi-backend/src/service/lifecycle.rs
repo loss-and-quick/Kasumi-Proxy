@@ -30,7 +30,7 @@ pub(super) enum LifecycleCmd {
 }
 
 /// What a running data path was started from: the exact build and the typed
-/// root it dials (a profile today; the root type already carries a group).
+/// root it dials (a profile, or a proxy group).
 #[derive(Debug, Clone)]
 pub(super) struct RunningPath {
     pub config: CoreConfig,
@@ -119,12 +119,12 @@ impl Service {
                 // install happens inside bring_up only after the old core
                 // stopped, so a failed stop never leaves a new config beside
                 // the still-running old core.
-                let (built, profile_id) =
+                let (built, root) =
                     build_config_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
                         .await?;
                 ks_info!(
                     AREA,
-                    "{verb}: profile={profile_id} mode={:?} engine={:?}",
+                    "{verb}: root={root:?} mode={:?} engine={:?}",
                     built.plan.mode,
                     built.plan.engine,
                 );
@@ -140,7 +140,6 @@ impl Service {
                 }
                 let cfg_text =
                     serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
-                let root = ActiveTarget::profile(profile_id);
                 let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
@@ -708,29 +707,33 @@ impl Service {
         let running = self.running_config.lock().unwrap().clone()?;
         // Any decision we make here supersedes a previously produced live-proxy action.
         let generation = self.os_proxy_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(active_id) = state.active_id.as_deref() else {
+        // The desired root is the state's typed active target — a proxy
+        // group included; the legacy profile id is the fallback for a state
+        // whose typed field was never materialized. No target at all leaves
+        // the running core stale.
+        let Some(desired_root) = desired_root(state) else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return None;
         };
-        // A state that can't build (e.g. the active profile was just removed or
-        // switched to an unbuildable fallback) still leaves the running core stale
-        // when the running profile is gone or no longer active. A failed build can
-        // also invalidate an already-deferred live proxy action (generation bumped,
-        // action skipped), so keep restart pending rather than silently discarding it.
-        let Ok(next_cfg) = commands::build_profile_config(&*self.platform, state, active_id) else {
+        // A state that can't build (e.g. the active profile was just removed,
+        // switched to an unbuildable fallback, or its group no longer builds)
+        // still leaves the running core stale. The build failure never stops
+        // the working core: pending restart is the whole consequence. A failed
+        // build can also invalidate an already-deferred live proxy action
+        // (generation bumped, action skipped), so keep restart pending rather
+        // than silently discarding it.
+        let Ok(next_cfg) = commands::build_root_config(&*self.platform, state, &desired_root)
+        else {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
             return None;
         };
         let effect = mutation_effect(&running.config, &next_cfg);
-        if effect != MutationEffect::SetPending(true)
-            && let Some(running_id) = running.profile_id()
-            && running_id != active_id
-        {
-            self.adopt_active_id(running_id, active_id);
+        if effect != MutationEffect::SetPending(true) && running.root != desired_root {
+            self.adopt_root(&running.root, &desired_root);
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
@@ -824,18 +827,31 @@ impl Service {
         self.pending_restart.swap(target, Ordering::SeqCst) != target
     }
 
-    /// The saved active profile builds exactly what runs, under another id: a
-    /// subscription refresh that re-created the profile, or a switch to a
-    /// duplicate. The running core is that profile now, and so is its verdict;
-    /// otherwise the status would wait for a restart that nothing asks for.
-    fn adopt_active_id(&self, running_id: &str, active_id: &str) {
+    /// The saved active target builds exactly what runs, under another root:
+    /// a subscription refresh that re-created the profile, or a switch to a
+    /// duplicate. The running core is that target now, and so is its verdict
+    /// when both roots name a profile; otherwise the status would wait for a
+    /// restart that nothing asks for.
+    fn adopt_root(&self, running_root: &ActiveTarget, desired_root: &ActiveTarget) {
         if let Some(running) = self.running_config.lock().unwrap().as_mut()
-            && running.profile_id() == Some(running_id)
+            && running.root == *running_root
         {
-            running.root = ActiveTarget::profile(active_id);
+            running.root = desired_root.clone();
         }
-        self.reassign_verdict(running_id, active_id);
+        if let (Some(from), Some(to)) = (running_root.profile_id(), desired_root.profile_id()) {
+            self.reassign_verdict(from, to);
+        }
     }
+}
+
+/// The root a saved state selects for its next start: the typed active
+/// target, with the legacy profile id as the fallback for a state whose
+/// typed field was never materialized.
+pub(super) fn desired_root(state: &AppState) -> Option<ActiveTarget> {
+    state
+        .active_target
+        .clone()
+        .or_else(|| state.active_id.clone().map(ActiveTarget::profile))
 }
 
 #[async_trait::async_trait]

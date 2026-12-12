@@ -1117,6 +1117,29 @@ fn recorded_successor_id(
     }
 }
 
+/// The typed successor of a recorded root in the refreshed state. A profile
+/// root resolves through the refresh map / stable identity
+/// (`recorded_successor_id`); a proxy-group root resolves by its stable
+/// group id, which a profile refresh never re-creates, so it either still
+/// names a group in the refreshed state or it does not resolve at all.
+fn recorded_successor_root(
+    prev: &AppState,
+    record: &crate::lifecycle::JudgedRecord,
+    refreshed: &HashMap<String, Option<String>>,
+    next: &AppState,
+) -> Option<ActiveTarget> {
+    match &record.root {
+        ActiveTarget::Profile { .. } => {
+            recorded_successor_id(prev, record, refreshed, next).map(ActiveTarget::profile)
+        }
+        ActiveTarget::ProxyGroup { id } => next
+            .proxy_groups
+            .iter()
+            .any(|g| g.id == *id)
+            .then(|| ActiveTarget::proxy_group(id.clone())),
+    }
+}
+
 /// Judge a committed refresh against the build that actually runs.
 ///
 /// The candidate replacement is built from the committed `next` snapshot and
@@ -1146,13 +1169,25 @@ async fn judge_refresh(
         .ok()
         .flatten()
         .filter(|record| !record.invalidated);
-    let running_id = lifecycle.running_profile_id().await;
-    // The candidate root: where the running profile points after the refresh
+    // The running root comes from the exact baseline this process started
+    // (typed: a profile or a proxy group), falling back to the recorded
+    // running profile id for a lifecycle that knows no baseline. A group
+    // root names no profile id, so the baseline is the only source for it.
+    let running_baseline = lifecycle.running_baseline().await;
+    let running_root = match &running_baseline {
+        Some(baseline) => Some(baseline.root.clone()),
+        None => lifecycle
+            .running_profile_id()
+            .await
+            .map(ActiveTarget::profile),
+    };
+    // The candidate root: where the running root points after the refresh
     // (the same map that renames re-created profiles), or — with nothing
-    // running — the root the durable record names, if that profile is still
-    // in the refreshed state.
-    let (next_id, moved, prev_id) = match &running_id {
-        Some(running_id) => {
+    // running — the root the durable record names, if that root is still
+    // in the refreshed state. `prev_root` is the same root in the previous
+    // saved state, for the fetch-changed comparison.
+    let (candidate_root, moved, prev_root) = match &running_root {
+        Some(ActiveTarget::Profile { id: running_id }) => {
             let mut next_id = refreshed
                 .get(running_id)
                 .cloned()
@@ -1184,22 +1219,34 @@ async fn judge_refresh(
             // which the status hands the running core to without a reconnect.
             let moved =
                 next_id != *running_id && prev.active_id.as_deref() != Some(running_id.as_str());
-            (next_id, moved, Some(running_id.clone()))
+            (
+                ActiveTarget::profile(next_id),
+                moved,
+                Some(ActiveTarget::profile(running_id.clone())),
+            )
+        }
+        Some(group_root @ ActiveTarget::ProxyGroup { .. }) => {
+            // The candidate is the running group itself in the refreshed
+            // state: same stable id, never "moved". If the group no longer
+            // exists or no longer builds, the candidate build below fails
+            // and the verdict is Invalid — the working core is kept and the
+            // restart stays pending, never a Stop for a bad replacement.
+            (group_root.clone(), false, Some(group_root.clone()))
         }
         None => {
             let Some(record) = &record else {
                 return RefreshVerdict::Nothing;
             };
-            let Some(pid) = recorded_successor_id(prev, record, refreshed, next) else {
+            let Some(root) = recorded_successor_root(prev, record, refreshed, next) else {
                 return RefreshVerdict::Nothing;
             };
-            (pid, false, None)
+            (root, false, None)
         }
     };
     let candidate = match crate::lifecycle::build_judged_candidate(
         platform,
         next,
-        ActiveTarget::profile(next_id.clone()),
+        candidate_root.clone(),
         revision,
     ) {
         Ok(candidate) => candidate,
@@ -1207,8 +1254,8 @@ async fn judge_refresh(
             // A build failure matters only when this fetch introduced it: if
             // the previous saved build fails the same way, nothing the fetch
             // did needs a restart decision.
-            let prev_also_fails = prev_id.as_ref().is_some_and(|pid| {
-                crate::commands::build_profile_config(platform, prev, pid).is_err()
+            let prev_also_fails = prev_root.as_ref().is_some_and(|root| {
+                crate::commands::build_root_config(platform, prev, root).is_err()
             });
             return if prev_also_fails {
                 RefreshVerdict::Nothing
@@ -1224,9 +1271,9 @@ async fn judge_refresh(
     let retry_owed = record
         .as_ref()
         .is_some_and(|record| record.retries(&candidate, &candidate_hash));
-    let fetch_changed = match &prev_id {
-        Some(pid) => {
-            match crate::commands::build_profile_config(platform, prev, pid) {
+    let fetch_changed = match &prev_root {
+        Some(root) => {
+            match crate::commands::build_root_config(platform, prev, root) {
                 Ok(prev_cfg) => active_config_changed(&prev_cfg, &candidate.config),
                 // The previous saved build no longer builds: treat as changed
                 // so the verdict follows the running comparison instead of stalling.
@@ -1235,7 +1282,6 @@ async fn judge_refresh(
         }
         None => false,
     };
-    let running_baseline = lifecycle.running_baseline().await;
     let running_differs = match &running_baseline {
         Some(baseline) => active_config_changed(&baseline.config, &candidate.config),
         None => fetch_changed,
@@ -1243,7 +1289,7 @@ async fn judge_refresh(
     // A validated record whose confirmed successor changed endpoint is a new
     // candidate at this revision, even with nothing running: judge it like a
     // fetch change. An unchanged successor keeps the exact-hash retry.
-    let successor_changed = prev_id.is_none()
+    let successor_changed = prev_root.is_none()
         && record
             .as_ref()
             .is_some_and(|record| record.config_hash != candidate_hash);
@@ -1256,8 +1302,8 @@ async fn judge_refresh(
     // is sticky and a dead core can never turn deferred into authorized.
     let ports_pending_now = running_baseline.as_ref().is_some_and(|baseline| {
         candidate.config.plan.ports != baseline.config.plan.ports
-            && match &prev_id {
-                Some(pid) => crate::commands::build_profile_config(platform, prev, pid)
+            && match &prev_root {
+                Some(root) => crate::commands::build_root_config(platform, prev, root)
                     .map(|prev_cfg| prev_cfg.plan.ports == candidate.config.plan.ports)
                     .unwrap_or(false),
                 None => true,
@@ -4341,6 +4387,241 @@ mod tests {
             config: artifact.config,
             root: ActiveTarget::profile(id),
         }
+    }
+
+    /// Seed one subscription whose member profile `m1` dials at `port` and
+    /// is the selected member of Manual group `pg1`, also the active target.
+    /// Returns the state as read back from disk.
+    async fn seed_running_group(p: &TestPlatform, port: u16) -> AppState {
+        use kasumi_core::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin,
+        };
+        let mut profile = crate::testutil::vless_at(port);
+        profile.meta_mut().id = "m1".into();
+        profile.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: kasumi_core::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("m1".into()),
+                identity: ProfileIdentity::from_profile(&profile),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        state.profiles = vec![profile];
+        seed_app_state(p, &state).await.unwrap();
+        read_app_state_or_skip(p).await.unwrap()
+    }
+
+    /// The baseline a core started from `state`'s group root would carry.
+    async fn baseline_group_for(
+        p: &TestPlatform,
+        state: &AppState,
+    ) -> crate::lifecycle::RunningBaseline {
+        let root = ActiveTarget::proxy_group("pg1");
+        let artifact = crate::lifecycle::build_judged_artifact(p, state, root.clone(), 0)
+            .await
+            .unwrap();
+        crate::lifecycle::RunningBaseline {
+            config: artifact.config,
+            root,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_leaves_the_running_group_unchanged_restarts_nothing() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let stored = sub("s1", "u");
+        let baseline = baseline_group_for(&p, &seeded).await;
+
+        let lc = RecordingLifecycle::new()
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(443);
+        fetched.meta_mut().id = "m1".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+        assert!(lc.installed.lock().unwrap().is_empty());
+        assert!(
+            !lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("restart:") || c == "stop"),
+            "{:?}",
+            lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_changing_a_group_member_restarts_the_group_target() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let stored = sub("s1", "u");
+        let baseline = baseline_group_for(&p, &seeded).await;
+
+        let lc = RecordingLifecycle::new()
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = "m1".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+
+        // Exactly one judged install, target-specific to the group root:
+        // never a stop of the working group core, never a profile restart.
+        let installed = lc.installed.lock().unwrap().clone();
+        assert_eq!(installed.len(), 1, "one judged install: {installed:?}");
+        assert_eq!(installed[0].0, out.revision);
+        assert!(
+            lc.calls.lock().unwrap().iter().any(|c| c == "restart:None"),
+            "{:?}",
+            lc.calls.lock().unwrap()
+        );
+        assert!(
+            !lc.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            "{:?}",
+            lc.calls.lock().unwrap()
+        );
+        let committed = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = crate::lifecycle::build_judged_artifact(
+            &p,
+            &committed.state,
+            ActiveTarget::proxy_group("pg1"),
+            committed.revision,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expected.root, ActiveTarget::proxy_group("pg1"));
+        assert_eq!(installed[0].1, expected.config_hash().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_making_the_running_group_unbuildable_keeps_the_core() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let stored = sub("s1", "u");
+        let baseline = baseline_group_for(&p, &seeded).await;
+
+        let lc = RecordingLifecycle::new()
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        // The refreshed member is sing-box-only while the group runs on
+        // Xray: the replacement group cannot build. The verdict must keep
+        // the working core (pending restart) and never stop it.
+        let mut fetched = kasumi_core::share::parse_share_link(
+            "tuic://u:pw@t.example:443?sni=t.example#Member",
+            None,
+        )
+        .unwrap();
+        fetched.meta_mut().id = "m1".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply still commits the refresh");
+        let failure = out
+            .restart_failure
+            .expect("the invalid replacement is surfaced");
+        assert!(failure.contains("invalid"), "{failure}");
+        assert!(lc.installed.lock().unwrap().is_empty());
+        assert!(
+            !lc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("restart:") || c == "stop"),
+            "the working core is kept: {:?}",
+            lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_candidate_with_unstarted_ports_is_deferred_not_installed() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let stored = sub("s1", "u");
+        // The saved ports edit (21080) was never started: the running group
+        // baseline still dials the default ports.
+        let mut saved = seeded.clone();
+        saved.settings.local_socks_port = Some(21080);
+        seed_app_state(&p, &saved).await.unwrap();
+        let baseline = baseline_group_for(&p, &seeded).await;
+
+        let lc = RecordingLifecycle::new()
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = "m1".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+        assert!(lc.installed.lock().unwrap().is_empty());
+        let record = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .expect("the deferred candidate is recorded");
+        assert!(record.deferred_ports, "the ports edit stays unstarted");
+        assert_eq!(record.root, ActiveTarget::proxy_group("pg1"));
     }
 
     #[tokio::test]

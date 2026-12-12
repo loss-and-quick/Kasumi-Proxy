@@ -21,7 +21,9 @@ use kasumi_core::contract::{
     ServiceStatus, TestKind, WsInfo,
 };
 use kasumi_core::core::chain_conflicts;
-use kasumi_core::core_config::{CoreConfig, build_core_config, resolve_core_resolutions};
+use kasumi_core::core_config::{
+    CoreConfig, build_core_config_for_group, build_core_config_for_state, resolve_core_resolutions,
+};
 use kasumi_core::data_path_plan::AppRouting;
 use kasumi_core::enums::CoreEngine;
 use kasumi_core::import_input::{ResolvedImport, resolve_import_text, withhold_unavailable};
@@ -29,6 +31,7 @@ use kasumi_core::mutate::{Backup, ImportMode, MutationIntent};
 use kasumi_core::profile::{
     Profile, ProfileFieldIssue, Protocol, switch_protocol, validate_profile,
 };
+use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::request_identity::{IdentityInput, ResolvedIdentity};
 use kasumi_core::route::{
     BlockCatchAllReport, Route, RouteAssignment, RoutePackage, RouteSharePayload, RuleBlock,
@@ -476,32 +479,77 @@ async fn list_dir(platform: &dyn Platform, dir: &Path, suffix: &str) -> Vec<Stri
     out
 }
 
-/// Resolve a profile by id and build its launch config from a state snapshot,
-/// then let the platform apply any OS-specific tweaks. The server-side replacement
-/// for the UI building config.
+/// Build the launch config for a typed root from a state snapshot, then let
+/// the platform apply any OS-specific tweaks. The server-side replacement for
+/// the UI building config. Every root goes through the state-aware core
+/// builder, so the reachable proxy groups compile exactly as a start would
+/// compile them — a profile root whose rules target a group included — while
+/// a state without groups builds identically to the profile-only path. The
+/// returned plan names its root (typed `activeTarget` projection, plus the
+/// legacy profile id for a profile root).
+pub(crate) fn build_root_config(
+    platform: &dyn Platform,
+    state: &AppState,
+    root: &ActiveTarget,
+) -> Result<CoreConfig, CommandError> {
+    let paths = platform.paths();
+    let profiles = &state.profiles;
+    let unavailable = platform.unavailable_protocols();
+    match root {
+        ActiveTarget::Profile { id } => {
+            let profile = profiles
+                .iter()
+                .find(|p| p.meta().id == id.as_str())
+                .ok_or_else(|| err(format!("profile not found: {id}")))?;
+            kasumi_core::readiness::refuse_unavailable(profile, profiles, unavailable)
+                .map_err(err)?;
+        }
+        ActiveTarget::ProxyGroup { .. } => {}
+    }
+    // Both roots dial through every reachable group member — a group root's
+    // own members, or the groups a profile root's rules target: refuse an
+    // unavailable member protocol (and its chain hops) at build time rather
+    // than as a core that dies on startup. Unreachable groups are not
+    // compiled, so their members are never consulted.
+    if !unavailable.is_empty() {
+        let (profile_override, forced_group) = match root {
+            ActiveTarget::Profile { id } => (Some(id.as_str()), None),
+            ActiveTarget::ProxyGroup { id } => (None, Some(id.as_str())),
+        };
+        let members = kasumi_core::core_config::reachable_group_member_profiles(
+            state,
+            profile_override,
+            forced_group,
+        )
+        .map_err(err)?;
+        for member in &members {
+            kasumi_core::readiness::refuse_unavailable(member, profiles, unavailable)
+                .map_err(err)?;
+        }
+    }
+    let srs_dir = paths.srs_dir.to_str().unwrap_or("");
+    let host = platform.host_traits();
+    // The plan normalizes the proxy mode for the host, so a non-tun mode restored
+    // from a desktop backup still builds the tun an Android data path needs.
+    let mut built = match root {
+        ActiveTarget::Profile { id } => {
+            build_core_config_for_state(state, Some(id.as_str()), srs_dir, host)
+        }
+        ActiveTarget::ProxyGroup { id } => build_core_config_for_group(state, id, srs_dir, host),
+    }
+    .map_err(err)?;
+    tune_built_config(platform, &state.settings, built.engine(), &mut built.config);
+    built.plan = built.plan.for_root(root.clone());
+    Ok(built)
+}
+
+/// [`build_root_config`] for a named profile root (config dump, diagnostics).
 pub(crate) fn build_profile_config(
     platform: &dyn Platform,
     state: &AppState,
     id: &str,
 ) -> Result<CoreConfig, CommandError> {
-    let paths = platform.paths();
-    let profiles = &state.profiles;
-    let profile = profiles
-        .iter()
-        .find(|p| p.meta().id == id)
-        .ok_or_else(|| err(format!("profile not found: {id}")))?;
-    kasumi_core::readiness::refuse_unavailable(profile, profiles, platform.unavailable_protocols())
-        .map_err(err)?;
-    let rules = kasumi_core::route::resolve_route(state, profile);
-    let srs_dir = paths.srs_dir.to_str().unwrap_or("");
-    let settings = &state.settings;
-    let host = platform.host_traits();
-    // The plan normalizes the proxy mode for the host, so a non-tun mode restored
-    // from a desktop backup still builds the tun an Android data path needs.
-    let mut built =
-        build_core_config(profile, settings, &rules, profiles, srs_dir, host).map_err(err)?;
-    tune_built_config(platform, settings, built.engine(), &mut built.config);
-    Ok(built)
+    build_root_config(platform, state, &ActiveTarget::profile(id))
 }
 
 fn tune_built_config(
@@ -1773,6 +1821,220 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.message.contains("profile not found"));
+    }
+
+    /// A Manual Xray group over one member profile.
+    fn manual_group_member() -> (
+        kasumi_core::profile::Profile,
+        kasumi_core::proxy_group::ProxyGroup,
+    ) {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut member_profile = crate::testutil::vless_at(443);
+        member_profile.meta_mut().id = "m1".into();
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("m1".into()),
+                identity: ProfileIdentity::from_profile(&member_profile),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        (member_profile, group)
+    }
+
+    #[test]
+    fn build_root_config_names_the_typed_root_it_runs() {
+        let (p, _d) = TestPlatform::new();
+        let (member_profile, group) = manual_group_member();
+        let root_profile = vless();
+        let root_id = root_profile.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![root_profile, member_profile];
+        state.proxy_groups = vec![group];
+
+        let group_root = ActiveTarget::proxy_group("pg1");
+        let built = build_root_config(&p, &state, &group_root).unwrap();
+        assert_eq!(built.plan.active_target, Some(group_root.clone()));
+        assert_eq!(built.plan.profile_id, None);
+        let text = serde_json::to_string_pretty(&built.config).unwrap();
+        assert!(
+            text.contains("group:pg1"),
+            "group root compiles its balancer"
+        );
+
+        let profile_root = ActiveTarget::profile(root_id.clone());
+        let built = build_root_config(&p, &state, &profile_root).unwrap();
+        assert_eq!(built.plan.active_target, Some(profile_root));
+        assert_eq!(built.plan.profile_id.as_deref(), Some(root_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn dump_config_compiles_a_group_targeting_rule_for_the_profile() {
+        let (p, _d) = TestPlatform::new();
+        use kasumi_core::route::{RouteBlockRef, RuleBlock};
+        use kasumi_core::state::RoutingMode;
+        let (member_profile, group) = manual_group_member();
+        let root_profile = vless();
+        let root_id = root_profile.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![root_profile.clone(), member_profile.clone()];
+        state.proxy_groups = vec![group];
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(kasumi_core::proxy_group::RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        write_json_atomic(&p, &p.paths().app_state, &state)
+            .await
+            .unwrap();
+        write_json_atomic(&p, &p.paths().profiles, &state.profiles)
+            .await
+            .unwrap();
+
+        // The dumped profile is not the group root: its rule targets the
+        // group, and the dump compiles that reachable group instead of
+        // refusing the profile as a missing group target.
+        let Response::Text(cfg) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DumpConfig {
+                profile_id: root_id,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        assert!(cfg.contains("group:pg1"), "{cfg}");
+    }
+
+    #[test]
+    fn a_profile_root_refuses_an_unavailable_member_of_its_rule_group() {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        use kasumi_core::route::{RouteBlockRef, RuleBlock};
+        use kasumi_core::state::RoutingMode;
+        let (p, _d) = TestPlatform::new();
+        p.set_unavailable(&[Protocol::Naive]);
+        let mut root_profile = kasumi_core::share::parse_share_link(
+            "tuic://u:pw@t.example:443?sni=t.example#Root",
+            None,
+        )
+        .unwrap();
+        root_profile.meta_mut().id = "root".into();
+        let root_id = root_profile.meta().id.clone();
+        let mut naive = kasumi_core::share::parse_share_link(NAIVE_LINK, None).unwrap();
+        naive.meta_mut().id = "naive-member".into();
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("naive-member".into()),
+                identity: ProfileIdentity::from_profile(&naive),
+                source_tag: None,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![root_profile, naive];
+        state.proxy_groups = vec![group];
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = kasumi_core::state::RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(kasumi_core::proxy_group::RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+
+        // The profile root itself runs an available protocol, but its rule
+        // reaches a group whose member this platform cannot run: the build
+        // (and with it the judged candidate a refresh would install) refuses
+        // with the member's reason, before any core is torn down.
+        let root = ActiveTarget::profile(root_id);
+        let err = build_root_config(&p, &state, &root).unwrap_err();
+        assert!(
+            err.message.contains("Naive isn't available on Android"),
+            "{err}"
+        );
+        let err =
+            crate::lifecycle::build_judged_candidate(&p, &state, root.clone(), 1).unwrap_err();
+        assert!(
+            err.message.contains("Naive isn't available on Android"),
+            "{err}"
+        );
+
+        // The same group stays inert while no rule reaches it: unreachable
+        // groups are never compiled, so their unavailable members refuse
+        // nothing.
+        let mut unrelated = state.clone();
+        unrelated.rule_blocks.clear();
+        unrelated.routes[0].blocks.clear();
+        unrelated.settings.routing_mode = RoutingMode::Global;
+        assert!(build_root_config(&p, &unrelated, &root).is_ok());
     }
 
     const NAIVE_LINK: &str = "naive+https://u:p@n.example:443#Naive";
