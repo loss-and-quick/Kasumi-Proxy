@@ -124,7 +124,22 @@ impl Server {
             },
             PrivRequest::BootInit => to_reply(self.platform.boot_init().await),
             PrivRequest::StartDataPath { plan } => {
-                to_reply(self.platform.start_data_path(&plan).await)
+                // The helper never starts a core from a caller-named path:
+                // a launch config is accepted only at the one runtime path
+                // this platform derives for the engine. Anything else is a
+                // confused (or hostile) GUI asking the privileged side to
+                // execute a config it did not materialize.
+                match &plan.launch_config {
+                    Some(path) if *path != self.platform.paths().runtime_config(plan.engine) => {
+                        PrivReply::Err {
+                            message: format!(
+                                "refusing a launch config outside the runtime path: {}",
+                                path.display()
+                            ),
+                        }
+                    }
+                    _ => to_reply(self.platform.start_data_path(&plan).await),
+                }
             }
             PrivRequest::StopDataPath { keep_service_state } => to_reply(
                 self.platform
@@ -928,12 +943,29 @@ mod tests {
     /// Minimal platform that records SpawnTestCore calls and returns a dummy core.
     struct RecordingPlatform {
         spawned: Mutex<Vec<(u16, String)>>,
+        started: Mutex<Vec<Option<std::path::PathBuf>>>,
+        paths: BackendPaths,
     }
 
     impl RecordingPlatform {
         fn new() -> Arc<Self> {
+            let root =
+                std::env::temp_dir().join(format!("kasumi-privhelper-test-{}", std::process::id()));
             Arc::new(Self {
                 spawned: Mutex::new(Vec::new()),
+                started: Mutex::new(Vec::new()),
+                paths: BackendPaths {
+                    data_dir: root.clone(),
+                    srs_dir: root.join("srs"),
+                    dat_dir: root.join("dat"),
+                    app_state: root.join("app-state.json"),
+                    profiles: root.join("profiles.json"),
+                    xray_config: root.join("xray.json"),
+                    singbox_config: root.join("singbox.json"),
+                    run_dir: root.join("run"),
+                    ws_info: root.join("ws.json"),
+                    webroot: None,
+                },
             })
         }
     }
@@ -948,12 +980,16 @@ mod tests {
     #[async_trait]
     impl Platform for RecordingPlatform {
         fn paths(&self) -> &BackendPaths {
-            unimplemented!()
+            &self.paths
         }
         fn host_traits(&self) -> HostTraits {
             unimplemented!()
         }
-        async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
+        async fn start_data_path(&self, plan: &DataPathPlan) -> anyhow::Result<()> {
+            self.started
+                .lock()
+                .unwrap()
+                .push(plan.launch_config.clone());
             Ok(())
         }
         async fn stop_data_path(&self, _opts: StopDataPath) -> anyhow::Result<()> {
@@ -980,6 +1016,45 @@ mod tests {
             self.spawned.lock().unwrap().push((port, config.to_owned()));
             Ok(Box::new(DummyTestCore))
         }
+    }
+
+    #[tokio::test]
+    async fn launch_config_paths_are_derived_never_caller_named() {
+        // The helper accepts a launch config only at the runtime path it
+        // derives itself for the engine; any other path is refused before
+        // the platform is touched.
+        let platform = RecordingPlatform::new();
+        let server = Server::new(platform.clone(), None);
+        let host = HostTraits {
+            proxy_modes: true,
+            app_routing: kasumi_core::data_path_plan::AppRouting::PerProcess,
+        };
+        let mut plan = DataPathPlan::resolve(
+            kasumi_core::enums::CoreEngine::SingBox,
+            &kasumi_core::state::AdvancedSettings::default(),
+            host,
+        );
+        plan.launch_config = Some(std::path::PathBuf::from("/tmp/evil.json"));
+        let reply = server
+            .dispatch(PrivRequest::StartDataPath { plan: plan.clone() })
+            .await;
+        assert!(
+            matches!(&reply, PrivReply::Err { message } if message.contains("runtime path")),
+            "an arbitrary launch path is rejected: {reply:?}"
+        );
+        assert!(
+            platform.started.lock().unwrap().is_empty(),
+            "the platform was never asked to start"
+        );
+
+        let derived = platform.paths.runtime_config(plan.engine);
+        plan.launch_config = Some(derived.clone());
+        let reply = server.dispatch(PrivRequest::StartDataPath { plan }).await;
+        assert!(
+            matches!(reply, PrivReply::Ok),
+            "the derived runtime path is accepted: {reply:?}"
+        );
+        assert_eq!(platform.started.lock().unwrap().as_slice(), [Some(derived)]);
     }
 
     #[test]

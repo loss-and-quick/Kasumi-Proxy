@@ -537,8 +537,22 @@ pub trait Platform: Send + Sync {
     /// rename never publishes a world-readable moment or file.
     async fn write_file_atomic_owner_only(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         crate::fsjson::os::write_bytes_atomic_stage_owner_only(path, bytes).await?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            self.sync_dir(parent).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(sync_err) = self.sync_dir(parent).await
+        {
+            // The rename already published the file: a failed durability
+            // sync must not leave secret bytes on disk until some later
+            // event happens to clean them up. Unlink first, then report.
+            if let Err(remove_err) = self.remove_file(path).await
+                && remove_err.kind() != std::io::ErrorKind::NotFound
+            {
+                kasumi_log::ks_warn!(
+                    crate::targets::SERVICE,
+                    "removing the owner-only file {} after a failed sync_dir also failed: {remove_err}",
+                    path.display()
+                );
+            }
+            return Err(sync_err);
         }
         Ok(())
     }

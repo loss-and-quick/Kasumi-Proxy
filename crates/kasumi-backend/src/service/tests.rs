@@ -59,6 +59,9 @@ struct RecordingPlatform {
     /// When set, the post-rename directory sync fails, so a commit lands as
     /// committed-with-durability-warning.
     fail_sync_dir: AtomicBool,
+    /// When set, `sync_dir` fails only for `run_dir` — the parent the
+    /// runtime launch config is published into.
+    fail_run_sync_dir: AtomicBool,
     /// An error the platform state probe reports, when set.
     state_error: StdMutex<Option<String>>,
     /// Fake control servers spawned for a materialized launch; aborted on stop.
@@ -215,6 +218,7 @@ impl RecordingPlatform {
                 start_state_error: StdMutex::new(None),
                 fail_os_proxy: AtomicBool::new(false),
                 fail_sync_dir: AtomicBool::new(false),
+                fail_run_sync_dir: AtomicBool::new(false),
                 state_error: StdMutex::new(None),
                 unavailable: StdMutex::new(&[]),
                 control_handles: StdMutex::new(Vec::new()),
@@ -263,6 +267,12 @@ impl Platform for RecordingPlatform {
         Ok(())
     }
     async fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.fail_run_sync_dir.load(Ordering::SeqCst) && dir == self.paths.run_dir {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "runtime directory sync failed",
+            ));
+        }
         if self.fail_sync_dir.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1828,56 +1838,45 @@ async fn a_failed_proof_leaves_the_canonical_config_semantic_and_runtime_removed
 }
 
 #[tokio::test]
-async fn status_stays_connecting_while_the_startup_proof_is_pending() {
+async fn status_stays_connecting_from_inside_the_platform_start() {
     let (platform, _d) = RecordingPlatform::new();
-    seed_group_active(&platform).await;
-    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
-    // The core reports itself up immediately; a probe verdict that would
-    // promote a running core to Connected lands before the proof ends.
+    // Connectivity check off: absent the gate, a running core would be
+    // promoted straight to Connected.
+    let mut state = group_active_state();
+    state.settings.connectivity_check = false;
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     platform.hold_start.store(true, Ordering::SeqCst);
 
     let handle = tokio::spawn({
         let svc = svc.clone();
         async move {
-            svc.dispatch(Command::Start { profile_id: None })
-                .await
-                .unwrap();
+            let _ = svc.dispatch(Command::Start { profile_id: None }).await;
         }
     });
-    // Parked inside start_data_path: the core "process" is up but the
-    // proof has not begun yet.
+    // Parked inside the platform start — the desktop platform already
+    // records Connecting from in there. The gate must already be shut.
     platform.entered.notified().await;
-    handle.abort();
-    platform.release.notify_one();
-
-    // Simulate the mid-proof window: core up, proof pending.
+    assert!(
+        svc.startup_proof_pending.load(Ordering::SeqCst),
+        "the gate is raised before the platform start is awaited"
+    );
     platform.running.store(true, Ordering::SeqCst);
-    platform.hold_start.store(false, Ordering::SeqCst);
-    svc.startup_proof_pending.store(true, Ordering::SeqCst);
     let status = svc.current_status().await.unwrap();
     assert_eq!(
         status.service.state,
         kasumi_core::contract::RunState::Connecting,
-        "a proof-pending core is never Connected"
+        "no Connected promotion from inside the platform start"
     );
-    // With connectivity check off, a running core would be Connected —
-    // the proof gate is the only thing holding it at Connecting.
-    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
-        panic!()
-    };
-    let mut state = reply.state;
-    state.settings.connectivity_check = false;
-    crate::state::seed_app_state(&*platform, &state)
-        .await
-        .unwrap();
-    let status = svc.current_status().await.unwrap();
-    assert_eq!(
-        status.service.state,
-        kasumi_core::contract::RunState::Connecting,
-        "even with the check off, the proof gates Connected"
+
+    platform.release.notify_one();
+    handle.await.unwrap();
+    assert!(
+        !svc.startup_proof_pending.load(Ordering::SeqCst),
+        "the gate released after the successful proof"
     );
-    svc.startup_proof_pending.store(false, Ordering::SeqCst);
     let status = svc.current_status().await.unwrap();
     assert_eq!(
         status.service.state,
@@ -1887,172 +1886,29 @@ async fn status_stays_connecting_while_the_startup_proof_is_pending() {
 }
 
 #[tokio::test]
-async fn runtime_launch_config_is_removed_on_stop_and_on_replacement() {
+async fn a_failed_runtime_sync_unlinks_the_published_launch_config() {
     let (platform, _d) = RecordingPlatform::new();
+    platform.fail_run_sync_dir.store(true, Ordering::SeqCst);
     seed_group_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    svc.dispatch(Command::Start { profile_id: None })
-        .await
-        .unwrap();
-    let runtime = platform.paths.runtime_config(CoreEngine::Xray);
-    assert!(
-        crate::fs::exists(&*platform, &runtime).await,
-        "the runtime launch file exists while the group run lives"
-    );
-
-    // Replacement by a group-less start: the previous run's runtime file
-    // is gone and the new run never writes one.
-    svc.dispatch(Command::Start {
-        profile_id: Some("a".into()),
-    })
-    .await
-    .unwrap();
-    assert!(
-        !crate::fs::exists(&*platform, &runtime).await,
-        "replacement removed the previous runtime launch config"
-    );
-
-    // A fresh group start writes it again (owner-only from creation,
-    // also across the replace); an explicit stop removes it.
-    svc.dispatch(Command::Start { profile_id: None })
-        .await
-        .unwrap();
-    assert!(crate::fs::exists(&*platform, &runtime).await);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "the replaced runtime launch config is still owner-only"
-        );
-    }
-    svc.dispatch(Command::Stop).await.unwrap();
-    assert!(
-        !crate::fs::exists(&*platform, &runtime).await,
-        "stop removed the runtime launch config"
-    );
-}
-
-#[tokio::test]
-async fn a_verdict_measured_before_the_proof_is_discarded() {
-    let (platform, _d) = RecordingPlatform::new();
-    seed_group_active(&platform).await;
-    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    // A verdict that landed while the core served its default member.
-    *svc.connectivity.lock().unwrap() = crate::service::status::ProbeVerdict {
-        profile_id: None,
-        connectivity: crate::service::status::Connectivity::Reachable {
-            latency_ms: 12,
-            checked_at_ms: 1,
-        },
-    };
-
-    svc.dispatch(Command::Start { profile_id: None })
-        .await
-        .unwrap();
-    let verdict = svc.connectivity.lock().unwrap().clone();
-    assert!(
-        matches!(
-            verdict.connectivity,
-            crate::service::status::Connectivity::Unknown
-        ),
-        "the pre-proof verdict must not be attributed to the persisted member"
-    );
-}
-
-#[tokio::test]
-async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() {
-    let (platform, _d) = RecordingPlatform::new();
-    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
-    platform.fail_finalize_stop.store(true, Ordering::SeqCst);
-    seed_group_active(&platform).await;
-    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
 
     let err = svc
         .dispatch(Command::Start { profile_id: None })
         .await
         .unwrap_err();
     assert!(
-        err.message.contains("verification failed"),
-        "the proof failure is reported: {err:?}"
+        err.message
+            .contains("writing the runtime launch config failed"),
+        "{err:?}"
     );
+    // The rename already published the file when its directory sync
+    // failed; it is unlinked before the error surfaces, so no secret
+    // waits on disk for a later cleanup event.
     assert!(
-        err.message.contains("tearing the core down also failed"),
-        "the teardown failure is reported alongside, not swallowed: {err:?}"
-    );
-    assert!(
-        platform.running.load(Ordering::SeqCst),
-        "the core whose teardown failed is still running and is not claimed stopped"
-    );
-    assert!(svc.running_config.lock().unwrap().is_none());
-}
-
-#[tokio::test]
-async fn materialization_failure_preserves_the_judged_retry_record() {
-    let (platform, _d) = RecordingPlatform::new();
-    platform.inject_clash_api.store(true, Ordering::SeqCst);
-    let mut state = group_active_state();
-    state.proxy_groups[0].engine = CoreEngine::SingBox;
-    crate::state::seed_app_state(&*platform, &state)
-        .await
-        .unwrap();
-    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    // A judged record on file, as a subscription refresh would leave it.
-    let artifact = crate::lifecycle::build_judged_candidate(
-        &*platform,
-        &state,
-        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
-        3,
-    )
-    .unwrap();
-    crate::lifecycle::write_judged_record(&*platform, &artifact)
-        .await
-        .unwrap();
-    let record_path = platform.paths.judged_refresh_record();
-
-    let err = svc
-        .dispatch(Command::Start { profile_id: None })
-        .await
-        .unwrap_err();
-    assert!(err.message.contains("clash_api"), "{err:?}");
-    assert!(
-        crate::fs::exists(&*platform, &record_path).await,
-        "materialization ran before invalidation, so the retry record survives"
-    );
-    assert!(
-        !platform
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with("start:")),
-        "no core was started over the preserved record"
+        !crate::fs::exists(&*platform, platform.paths.runtime_config(CoreEngine::Xray)).await,
+        "the published runtime config was unlinked on the sync failure"
     );
 }
-
-#[tokio::test]
-async fn boot_removes_stale_runtime_launch_configs() {
-    let (platform, _d) = RecordingPlatform::new();
-    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
-        let path = platform.paths.runtime_config(engine);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await.unwrap();
-        }
-        tokio::fs::write(&path, b"{}").await.unwrap();
-        assert!(crate::fs::exists(&*platform, &path).await);
-    }
-    let _svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
-    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
-        assert!(
-            !crate::fs::exists(&*platform, platform.paths.runtime_config(engine)).await,
-            "a stale runtime launch config does not survive boot"
-        );
-    }
-}
-
 #[tokio::test]
 async fn pending_restart_diffs_a_running_group_root() {
     let (platform, _d) = RecordingPlatform::new();

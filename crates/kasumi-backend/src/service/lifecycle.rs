@@ -44,20 +44,47 @@ pub(super) struct RunningPath {
     pub control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
 }
 
-/// Clears [`Service::startup_proof_pending`] on drop: the proof gate is
-/// raised synchronously before the first await past core-up and released
-/// on success, failure, and every early return alike.
-struct StartupProofGuard<'a>(&'a Service);
+/// Owns the [`Service::startup_proof_pending`] gate for one bring-up.
+/// Raised synchronously before `start_data_path` is even called (a desktop
+/// platform already records Connecting inside it) and cleared on drop —
+/// except in hold-closed mode: when the proof failed AND tearing the core
+/// down failed too, the core may still be up serving its default member,
+/// so the gate stays shut until a confirmed stop
+/// (`note_data_path_stopped`) or a later successful start releases it.
+struct StartupProofGuard<'a> {
+    service: &'a Service,
+    hold_closed: bool,
+}
 
-impl Drop for StartupProofGuard<'_> {
-    fn drop(&mut self) {
-        self.0.startup_proof_pending.store(false, Ordering::SeqCst);
+impl<'a> StartupProofGuard<'a> {
+    fn new(service: &'a Service) -> Self {
+        service.startup_proof_pending.store(true, Ordering::SeqCst);
+        Self {
+            service,
+            hold_closed: false,
+        }
+    }
+
+    fn hold_closed(&mut self) {
+        self.hold_closed = true;
     }
 }
 
-/// Restrict a runtime launch config to its owner: it carries the control
-/// endpoint and, on sing-box, the per-run secret. Unix modes only — other
-/// platforms rely on the data directory's own ACLs.
+impl Drop for StartupProofGuard<'_> {
+    fn drop(&mut self) {
+        if !self.hold_closed {
+            self.service
+                .startup_proof_pending
+                .store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Re-restrict a runtime launch config after a platform start: platform
+/// tuning may have rewritten the file in place, resetting its creation
+/// permissions. It carries the control endpoint and, on sing-box, the
+/// per-run secret. Unix modes only; Windows creation-time DACLs are set
+/// by the owner-only write itself.
 async fn restrict_runtime_config(path: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -379,7 +406,7 @@ impl Service {
             // keep the guarantee here too instead of failing a start on
             // an environment that never came up.
             if let Some(parent) = runtime_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+                let _ = self.platform.create_dir_all(parent).await;
             }
             // Owner-only from creation: the temp sibling is born 0600 on
             // Unix, so the secret is never in a umask-default file.
@@ -403,6 +430,16 @@ impl Service {
             }
             launch_plan.launch_config = Some(runtime_path);
         }
+        // Raise the proof gate before the platform start is awaited: a
+        // desktop platform records Connecting from inside its start, and
+        // the gate must already be shut by then. Pre-core failures (the
+        // writes above, a failed platform start) drop the guard and clear
+        // it normally.
+        let mut proof_guard = if control.is_some() {
+            Some(StartupProofGuard::new(self))
+        } else {
+            None
+        };
         if let Err(e) = self.platform.start_data_path(&launch_plan).await {
             *self.starting_root.lock().await = None;
             ks_error!(AREA, "{verb} failed: {e}");
@@ -435,15 +472,9 @@ impl Service {
         // just-started core down — leaving it running would keep serving
         // whatever member the core chose for itself. No state-write lock
         // is held here; the serializer is the only guard, as everywhere
-        // else in bring_up. The proof flag is raised synchronously here —
-        // before the first await past core-up — and the guard clears it on
-        // every exit path, so status has no ungated window.
-        let proof_guard = if control.is_some() {
-            self.startup_proof_pending.store(true, Ordering::SeqCst);
-            Some(StartupProofGuard(self))
-        } else {
-            None
-        };
+        // else in bring_up. The proof gate was raised before the platform
+        // start; it releases only after proof + verdict reset on success,
+        // or after a confirmed teardown on failure.
         if let Some((running_control, groups)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
@@ -456,7 +487,6 @@ impl Service {
                 self.startup_selection_timeout,
             )
             .await;
-            drop(proof_guard);
             if let Err(e) = proof {
                 ks_error!(
                     AREA,
@@ -479,23 +509,33 @@ impl Service {
                 *self.starting_root.lock().await = None;
                 return Err(match stop_result {
                     Ok(()) => {
+                        // Teardown confirmed the core down: the gate
+                        // releases (here and in `note_data_path_stopped`).
+                        drop(proof_guard);
                         self.note_data_path_stopped();
                         err(format!(
                             "proxy-group startup selection verification failed: {e}"
                         ))
                     }
-                    // The core may still be running: report both failures
-                    // and do not claim a stopped baseline over it.
-                    Err(stop_err) => err(format!(
-                        "proxy-group startup selection verification failed: {e}; tearing the core down also failed: {stop_err}"
-                    )),
+                    // The core may still be running: report both failures,
+                    // do not claim a stopped baseline over it, and leave
+                    // the gate shut — its later confirmed stop releases it.
+                    Err(stop_err) => {
+                        if let Some(guard) = &mut proof_guard {
+                            guard.hold_closed();
+                        }
+                        err(format!(
+                            "proxy-group startup selection verification failed: {e}; tearing the core down also failed: {stop_err}"
+                        ))
+                    }
                 });
             }
             // A probe that landed while the core still served its default
             // member measured that member, not the persisted one: discard
             // the verdict and stale in-flight probes before this run is
-            // published or promoted.
+            // published or promoted. Only then does the gate release.
             self.reset_connectivity();
+            drop(proof_guard);
         }
         // With the data-path up, align the OS proxy with the mode (set for
         // system/pac, cleared otherwise — covers mode switches).
@@ -864,6 +904,9 @@ impl Service {
     /// Drop the running-config baseline: with nothing running there is nothing
     /// that could be stale, so the pending flag clears too.
     pub(super) fn note_data_path_stopped(&self) {
+        // A confirmed stop is where a gate held closed by a failed
+        // teardown finally releases: nothing is serving any more.
+        self.startup_proof_pending.store(false, Ordering::SeqCst);
         *self.running_config.lock().unwrap() = None;
         // The old core's verdict (and its latency) says nothing about the next one.
         self.reset_connectivity();

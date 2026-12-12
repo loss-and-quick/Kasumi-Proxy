@@ -354,8 +354,13 @@ impl Platform for TestPlatform {
             check_fault(&fault, path, "write")
         })
         .await?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            self.sync_dir(parent).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(sync_err) = self.sync_dir(parent).await
+        {
+            // Same contract as the trait default: a published-but-unsynced
+            // owner-only file is unlinked before the error surfaces.
+            let _ = crate::fs::os::remove_file(path).await;
+            return Err(sync_err);
         }
         Ok(())
     }
