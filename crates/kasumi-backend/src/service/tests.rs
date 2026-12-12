@@ -3604,8 +3604,14 @@ async fn recovery_context_survives_the_connectivity_refinement() {
         .await
         .unwrap();
     // A live-but-dead proxy: the explicit probe stores an Unreachable verdict
-    // for the active profile.
-    platform.core_socks.store(18080, Ordering::SeqCst);
+    // for the active profile. The probe target is a listener this test owns
+    // on an ephemeral port that accepts and immediately drops connections —
+    // no dependence on whatever else may listen on the host.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    platform
+        .core_socks
+        .store(listener.local_addr().unwrap().port(), Ordering::SeqCst);
+    tokio::spawn(async move { while let Ok((_conn, _)) = listener.accept().await {} });
     let (_verdict, _changed) = svc.probe_and_store(ProbeOrigin::Explicit).await;
     *svc.judged_recovery_error.lock().unwrap() =
         Some("judged refresh recovery failed: staged hash mismatch".into());

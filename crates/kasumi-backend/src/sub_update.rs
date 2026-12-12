@@ -1109,7 +1109,8 @@ async fn judge_refresh(
     let record = crate::lifecycle::read_judged_record(platform)
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|record| !record.invalidated);
     let running_id = lifecycle.running_profile_id().await;
     // The candidate root: where the running profile points after the refresh
     // (the same map that renames re-created profiles), or — with nothing
