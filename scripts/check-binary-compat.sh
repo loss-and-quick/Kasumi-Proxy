@@ -34,5 +34,5 @@ cargo test --manifest-path "$ROOT/Cargo.toml" \
 # on its materialized launch config (loopback control endpoint included) and
 # verifies the persisted Manual member lands. A core that rejects the
 # materialized shape must fail here, not at a user's start.
-cargo test --manifest-path "$ROOT/Cargo.toml" \
+KASUMI_REQUIRE_REAL_CORES=1 cargo test --manifest-path "$ROOT/Cargo.toml" \
 	-p kasumi-backend --lib real_core_manual_startup_selects_persisted_member -- --nocapture
