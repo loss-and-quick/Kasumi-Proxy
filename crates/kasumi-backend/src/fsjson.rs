@@ -139,18 +139,40 @@ pub mod os {
     async fn create_staged_file(tmp: &Path, owner_only: bool) -> std::io::Result<tokio::fs::File> {
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
+            // std's OpenOptions cannot carry security attributes, so the
+            // create goes through CreateFileW directly (the same shape the
+            // desktop privhelper's file opens use): the protected DACL is
+            // on the file from the first byte.
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+            };
             let security = if owner_only {
                 Some(FileSecurity::new()?)
             } else {
                 None
             };
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            if let Some(security) = &security {
-                options.security_attributes(security.attrs_ptr());
+            let wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    security
+                        .as_ref()
+                        .map_or(std::ptr::null(), |security| security.attrs_ptr()),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
             }
-            let std_file = options.open(tmp)?;
+            // SAFETY: a valid, owned handle from a successful create.
+            let std_file = unsafe { std::fs::File::from_raw_handle(handle as _) };
             return Ok(tokio::fs::File::from_std(std_file));
         }
         #[cfg(unix)]
@@ -671,9 +693,10 @@ mod tests {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-            SDDL_REVISION_1,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
         };
-        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::core::PWSTR;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launch.json");
@@ -698,12 +721,11 @@ mod tests {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
                 &mut descriptor,
             )
         };
         assert_eq!(rc, 0, "GetNamedSecurityInfoW failed: {rc}");
-        let mut sddl: windows_sys::Win32::Foundation::PWSTR = std::ptr::null_mut();
+        let mut sddl: PWSTR = std::ptr::null_mut();
         let ok = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor,
