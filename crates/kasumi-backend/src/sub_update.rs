@@ -4489,7 +4489,10 @@ mod tests {
             .with_baseline(baseline)
             .with_platform(p.sibling());
         let mut fetched = crate::testutil::vless_at(8443);
-        fetched.meta_mut().id = "m1".into();
+        // Fresh replacement id: the authoritative refresh mapping, not
+        // identity fallback (the port changed, so the identity did too),
+        // must resolve the explicit group member to this successor.
+        fetched.meta_mut().id = "m2".into();
         fetched.meta_mut().sub_id = Some("s1".into());
         let out = apply(
             &p,

@@ -126,6 +126,32 @@ where
     next.subscriptions = res.subscriptions;
     next.active_id = res.active_id;
 
+    // Explicit group members ride the same authoritative mapping as routes:
+    // a member re-created under a fresh id resolves to its successor before
+    // group fixups build the candidate (identity fallback alone cannot —
+    // a changed endpoint changes the identity too). A member the mapping
+    // explicitly removes stays listed but unresolved, never silently
+    // dropped or left pointing at a dangling id.
+    for group in &mut next.proxy_groups {
+        for member in &mut group.members {
+            let Some(profile_id) = member.profile_id.clone() else {
+                continue;
+            };
+            match refreshed.get(&profile_id) {
+                Some(Some(successor)) => {
+                    member.profile_id = Some(successor.clone());
+                    if let Some(profile) = next.profiles.iter().find(|p| p.meta().id == *successor)
+                    {
+                        member.identity =
+                            crate::proxy_group::ProfileIdentity::from_profile(profile);
+                    }
+                }
+                Some(None) => member.profile_id = None,
+                None => {}
+            }
+        }
+    }
+
     let changed_sub = next
         .subscriptions
         .iter()
