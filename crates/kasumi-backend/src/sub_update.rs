@@ -1169,6 +1169,17 @@ async fn judge_refresh(
         .ok()
         .flatten()
         .filter(|record| !record.invalidated);
+    // A record whose root disagrees with its own plan must never select a
+    // successor (the load paths already fail closed on it; the refresh path
+    // must too, before the record can redirect the candidate root).
+    if let Some(record) = &record
+        && let Err(e) = record.check_root_binding()
+    {
+        return RefreshVerdict::Invalid(format!(
+            "judged refresh record root binding mismatch; refusing to use it: {}",
+            e.message
+        ));
+    }
     // The running root comes from the exact baseline this process started
     // (typed: a profile or a proxy group), falling back to the recorded
     // running profile id for a lifecycle that knows no baseline. A group
@@ -4475,6 +4486,78 @@ mod tests {
                 .any(|c| c.starts_with("restart:") || c == "stop"),
             "{:?}",
             lc.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tampered_judged_record_root_is_refused_and_left_unchanged() {
+        let (p, _d) = TestPlatform::new();
+        let seeded = seed_running_group(&p, 443).await;
+        let stored = sub("s1", "u");
+        // A valid judged record for pg1, then tamper its root to another
+        // group while the plan still names pg1's activeTarget.
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let artifact = crate::lifecycle::build_judged_artifact(
+            &p,
+            &seeded,
+            ActiveTarget::proxy_group("pg1"),
+            revision,
+        )
+        .await
+        .unwrap();
+        crate::lifecycle::persist_judged_candidate(&p, &artifact, false)
+            .await
+            .unwrap();
+        let mut tampered = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        tampered.root = ActiveTarget::proxy_group("pg2");
+        let record_path = p.paths().judged_refresh_record();
+        std::fs::write(&record_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+
+        // Nothing is running (no baseline): the record alone would select
+        // the successor root — the binding check must refuse first.
+        let lc = RecordingLifecycle::new().with_platform(p.sibling());
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = "m2".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds");
+        let failure = out
+            .restart_failure
+            .as_deref()
+            .expect("the mismatch is reported as a restart failure");
+        assert!(
+            failure.contains("root binding mismatch"),
+            "refusal names the mismatch: {failure}"
+        );
+        assert!(
+            lc.installed.lock().unwrap().is_empty(),
+            "a tampered record installs nothing"
+        );
+        let record = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .expect("record left in place");
+        assert_eq!(
+            record.root,
+            ActiveTarget::proxy_group("pg2"),
+            "the tampered record is neither overwritten nor consumed"
         );
     }
 
