@@ -1194,10 +1194,26 @@ async fn judge_refresh(
         }
         None => false,
     };
-    let running_differs = match lifecycle.running_baseline().await {
+    let running_baseline = lifecycle.running_baseline().await;
+    let running_differs = match &running_baseline {
         Some(baseline) => active_config_changed(&baseline.config, &candidate.config),
         None => fetch_changed,
     };
+    // A candidate whose local ports differ from the running core's but match
+    // the previous saved build's carries a port edit saved before this fetch
+    // (the fetch itself never changes ports): installing it would apply that
+    // pending edit unjudged alongside the endpoint change. Defer the
+    // automatic restart; reconciliation keeps the pending restart flagged.
+    if let Some(baseline) = &running_baseline
+        && candidate.config.plan.ports != baseline.config.plan.ports
+        && prev_id.as_ref().is_some_and(|pid| {
+            crate::commands::build_profile_config(platform, prev, pid)
+                .map(|prev_cfg| prev_cfg.plan.ports == candidate.config.plan.ports)
+                .unwrap_or(false)
+        })
+    {
+        return RefreshVerdict::Nothing;
+    }
     if !(moved || retry_owed || (running_differs && fetch_changed)) {
         return RefreshVerdict::Nothing;
     }
