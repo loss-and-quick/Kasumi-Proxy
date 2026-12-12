@@ -534,7 +534,7 @@ async fn an_ordinary_restart_clears_a_published_refresh_restart_failure() {
         .await
         .unwrap();
     *svc.refresh_restart_error.lock().unwrap() =
-        Some("subscription refresh restart failed: boom".into());
+        Some(("subscription refresh restart failed: boom".to_string(), 0));
     let status = svc.current_status().await.unwrap();
     assert!(
         status
@@ -3712,7 +3712,7 @@ async fn an_already_running_recovery_does_not_suppress_the_resume_repin() {
 
     let handled = {
         let _g = svc.serialize.lock().await;
-        svc.restart_if_up_locked(false).await
+        svc.restart_if_up_locked(true).await
     };
     assert!(handled);
     // Cleanup-only recovery fell through to the ordinary resume re-pin.
@@ -4017,6 +4017,20 @@ async fn an_uplink_repin_does_not_authorize_a_deferred_record() {
         platform.started.lock().unwrap().as_ref().unwrap().ports,
         running_ports,
         "the authorized running build is untouched"
+    );
+    assert!(
+        platform.running.load(Ordering::SeqCst),
+        "the core is still running after the uplink event"
+    );
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("stop")),
+        "the uplink event issued no stop: {:?}",
+        platform.calls.lock().unwrap()
     );
     let record = crate::lifecycle::read_judged_record(&*platform)
         .await
