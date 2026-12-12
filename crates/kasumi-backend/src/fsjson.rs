@@ -807,8 +807,6 @@ mod tests {
         }
         let slice = unsafe { std::slice::from_raw_parts(sddl, len) };
         let text = String::from_utf16_lossy(slice);
-        unsafe { LocalFree(descriptor) };
-        unsafe { LocalFree(sddl as *mut std::ffi::c_void) };
 
         assert!(text.contains(";;;SY"), "SYSTEM admitted: {text}");
         assert!(text.contains(";;;BA"), "Administrators admitted: {text}");
@@ -855,6 +853,9 @@ mod tests {
             unsafe { LocalFree(sid_string as *mut std::ffi::c_void) };
             let _ = allowed;
         }
+        // The descriptor stays alive until the ACE walk above is done.
+        unsafe { LocalFree(descriptor) };
+        unsafe { LocalFree(sddl as *mut std::ffi::c_void) };
         let sid = os::current_user_sid_string().unwrap();
         assert!(
             ace_sids.iter().any(|ace_sid| ace_sid == &sid),
