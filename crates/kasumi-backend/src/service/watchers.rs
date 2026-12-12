@@ -20,7 +20,7 @@ use crate::platform::{Platform, StopDataPath};
 use crate::{asset_update, sub_update, updater};
 
 use super::Service;
-use super::lifecycle::LifecycleCmd;
+use super::lifecycle::{JudgedRecovery, LifecycleCmd};
 use super::status::{Connectivity, ProbeOrigin};
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -99,10 +99,71 @@ impl Service {
             .is_none_or(|s| s.settings.connectivity_check))
     }
 
+    /// Boot sequence under the lifecycle lock: recover a judged refresh
+    /// artifact first — exactly as recorded, without a fetch — and only a
+    /// clean recovery (or no record) may fall through to the boot auto-start.
+    /// A recovery error is fail-closed: the claim is spent, the error is
+    /// published in status, and the newest saved build is never started as a
+    /// fallback under the record's name.
+    pub(super) async fn recover_then_auto_start(&self) {
+        // Boot recovery must not launch a core the user opted out of at boot:
+        // with autoStart off, leave the retry record untouched for a later
+        // explicit/resume recovery instead of treating the skipped launch as
+        // an install. An unreadable shell keeps the previous flow (recovery
+        // itself re-reads state and fails closed on errors).
+        if let Ok(Some(state)) = self.cached_state_shell().await
+            && !state.settings.auto_start
+        {
+            ks_debug!(
+                SERVICE_AREA,
+                "boot judged-refresh recovery deferred: autoStart is off"
+            );
+            return;
+        }
+        match self.recover_judged_refresh().await {
+            Ok(_) => {
+                self.maybe_auto_start().await;
+            }
+            Err(e) => {
+                ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                // Spend the boot claim so no later trigger (uplink change,
+                // resume) retries the auto-start past the failed recovery.
+                self.auto_started.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
+        // A judged-refresh record this process has not recovered yet owns the
+        // next start: never spend the claim starting the newest saved build
+        // past it (the boot recovery gate, or a watcher's recover-first path,
+        // settles the record before any auto-start may proceed).
+        match crate::lifecycle::read_judged_record(&*self.platform).await {
+            // A Stop-invalidated record stays suppressed for recovery but
+            // must not block the ordinary boot auto-start past it.
+            Ok(Some(record)) if !record.invalidated => return,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(e) => {
+                // An unreadable record is not an absent one: block the
+                // auto-start and publish the error instead of falling back
+                // to the newest saved build.
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                return;
+            }
+        }
         if self.auto_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // A recovery (or any start) already brought a data path up in this
+        // process: the boot start must not churn it with a fresh rebuild.
+        // The claim is already spent above, so a later stop cannot make a
+        // deferred boot start fire.
+        if self.running_config.lock().unwrap().is_some() {
             return;
         }
         // The boot start is a single attempt: a document that cannot be read right now
@@ -148,13 +209,65 @@ impl Service {
     /// Restart the data-path if it's up or coming up — re-pinning routing and rebuilding
     /// the core after the network or system changed under it. Returns whether it ran, so
     /// a caller can fall back to the boot auto-start. Takes the lifecycle lock itself.
-    async fn restart_if_up(&self) -> bool {
+    /// This is the resume path: its re-pin counts as explicit authorization
+    /// for a deferred record.
+    pub(super) async fn restart_if_up(&self) -> bool {
         let _g = self.serialize.lock().await;
-        self.restart_if_up_locked().await
+        self.restart_if_up_locked(true).await
     }
 
     /// [`Self::restart_if_up`] for a caller that holds the lifecycle lock.
-    async fn restart_if_up_locked(&self) -> bool {
+    /// `authorize_deferred` is true only for the resume re-pin (an explicit
+    /// safety restart from saved state); ordinary uplink changes pass false
+    /// and never authorize a deferred candidate.
+    pub(super) async fn restart_if_up_locked(&self, authorize_deferred: bool) -> bool {
+        if !authorize_deferred
+            && !self.data_path_up_or_coming().await
+            && matches!(self.cached_state_shell().await, Ok(Some(state)) if !state.settings.auto_start)
+        {
+            // Ordinary uplink retry with nothing running and autoStart off:
+            // recovery must not launch a stopped core here (boot recovery
+            // skipped it for the same reason, and maybe_auto_start applies
+            // the same policy). The record stays for an explicit start or
+            // the resume path. Returning false lets the caller fall through
+            // to that policy check instead of treating recovery as handled.
+            return false;
+        }
+        // A judged refresh artifact on record is recovered first, exactly as
+        // recorded — never retried as a bare Restart(None) onto whatever is
+        // saved now (which would also clear the record as a manual start).
+        // The one exception is a deferred record on the resume path (below):
+        // that re-pin Restart(None) is itself the explicit safety
+        // authorization. A failed recovery fails closed and reports handled,
+        // so the caller does not fall through to the boot auto-start past it
+        // either.
+        match self.recover_judged_refresh().await {
+            Ok(JudgedRecovery::Installed) => return true,
+            Ok(JudgedRecovery::Deferred) => {
+                if !authorize_deferred {
+                    // An ordinary network change never authorizes a deferred
+                    // candidate: leave the authorized running build alone
+                    // and report handled, so neither a re-pin onto the
+                    // unstarted ports nor a fallthrough auto-start happens.
+                    return true;
+                }
+                // Resume re-pin: fall through — the Restart(None) below is
+                // an explicit safety restart from saved state, which counts
+                // as authorization (its Start arm supersedes and clears the
+                // deferred record).
+            }
+            // Cleanup-only (the artifact already runs): the ordinary re-pin
+            // below still applies.
+            Ok(
+                JudgedRecovery::Nothing | JudgedRecovery::Stale | JudgedRecovery::AlreadyRunning,
+            ) => {}
+            Err(e) => {
+                ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                return true;
+            }
+        }
         let coming_up = self.data_path_up_or_coming().await;
         if coming_up && let Err(e) = self.run_lifecycle(LifecycleCmd::Restart(None)).await {
             ks_warn!(SERVICE_AREA, "restart after a change failed: {e}");
@@ -178,6 +291,12 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while rx.recv().await.is_some() {
+                if !this.boot_recovery_done.load(Ordering::SeqCst) {
+                    // Boot recovery still owns the serializer decision: queue
+                    // one retry to run right after the gate opens.
+                    this.uplink_retry_pending.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 // Rebuild a running data-path where the platform needs it; otherwise
                 // a new network is the moment to try the boot auto-start. Decided
                 // under the lifecycle lock: a start in flight changes the plan.
@@ -189,7 +308,9 @@ impl Service {
                     .as_ref()
                     .map(|r| r.config.plan.clone());
                 let handled = if this.platform.uplink_change_restarts(plan.as_ref()) {
-                    this.restart_if_up_locked().await
+                    // An uplink change is not an explicit user action: it
+                    // never authorizes a deferred candidate.
+                    this.restart_if_up_locked(false).await
                 } else {
                     this.data_path_up_or_coming().await
                 };
@@ -214,6 +335,12 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while rx.recv().await.is_some() {
+                if !this.boot_recovery_done.load(Ordering::SeqCst) {
+                    // Registered before boot recovery so no wake is missed;
+                    // the re-pin runs once, right after the gate opens.
+                    this.resume_retry_pending.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 if this.restart_if_up().await {
                     this.emit_status().await;
                 }

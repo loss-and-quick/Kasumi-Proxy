@@ -2451,6 +2451,28 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
   });
 
+  it("updateSub adopts the committed snapshot when the restart failed, without setSubError", async () => {
+    const sub = makeSub({ id: "s1", remarks: "QuietSub", lastError: "HTTP 404", count: 1 });
+    bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
+    await useAppStore.getState().hydrate();
+    useAppStore.setState({ toasts: [], recentActivity: [] });
+    bridge.mutate.mockClear();
+    // The backend returns the committed snapshot alongside the restart
+    // failure (reported via status), never a fetch-style error.
+    bridge.applySubscription.mockResolvedValue(
+      snap(makeState({ subscriptions: [{ ...sub, count: 7, lastError: null }] })),
+    );
+
+    await useAppStore.getState().updateSub("s1");
+
+    expect(bridge.mutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "setSubError" }),
+    );
+    expect(useAppStore.getState().subscriptions[0].count).toBe(7);
+    expect(useAppStore.getState().subscriptions[0].lastError ?? null).toBeNull();
+    expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
+  });
+
   it("resolveGroup dispatches ensureGroup and resolves canonical group id", async () => {
     bridge.readState.mockResolvedValue(
       snap(

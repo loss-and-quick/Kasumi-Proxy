@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering;
 
 use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
 use kasumi_core::data_path_plan::DataPathPlan;
+use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::resolve_and_write_config;
+use crate::lifecycle::build_config_snapshot;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -28,11 +29,34 @@ pub(super) enum LifecycleCmd {
     ReloadAppFilter,
 }
 
-/// What a running data path was started from.
+/// What a running data path was started from: the exact build and the typed
+/// root it dials (a profile today; the root type already carries a group).
 #[derive(Debug, Clone)]
 pub(super) struct RunningPath {
     pub config: CoreConfig,
-    pub profile_id: String,
+    pub root: ActiveTarget,
+}
+
+impl RunningPath {
+    pub(super) fn profile_id(&self) -> Option<&str> {
+        self.root.profile_id()
+    }
+}
+
+/// What a judged-refresh recovery attempt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JudgedRecovery {
+    Nothing,
+    Installed,
+    /// The recorded artifact carries a still-unstarted ports edit: it stays
+    /// on record untouched (no install, no clear, no reconstruction) until an
+    /// explicit Start/Restart/Stop authorizes or suppresses it.
+    Deferred,
+    /// The recorded artifact was already running with a valid OS proxy; only
+    /// its leftover record was cleaned up. Callers with their own work to do
+    /// (a resume re-pin) must not treat this as a completed install.
+    AlreadyRunning,
+    Stale,
 }
 
 /// A live OS-proxy re-point computed while holding `state_write`, to be applied
@@ -63,11 +87,14 @@ pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::M
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
-        {
+        let result = {
             let _g = self.serialize.lock().await;
-            self.run_lifecycle(lc).await?;
-        }
+            self.run_lifecycle(lc).await
+        };
+        // Publish even on failure: subscribers must see the stopped state and
+        // warning immediately, not only on the next periodic push.
         self.emit_status().await;
+        result?;
         Ok(Response::Ok)
     }
 
@@ -85,121 +112,54 @@ impl Service {
         ks_info!(AREA, "{verb} requested");
         match cmd {
             LifecycleCmd::Start(id) | LifecycleCmd::Restart(id) => {
-                {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    // Clear any previously-set OS proxy before tearing down the old
-                    // data path so a failed stop or config build never leaves the OS
-                    // pointed at a dead port.
-                    if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(SERVICE_AREA, "OS proxy clear before start failed: {e}");
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                }
-                self.platform
-                    .stop_data_path(StopDataPath {
-                        keep_service_state: true,
-                    })
-                    .await
-                    .map_err(|e| err(e.to_string()))?;
-                // Nothing runs until the new start lands, so nothing can be stale:
-                // an edit made just before (a profile switch) or during this start
-                // must not raise "restart to apply" over the restart itself.
-                self.note_data_path_stopped();
-                let (built, profile_id) = match resolve_and_write_config(
-                    &*self.platform,
-                    id.as_deref(),
-                    Some(&self.state_write),
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // blocked stays true: the OS proxy is already cleared and no
-                        // data path is running.
-                        return Err(e);
-                    }
-                };
+                // Build and preflight the replacement before any teardown: a
+                // build that fails leaves the working core and its OS proxy
+                // exactly as they were instead of stopping into a failed start.
+                // Nothing is written to the canonical config path yet — that
+                // install happens inside bring_up only after the old core
+                // stopped, so a failed stop never leaves a new config beside
+                // the still-running old core.
+                let (built, profile_id) =
+                    build_config_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
+                        .await?;
                 ks_info!(
                     AREA,
                     "{verb}: profile={profile_id} mode={:?} engine={:?}",
                     built.plan.mode,
                     built.plan.engine,
                 );
-                if let Err(e) = self.platform.start_data_path(&built.plan).await {
-                    ks_error!(AREA, "{verb} failed: {e}");
-                    // A failed bring-up must not leave a previously-set OS proxy
-                    // pointing at a dead port.
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    if let Err(clear_err) = self.platform.clear_os_proxy().await {
-                        ks_warn!(
-                            SERVICE_AREA,
-                            "OS proxy clear after failed start failed: {clear_err}"
-                        );
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                    drop(blocked);
-                    self.note_data_path_stopped();
-                    // A typed cause survives the platform boundary: the code is what
-                    // tells a retrying caller this was the document, not the start.
-                    return Err(match e.downcast::<StateReadError>() {
-                        Ok(state_err) => crate::commands::state_error(state_err),
-                        Err(other) => err(other.to_string()),
-                    });
+                // An explicit user start supersedes any judged refresh
+                // artifact still on record: it builds from saved state now,
+                // and the recorded artifact must not be resurrected later. A
+                // removal failure is flagged in status; the start proceeds.
+                if let Err(e) = self.invalidate_judged_record().await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "judged record removal failed before start: {e}"
+                    );
                 }
-                // With the data-path up, align the OS proxy with the mode (set for
-                // system/pac, cleared otherwise — covers mode switches).
-                let os_proxy_applied = {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = false;
-                    // Supersede live actions captured for the replaced data path.
-                    self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
-                    let os_proxy_applied = match self
-                        .platform
-                        .set_os_proxy(built.plan.mode, &built.plan)
-                        .await
-                    {
-                        Ok(()) => true,
-                        Err(e) => {
-                            ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
-                            false
-                        }
-                    };
-                    let applied_mode = built.plan.mode;
-                    // Publish baseline and validity while still holding `os_proxy_blocked`
-                    // so a concurrent live action cannot observe/publish a newer invalid
-                    // state that this earlier start result would overwrite.
-                    self.note_data_path_started(built, profile_id);
-                    if os_proxy_applied {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    } else {
-                        // The new apply failed. It may have written some OS settings before
-                        // failing, so the live OS state is unknown. Keep `applied_mode` as the
-                        // baseline so a later selection of another mode re-applies (including a
-                        // clear for ProxyOnly).
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                        if applied_mode != ProxyMode::ProxyOnly {
-                            self.pending_restart.store(true, Ordering::SeqCst);
-                        } else {
-                            // ProxyOnly means "no OS proxy", which matches the cleared state.
-                            self.pending_restart.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    drop(blocked);
-                    os_proxy_applied
-                };
+                let cfg_text =
+                    serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
+                let root = ActiveTarget::profile(profile_id);
+                let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
+                    // The data path restarted successfully (judged record
+                    // invalidation above already ran separately): a refresh
+                    // restart failure published earlier is superseded.
+                    self.refresh_restart_error.lock().unwrap().take();
                 }
                 ks_info!(AREA, "{verb} complete");
                 Ok(())
             }
             LifecycleCmd::Stop => {
+                // An explicit user stop invalidates any judged refresh
+                // artifact on record *first*: even if the platform stop then
+                // fails, a later recovery must never resurrect a core the
+                // user just stopped. The stop itself always proceeds; a
+                // failed invalidation is reported (and kept in status)
+                // instead of silently claiming a clean stop.
+                let clear_result = self.invalidate_judged_record().await;
                 {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
@@ -211,15 +171,29 @@ impl Service {
                         self.os_proxy_valid.store(true, Ordering::SeqCst);
                     }
                 }
-                self.platform
+                let stop_result = self
+                    .platform
                     .stop_data_path(StopDataPath::default())
                     .await
-                    .map_err(|e| err(e.to_string()))?;
-                // Only once the data path is down: drop the running-config baseline
-                // and clear the stale-assets flag.
-                self.note_data_path_stopped();
-                self.assets_stale.store(false, Ordering::SeqCst);
-                Ok(())
+                    .map_err(|e| err(e.to_string()));
+                match (clear_result, stop_result) {
+                    (Ok(()), Ok(())) => {
+                        // Only once the data path is down: drop the running-config
+                        // baseline and clear the stale-assets flag.
+                        self.note_data_path_stopped();
+                        self.assets_stale.store(false, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    (Err(clear_err), Ok(())) => {
+                        self.note_data_path_stopped();
+                        self.assets_stale.store(false, Ordering::SeqCst);
+                        Err(clear_err)
+                    }
+                    (Ok(()), Err(stop_err)) => Err(stop_err),
+                    (Err(clear_err), Err(stop_err)) => {
+                        Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
+                    }
+                }
             }
             LifecycleCmd::ReloadAppFilter => {
                 // The filter is part of what a start builds (the core config, or the OS
@@ -233,6 +207,389 @@ impl Service {
         }
     }
 
+    /// Tear down whatever runs and bring `built` up: clear the OS proxy,
+    /// stop, write the exact config text to the canonical path, start from
+    /// the built plan and re-align the OS proxy. Returns whether the OS
+    /// proxy apply landed; publishing the baseline happens under the
+    /// OS-proxy lock either way, as before.
+    async fn bring_up(
+        &self,
+        built: CoreConfig,
+        root: ActiveTarget,
+        verb: &str,
+        canonical_text: Option<String>,
+    ) -> Result<bool, CommandError> {
+        {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            // Clear any previously-set OS proxy before tearing down the old
+            // data path so a failed stop never leaves the OS pointed at a
+            // dead port.
+            if let Err(e) = self.platform.clear_os_proxy().await {
+                ks_warn!(SERVICE_AREA, "OS proxy clear before start failed: {e}");
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+        }
+        self.platform
+            .stop_data_path(StopDataPath {
+                keep_service_state: true,
+            })
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        // Nothing runs until the new start lands, so nothing can be stale:
+        // an edit made just before (a profile switch) or during this start
+        // must not raise "restart to apply" over the restart itself.
+        self.note_data_path_stopped();
+        *self.starting_root.lock().await = Some(root.clone());
+        if let Some(text) = canonical_text {
+            let cfg_path = match built.engine() {
+                kasumi_core::enums::CoreEngine::SingBox => &self.platform.paths().singbox_config,
+                kasumi_core::enums::CoreEngine::Xray => &self.platform.paths().xray_config,
+            };
+            if let Err(e) = self
+                .platform
+                .write_file_atomic(cfg_path, text.as_bytes())
+                .await
+            {
+                // The old core is already torn down: finalize the platform
+                // record as stopped so no Connecting state survives into a
+                // resume/watcher path that might restart the newest saved
+                // build past the judged record. The record itself stays for
+                // recovery of exactly this artifact.
+                if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "finalizing stop after canonical write failure failed: {stop_err}"
+                    );
+                } else {
+                    // Stopped is final on this path, as on a normal Stop:
+                    // asset staleness must not survive into the next status.
+                    self.assets_stale.store(false, Ordering::SeqCst);
+                }
+                *self.starting_root.lock().await = None;
+                return Err(err(format!("writing the core config failed: {e}")));
+            }
+        }
+        if let Err(e) = self.platform.start_data_path(&built.plan).await {
+            *self.starting_root.lock().await = None;
+            ks_error!(AREA, "{verb} failed: {e}");
+            // A failed bring-up must not leave a previously-set OS proxy
+            // pointing at a dead port.
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "OS proxy clear after failed start failed: {clear_err}"
+                );
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+            drop(blocked);
+            self.note_data_path_stopped();
+            // A typed cause survives the platform boundary: the code is what
+            // tells a retrying caller this was the document, not the start.
+            return Err(match e.downcast::<StateReadError>() {
+                Ok(state_err) => crate::commands::state_error(state_err),
+                Err(other) => err(other.to_string()),
+            });
+        }
+        // With the data-path up, align the OS proxy with the mode (set for
+        // system/pac, cleared otherwise — covers mode switches).
+        let os_proxy_applied = {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = false;
+            // Supersede live actions captured for the replaced data path.
+            self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
+            let applied_mode = built.plan.mode;
+            let plan = built.plan.clone();
+            // Publish baseline BEFORE the OS-proxy await (still under
+            // `os_proxy_blocked`): the core can already accept probes, and a
+            // probe starting during the wait must attribute to the group
+            // actually running, not fall back to a saved profile.
+            self.note_data_path_started(built, root);
+            *self.starting_root.lock().await = None;
+            let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
+                Ok(()) => true,
+                Err(e) => {
+                    ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
+                    false
+                }
+            };
+            if os_proxy_applied {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            } else {
+                // The new apply failed. It may have written some OS settings before
+                // failing, so the live OS state is unknown. Keep `applied_mode` as the
+                // baseline so a later selection of another mode re-applies (including a
+                // clear for ProxyOnly).
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+                if applied_mode != ProxyMode::ProxyOnly {
+                    self.pending_restart.store(true, Ordering::SeqCst);
+                } else {
+                    // ProxyOnly means "no OS proxy", which matches the cleared state.
+                    self.pending_restart.store(false, Ordering::SeqCst);
+                }
+            }
+            drop(blocked);
+            os_proxy_applied
+        };
+        Ok(os_proxy_applied)
+    }
+
+    /// Invalidate any judged refresh artifact on record (a deliberate user
+    /// Stop/Start supersedes it). Success also clears a previously published
+    /// recovery error; failure keeps one in status, because a surviving
+    /// record could resurrect the core at the next recovery.
+    async fn invalidate_judged_record(&self) -> Result<(), CommandError> {
+        match crate::lifecycle::clear_judged_record(&*self.platform).await {
+            Ok(()) => {
+                *self.judged_recovery_error.lock().unwrap() = None;
+                *self.judged_invalidation_error.lock().unwrap() = None;
+                Ok(())
+            }
+            Err(e) => {
+                *self.judged_invalidation_error.lock().unwrap() = Some(format!(
+                    "judged record removal failed; recovery may resurrect a stopped core: {e}"
+                ));
+                // Durably suppress automatic recovery of this record (best
+                // effort): rewrite it flagged invalidated so no later
+                // resume/boot path resurrects the stopped core from it.
+                if let Ok(Some(mut record)) =
+                    crate::lifecycle::read_judged_record(&*self.platform).await
+                    && !record.invalidated
+                {
+                    record.invalidated = true;
+                    if let Ok(bytes) = serde_json::to_vec(&record) {
+                        let path = self.platform.paths().judged_refresh_record();
+                        let _ = self.platform.write_file_atomic(&path, &bytes).await;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Install one judged artifact exactly as judged. The caller holds the
+    /// lifecycle serializer. Order matters: the saved-revision guard and the
+    /// durable record land under one `state_write` hold, then the revision is
+    /// rechecked under a fresh hold immediately before the first visible
+    /// effect (the OS-proxy clear inside `bring_up`). That final recheck is
+    /// the linearization point: `state_write` is never held across external
+    /// OS-proxy/core operations, so a commit landing in the small window
+    /// after it cannot be started unjudged either — only this judged artifact
+    /// installs, and the newer edit becomes pending via its own
+    /// reconciliation. The running core only ever starts from the artifact's
+    /// own config text and plan — never a fresh snapshot rebuild. Any failure
+    /// after the record lands leaves it in place for recovery; a stale
+    /// revision at either check leaves the old core untouched (the first
+    /// check records nothing).
+    pub(super) async fn install_judged_artifact(
+        &self,
+        artifact: &crate::lifecycle::JudgedArtifact,
+    ) -> Result<(), CommandError> {
+        #[cfg(test)]
+        self.pause_before_judged_install(artifact.revision).await;
+        let hash = artifact.config_hash()?;
+        let cfg_text = artifact.config_text()?;
+        {
+            let _write = self.state_write.lock().await;
+            self.check_judged_revision(artifact).await?;
+            crate::lifecycle::write_judged_record(&*self.platform, artifact).await?;
+        }
+        {
+            let _write = self.state_write.lock().await;
+            self.check_judged_revision(artifact).await?;
+        }
+        #[cfg(test)]
+        self.pause_after_judged_check(artifact.revision).await;
+        ks_info!(
+            AREA,
+            "restart: judged artifact root={:?} revision={} hash={}",
+            artifact.root,
+            artifact.revision,
+            &hash[..8]
+        );
+        let os_proxy_applied = self
+            .bring_up(
+                artifact.config.clone(),
+                artifact.root.clone(),
+                "restart",
+                Some(cfg_text),
+            )
+            .await?;
+        if !os_proxy_applied {
+            // The core runs the judged build but the OS proxy state is
+            // unknown: keep the record so recovery retries this artifact.
+            return Err(err(
+                "OS proxy apply failed after restart; the judged artifact is recorded for retry",
+            ));
+        }
+        // The judged build is running either way from here: always settle
+        // the pending-restart decision, and only then surface a cleanup
+        // failure — as its own error, never as if the build had not started.
+        let clear_result = crate::lifecycle::clear_judged_record(&*self.platform).await;
+        self.settle_pending_restart().await;
+        clear_result?;
+        self.judged_recovery_error.lock().unwrap().take();
+        self.judged_invalidation_error.lock().unwrap().take();
+        self.refresh_restart_error.lock().unwrap().take();
+        ks_info!(AREA, "restart complete");
+        Ok(())
+    }
+
+    /// Refuse the judged artifact when the saved revision has advanced past
+    /// the judged one. Caller holds `state_write`.
+    async fn check_judged_revision(
+        &self,
+        artifact: &crate::lifecycle::JudgedArtifact,
+    ) -> Result<(), CommandError> {
+        let snapshot = crate::state::try_read_state_snapshot(&*self.platform)
+            .await
+            .map_err(crate::commands::state_error)?
+            .ok_or_else(|| err("app-state not found"))?;
+        if snapshot.revision != artifact.revision {
+            return Err(err(format!(
+                "saved state advanced to revision {} past the judged revision {}; \
+                 refusing to start an unjudged build",
+                snapshot.revision, artifact.revision
+            )));
+        }
+        Ok(())
+    }
+
+    /// Test seam: hold a judged install right after its final revision
+    /// recheck, so a test can commit an edit after the linearization point
+    /// and watch only the judged artifact install (the edit stays pending).
+    #[cfg(test)]
+    async fn pause_after_judged_check(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.judged_pause_after_check.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
+    /// Test seam: hold a judged install at its revision guard, so a test can
+    /// commit an edit in the verdict→execution gap and watch the install
+    /// abort instead of starting the unjudged build.
+    #[cfg(test)]
+    async fn pause_before_judged_install(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.judged_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
+    /// Recover a judged artifact whose install never landed (a failed
+    /// restart, or a process that died between record and clear). Runs under
+    /// the serializer. Matching revision and staged hash reinstall exactly
+    /// the recorded artifact — no subscription fetch, no snapshot rebuild;
+    /// a saved revision past the record fails closed and drops the stale
+    /// record instead of selecting the newest saved build.
+    pub(super) async fn recover_judged_refresh(&self) -> Result<JudgedRecovery, CommandError> {
+        let Some(record) = crate::lifecycle::read_judged_record(&*self.platform).await? else {
+            return Ok(JudgedRecovery::Nothing);
+        };
+        if record.invalidated {
+            // A deliberate Stop failed to clear this record: stay suppressed
+            // (the record itself stays durable until a manual start clears it).
+            return Ok(JudgedRecovery::Nothing);
+        }
+        if record.deferred_ports {
+            // Deferred: the candidate carries a pending ports edit nobody has
+            // authorized a restart for. Recovery neither installs nor clears
+            // nor reconstructs it — checked before the stale-revision cleanup
+            // below, so an unrelated settings edit advancing the revision can
+            // never delete the deferral and let boot auto-start run the
+            // unstarted ports. The record stays until an explicit Start/
+            // Restart/Stop settles it.
+            return Ok(JudgedRecovery::Deferred);
+        }
+        let snapshot = {
+            let _write = self.state_write.lock().await;
+            crate::state::try_read_state_snapshot(&*self.platform)
+                .await
+                .map_err(crate::commands::state_error)?
+        };
+        let Some(snapshot) = snapshot else {
+            return Ok(JudgedRecovery::Nothing);
+        };
+        if snapshot.revision != record.revision {
+            ks_warn!(
+                AREA,
+                "judged refresh record at revision {} is superseded by saved revision {}; dropping it",
+                record.revision,
+                snapshot.revision
+            );
+            crate::lifecycle::clear_judged_record(&*self.platform).await?;
+            self.judged_recovery_error.lock().unwrap().take();
+            self.judged_invalidation_error.lock().unwrap().take();
+            return Ok(JudgedRecovery::Stale);
+        }
+        // Already running exactly this artifact: the record only outlived
+        // its clear. Require the record's root binding to validate, the
+        // recorded root to be the running root, and a live data path (the
+        // cached baseline alone can outlive a dead core until the watchdog
+        // tick) — otherwise fall through to the validated reinstall below.
+        let already = match self.running_config.lock().unwrap().as_ref() {
+            Some(running) => {
+                running.config.semantic_hash().map_err(err)? == record.config_hash
+                    && running.root == record.root
+            }
+            None => false,
+        };
+        if already
+            && record.check_root_binding().is_ok()
+            && self.os_proxy_valid.load(Ordering::SeqCst)
+            && self.data_path_up().await
+        {
+            crate::lifecycle::clear_judged_record(&*self.platform).await?;
+            self.judged_recovery_error.lock().unwrap().take();
+            self.judged_invalidation_error.lock().unwrap().take();
+            // The matching refresh failure (same committed revision) is
+            // resolved by this cleanup; an error belonging to another
+            // artifact stays published.
+            {
+                let mut slot = self.refresh_restart_error.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|(_, revision)| *revision == record.revision)
+                {
+                    slot.take();
+                }
+            }
+            return Ok(JudgedRecovery::AlreadyRunning);
+        }
+        let artifact = crate::lifecycle::load_or_reconstruct_judged_artifact(
+            &*self.platform,
+            &snapshot.state,
+            &record,
+        )
+        .await?;
+        self.install_judged_artifact(&artifact).await?;
+        self.judged_recovery_error.lock().unwrap().take();
+        Ok(JudgedRecovery::Installed)
+    }
+
     async fn data_path_up(&self) -> bool {
         self.platform
             .service_state()
@@ -243,10 +600,11 @@ impl Service {
     /// Record a successful data-path start: the given build and profile
     /// become the baseline mutations are diffed against, and nothing is pending
     /// anymore.
-    fn note_data_path_started(&self, config: CoreConfig, profile_id: String) {
-        *self.running_config.lock().unwrap() = Some(RunningPath { config, profile_id });
+    fn note_data_path_started(&self, config: CoreConfig, root: ActiveTarget) {
+        *self.running_config.lock().unwrap() = Some(RunningPath { config, root });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
+        *self.judged_recovery_error.lock().unwrap() = None;
     }
 
     /// Drop the running-config baseline: with nothing running there is nothing
@@ -368,8 +726,11 @@ impl Service {
             return None;
         };
         let effect = mutation_effect(&running.config, &next_cfg);
-        if effect != MutationEffect::SetPending(true) && running.profile_id != active_id {
-            self.adopt_active_id(&running.profile_id, active_id);
+        if effect != MutationEffect::SetPending(true)
+            && let Some(running_id) = running.profile_id()
+            && running_id != active_id
+        {
+            self.adopt_active_id(running_id, active_id);
         }
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
@@ -469,9 +830,9 @@ impl Service {
     /// otherwise the status would wait for a restart that nothing asks for.
     fn adopt_active_id(&self, running_id: &str, active_id: &str) {
         if let Some(running) = self.running_config.lock().unwrap().as_mut()
-            && running.profile_id == running_id
+            && running.profile_id() == Some(running_id)
         {
-            running.profile_id = active_id.to_owned();
+            running.root = ActiveTarget::profile(active_id);
         }
         self.reassign_verdict(running_id, active_id);
     }
@@ -479,6 +840,10 @@ impl Service {
 
 #[async_trait::async_trait]
 impl LifecycleControl for Service {
+    async fn report_refresh_restart(&self, failure: Option<(String, u64)>) {
+        *self.refresh_restart_error.lock().unwrap() = failure;
+    }
+
     async fn start(&self, profile_id: Option<String>) -> Result<(), String> {
         self.run_lifecycle(LifecycleCmd::Start(profile_id))
             .await
@@ -501,6 +866,21 @@ impl LifecycleControl for Service {
     }
     async fn running_profile_id(&self) -> Option<String> {
         Service::running_profile_id(self)
+    }
+    async fn running_baseline(&self) -> Option<crate::lifecycle::RunningBaseline> {
+        let running = self.running_config.lock().unwrap().clone()?;
+        Some(crate::lifecycle::RunningBaseline {
+            config: running.config,
+            root: running.root,
+        })
+    }
+    async fn install_judged(
+        &self,
+        artifact: crate::lifecycle::JudgedArtifact,
+    ) -> Result<(), String> {
+        self.install_judged_artifact(&artifact)
+            .await
+            .map_err(|e| e.message)
     }
     async fn note_assets_changed(&self) {
         if !self.assets_stale.swap(true, Ordering::SeqCst) {

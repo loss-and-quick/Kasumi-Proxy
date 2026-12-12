@@ -134,15 +134,36 @@ impl Service {
             } else {
                 let verdict = self.connectivity.lock().unwrap().clone();
                 // A verdict on another profile's core says nothing about this one.
-                if verdict.profile_id == active_id {
+                // An anonymous (group) verdict is trusted while a group owns the
+                // probed generation (starting root during bring-up, else the
+                // running baseline), even after the saved selection switched —
+                // but its latency is never attributed to that profile.
+                let generation_group = match self.starting_root.lock().await.clone() {
+                    Some(root) => root.group_id().is_some(),
+                    None => self
+                        .running_config
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|r| r.root.group_id().is_some()),
+                };
+                let verdict_applies = match &verdict.profile_id {
+                    Some(id) => active_id.as_deref() == Some(id.as_str()),
+                    None => generation_group || active_id.is_none(),
+                };
+                if verdict_applies {
                     match verdict.connectivity {
                         Connectivity::Reachable {
                             latency_ms: ms,
                             checked_at_ms,
                         } => {
                             service.state = RunState::Connected;
-                            latency_ms = Some(ms);
-                            latency_checked_at_ms = Some(checked_at_ms);
+                            if verdict.profile_id.is_some()
+                                && verdict.profile_id.as_deref() == active_id.as_deref()
+                            {
+                                latency_ms = Some(ms);
+                                latency_checked_at_ms = Some(checked_at_ms);
+                            }
                         }
                         Connectivity::Unreachable(reason) => {
                             service.state = RunState::NoInternet;
@@ -152,6 +173,30 @@ impl Service {
                     }
                 }
             }
+        }
+        // Judged-refresh error context (a failed boot recovery, or a record
+        // invalidation that could not be completed) is combined *after* the
+        // connectivity refinement above: an Unreachable verdict writes
+        // `service.error` and must not overwrite this context away, and a
+        // platform error must not swallow it either.
+        let judged_context: Vec<String> = [
+            self.judged_recovery_error.lock().unwrap().clone(),
+            self.judged_invalidation_error.lock().unwrap().clone(),
+            self.refresh_restart_error
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|(message, _revision)| message),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !judged_context.is_empty() {
+            let context = judged_context.join("; ");
+            service.error = Some(match &service.error {
+                Some(existing) => format!("{existing}; {context}"),
+                None => context,
+            });
         }
         let core = match service.engine {
             Some(kasumi_core::enums::CoreEngine::Xray) => self.cores.xray.clone(),
@@ -285,6 +330,12 @@ impl Service {
     /// running core with, else (a core still coming up, or one that outlived the
     /// process that started it) the saved active one.
     async fn probed_profile(&self) -> Option<String> {
+        // A start in flight publishes its root first: probes reaching the
+        // starting core attribute to it (a group names no profile), never to
+        // whatever profile the saved selection currently names.
+        if let Some(starting) = self.starting_root.lock().await.clone() {
+            return starting.profile_id().map(str::to_owned);
+        }
         match self.running_profile_id() {
             Some(id) => Some(id),
             // The verdict then names no profile, which status reads as "says nothing
@@ -305,7 +356,7 @@ impl Service {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|r| r.profile_id.clone())
+            .and_then(|r| r.profile_id().map(str::to_owned))
     }
 
     /// Forget the last verdict (the data path went down or is being replaced). Bumps

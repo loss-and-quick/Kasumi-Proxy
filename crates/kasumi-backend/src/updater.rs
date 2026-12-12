@@ -46,6 +46,29 @@ pub trait LifecycleControl: Send + Sync {
     async fn running_profile_id(&self) -> Option<String> {
         None
     }
+    /// The exact build the running core was started with and its typed root,
+    /// so a refresh verdict compares the proposed replacement against what
+    /// actually runs — never against another saved snapshot. `None` while
+    /// nothing runs in this process.
+    async fn running_baseline(&self) -> Option<crate::lifecycle::RunningBaseline> {
+        None
+    }
+    /// Install one judged artifact exactly as built: revision guard first,
+    /// then staged-record, teardown, the artifact's own config text and
+    /// plan. The caller holds the lifecycle serializer. A failure after the
+    /// record lands keeps it durable for recovery; a stale revision aborts
+    /// before any visible side effect.
+    async fn install_judged(
+        &self,
+        _artifact: crate::lifecycle::JudgedArtifact,
+    ) -> Result<(), String> {
+        Err("installing a judged artifact is not supported by this lifecycle".into())
+    }
+    /// Publish (or clear, with `None`) the reason a subscription refresh's
+    /// restart onto the refreshed build failed, so status surfaces it
+    /// instead of the refresh reading as a clean success. Cleared by the
+    /// next successful restart.
+    async fn report_refresh_restart(&self, _failure: Option<(String, u64)>) {}
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

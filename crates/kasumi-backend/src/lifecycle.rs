@@ -116,6 +116,29 @@ pub async fn resolve_and_write_config(
     state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, String), CommandError> {
     let paths = platform.paths();
+    let (built, id) = build_config_snapshot(platform, profile_id, state_write).await?;
+    let engine = built.engine();
+    let cfg_path = match engine {
+        CoreEngine::SingBox => &paths.singbox_config,
+        CoreEngine::Xray => &paths.xray_config,
+    };
+    let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
+    write_text_atomic(platform, cfg_path, &cfg_text)
+        .await
+        .map_err(|e| err(e.to_string()))?;
+    Ok((built, id))
+}
+
+/// Build and geo-preflight the config for `profile_id` (else the active
+/// profile) from one state snapshot, without writing it anywhere. The caller
+/// decides when the canonical file may change (only once the old data path is
+/// stopped), so a failed teardown never leaves a new config beside a running
+/// old core.
+pub async fn build_config_snapshot(
+    platform: &dyn Platform,
+    profile_id: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
+) -> Result<(CoreConfig, String), CommandError> {
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
         None => crate::state::try_read_app_state(platform).await,
@@ -134,17 +157,421 @@ pub async fn resolve_and_write_config(
         plan: built.plan.for_profile(&id),
         ..built
     };
-    let engine = built.engine();
-    let cfg_path = match engine {
-        CoreEngine::SingBox => &paths.singbox_config,
-        CoreEngine::Xray => &paths.xray_config,
-    };
     let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
-    validate_geo_assets(platform, engine, &cfg_text).await?;
-    write_text_atomic(platform, cfg_path, &cfg_text)
-        .await
-        .map_err(|e| err(e.to_string()))?;
+    validate_geo_assets(platform, built.engine(), &cfg_text).await?;
     Ok((built, id))
+}
+
+/// One exact build a restart verdict was judged against: the tuned
+/// [`CoreConfig`] itself, the typed root it runs, and the committed state
+/// revision it was built from. Installing it never re-reads saved state and
+/// never re-selects a target — a later edit is a new verdict's business, so
+/// an edit landing between verdict and execution cannot be started unjudged.
+#[derive(Debug, Clone)]
+pub struct JudgedArtifact {
+    pub config: CoreConfig,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+    /// The stable identity of the root profile (protocol/address/port/name),
+    /// which survives the profile id being re-created by a subscription
+    /// refresh. Retry matching binds on it alongside the runtime root and
+    /// the semantic hash; a boot install still demands the exact recorded
+    /// revision and hash.
+    pub stable_identity: Option<kasumi_core::proxy_group::ProfileIdentity>,
+    pub revision: u64,
+}
+
+impl JudgedArtifact {
+    /// The semantic identity of the exact build (see
+    /// [`CoreConfig::semantic_hash`]).
+    pub fn config_hash(&self) -> Result<String, CommandError> {
+        self.config.semantic_hash().map_err(err)
+    }
+
+    /// The exact config document text a start writes for this artifact.
+    pub fn config_text(&self) -> Result<String, CommandError> {
+        serde_json::to_string_pretty(&self.config.config).map_err(|e| err(e.to_string()))
+    }
+
+    pub fn profile_id(&self) -> Option<&str> {
+        self.root.profile_id()
+    }
+}
+
+/// What is actually running, as a lifecycle caller needs it for a verdict:
+/// the exact build the core was started with and the typed root it dials.
+#[derive(Debug, Clone)]
+pub struct RunningBaseline {
+    pub config: CoreConfig,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+}
+
+/// Build the candidate artifact for `root` from one committed state snapshot
+/// (tuned, plan naming its profile) without the geo-asset preflight. A
+/// verdict compares candidates first and preflights only a restart it will
+/// actually perform, so an unchanged running build never fails on a geo
+/// asset that disappeared since it started.
+pub fn build_judged_candidate(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    root: kasumi_core::proxy_group::ActiveTarget,
+    revision: u64,
+) -> Result<JudgedArtifact, CommandError> {
+    let profile_id = root
+        .profile_id()
+        .ok_or_else(|| err("a judged refresh artifact needs a profile root"))?;
+    let profile = state
+        .profiles
+        .iter()
+        .find(|p| p.meta().id == profile_id)
+        .ok_or_else(|| err(format!("profile not found: {profile_id}")))?;
+    let stable_identity = kasumi_core::proxy_group::ProfileIdentity::from_profile(profile);
+    let mut built = build_profile_config(platform, state, profile_id)?;
+    built.plan = built.plan.for_profile(profile_id);
+    Ok(JudgedArtifact {
+        config: built,
+        root,
+        stable_identity: Some(stable_identity),
+        revision,
+    })
+}
+
+/// Preflight a candidate: the geo assets its config references must be
+/// present. Runs before any teardown, so an invalid replacement leaves a
+/// working core and its OS proxy untouched.
+pub async fn preflight_judged_artifact(
+    platform: &dyn Platform,
+    artifact: &JudgedArtifact,
+) -> Result<(), CommandError> {
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await
+}
+
+/// Build and preflight the artifact for `root` from one committed state
+/// snapshot (candidate + geo preflight).
+pub async fn build_judged_artifact(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    root: kasumi_core::proxy_group::ActiveTarget,
+    revision: u64,
+) -> Result<JudgedArtifact, CommandError> {
+    let artifact = build_judged_candidate(platform, state, root, revision)?;
+    preflight_judged_artifact(platform, &artifact).await?;
+    Ok(artifact)
+}
+
+/// The durable half of a judged artifact whose install has not landed: which
+/// committed revision and semantic hash it binds, under which typed root,
+/// with which plan. The config document itself lives in the staged file the
+/// record is written after (see [`BackendPaths::judged_refresh_staged`]), so
+/// the record alone never carries profile material beyond what the live
+/// config file already holds.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedRecord {
+    pub revision: u64,
+    pub config_hash: String,
+    pub root: kasumi_core::proxy_group::ActiveTarget,
+    /// The stable identity of the root profile, when the artifact named one.
+    /// Binds retry matching across profile-id churn (see
+    /// [`JudgedArtifact::stable_identity`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_profile: Option<kasumi_core::proxy_group::ProfileIdentity>,
+    pub plan: kasumi_core::data_path_plan::DataPathPlan,
+    pub tun: TunEngine,
+    /// A deliberate Stop failed to remove this record: automatic recovery
+    /// must stay suppressed (durably, across restarts) until a later
+    /// explicit start supersedes it — distinct from an interrupted staging
+    /// write, which is exactly what reconstruction exists for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalidated: bool,
+    /// The candidate carries a still-unstarted local-ports edit: a refresh
+    /// recorded it but must not install it. Only an explicit Start/Restart/
+    /// Stop (or a resume re-pin, which restarts from saved state) may ever
+    /// run this config; automatic retry and boot recovery stay deferred.
+    /// Independent of `invalidated` (a failed Stop invalidation), which
+    /// suppresses recovery for the opposite reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_ports: bool,
+}
+
+impl JudgedRecord {
+    pub fn of(artifact: &JudgedArtifact) -> Result<Self, CommandError> {
+        Ok(Self {
+            revision: artifact.revision,
+            config_hash: artifact.config_hash()?,
+            root: artifact.root.clone(),
+            stable_profile: artifact.stable_identity.clone(),
+            plan: artifact.config.plan.clone(),
+            tun: artifact.config.tun,
+            invalidated: false,
+            deferred_ports: false,
+        })
+    }
+
+    pub fn matches(&self, artifact: &JudgedArtifact) -> Result<bool, CommandError> {
+        Ok(self.revision == artifact.revision && self.config_hash == artifact.config_hash()?)
+    }
+
+    /// Whether this record owes a retry for `artifact`: same semantic hash,
+    /// a revision not superseded by the candidate's, and the same root — by
+    /// runtime id, or by stable profile identity when a refresh re-created
+    /// the profile under a fresh id. Hash and revision are never weakened:
+    /// an in-process re-judge builds a *new* artifact at the current revision
+    /// and installs that, while a boot install still demands the exact
+    /// recorded revision (see `load_judged_artifact`).
+    pub fn retries(&self, artifact: &JudgedArtifact, hash: &str) -> bool {
+        if self.config_hash != hash || self.revision > artifact.revision {
+            return false;
+        }
+        if self.root == artifact.root {
+            return true;
+        }
+        match (&self.stable_profile, &artifact.stable_identity) {
+            (Some(recorded), Some(candidate)) => recorded == candidate,
+            _ => false,
+        }
+    }
+
+    /// The record's root must agree with its plan: a profile root names that
+    /// profile in the plan. A proxy-group root is rejected outright until
+    /// judged installs support group artifacts — internal consistency alone
+    /// (a group root with `profileId: None`) must never load, since the
+    /// semantic hash does not see the root. A record edited on disk to point
+    /// at another root fails closed here.
+    pub fn check_root_binding(&self) -> Result<(), CommandError> {
+        if let kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id } = &self.root {
+            return Err(err(format!(
+                "judged refresh record names proxy-group root {id:?}, which judged installs do not support yet; refusing to install it"
+            )));
+        }
+        let bound = match &self.root {
+            kasumi_core::proxy_group::ActiveTarget::Profile { id } => {
+                self.plan.profile_id.as_deref() == Some(id.as_str())
+            }
+            kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. } => false,
+        };
+        if bound {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "judged refresh record root {:?} does not match its plan profile {:?}; refusing to install it",
+                self.root, self.plan.profile_id
+            )))
+        }
+    }
+}
+
+/// Persist `artifact` durably before any visible side effect: the staged
+/// config first, then the record naming it. A crash after this point recovers
+/// exactly this artifact; a failure here leaves the running core untouched.
+pub async fn write_judged_record(
+    platform: &dyn Platform,
+    artifact: &JudgedArtifact,
+) -> Result<(), CommandError> {
+    let paths = platform.paths();
+    platform
+        .write_file_atomic(
+            &paths.judged_refresh_staged(),
+            artifact.config_text()?.as_bytes(),
+        )
+        .await
+        .map_err(|e| err(format!("staging the judged config failed: {e}")))?;
+    let record = JudgedRecord::of(artifact)?;
+    let bytes = serde_json::to_vec(&record).map_err(|e| err(e.to_string()))?;
+    platform
+        .write_file_atomic(&paths.judged_refresh_record(), &bytes)
+        .await
+        .map_err(|e| err(format!("recording the judged artifact failed: {e}")))?;
+    Ok(())
+}
+
+/// Read the durable judged record, if one is owed. A file that does not
+/// parse is an error, never an invitation to install whatever is saved now.
+pub async fn read_judged_record(
+    platform: &dyn Platform,
+) -> Result<Option<JudgedRecord>, CommandError> {
+    let path = platform.paths().judged_refresh_record();
+    let Some(bytes) = platform
+        .read_file(&path)
+        .await
+        .map_err(|e| err(format!("cannot read {}: {e}", path.display())))?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| err(format!("judged refresh record is unreadable: {e}")))
+}
+
+/// Persist a judged candidate *before* geo preflight: the record first
+/// (it is the retry signal — a later identical verdict re-judges the same
+/// artifact by root/stable identity + hash + revision), then the staged
+/// config. A preflight or staging failure after this point leaves the
+/// candidate durable, so the next verdict retries preflight and install of
+/// exactly this artifact instead of silently keeping the old endpoint.
+pub async fn persist_judged_candidate(
+    platform: &dyn Platform,
+    artifact: &JudgedArtifact,
+    deferred_ports: bool,
+) -> Result<(), CommandError> {
+    let paths = platform.paths();
+    let mut record = JudgedRecord::of(artifact)?;
+    record.deferred_ports = deferred_ports;
+    let bytes = serde_json::to_vec(&record).map_err(|e| err(e.to_string()))?;
+    platform
+        .write_file_atomic(&paths.judged_refresh_record(), &bytes)
+        .await
+        .map_err(|e| err(format!("recording the judged artifact failed: {e}")))?;
+    platform
+        .write_file_atomic(
+            &paths.judged_refresh_staged(),
+            artifact.config_text()?.as_bytes(),
+        )
+        .await
+        .map_err(|e| err(format!("staging the judged config failed: {e}")))?;
+    Ok(())
+}
+
+/// Drop the durable judged record and its staged config. Missing files are
+/// not an error: clearing an already-clear record is the outcome wanted.
+/// Any other removal failure is aggregated and returned — a surviving
+/// record can resurrect a stopped core at recovery, so callers must not
+/// treat a failed clear as done.
+pub async fn clear_judged_record(platform: &dyn Platform) -> Result<(), CommandError> {
+    let paths = platform.paths();
+    let mut failures: Vec<String> = Vec::new();
+    let mut removed_parents: Vec<std::path::PathBuf> = Vec::new();
+    for path in [paths.judged_refresh_record(), paths.judged_refresh_staged()] {
+        match platform.remove_file(&path).await {
+            Ok(()) => {}
+            // Already absent — still collect the parent: a previous clear
+            // may have removed the file without its unlink being durable.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                failures.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            removed_parents.push(parent.to_path_buf());
+        }
+    }
+    // Persist the unlinks (distinct parents only): a crash must not resurrect
+    // a cleared record while the saved state still matches its revision.
+    removed_parents.sort();
+    removed_parents.dedup();
+    for dir in removed_parents {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        match platform.sync_dir(&dir).await {
+            Ok(()) => {}
+            // A missing directory holds no record to persist.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("sync {}: {e}", dir.display())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(err(format!(
+            "removing the judged refresh record failed: {}",
+            failures.join("; ")
+        )))
+    }
+}
+
+/// Rebuild the artifact a record names from its staged config, verifying the
+/// staged document still hashes to the recorded semantic hash. Any mismatch
+/// fails closed — the caller must not fall back to the newest saved build.
+pub async fn load_judged_artifact(
+    platform: &dyn Platform,
+    record: &JudgedRecord,
+) -> Result<JudgedArtifact, CommandError> {
+    record.check_root_binding()?;
+    let path = platform.paths().judged_refresh_staged();
+    let bytes = platform
+        .read_file(&path)
+        .await
+        .map_err(|e| err(format!("cannot read {}: {e}", path.display())))?
+        .ok_or_else(|| err("the staged judged config is missing"))?;
+    let config: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| err(format!("staged judged config is not valid JSON: {e}")))?;
+    let artifact = JudgedArtifact {
+        config: CoreConfig {
+            plan: record.plan.clone(),
+            tun: record.tun,
+            config,
+        },
+        root: record.root.clone(),
+        stable_identity: record.stable_profile.clone(),
+        revision: record.revision,
+    };
+    if artifact.config_hash()? != record.config_hash {
+        return Err(err(
+            "staged judged config does not match its recorded hash; refusing to install it",
+        ));
+    }
+    validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await?;
+    Ok(artifact)
+}
+
+/// Load the recorded artifact, reconstructing its staged config from the
+/// saved state when the staged file is missing or no longer matches. The
+/// reconstruction is offline and exact: the caller passes the state snapshot
+/// at the record's own revision, and the rebuilt candidate must match the
+/// record on root, stable identity and semantic hash — any mismatch fails
+/// closed and nothing is installed or re-staged. On a match the stage and
+/// record are rewritten for the rebuilt artifact and preflighted, so the
+/// caller installs precisely what the record names.
+pub async fn load_or_reconstruct_judged_artifact(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    record: &JudgedRecord,
+) -> Result<JudgedArtifact, CommandError> {
+    record.check_root_binding()?;
+    // Defense in depth: a deferred record must never reach loading or
+    // reconstruction, let alone install — only an explicit user lifecycle
+    // action may authorize its config.
+    if record.deferred_ports {
+        return Err(err(
+            "judged refresh record is deferred (it carries a pending ports edit); refusing to load or reconstruct it",
+        ));
+    }
+    match load_judged_artifact(platform, record).await {
+        Ok(artifact) => Ok(artifact),
+        Err(load_err) => {
+            let candidate = build_judged_candidate(
+                platform,
+                state,
+                record.root.clone(),
+                record.revision,
+            )
+            .map_err(|e| {
+                err(format!(
+                    "judged artifact cannot be loaded ({load_err}) or reconstructed offline ({e}); refusing to install it"
+                ))
+            })?;
+            if record.stable_profile.is_some() && candidate.stable_identity != record.stable_profile
+            {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the rebuilt \
+                     candidate's stable identity conflicts with the recorded one; \
+                     refusing to install it"
+                )));
+            }
+            let hash_matches = candidate
+                .config_hash()
+                .is_ok_and(|hash| hash == record.config_hash && record.retries(&candidate, &hash));
+            if !hash_matches {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the saved state at the recorded revision does not rebuild to the recorded hash; refusing to install it"
+                )));
+            }
+            write_judged_record(platform, &candidate).await?;
+            preflight_judged_artifact(platform, &candidate).await?;
+            Ok(candidate)
+        }
+    }
 }
 
 // ---------- geo assets (geodat2srs) ----------
@@ -875,5 +1302,175 @@ mod tests {
             .await
             .unwrap();
         assert!(resolve_and_write_config(&p, None, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn judged_record_roundtrips_and_a_tampered_stage_fails_closed() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let root = kasumi_core::proxy_group::ActiveTarget::profile(id);
+        let artifact = build_judged_artifact(&p, &state, root.clone(), 7)
+            .await
+            .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+        assert!(record.matches(&artifact).unwrap());
+        assert_eq!(record.root, root);
+        let loaded = load_judged_artifact(&p, &record).await.unwrap();
+        assert_eq!(
+            loaded.config_hash().unwrap(),
+            artifact.config_hash().unwrap()
+        );
+        assert_eq!(loaded.revision, 7);
+
+        // A staged document that no longer hashes to the record is refused,
+        // never silently replaced by whatever is saved now.
+        crate::fs::write_text(&p, &p.paths().judged_refresh_staged(), "{}")
+            .await
+            .unwrap();
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("hash"), "{err}");
+
+        clear_judged_record(&p).await.unwrap();
+        assert!(read_judged_record(&p).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_group_root_is_refused_rather_than_fallen_back() {
+        let (p, _d) = TestPlatform::new();
+        let state = default_app_state();
+        let err = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("profile root"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_record_whose_root_disagrees_with_its_plan_fails_closed() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id.clone()),
+            3,
+        )
+        .await
+        .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        // Root-only corruption: point the record at another profile id while
+        // hash, plan and staged config stay untouched.
+        let mut record = read_judged_record(&p).await.unwrap().unwrap();
+        record.root = kasumi_core::proxy_group::ActiveTarget::profile("someone-else");
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("does not match its plan"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn clear_judged_record_aggregates_removal_failures() {
+        let (p, _d) = TestPlatform::new();
+        // Missing files are fine (already clear)…
+        clear_judged_record(&p).await.unwrap();
+        // …but an obstructed removal is an explicit aggregated error.
+        let record_path = p.paths().judged_refresh_record();
+        std::fs::create_dir(&record_path).unwrap();
+        std::fs::write(record_path.join("blocker"), b"x").unwrap();
+        let err = clear_judged_record(&p).await.unwrap_err();
+        assert!(
+            err.message
+                .contains("removing the judged refresh record failed"),
+            "{err}"
+        );
+        assert!(err.message.contains("judged-refresh.json"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_group_root_record_is_rejected_at_load() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            3,
+        )
+        .await
+        .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        // Hash-invisible tamper: root becomes a group and the plan names no
+        // profile — internally consistent, still unsupported at load.
+        let mut record = read_judged_record(&p).await.unwrap().unwrap();
+        record.root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1");
+        record.plan.profile_id = None;
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("proxy-group"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_record_without_deferred_ports_deserializes_as_authorized() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            5,
+        )
+        .await
+        .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+        // Strip the field as an older build's record would look.
+        let bytes = std::fs::read(p.paths().judged_refresh_record()).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        doc.as_object_mut().unwrap().remove("deferredPorts");
+        let record: JudgedRecord = serde_json::from_value(doc).unwrap();
+        assert!(!record.deferred_ports, "absent field means authorized");
+        assert!(!record.invalidated, "invalidated axis untouched");
+    }
+
+    #[tokio::test]
+    async fn load_or_reconstruct_refuses_a_deferred_record() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            5,
+        )
+        .await
+        .unwrap();
+        persist_judged_candidate(&p, &artifact, true).await.unwrap();
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+        assert!(record.deferred_ports);
+        let err = load_or_reconstruct_judged_artifact(&p, &state, &record)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("deferred"), "{err}");
     }
 }

@@ -84,6 +84,14 @@ pub struct Service {
     /// stopped. Deliberately in-memory (not the on-disk config): the start path
     /// may tune the written file further, so a disk diff would never settle.
     running_config: StdMutex<Option<RunningPath>>,
+    /// Set once boot recovery has concluded; uplink events before that only
+    /// queue a retry instead of handling immediately.
+    boot_recovery_done: std::sync::atomic::AtomicBool,
+    uplink_retry_pending: std::sync::atomic::AtomicBool,
+    resume_retry_pending: std::sync::atomic::AtomicBool,
+    /// The root a start in flight is bringing up, published after teardown
+    /// so probes cannot attribute the starting core to a saved profile.
+    starting_root: Mutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
     /// Whether the running data path no longer matches the saved settings (one
     /// restart applies them). Recomputed on mutations and lifecycle edges only;
     /// `current_status` just reports it.
@@ -120,6 +128,31 @@ pub struct Service {
     /// the same revision can never consume another service's pause.
     #[cfg(test)]
     watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed on this service only (see the watermark pause): holds
+    /// a judged install at its revision guard so a test can commit an edit
+    /// in the verdict→execution gap.
+    #[cfg(test)]
+    judged_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the other pauses: holds a judged install right
+    /// after its final revision recheck.
+    #[cfg(test)]
+    judged_pause_after_check: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Why boot recovery of a judged refresh artifact failed, when it did.
+    /// While set, no boot auto-start may fall back to the newest saved build;
+    /// status surfaces it beside process liveness. Cleared by the next
+    /// successful start.
+    judged_recovery_error: StdMutex<Option<String>>,
+    /// Why invalidating a judged record (deliberate Stop/Start) failed, when
+    /// it did. Tracked apart from the recovery error: a successful start must
+    /// not erase it while the obstructed record survives, because recovery
+    /// could still resurrect that artifact. Cleared only by a successful
+    /// invalidation.
+    judged_invalidation_error: StdMutex<Option<String>>,
+    /// Why the latest subscription refresh's restart onto the refreshed
+    /// build failed, when it did. The refresh still commits and returns its
+    /// snapshot; this keeps the failure observable in status until a later
+    /// successful restart clears it.
+    refresh_restart_error: StdMutex<Option<(String, u64)>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -155,6 +188,10 @@ impl Service {
             probe_seq: AtomicU64::new(0),
             stored_probe_seq: AtomicU64::new(0),
             running_config: StdMutex::new(None),
+            boot_recovery_done: std::sync::atomic::AtomicBool::new(true),
+            uplink_retry_pending: std::sync::atomic::AtomicBool::new(false),
+            resume_retry_pending: std::sync::atomic::AtomicBool::new(false),
+            starting_root: Mutex::new(None),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),
@@ -164,6 +201,13 @@ impl Service {
             reconcile_lock: Mutex::new(()),
             #[cfg(test)]
             watermark_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            judged_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            judged_pause_after_check: std::sync::Mutex::new(None),
+            judged_recovery_error: StdMutex::new(None),
+            judged_invalidation_error: StdMutex::new(None),
+            refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
@@ -290,8 +334,12 @@ impl Service {
                     &self.sub_cookies,
                     &sub_id,
                 )
-                .await?;
+                .await;
+                // Completion is emitted on success and on error alike (a
+                // RestartFailed still committed its state): subscribers must
+                // not wait for the 1 Hz push to learn the outcome.
                 self.emit_status().await;
+                let outcome = outcome?;
                 // An unchanged snapshot (nothing committed) replies with its
                 // current revision paired to its state, without claiming the
                 // commit this call never made.
@@ -367,21 +415,56 @@ impl Service {
             }
         });
 
+        // Register the uplink watcher BEFORE boot recovery runs (so the
+        // platform captures its initial baseline now and no change is lost),
+        // but gate its handling until recovery concludes: a queued change is
+        // replayed as one retry right after the gate opens. The recovery
+        // gate still runs before any watcher event can win the serializer.
+        // Gate is open by default (tests and non-boot embeddings drive the
+        // watcher directly); spawn_background closes it around recovery.
+        self.boot_recovery_done
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.spawn_network_watch();
+        self.spawn_resume_watch();
         let this = Arc::clone(self);
         tokio::spawn(async move {
             {
                 let _g = this.serialize.lock().await;
-                this.maybe_auto_start().await;
+                this.recover_then_auto_start().await;
+            }
+            this.boot_recovery_done
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if this
+                .resume_retry_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let this2 = Arc::clone(&this);
+                tokio::spawn(async move {
+                    if this2.restart_if_up().await {
+                        this2.emit_status().await;
+                    }
+                });
+            }
+            if this
+                .uplink_retry_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let this2 = Arc::clone(&this);
+                tokio::spawn(async move {
+                    let _g = this2.serialize.lock().await;
+                    if !this2.restart_if_up_locked(false).await {
+                        this2.maybe_auto_start().await;
+                    }
+                    drop(_g);
+                    this2.emit_status().await;
+                });
             }
             this.emit_status().await;
+            this.spawn_watchdog();
+            this.spawn_sub_updater();
+            this.spawn_asset_updater();
+            this.spawn_status_push();
+            this.spawn_log_trim();
         });
-
-        self.spawn_network_watch();
-        self.spawn_resume_watch();
-        self.spawn_watchdog();
-        self.spawn_sub_updater();
-        self.spawn_asset_updater();
-        self.spawn_status_push();
-        self.spawn_log_trim();
     }
 }

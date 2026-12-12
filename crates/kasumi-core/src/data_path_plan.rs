@@ -116,6 +116,33 @@ impl LocalPorts {
     }
 }
 
+/// The runtime launch policies a platform applies around the core itself
+/// (per-app capture carve-outs, TUN-excluded CIDRs), resolved from the same
+/// settings snapshot the build came from. A start executes the policy its
+/// plan carries; it never re-reads saved settings mid-start, so a judged
+/// artifact's policy and an edit landing after its verdict cannot mix
+/// generations inside one bring-up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPolicy {
+    pub app_filter: BTreeMap<String, AppFilterMode>,
+    pub app_capture_mode: AppCaptureMode,
+    pub strict_route: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tun_excludes: Vec<String>,
+}
+
+impl LaunchPolicy {
+    pub fn from_settings(s: &AdvancedSettings) -> Self {
+        Self {
+            app_filter: s.app_filter.clone(),
+            app_capture_mode: s.app_capture_mode,
+            strict_route: s.strict_route,
+            tun_excludes: s.tun_exclude_cidrs(),
+        }
+    }
+}
+
 /// Everything a start brings up, as one serializable value. Holds no paths: the
 /// executor (possibly a privileged helper) resolves those itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,6 +157,10 @@ pub struct DataPathPlan {
     /// process can tell what the core dials. `None` in a plan built without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// The launch policies resolved with this plan (see [`LaunchPolicy`]).
+    /// `None` only on a plan deserialized from before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<LaunchPolicy>,
 }
 
 impl DataPathPlan {
@@ -166,6 +197,7 @@ impl DataPathPlan {
             tun,
             ports: LocalPorts::from_settings(s),
             profile_id: None,
+            policy: Some(LaunchPolicy::from_settings(s)),
         }
     }
 

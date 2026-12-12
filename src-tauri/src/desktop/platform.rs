@@ -351,8 +351,15 @@ impl DesktopPlatform {
         // resolvers stay off the tun.
         let escapes = can_escape_tun();
         let capture_dns = escapes && engine == CoreEngine::Xray;
-        let bypass =
-            routing::bypass_cidrs(&servers, &self.tun_exclude_cidrs().await?, !capture_dns).await;
+        // The TUN exclusions ride the plan, resolved from the same committed
+        // snapshot as the config — a judged start must not mix them with a
+        // newer saved edit. Only a plan deserialized from before the policy
+        // field existed falls back to the saved read.
+        let tun_excludes = match &plan.policy {
+            Some(policy) => policy.tun_excludes.clone(),
+            None => self.tun_exclude_cidrs().await?,
+        };
+        let bypass = routing::bypass_cidrs(&servers, &tun_excludes, !capture_dns).await;
 
         // Every outbound the core dials the network with (servers + direct) must
         // escape the tun instead of looping back through the external tun helper.

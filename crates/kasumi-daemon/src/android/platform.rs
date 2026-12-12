@@ -258,11 +258,6 @@ async fn read_app_filter() -> Option<AppFilter> {
     Some(app_filter_of(read_settings().await?))
 }
 
-/// [`read_app_filter`] with the read failure kept, for the start path.
-async fn try_read_app_filter() -> Result<Option<AppFilter>, kasumi_core::state::StateReadError> {
-    Ok(try_read_settings().await?.map(app_filter_of))
-}
-
 pub(super) async fn read_iface(file: &str) -> Option<String> {
     read_text(file)
         .await
@@ -475,13 +470,6 @@ async fn fail(reason: &str) -> anyhow::Result<()> {
     fail_data_path(DATA_PATH_STATE_FILE, reason).await
 }
 
-/// [`fail`] that keeps the typed cause in the error chain, so the lifecycle can
-/// answer with the state code instead of an unknown outcome.
-async fn fail_with(reason: &str, e: kasumi_core::state::StateReadError) -> anyhow::Result<()> {
-    mark_data_path_failed(DATA_PATH_STATE_FILE, reason).await;
-    Err(anyhow::Error::new(e).context(reason.to_owned()))
-}
-
 async fn start_inner(
     platform: &AndroidPlatform,
     plan: &DataPathPlan,
@@ -500,16 +488,19 @@ async fn start_inner(
     }
     let native = matches!(plan.tun, TunPlan::Native { .. });
 
-    // The per-app capture policy, resolved once: the guards below and the external-tun
-    // routing both name the bypassed/forced uids from it. Without it there is no
-    // honest guard set to install — rebuilding from an empty filter would silently
-    // drop the user's carve-outs — so the start fails closed instead.
-    let filter = match try_read_app_filter().await {
-        Ok(Some(filter)) => filter,
-        Ok(None) => return fail("cannot read the per-app capture policy").await,
-        // Keep the code: the caller maps it to a state command error and the boot
-        // auto-start claim goes back for a later trigger.
-        Err(e) => return fail_with("cannot read the per-app capture policy", e).await,
+    // The per-app capture policy rides the plan, resolved from the same
+    // committed snapshot as the config: the guards below and the external-tun
+    // routing both name the bypassed/forced uids from it, and a judged start
+    // must never mix it with a newer saved edit. Without it there is no
+    // honest guard set to install — rebuilding from an empty filter would
+    // silently drop the user's carve-outs — so the start fails closed instead.
+    let filter = match &plan.policy {
+        Some(policy) => AppFilter {
+            capture_mode: policy.app_capture_mode,
+            entries: policy.app_filter.clone(),
+            strict: policy.strict_route,
+        },
+        None => return fail("cannot read the per-app capture policy").await,
     };
 
     let cfg_text = read_text(cfg).await.unwrap_or_default();
