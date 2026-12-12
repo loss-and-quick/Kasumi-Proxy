@@ -526,6 +526,42 @@ async fn config_mutation_flags_pending_restart_until_restart() {
 }
 
 #[tokio::test]
+async fn an_ordinary_restart_clears_a_published_refresh_restart_failure() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    *svc.refresh_restart_error.lock().unwrap() =
+        Some("subscription refresh restart failed: boom".into());
+    let status = svc.current_status().await.unwrap();
+    assert!(
+        status
+            .service
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("refresh restart failed")),
+        "{:?}",
+        status.service.error
+    );
+
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    let status = svc.current_status().await.unwrap();
+    assert!(
+        status
+            .service
+            .error
+            .as_deref()
+            .map_or(true, |e| !e.contains("refresh restart failed")),
+        "ordinary restart superseded the published failure: {:?}",
+        status.service.error
+    );
+}
+
+#[tokio::test]
 async fn changed_geo_data_flags_pending_restart_until_the_next_start() {
     use crate::updater::LifecycleControl;
     let (platform, _d) = RecordingPlatform::new();

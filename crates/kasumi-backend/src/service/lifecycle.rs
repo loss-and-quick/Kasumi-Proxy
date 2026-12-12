@@ -140,6 +140,10 @@ impl Service {
                 let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
+                    // The data path restarted successfully (judged record
+                    // invalidation above already ran separately): a refresh
+                    // restart failure published earlier is superseded.
+                    self.refresh_restart_error.lock().unwrap().take();
                 }
                 ks_info!(AREA, "{verb} complete");
                 Ok(())
