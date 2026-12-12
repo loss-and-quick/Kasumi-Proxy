@@ -84,6 +84,10 @@ pub struct Service {
     /// stopped. Deliberately in-memory (not the on-disk config): the start path
     /// may tune the written file further, so a disk diff would never settle.
     running_config: StdMutex<Option<RunningPath>>,
+    /// Set once boot recovery has concluded; uplink events before that only
+    /// queue a retry instead of handling immediately.
+    boot_recovery_done: std::sync::atomic::AtomicBool,
+    uplink_retry_pending: std::sync::atomic::AtomicBool,
     /// The root a start in flight is bringing up, published after teardown
     /// so probes cannot attribute the starting core to a saved profile.
     starting_root: Mutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
@@ -178,6 +182,8 @@ impl Service {
             probe_seq: AtomicU64::new(0),
             stored_probe_seq: AtomicU64::new(0),
             running_config: StdMutex::new(None),
+            boot_recovery_done: std::sync::atomic::AtomicBool::new(true),
+            uplink_retry_pending: std::sync::atomic::AtomicBool::new(false),
             starting_root: Mutex::new(None),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
@@ -401,19 +407,39 @@ impl Service {
             }
         });
 
-        // The boot recovery gate runs before any watcher is armed: a network
-        // or resume event must never win the serializer first, spend the
-        // auto-start claim, and start the newest saved build past an unread
-        // judged-refresh record. Watchers spawn only once recovery has
-        // concluded (installed, stale-dropped, missing, or failed closed).
+        // Register the uplink watcher BEFORE boot recovery runs (so the
+        // platform captures its initial baseline now and no change is lost),
+        // but gate its handling until recovery concludes: a queued change is
+        // replayed as one retry right after the gate opens. The recovery
+        // gate still runs before any watcher event can win the serializer.
+        // Gate is open by default (tests and non-boot embeddings drive the
+        // watcher directly); spawn_background closes it around recovery.
+        self.boot_recovery_done
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.spawn_network_watch();
         let this = Arc::clone(self);
         tokio::spawn(async move {
             {
                 let _g = this.serialize.lock().await;
                 this.recover_then_auto_start().await;
             }
+            this.boot_recovery_done
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if this
+                .uplink_retry_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let this2 = Arc::clone(&this);
+                tokio::spawn(async move {
+                    let _g = this2.serialize.lock().await;
+                    if !this2.restart_if_up_locked().await {
+                        this2.maybe_auto_start().await;
+                    }
+                    drop(_g);
+                    this2.emit_status().await;
+                });
+            }
             this.emit_status().await;
-            this.spawn_network_watch();
             this.spawn_resume_watch();
             this.spawn_watchdog();
             this.spawn_sub_updater();

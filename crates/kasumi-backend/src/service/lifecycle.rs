@@ -347,6 +347,19 @@ impl Service {
                 *self.judged_invalidation_error.lock().unwrap() = Some(format!(
                     "judged record removal failed; recovery may resurrect a stopped core: {e}"
                 ));
+                // Durably suppress automatic recovery of this record (best
+                // effort): rewrite it flagged invalidated so no later
+                // resume/boot path resurrects the stopped core from it.
+                if let Ok(Some(mut record)) =
+                    crate::lifecycle::read_judged_record(&*self.platform).await
+                    && !record.invalidated
+                {
+                    record.invalidated = true;
+                    if let Ok(bytes) = serde_json::to_vec(&record) {
+                        let path = self.platform.paths().judged_refresh_record();
+                        let _ = self.platform.write_file_atomic(&path, &bytes).await;
+                    }
+                }
                 Err(e)
             }
         }
@@ -487,6 +500,11 @@ impl Service {
         let Some(record) = crate::lifecycle::read_judged_record(&*self.platform).await? else {
             return Ok(JudgedRecovery::Nothing);
         };
+        if record.invalidated {
+            // A deliberate Stop failed to clear this record: stay suppressed
+            // (the record itself stays durable until a manual start clears it).
+            return Ok(JudgedRecovery::Nothing);
+        }
         let snapshot = {
             let _write = self.state_write.lock().await;
             crate::state::try_read_state_snapshot(&*self.platform)
@@ -508,13 +526,23 @@ impl Service {
             self.judged_invalidation_error.lock().unwrap().take();
             return Ok(JudgedRecovery::Stale);
         }
-        // Already running exactly this artifact with a valid OS proxy: the
-        // record only outlived its clear. An invalid OS proxy still retries.
+        // Already running exactly this artifact: the record only outlived
+        // its clear. Require the record's root binding to validate, the
+        // recorded root to be the running root, and a live data path (the
+        // cached baseline alone can outlive a dead core until the watchdog
+        // tick) — otherwise fall through to the validated reinstall below.
         let already = match self.running_config.lock().unwrap().as_ref() {
-            Some(running) => running.config.semantic_hash().map_err(err)? == record.config_hash,
+            Some(running) => {
+                running.config.semantic_hash().map_err(err)? == record.config_hash
+                    && running.root == record.root
+            }
             None => false,
         };
-        if already && self.os_proxy_valid.load(Ordering::SeqCst) {
+        if already
+            && record.check_root_binding().is_ok()
+            && self.os_proxy_valid.load(Ordering::SeqCst)
+            && self.data_path_up().await
+        {
             crate::lifecycle::clear_judged_record(&*self.platform).await?;
             self.judged_recovery_error.lock().unwrap().take();
             self.judged_invalidation_error.lock().unwrap().take();

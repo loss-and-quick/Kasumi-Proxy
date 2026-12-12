@@ -143,8 +143,10 @@ impl Service {
         // past it (the boot recovery gate, or a watcher's recover-first path,
         // settles the record before any auto-start may proceed).
         match crate::lifecycle::read_judged_record(&*self.platform).await {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
+            // A Stop-invalidated record stays suppressed for recovery but
+            // must not block the ordinary boot auto-start past it.
+            Ok(Some(record)) if !record.invalidated => return,
+            Ok(Some(_)) | Ok(None) => {}
             Err(e) => {
                 // An unreadable record is not an absent one: block the
                 // auto-start and publish the error instead of falling back
@@ -256,6 +258,12 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while rx.recv().await.is_some() {
+                if !this.boot_recovery_done.load(Ordering::SeqCst) {
+                    // Boot recovery still owns the serializer decision: queue
+                    // one retry to run right after the gate opens.
+                    this.uplink_retry_pending.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 // Rebuild a running data-path where the platform needs it; otherwise
                 // a new network is the moment to try the boot auto-start. Decided
                 // under the lifecycle lock: a start in flight changes the plan.
