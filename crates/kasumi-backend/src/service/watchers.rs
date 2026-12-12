@@ -20,7 +20,7 @@ use crate::platform::{Platform, StopDataPath};
 use crate::{asset_update, sub_update, updater};
 
 use super::Service;
-use super::lifecycle::LifecycleCmd;
+use super::lifecycle::{JudgedRecovery, LifecycleCmd};
 use super::status::{Connectivity, ProbeOrigin};
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -124,6 +124,18 @@ impl Service {
     /// Start the active profile once on boot, if `autoStart` allows. Caller holds
     /// the lifecycle lock.
     pub(super) async fn maybe_auto_start(&self) {
+        // A judged-refresh record this process has not recovered yet owns the
+        // next start: never spend the claim starting the newest saved build
+        // past it (the boot recovery gate, or a watcher's recover-first path,
+        // settles the record before any auto-start may proceed).
+        if crate::lifecycle::read_judged_record(&*self.platform)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -183,7 +195,22 @@ impl Service {
     }
 
     /// [`Self::restart_if_up`] for a caller that holds the lifecycle lock.
-    async fn restart_if_up_locked(&self) -> bool {
+    pub(super) async fn restart_if_up_locked(&self) -> bool {
+        // A judged refresh artifact on record is recovered first, exactly as
+        // recorded — never retried as a bare Restart(None) onto whatever is
+        // saved now (which would also clear the record as a manual start).
+        // A failed recovery fails closed and reports handled, so the caller
+        // does not fall through to the boot auto-start past it either.
+        match self.recover_judged_refresh().await {
+            Ok(JudgedRecovery::Installed) => return true,
+            Ok(JudgedRecovery::Nothing | JudgedRecovery::Stale) => {}
+            Err(e) => {
+                ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                return true;
+            }
+        }
         let coming_up = self.data_path_up_or_coming().await;
         if coming_up && let Err(e) = self.run_lifecycle(LifecycleCmd::Restart(None)).await {
             ks_warn!(SERVICE_AREA, "restart after a change failed: {e}");

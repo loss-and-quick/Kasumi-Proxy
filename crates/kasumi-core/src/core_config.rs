@@ -40,15 +40,23 @@ impl CoreConfig {
     /// A stable identity for this exact build: the engine, the resolved TUN
     /// engine, the plan and the config document, canonicalized. Two builds
     /// with the same hash are the same artifact; a verdict recorded against
-    /// one hash must never be executed as a different build. A serialization
-    /// failure is an error, never an empty hash two different builds could
-    /// accidentally share.
+    /// one hash must never be executed as a different build. The plan's
+    /// runtime profile id is excluded: it is naming, not semantics — a
+    /// subscription refresh can re-create the same profile under a fresh id,
+    /// and the stable root binding lives in the judged record's validation,
+    /// not in this hash. A serialization failure is an error, never an empty
+    /// hash two different builds could accidentally share.
     pub fn semantic_hash(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
+        let mut plan = serde_json::to_value(&self.plan)
+            .map_err(|e| format!("cannot serialize plan for hashing: {e}"))?;
+        if let Some(obj) = plan.as_object_mut() {
+            obj.remove("profileId");
+        }
         let canonical = serde_json::json!({
             "engine": self.engine(),
             "tun": self.tun,
-            "plan": self.plan,
+            "plan": plan,
             "config": self.config,
         });
         let bytes = canonical_json_bytes(&canonical)?;
@@ -542,11 +550,15 @@ mod tests {
         let c = build_core_config(&p, &s2, &[], std::slice::from_ref(&p), "", HOST).unwrap();
         assert_ne!(a.semantic_hash(), c.semantic_hash());
 
-        // The plan's ports are part of the artifact even when the config
-        // document happens to agree.
+        // The runtime profile id is naming only: the same build under a
+        // re-created id (subscription churn) hashes identically, while the
+        // plan's ports — part of the artifact — still distinguish builds.
         let mut renamed = a.clone();
         renamed.plan = renamed.plan.for_profile("another-profile");
-        assert_ne!(a.semantic_hash(), renamed.semantic_hash());
+        assert_eq!(a.semantic_hash(), renamed.semantic_hash());
+        let mut report = a.clone();
+        report.plan.ports.socks += 1;
+        assert_ne!(a.semantic_hash(), report.semantic_hash());
     }
 
     #[test]

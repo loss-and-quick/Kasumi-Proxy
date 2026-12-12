@@ -309,8 +309,12 @@ impl Service {
                     &self.sub_cookies,
                     &sub_id,
                 )
-                .await?;
+                .await;
+                // Completion is emitted on success and on error alike (a
+                // RestartFailed still committed its state): subscribers must
+                // not wait for the 1 Hz push to learn the outcome.
                 self.emit_status().await;
+                let outcome = outcome?;
                 // An unchanged snapshot (nothing committed) replies with its
                 // current revision paired to its state, without claiming the
                 // commit this call never made.
@@ -386,6 +390,11 @@ impl Service {
             }
         });
 
+        // The boot recovery gate runs before any watcher is armed: a network
+        // or resume event must never win the serializer first, spend the
+        // auto-start claim, and start the newest saved build past an unread
+        // judged-refresh record. Watchers spawn only once recovery has
+        // concluded (installed, stale-dropped, missing, or failed closed).
         let this = Arc::clone(self);
         tokio::spawn(async move {
             {
@@ -393,14 +402,13 @@ impl Service {
                 this.recover_then_auto_start().await;
             }
             this.emit_status().await;
+            this.spawn_network_watch();
+            this.spawn_resume_watch();
+            this.spawn_watchdog();
+            this.spawn_sub_updater();
+            this.spawn_asset_updater();
+            this.spawn_status_push();
+            this.spawn_log_trim();
         });
-
-        self.spawn_network_watch();
-        self.spawn_resume_watch();
-        self.spawn_watchdog();
-        self.spawn_sub_updater();
-        self.spawn_asset_updater();
-        self.spawn_status_push();
-        self.spawn_log_trim();
     }
 }

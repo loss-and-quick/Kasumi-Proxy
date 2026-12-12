@@ -119,8 +119,14 @@ impl Service {
                 );
                 // An explicit user start supersedes any judged refresh
                 // artifact still on record: it builds from saved state now,
-                // and the recorded artifact must not be resurrected later.
-                crate::lifecycle::clear_judged_record(&*self.platform).await;
+                // and the recorded artifact must not be resurrected later. A
+                // removal failure is flagged in status; the start proceeds.
+                if let Err(e) = self.invalidate_judged_record().await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "judged record removal failed before start: {e}"
+                    );
+                }
                 let cfg_text =
                     serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
                 let root = ActiveTarget::profile(profile_id);
@@ -135,8 +141,10 @@ impl Service {
                 // An explicit user stop invalidates any judged refresh
                 // artifact on record *first*: even if the platform stop then
                 // fails, a later recovery must never resurrect a core the
-                // user just stopped.
-                crate::lifecycle::clear_judged_record(&*self.platform).await;
+                // user just stopped. The stop itself always proceeds; a
+                // failed invalidation is reported (and kept in status)
+                // instead of silently claiming a clean stop.
+                let clear_result = self.invalidate_judged_record().await;
                 {
                     let mut blocked = self.os_proxy_blocked.lock().await;
                     *blocked = true;
@@ -148,15 +156,29 @@ impl Service {
                         self.os_proxy_valid.store(true, Ordering::SeqCst);
                     }
                 }
-                self.platform
+                let stop_result = self
+                    .platform
                     .stop_data_path(StopDataPath::default())
                     .await
-                    .map_err(|e| err(e.to_string()))?;
-                // Only once the data path is down: drop the running-config baseline
-                // and clear the stale-assets flag.
-                self.note_data_path_stopped();
-                self.assets_stale.store(false, Ordering::SeqCst);
-                Ok(())
+                    .map_err(|e| err(e.to_string()));
+                match (clear_result, stop_result) {
+                    (Ok(()), Ok(())) => {
+                        // Only once the data path is down: drop the running-config
+                        // baseline and clear the stale-assets flag.
+                        self.note_data_path_stopped();
+                        self.assets_stale.store(false, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    (Err(clear_err), Ok(())) => {
+                        self.note_data_path_stopped();
+                        self.assets_stale.store(false, Ordering::SeqCst);
+                        Err(clear_err)
+                    }
+                    (Ok(()), Err(stop_err)) => Err(stop_err),
+                    (Err(clear_err), Err(stop_err)) => {
+                        Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
+                    }
+                }
             }
             LifecycleCmd::ReloadAppFilter => {
                 // The filter is part of what a start builds (the core config, or the OS
@@ -171,10 +193,9 @@ impl Service {
     }
 
     /// Tear down whatever runs and bring `built` up: clear the OS proxy,
-    /// stop, optionally write the exact config text to the canonical path
-    /// (the judged path — a manual start already wrote it while building),
-    /// start from the built plan and re-align the OS proxy. Returns whether
-    /// the OS proxy apply landed; publishing the baseline happens under the
+    /// stop, write the exact config text to the canonical path, start from
+    /// the built plan and re-align the OS proxy. Returns whether the OS
+    /// proxy apply landed; publishing the baseline happens under the
     /// OS-proxy lock either way, as before.
     async fn bring_up(
         &self,
@@ -211,10 +232,24 @@ impl Service {
                 kasumi_core::enums::CoreEngine::SingBox => &self.platform.paths().singbox_config,
                 kasumi_core::enums::CoreEngine::Xray => &self.platform.paths().xray_config,
             };
-            self.platform
+            if let Err(e) = self
+                .platform
                 .write_file_atomic(cfg_path, text.as_bytes())
                 .await
-                .map_err(|e| err(format!("writing the core config failed: {e}")))?;
+            {
+                // The old core is already torn down: finalize the platform
+                // record as stopped so no Connecting state survives into a
+                // resume/watcher path that might restart the newest saved
+                // build past the judged record. The record itself stays for
+                // recovery of exactly this artifact.
+                if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "finalizing stop after canonical write failure failed: {stop_err}"
+                    );
+                }
+                return Err(err(format!("writing the core config failed: {e}")));
+            }
         }
         if let Err(e) = self.platform.start_data_path(&built.plan).await {
             ks_error!(AREA, "{verb} failed: {e}");
@@ -284,6 +319,25 @@ impl Service {
         Ok(os_proxy_applied)
     }
 
+    /// Invalidate any judged refresh artifact on record (a deliberate user
+    /// Stop/Start supersedes it). Success also clears a previously published
+    /// recovery error; failure keeps one in status, because a surviving
+    /// record could resurrect the core at the next recovery.
+    async fn invalidate_judged_record(&self) -> Result<(), CommandError> {
+        match crate::lifecycle::clear_judged_record(&*self.platform).await {
+            Ok(()) => {
+                *self.judged_recovery_error.lock().unwrap() = None;
+                Ok(())
+            }
+            Err(e) => {
+                *self.judged_recovery_error.lock().unwrap() = Some(format!(
+                    "judged record removal failed; recovery may resurrect a stopped core: {e}"
+                ));
+                Err(e)
+            }
+        }
+    }
+
     /// Install one judged artifact exactly as judged. The caller holds the
     /// lifecycle serializer. Order matters: the saved-revision guard and the
     /// durable record land under one `state_write` hold, then the revision is
@@ -339,7 +393,8 @@ impl Service {
                 "OS proxy apply failed after restart; the judged artifact is recorded for retry",
             ));
         }
-        crate::lifecycle::clear_judged_record(&*self.platform).await;
+        crate::lifecycle::clear_judged_record(&*self.platform).await?;
+        self.judged_recovery_error.lock().unwrap().take();
         self.settle_pending_restart().await;
         ks_info!(AREA, "restart complete");
         Ok(())
@@ -429,7 +484,7 @@ impl Service {
                 record.revision,
                 snapshot.revision
             );
-            crate::lifecycle::clear_judged_record(&*self.platform).await;
+            crate::lifecycle::clear_judged_record(&*self.platform).await?;
             return Ok(JudgedRecovery::Stale);
         }
         // Already running exactly this artifact with a valid OS proxy: the
@@ -439,7 +494,7 @@ impl Service {
             None => false,
         };
         if already && self.os_proxy_valid.load(Ordering::SeqCst) {
-            crate::lifecycle::clear_judged_record(&*self.platform).await;
+            crate::lifecycle::clear_judged_record(&*self.platform).await?;
             return Ok(JudgedRecovery::Installed);
         }
         let artifact = crate::lifecycle::load_judged_artifact(&*self.platform, &record).await?;

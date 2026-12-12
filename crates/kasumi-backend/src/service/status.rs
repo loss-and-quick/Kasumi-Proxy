@@ -86,10 +86,11 @@ impl Service {
         // A failed boot recovery of a judged refresh artifact is published
         // here beside process liveness: the core it names is not running and
         // no fallback build was started in its place.
-        if service.error.is_none()
-            && let Some(msg) = self.judged_recovery_error.lock().unwrap().clone()
-        {
-            service.error = Some(msg);
+        if let Some(msg) = self.judged_recovery_error.lock().unwrap().clone() {
+            service.error = Some(match &service.error {
+                Some(platform_err) => format!("{platform_err}; {msg}"),
+                None => msg,
+            });
         }
         // Status is answered from process truth, so an unreadable saved state does not
         // stop it: the state-derived parts fall away and the failure itself is reported
