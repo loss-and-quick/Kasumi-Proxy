@@ -172,13 +172,17 @@ pub(crate) async fn tick(
                                 sub.remarks
                             );
                         }
-                        lifecycle
-                            .report_refresh_restart(
-                                out.restart_failure
-                                    .clone()
-                                    .map(|f| format!("subscription refresh restart failed: {f}")),
-                            )
-                            .await;
+                        if out.restart_attempted {
+                            let revision = out.committed.revision;
+                            lifecycle
+                                .report_refresh_restart(out.restart_failure.clone().map(|f| {
+                                    (
+                                        format!("subscription refresh restart failed: {f}"),
+                                        revision,
+                                    )
+                                }))
+                                .await;
+                        }
                         // The provider may have renamed it.
                         let remarks = out
                             .committed
@@ -316,16 +320,20 @@ pub(crate) async fn update_subscription(
             // a concurrent successful judged restart clears the published
             // failure under the same lock, so this older report can never
             // overwrite that newer success after the lock is released.
-            if let Ok(Some(out)) = &applied {
+            if let Ok(Some(out)) = &applied
+                && out.restart_attempted
+            {
                 if let Some(failure) = &out.restart_failure {
                     ks_warn!(AREA, "subscription refresh restart failed: {failure}");
                 }
+                let revision = out.committed.revision;
                 lifecycle
-                    .report_refresh_restart(
-                        out.restart_failure
-                            .clone()
-                            .map(|f| format!("subscription refresh restart failed: {f}")),
-                    )
+                    .report_refresh_restart(out.restart_failure.clone().map(|f| {
+                        (
+                            format!("subscription refresh restart failed: {f}"),
+                            revision,
+                        )
+                    }))
                     .await;
             }
             drop(_g);
@@ -1023,6 +1031,9 @@ async fn apply(
     drop(write);
     lifecycle.reconcile_committed(&committed).await;
     let mut restart_failure = None;
+    // A Nothing verdict attempted no restart: publishing None for it would
+    // clear an earlier unresolved failure from status without resolving it.
+    let restart_attempted = !matches!(verdict, RefreshVerdict::Nothing);
     match verdict {
         RefreshVerdict::Nothing => {}
         RefreshVerdict::Invalid(message) => {
@@ -1050,6 +1061,7 @@ async fn apply(
     Ok(Some(ApplyOutcome {
         committed,
         restart_failure,
+        restart_attempted,
     }))
 }
 
@@ -1291,6 +1303,8 @@ async fn judge_refresh(
 pub(crate) struct ApplyOutcome {
     pub(crate) committed: crate::state::CommittedState,
     restart_failure: Option<String>,
+    /// Whether the verdict attempted a restart/install/stop at all.
+    restart_attempted: bool,
 }
 
 impl std::ops::Deref for ApplyOutcome {
@@ -1493,7 +1507,7 @@ mod tests {
         installed: StdMutex<Vec<(u64, String)>>,
         fail_install: bool,
         /// Every `report_refresh_restart` payload, in order.
-        refresh_reports: StdMutex<Vec<Option<String>>>,
+        refresh_reports: StdMutex<Vec<Option<(String, u64)>>>,
     }
 
     impl RecordingLifecycle {
@@ -1530,7 +1544,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LifecycleControl for RecordingLifecycle {
-        async fn report_refresh_restart(&self, failure: Option<String>) {
+        async fn report_refresh_restart(&self, failure: Option<(String, u64)>) {
             self.refresh_reports.lock().unwrap().push(failure);
         }
         async fn start(&self, id: Option<String>) -> Result<(), String> {
@@ -4631,9 +4645,9 @@ mod tests {
         // committed-snapshot return.
         let reports = lc.refresh_reports.lock().unwrap();
         assert!(
-            reports
-                .iter()
-                .any(|r| r.as_deref().is_some_and(|f| f.contains("restart failed"))),
+            reports.iter().any(|r| r
+                .as_ref()
+                .is_some_and(|(f, _)| f.contains("restart failed"))),
             "restart failure published: {reports:?}"
         );
     }

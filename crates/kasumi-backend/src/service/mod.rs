@@ -152,7 +152,7 @@ pub struct Service {
     /// build failed, when it did. The refresh still commits and returns its
     /// snapshot; this keeps the failure observable in status until a later
     /// successful restart clears it.
-    refresh_restart_error: StdMutex<Option<String>>,
+    refresh_restart_error: StdMutex<Option<(String, u64)>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current

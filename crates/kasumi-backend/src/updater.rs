@@ -68,7 +68,7 @@ pub trait LifecycleControl: Send + Sync {
     /// restart onto the refreshed build failed, so status surfaces it
     /// instead of the refresh reading as a clean success. Cleared by the
     /// next successful restart.
-    async fn report_refresh_restart(&self, _failure: Option<String>) {}
+    async fn report_refresh_restart(&self, _failure: Option<(String, u64)>) {}
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}

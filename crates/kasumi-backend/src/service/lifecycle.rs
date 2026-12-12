@@ -565,6 +565,18 @@ impl Service {
             crate::lifecycle::clear_judged_record(&*self.platform).await?;
             self.judged_recovery_error.lock().unwrap().take();
             self.judged_invalidation_error.lock().unwrap().take();
+            // The matching refresh failure (same committed revision) is
+            // resolved by this cleanup; an error belonging to another
+            // artifact stays published.
+            {
+                let mut slot = self.refresh_restart_error.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|(_, revision)| *revision == record.revision)
+                {
+                    slot.take();
+                }
+            }
             return Ok(JudgedRecovery::AlreadyRunning);
         }
         let artifact = crate::lifecycle::load_or_reconstruct_judged_artifact(
@@ -828,7 +840,7 @@ impl Service {
 
 #[async_trait::async_trait]
 impl LifecycleControl for Service {
-    async fn report_refresh_restart(&self, failure: Option<String>) {
+    async fn report_refresh_restart(&self, failure: Option<(String, u64)>) {
         *self.refresh_restart_error.lock().unwrap() = failure;
     }
 
