@@ -1228,6 +1228,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_config_carries_no_proxy_group_control_surface() {
+        let (p, _d) = TestPlatform::new();
+        let state = default_app_state();
+        let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
+
+        let xray_prof = sample_vless();
+        let xray_cfg = build_test_config(
+            &p,
+            CoreEngine::Xray,
+            &loaded_with(&xray_prof, state.clone()),
+            TEST_PORT_BASE,
+            &srs_dir,
+        )
+        .await
+        .unwrap();
+        let xray_val: serde_json::Value = serde_json::from_str(&xray_cfg.text).unwrap();
+        assert!(xray_val.get("api").is_none(), "diagnostic xray config");
+        assert!(
+            !xray_cfg.text.contains("\"dokodemo-door\""),
+            "no api inbound rides a diagnostic core"
+        );
+
+        let sb_prof =
+            kasumi_core::share::parse_share_link("tuic://u:pw@t.ex:443?sni=t.ex", None).unwrap();
+        let sb_cfg = build_test_config(
+            &p,
+            CoreEngine::SingBox,
+            &loaded_with(&sb_prof, state),
+            TEST_PORT_BASE,
+            &srs_dir,
+        )
+        .await
+        .unwrap();
+        let sb_val: serde_json::Value = serde_json::from_str(&sb_cfg.text).unwrap();
+        assert!(
+            sb_val
+                .get("experimental")
+                .and_then(|e| e.get("clash_api"))
+                .is_none(),
+            "diagnostic sing-box config"
+        );
+    }
+
     #[cfg(unix)]
     fn is_nonempty_executable(path: &Path) -> bool {
         let Ok(meta) = std::fs::metadata(path) else {

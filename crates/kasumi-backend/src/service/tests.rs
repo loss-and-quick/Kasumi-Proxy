@@ -58,11 +58,112 @@ struct RecordingPlatform {
     fail_sync_dir: AtomicBool,
     /// An error the platform state probe reports, when set.
     state_error: StdMutex<Option<String>>,
+    /// Fake control servers spawned for a materialized launch; aborted on stop.
+    control_handles: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// How the fake control endpoint answers; `None` serves nothing there.
+    control_mode: StdMutex<Option<crate::group_control::fake::Mode>>,
     /// Protocols `unavailable_protocols` reports; none unless a test sets them.
     unavailable: StdMutex<&'static [kasumi_core::profile::Protocol]>,
 }
 
 impl RecordingPlatform {
+    /// Serve the fake control endpoint the just-written launch config
+    /// declares — the same contract the real core's listener would meet —
+    /// so a group start runs its selection proof end to end.
+    async fn spawn_control_fake(&self, engine: CoreEngine) {
+        let Some(mode) = *self.control_mode.lock().unwrap() else {
+            return;
+        };
+        let cfg_path = match engine {
+            CoreEngine::SingBox => &self.paths.singbox_config,
+            CoreEngine::Xray => &self.paths.xray_config,
+        };
+        let Some(text) = read_text(self, cfg_path).await else {
+            return;
+        };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        match engine {
+            CoreEngine::SingBox => {
+                let Some(clash_api) = config.get("experimental").and_then(|e| e.get("clash_api"))
+                else {
+                    return;
+                };
+                let port = clash_api
+                    .get("external_controller")
+                    .and_then(|c| c.as_str())
+                    .and_then(|c| c.rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok());
+                let secret = clash_api
+                    .get("secret")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (Some(port), Some(outbounds)) =
+                    (port, config.get("outbounds").and_then(|o| o.as_array()))
+                else {
+                    return;
+                };
+                let mut selectors = std::collections::HashMap::new();
+                for outbound in outbounds {
+                    if outbound.get("type").and_then(|t| t.as_str()) == Some("selector")
+                        && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
+                        && let Some(members) = outbound.get("outbounds").and_then(|m| m.as_array())
+                    {
+                        selectors.insert(
+                            tag.to_string(),
+                            members
+                                .iter()
+                                .filter_map(|m| m.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                    }
+                }
+                let fake =
+                    crate::group_control::fake::spawn_clash(port, secret, selectors, mode).await;
+                self.control_handles.lock().unwrap().push(fake.handle);
+            }
+            CoreEngine::Xray => {
+                let port = config
+                    .get("inbounds")
+                    .and_then(|i| i.as_array())
+                    .and_then(|inbounds| {
+                        inbounds
+                            .iter()
+                            .find(|ib| ib.get("tag").and_then(|t| t.as_str()) == Some("api"))
+                    })
+                    .and_then(|ib| ib.get("port"))
+                    .and_then(|p| p.as_u64())
+                    .map(|p| p as u16);
+                let balancers = config
+                    .get("routing")
+                    .and_then(|r| r.get("balancers"))
+                    .and_then(|b| b.as_array());
+                let (Some(port), Some(balancers)) = (port, balancers) else {
+                    return;
+                };
+                let mut map = std::collections::HashMap::new();
+                for balancer in balancers {
+                    if let (Some(tag), Some(selector)) = (
+                        balancer.get("tag").and_then(|t| t.as_str()),
+                        balancer.get("selector").and_then(|s| s.as_array()),
+                    ) {
+                        map.insert(
+                            tag.to_string(),
+                            selector
+                                .iter()
+                                .filter_map(|m| m.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                    }
+                }
+                let fake = crate::group_control::fake::spawn_xray(port, map, mode).await;
+                self.control_handles.lock().unwrap().push(fake.handle);
+            }
+        }
+    }
+
     fn new() -> (Arc<Self>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_path_buf();
@@ -104,6 +205,8 @@ impl RecordingPlatform {
                 fail_sync_dir: AtomicBool::new(false),
                 state_error: StdMutex::new(None),
                 unavailable: StdMutex::new(&[]),
+                control_handles: StdMutex::new(Vec::new()),
+                control_mode: StdMutex::new(Some(crate::group_control::fake::Mode::Normal)),
             }),
             dir,
         )
@@ -162,9 +265,13 @@ impl Platform for RecordingPlatform {
             self.release.notified().await;
         }
         self.running.store(true, Ordering::SeqCst);
+        self.spawn_control_fake(plan.engine).await;
         Ok(())
     }
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
+        for handle in self.control_handles.lock().unwrap().drain(..) {
+            handle.abort();
+        }
         self.log(&format!("stop:keep={}", opts.keep_service_state));
         if self.hold_stop.load(Ordering::SeqCst) {
             self.stop_entered.notify_one();
@@ -1461,6 +1568,147 @@ async fn start_with_a_group_active_target_records_the_typed_root() {
     assert!(
         cfg.contains("group:pg1"),
         "the group config was written: {cfg}"
+    );
+}
+
+#[tokio::test]
+async fn group_start_verifies_the_nonfirst_persisted_selection_live() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(running.control.is_some(), "the live control handle is kept");
+    // The baseline stays the semantic build: no control endpoint rides it,
+    // and its hash is the no-selection build's hash.
+    assert!(running.config.config.get("api").is_none());
+    let cfg = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
+    assert!(
+        cfg.contains("\"tag\": \"api\"") || cfg.contains("\"tag\":\"api\""),
+        "the launch copy carries the api inbound: {cfg}"
+    );
+}
+
+#[tokio::test]
+async fn group_start_readback_failure_tears_the_core_down() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(400);
+
+    let result = svc.dispatch(Command::Start { profile_id: None }).await;
+    assert!(
+        result.is_err(),
+        "an unverified selection must fail the start"
+    );
+    assert!(
+        !platform.running.load(Ordering::SeqCst),
+        "the just-started core was torn down"
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
+    let calls = platform.calls.lock().unwrap();
+    assert!(
+        calls.iter().any(|c| c == "stop:keep=false"),
+        "teardown stopped the platform data path: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn group_start_without_a_control_endpoint_tears_the_core_down() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = None;
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(400);
+
+    let result = svc.dispatch(Command::Start { profile_id: None }).await;
+    assert!(result.is_err());
+    assert!(!platform.running.load(Ordering::SeqCst));
+    assert!(svc.running_config.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn changing_only_the_group_selection_never_sets_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+    let running_before = svc.running_config.lock().unwrap().clone().unwrap();
+
+    // The persisted Manual selection flips to the other member; a no-op
+    // settings edit then forces the standard reconciliation pass. The
+    // semantic build is selection-independent, so nothing is owed.
+    let mut flipped = group_active_state();
+    flipped.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(
+        !pending_restart(&svc).await,
+        "a selection-only change must not restart"
+    );
+    let running_after = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(
+            running_before.control.as_ref().unwrap(),
+            running_after.control.as_ref().unwrap()
+        ),
+        "the running core and its control session were never replaced"
+    );
+}
+
+#[tokio::test]
+async fn singbox_group_start_materializes_a_secret_loopback_clash_api() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].engine = CoreEngine::SingBox;
+    state.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(running.control.is_some());
+    assert!(
+        running
+            .config
+            .config
+            .get("experimental")
+            .is_none_or(|e| { e.get("clash_api").is_none() }),
+        "the semantic baseline carries no clash api"
+    );
+    let cfg = read_text(&*platform, &platform.paths.singbox_config)
+        .await
+        .unwrap();
+    let launched: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+    let clash_api = &launched["experimental"]["clash_api"];
+    let controller = clash_api["external_controller"].as_str().unwrap();
+    assert!(controller.starts_with("127.0.0.1:"), "{controller}");
+    let secret = clash_api["secret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(
+        !format!("{:?}", running.control.as_ref().unwrap()).contains(secret),
+        "the control handle never prints its secret"
     );
 }
 

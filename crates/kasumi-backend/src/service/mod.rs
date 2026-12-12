@@ -159,6 +159,11 @@ pub struct Service {
     /// outage. The status push runs every second, so a corrupt document would
     /// otherwise repeat the same line for as long as it stays broken.
     state_error_reported: AtomicBool,
+    /// How long a start retries the Manual selection proof against a
+    /// just-started core before tearing the start down. A core that cannot
+    /// confirm the persisted member inside this window is not a successful
+    /// start, whatever else came up.
+    startup_selection_timeout: std::time::Duration,
     /// The last validated shell projection, keyed by the exact document bytes
     /// it came from, so unchanged status ticks skip the full re-parse.
     shell_cache: Mutex<Option<CachedShell>>,
@@ -210,6 +215,7 @@ impl Service {
             refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
+            startup_selection_timeout: std::time::Duration::from_secs(10),
             shell_cache: Mutex::new(None),
         })
     }

@@ -46,6 +46,11 @@ webpki-roots = "0.26"
 x509-parser = "0.18"
 hex = "0.4"
 base64 = "0.22"
+# HTTP/2 + gRPC framing for the Xray routing control client (group_control.rs):
+# reqwest does not surface response trailers, which carry the gRPC status.
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 # Process identity is OS-specific: POSIX reads /proc + kill(2) (libc); Windows
 # queries the process image path + TerminateProcess (windows-sys). Children die
@@ -70,7 +75,5 @@ tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 # Builds `happ://crypt` links to local test servers.
 rsa = "0.9"
-# A local TLS server that agrees HTTP/2 or HTTP/1.1 over ALPN.
-h2 = "0.4"
-http = "1"
-bytes = "1"
+# A local TLS server that agrees HTTP/2 or HTTP/1.1 over ALPN uses the
+# h2/http/bytes dependencies above.

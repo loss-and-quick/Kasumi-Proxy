@@ -9,7 +9,7 @@ use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::build_config_snapshot;
+use crate::lifecycle::build_launch_snapshot;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -35,6 +35,13 @@ pub(super) enum LifecycleCmd {
 pub(super) struct RunningPath {
     pub config: CoreConfig,
     pub root: ActiveTarget,
+    /// The live control client of this run, when its launch materialized a
+    /// Manual group endpoint. In-memory only: the port and secret it holds
+    /// are this run's, and dropping the path (stop, replace, teardown)
+    /// drops them with it. Read by live member switching, the next stage
+    /// of the runtime control plane.
+    #[allow(dead_code)]
+    pub control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
 }
 
 impl RunningPath {
@@ -119,8 +126,8 @@ impl Service {
                 // install happens inside bring_up only after the old core
                 // stopped, so a failed stop never leaves a new config beside
                 // the still-running old core.
-                let (built, root) =
-                    build_config_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
+                let (built, root, control_groups) =
+                    build_launch_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
                         .await?;
                 ks_info!(
                     AREA,
@@ -138,9 +145,17 @@ impl Service {
                         "judged record removal failed before start: {e}"
                     );
                 }
-                let cfg_text =
-                    serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
-                let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
+                // Launch-only materialization (control endpoint, port,
+                // secret) is part of preflight: it runs on the semantic
+                // config's clone before any teardown, so a config that
+                // refuses it leaves the working core untouched.
+                let materialized = crate::group_control::materialize_launch(
+                    built.engine(),
+                    &built.config,
+                    &control_groups,
+                )
+                .await?;
+                let os_proxy_applied = self.bring_up(built, root, verb, materialized).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
                     // The data path restarted successfully (judged record
@@ -207,17 +222,30 @@ impl Service {
     }
 
     /// Tear down whatever runs and bring `built` up: clear the OS proxy,
-    /// stop, write the exact config text to the canonical path, start from
-    /// the built plan and re-align the OS proxy. Returns whether the OS
-    /// proxy apply landed; publishing the baseline happens under the
-    /// OS-proxy lock either way, as before.
+    /// stop, write the config text to the canonical path, start from the
+    /// built plan and re-align the OS proxy. The written text is the
+    /// materialized launch copy when a control plane was materialized
+    /// (its semantic artifact stays untouched), else the exact semantic
+    /// text. A materialized Manual selection is applied and read back
+    /// against the live core before the start counts as successful; a
+    /// failed proof tears the just-started core down instead of leaving
+    /// its own chosen member effective. Returns whether the OS proxy
+    /// apply landed; publishing the baseline happens under the OS-proxy
+    /// lock either way, as before.
     async fn bring_up(
         &self,
         built: CoreConfig,
         root: ActiveTarget,
         verb: &str,
-        canonical_text: Option<String>,
+        launch: Option<crate::group_control::MaterializedLaunch>,
     ) -> Result<bool, CommandError> {
+        let (launch_config, control) = match launch {
+            Some(materialized) => (
+                Some(materialized.config),
+                Some((materialized.control, materialized.groups)),
+            ),
+            None => (None, None),
+        };
         {
             let mut blocked = self.os_proxy_blocked.lock().await;
             *blocked = true;
@@ -242,7 +270,15 @@ impl Service {
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
         *self.starting_root.lock().await = Some(root.clone());
-        if let Some(text) = canonical_text {
+        {
+            let text = match &launch_config {
+                Some(config) => {
+                    serde_json::to_string_pretty(config).map_err(|e| err(e.to_string()))?
+                }
+                None => {
+                    serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?
+                }
+            };
             let cfg_path = match built.engine() {
                 kasumi_core::enums::CoreEngine::SingBox => &self.platform.paths().singbox_config,
                 kasumi_core::enums::CoreEngine::Xray => &self.platform.paths().xray_config,
@@ -296,6 +332,49 @@ impl Service {
                 Err(other) => err(other.to_string()),
             });
         }
+        // The core is up but the start is not reported successful yet: a
+        // materialized Manual selection must be applied and read back
+        // before anything publishes this run. Failure tears the
+        // just-started core down — leaving it running would keep serving
+        // whatever member the core chose for itself. No state-write lock
+        // is held here; the serializer is the only guard, as everywhere
+        // else in bring_up.
+        if let Some((running_control, groups)) = &control
+            && let Err(e) = crate::group_control::apply_and_verify_startup(
+                running_control,
+                groups,
+                self.startup_selection_timeout,
+            )
+            .await
+        {
+            ks_error!(
+                AREA,
+                "{verb} failed: proxy-group startup selection verification failed: {e}"
+            );
+            if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "tearing down after failed startup selection verification failed: {stop_err}"
+                );
+            }
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "OS proxy clear after failed startup selection verification failed: {clear_err}"
+                );
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+            drop(blocked);
+            self.note_data_path_stopped();
+            *self.starting_root.lock().await = None;
+            return Err(err(format!(
+                "proxy-group startup selection verification failed: {e}"
+            )));
+        }
         // With the data-path up, align the OS proxy with the mode (set for
         // system/pac, cleared otherwise — covers mode switches).
         let os_proxy_applied = {
@@ -309,7 +388,7 @@ impl Service {
             // `os_proxy_blocked`): the core can already accept probes, and a
             // probe starting during the wait must attribute to the group
             // actually running, not fall back to a saved profile.
-            self.note_data_path_started(built, root);
+            self.note_data_path_started(built, root, control.map(|(c, _)| std::sync::Arc::new(c)));
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
@@ -393,7 +472,6 @@ impl Service {
         #[cfg(test)]
         self.pause_before_judged_install(artifact.revision).await;
         let hash = artifact.config_hash()?;
-        let cfg_text = artifact.config_text()?;
         {
             let _write = self.state_write.lock().await;
             self.check_judged_revision(artifact).await?;
@@ -412,12 +490,22 @@ impl Service {
             artifact.revision,
             &hash[..8]
         );
+        // Materialize from the artifact's own semantic config and recorded
+        // selection projection — installing never re-reads saved state to
+        // build or select anything (#546); the projection rides the
+        // artifact precisely so this stays true.
+        let materialized = crate::group_control::materialize_launch(
+            artifact.config.engine(),
+            &artifact.config.config,
+            &artifact.control_groups,
+        )
+        .await?;
         let os_proxy_applied = self
             .bring_up(
                 artifact.config.clone(),
                 artifact.root.clone(),
                 "restart",
-                Some(cfg_text),
+                materialized,
             )
             .await?;
         if !os_proxy_applied {
@@ -599,8 +687,17 @@ impl Service {
     /// Record a successful data-path start: the given build and profile
     /// become the baseline mutations are diffed against, and nothing is pending
     /// anymore.
-    fn note_data_path_started(&self, config: CoreConfig, root: ActiveTarget) {
-        *self.running_config.lock().unwrap() = Some(RunningPath { config, root });
+    fn note_data_path_started(
+        &self,
+        config: CoreConfig,
+        root: ActiveTarget,
+        control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
+    ) {
+        *self.running_config.lock().unwrap() = Some(RunningPath {
+            config,
+            root,
+            control,
+        });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
         *self.judged_recovery_error.lock().unwrap() = None;
