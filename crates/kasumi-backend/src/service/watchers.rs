@@ -211,7 +211,7 @@ impl Service {
     /// a caller can fall back to the boot auto-start. Takes the lifecycle lock itself.
     /// This is the resume path: its re-pin counts as explicit authorization
     /// for a deferred record.
-    async fn restart_if_up(&self) -> bool {
+    pub(super) async fn restart_if_up(&self) -> bool {
         let _g = self.serialize.lock().await;
         self.restart_if_up_locked(true).await
     }
@@ -335,6 +335,12 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while rx.recv().await.is_some() {
+                if !this.boot_recovery_done.load(Ordering::SeqCst) {
+                    // Registered before boot recovery so no wake is missed;
+                    // the re-pin runs once, right after the gate opens.
+                    this.resume_retry_pending.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 if this.restart_if_up().await {
                     this.emit_status().await;
                 }

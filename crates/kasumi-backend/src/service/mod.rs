@@ -88,6 +88,7 @@ pub struct Service {
     /// queue a retry instead of handling immediately.
     boot_recovery_done: std::sync::atomic::AtomicBool,
     uplink_retry_pending: std::sync::atomic::AtomicBool,
+    resume_retry_pending: std::sync::atomic::AtomicBool,
     /// The root a start in flight is bringing up, published after teardown
     /// so probes cannot attribute the starting core to a saved profile.
     starting_root: Mutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
@@ -189,6 +190,7 @@ impl Service {
             running_config: StdMutex::new(None),
             boot_recovery_done: std::sync::atomic::AtomicBool::new(true),
             uplink_retry_pending: std::sync::atomic::AtomicBool::new(false),
+            resume_retry_pending: std::sync::atomic::AtomicBool::new(false),
             starting_root: Mutex::new(None),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
@@ -423,6 +425,7 @@ impl Service {
         self.boot_recovery_done
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.spawn_network_watch();
+        self.spawn_resume_watch();
         let this = Arc::clone(self);
         tokio::spawn(async move {
             {
@@ -431,6 +434,17 @@ impl Service {
             }
             this.boot_recovery_done
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if this
+                .resume_retry_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let this2 = Arc::clone(&this);
+                tokio::spawn(async move {
+                    if this2.restart_if_up().await {
+                        this2.emit_status().await;
+                    }
+                });
+            }
             if this
                 .uplink_retry_pending
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -446,7 +460,6 @@ impl Service {
                 });
             }
             this.emit_status().await;
-            this.spawn_resume_watch();
             this.spawn_watchdog();
             this.spawn_sub_updater();
             this.spawn_asset_updater();
