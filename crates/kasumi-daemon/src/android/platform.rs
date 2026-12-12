@@ -293,19 +293,21 @@ async fn fresh_iface(file: &str) -> String {
     name
 }
 
-fn core_files(engine: CoreEngine) -> (&'static str, String, String) {
-    if engine == CoreEngine::SingBox {
-        (
-            SINGBOX_BIN,
-            format!("{DATADIR}/singbox.json"),
-            format!("{DATADIR}/singbox.log"),
-        )
+fn core_files(engine: CoreEngine, launch_config: Option<&Path>) -> (&'static str, String, String) {
+    let canonical = if engine == CoreEngine::SingBox {
+        format!("{DATADIR}/singbox.json")
     } else {
-        (
-            XRAY_BIN,
-            format!("{DATADIR}/config.json"),
-            format!("{DATADIR}/xray.log"),
-        )
+        format!("{DATADIR}/config.json")
+    };
+    // A materialized launch starts from its own runtime file; the canonical
+    // path stays the semantic document the record and diffs describe.
+    let cfg = launch_config
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or(canonical);
+    if engine == CoreEngine::SingBox {
+        (SINGBOX_BIN, cfg, format!("{DATADIR}/singbox.log"))
+    } else {
+        (XRAY_BIN, cfg, format!("{DATADIR}/xray.log"))
     }
 }
 
@@ -715,7 +717,7 @@ impl Platform for AndroidPlatform {
             .map_err(|e| anyhow::anyhow!("failed to record data-path state: {e}"))?;
         ensure_tun_node().await;
 
-        let (bin, cfg, log) = core_files(plan.engine);
+        let (bin, cfg, log) = core_files(plan.engine, plan.launch_config.as_deref());
         if let Err(e) = start_inner(self, plan, bin, &cfg, &log).await {
             ks_error!(AREA, "data-path start failed: {e}");
             // Roll back the half-built data-path so a failed start leaves no orphans.
@@ -1211,13 +1213,18 @@ mod tests {
 
     #[test]
     fn core_files_pick_engine_paths() {
-        let (bin, cfg, log) = core_files(CoreEngine::Xray);
+        let (bin, cfg, log) = core_files(CoreEngine::Xray, None);
         assert_eq!(bin, XRAY_BIN);
         assert!(cfg.ends_with("config.json"));
         assert!(log.ends_with("xray.log"));
-        let (bin, cfg, _) = core_files(CoreEngine::SingBox);
+        let (bin, cfg, _) = core_files(CoreEngine::SingBox, None);
         assert_eq!(bin, SINGBOX_BIN);
         assert!(cfg.ends_with("singbox.json"));
+        let (_, cfg, _) = core_files(
+            CoreEngine::SingBox,
+            Some(Path::new("/data/adb/kasumi-proxy/run/singbox.launch.json")),
+        );
+        assert_eq!(cfg, "/data/adb/kasumi-proxy/run/singbox.launch.json");
     }
 
     #[test]

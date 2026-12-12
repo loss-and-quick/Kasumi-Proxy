@@ -21,7 +21,7 @@ use crate::xray_config::{XrayRoot, build_xray_config_grouped};
 
 /// The data-path plan and config JSON for a profile, mirroring what the core is
 /// launched with.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CoreConfig {
     pub plan: DataPathPlan,
     /// The TUN engine the settings resolve for this core, also when the plan runs
@@ -30,6 +30,19 @@ pub struct CoreConfig {
     /// The built config as a JSON value (serialize to a string when writing it
     /// to disk; comparing values is order-independent for restart diffing).
     pub config: Value,
+}
+
+/// The config document carries profile credentials (UUIDs, passwords), so
+/// a derived Debug would leak them into any log or panic that formats a
+/// build. The plan and tun are safe to show; the document is not.
+impl std::fmt::Debug for CoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreConfig")
+            .field("plan", &self.plan)
+            .field("tun", &self.tun)
+            .field("config", &"<redacted>")
+            .finish()
+    }
 }
 
 impl CoreConfig {
@@ -617,6 +630,18 @@ mod tests {
             .for_root(crate::proxy_group::ActiveTarget::proxy_group("pg2"));
         assert_ne!(g1.semantic_hash(), g2.semantic_hash());
         assert_ne!(a.semantic_hash(), g1.semantic_hash());
+    }
+
+    #[test]
+    fn debug_redacts_the_config_document() {
+        // A TUIC profile carries a password in its built outbound; the
+        // build's Debug form must never print the document.
+        let p = parse_share_link("tuic://u:marker-secret@t.ex:443?sni=t.ex", None).unwrap();
+        let s = AdvancedSettings::default();
+        let built = build_core_config(&p, &s, &[], std::slice::from_ref(&p), "", HOST).unwrap();
+        let shown = format!("{built:?}");
+        assert!(!shown.contains("marker-secret"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 
     #[test]

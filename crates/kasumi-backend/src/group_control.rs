@@ -56,6 +56,19 @@ impl std::fmt::Debug for RunningControl {
     }
 }
 
+impl RunningControl {
+    /// The per-run launch config file this control plane was materialized
+    /// into. The file carries the endpoint (and, on sing-box, its secret),
+    /// so its lifecycle is the run's: written owner-only at launch and
+    /// removed on stop, failure and replacement.
+    pub fn runtime_path(&self) -> &std::path::Path {
+        match self {
+            RunningControl::SingBox(c) => &c.runtime_path,
+            RunningControl::Xray(c) => &c.runtime_path,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ProxyGroupControl for RunningControl {
     async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String> {
@@ -241,6 +254,37 @@ pub fn validate_control_groups(
 /// Whether a built config carries any materialized group shape at all —
 /// used to detect a pre-control-plane judged record that still needs its
 /// selection projection rebuilt from the state at its own revision.
+/// Whether a built config carries a shape only a Manual group produces —
+/// a sing-box `selector`, or an Xray balancer on the round-robin strategy
+/// (the strategy Xray itself defaults to when absent). Auto-only configs
+/// (`urltest` / `leastPing`) need no selection proof, so a pre-control-plane
+/// record carrying one must not be rejected for lacking a projection.
+pub fn config_needs_manual_projection(engine: CoreEngine, config: &serde_json::Value) -> bool {
+    match engine {
+        CoreEngine::SingBox => config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .is_some_and(|outbounds| {
+                outbounds
+                    .iter()
+                    .any(|ob| ob.get("type").and_then(|t| t.as_str()) == Some("selector"))
+            }),
+        CoreEngine::Xray => config
+            .get("routing")
+            .and_then(|r| r.get("balancers"))
+            .and_then(|b| b.as_array())
+            .is_some_and(|balancers| {
+                balancers.iter().any(|balancer| {
+                    balancer
+                        .get("strategy")
+                        .and_then(|s| s.get("type"))
+                        .and_then(|t| t.as_str())
+                        .is_none_or(|kind| kind == "roundRobin")
+                })
+            }),
+    }
+}
+
 pub fn config_has_groups(engine: CoreEngine, config: &serde_json::Value) -> bool {
     match engine {
         CoreEngine::SingBox => config
@@ -266,14 +310,44 @@ pub fn config_has_groups(engine: CoreEngine, config: &serde_json::Value) -> bool
 /// core to take. The window between release and the core's own bind is the
 /// accepted race of every ephemeral-port handoff; a lost race surfaces as
 /// the core failing to start, never as a silently shared endpoint.
-async fn loopback_ephemeral_port() -> Result<u16, CommandError> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
-    Ok(listener
-        .local_addr()
-        .map_err(|e| err(format!("cannot read the reserved loopback port: {e}")))?
-        .port())
+async fn loopback_ephemeral_port(reserved: &[u16]) -> Result<u16, CommandError> {
+    // Excluding only currently-bound sockets is not enough: the semantic
+    // config's own listener ports (settings-assigned, free at probe time)
+    // are reserved by the launch that is about to bind them, and the
+    // control port must never collide with one.
+    for _ in 0..32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| err(format!("cannot read the reserved loopback port: {e}")))?
+            .port();
+        drop(listener);
+        if !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(err(
+        "cannot reserve a loopback control port outside the launch's reserved ports",
+    ))
+}
+
+/// The inbound listen ports a semantic config itself will bind: sing-box
+/// `listen_port`, Xray `port`. The control port must dodge these too —
+/// they are free at probe time and taken the moment the core starts.
+fn config_listener_ports(config: &serde_json::Value) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(inbounds) = config.get("inbounds").and_then(|i| i.as_array()) {
+        for inbound in inbounds {
+            for key in ["listen_port", "port"] {
+                if let Some(port) = inbound.get(key).and_then(|p| p.as_u64()) {
+                    ports.push(port as u16);
+                }
+            }
+        }
+    }
+    ports
 }
 
 /// A per-run bearer secret: 32 bytes of OS randomness, hex-encoded. The
@@ -306,12 +380,16 @@ pub async fn materialize_launch(
     engine: CoreEngine,
     semantic: &serde_json::Value,
     groups: &[ManualGroupControl],
+    runtime_path: &std::path::Path,
+    reserved_ports: &[u16],
 ) -> Result<Option<MaterializedLaunch>, CommandError> {
     if groups.is_empty() {
         return Ok(None);
     }
     validate_control_groups(engine, semantic, groups)?;
-    let port = loopback_ephemeral_port().await?;
+    let mut reserved: Vec<u16> = reserved_ports.to_vec();
+    reserved.extend(config_listener_ports(semantic));
+    let port = loopback_ephemeral_port(&reserved).await?;
     let mut config = semantic.clone();
     let control = match engine {
         CoreEngine::SingBox => {
@@ -347,6 +425,7 @@ pub async fn materialize_launch(
                 base_url: format!("http://127.0.0.1:{port}"),
                 secret,
                 client: control_client()?,
+                runtime_path: runtime_path.to_path_buf(),
             })
         }
         CoreEngine::Xray => {
@@ -427,6 +506,7 @@ pub async fn materialize_launch(
             RunningControl::Xray(XrayRoutingControl {
                 endpoint: format!("http://127.0.0.1:{port}"),
                 addr: format!("127.0.0.1:{port}"),
+                runtime_path: runtime_path.to_path_buf(),
             })
         }
     };
@@ -448,45 +528,84 @@ pub async fn apply_and_verify_startup(
     groups: &[ManualGroupControl],
     timeout: Duration,
 ) -> Result<(), String> {
+    // One absolute deadline for the whole proof: every RPC and every retry
+    // sleep draws from it, so a slow-but-eventually-successful call that
+    // lands after the deadline is a failure, not a pass. A just-started
+    // core may not be listening yet, hence the retries inside it.
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut last_error: Option<String>;
+    // The first failing attempt records why; later attempts may still
+    // legitimately succeed while the deadline allows them.
+    let mut last_error: Option<String> = None;
     loop {
+        // `attempt` carries this round's outcome; time running out mid-round
+        // is a failure, never the `Ok` it was initialized with, and a round
+        // only passes when every group was actually verified in it.
         let mut attempt: Result<(), String> = Ok(());
+        let mut completed = 0usize;
         for group in groups {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                attempt = Err("startup selection timed out".into());
+                break;
+            }
             let step = async {
                 control
                     .select(&group.config_tag, &group.desired_member_tag)
                     .await?;
                 let readback = control.selected(&group.config_tag).await?;
-                if readback.as_deref() == Some(group.desired_member_tag.as_str()) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "proxy group \"{}\" readback is {:?}, expected {:?}",
-                        group.group_id, readback, group.desired_member_tag
-                    ))
+                match readback.as_deref() {
+                    Some(tag) if tag == group.desired_member_tag.as_str() => Ok(()),
+                    other => Err(format!(
+                        "proxy group \"{}\" readback is {other:?}, expected {:?}",
+                        group.group_id, group.desired_member_tag
+                    )),
+                }
+            };
+            match tokio::time::timeout(remaining, step).await {
+                Ok(Ok(())) => completed += 1,
+                Ok(Err(e)) => {
+                    attempt = Err(e);
+                    break;
+                }
+                // In-flight call outlived the deadline; a recorded
+                // failure from this round says more than the bare timeout.
+                Err(_) => {
+                    attempt = Err("startup selection timed out".into());
+                    break;
                 }
             }
-            .await;
-            if let Err(e) = step {
-                attempt = Err(e);
-                break;
-            }
+        }
+        if attempt.is_ok() && completed == groups.len() {
+            return Ok(());
+        }
+        if attempt.is_ok() {
+            attempt = Err("startup selection timed out".into());
         }
         match attempt {
             Ok(()) => return Ok(()),
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                // A concrete RPC/readback failure is the reason; the bare
+                // timeout only replaces it when nothing better is known.
+                let keep_previous = e.contains("timed out")
+                    && last_error
+                        .as_deref()
+                        .is_some_and(|prev| !prev.contains("timed out"));
+                if !keep_previous {
+                    last_error = Some(e);
+                }
+            }
         }
-        if tokio::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             let last_error = last_error
                 .as_deref()
-                .unwrap_or("no selection attempt completed");
+                .unwrap_or("the proof ran out of time before an attempt completed");
             return Err(format!(
                 "startup selection could not be verified within {}s: {last_error}",
                 timeout.as_secs()
             ));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
     }
 }
 
@@ -511,6 +630,7 @@ pub struct SingBoxClashControl {
     base_url: String,
     secret: String,
     client: reqwest::Client,
+    runtime_path: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for SingBoxClashControl {
@@ -522,11 +642,16 @@ impl std::fmt::Debug for SingBoxClashControl {
 }
 
 impl SingBoxClashControl {
-    pub fn new(base_url: String, secret: String) -> Result<Self, String> {
+    pub fn new(
+        base_url: String,
+        secret: String,
+        runtime_path: std::path::PathBuf,
+    ) -> Result<Self, String> {
         Ok(Self {
             base_url,
             secret,
             client: control_client().map_err(|e| e.message)?,
+            runtime_path,
         })
     }
 
@@ -687,19 +812,38 @@ pub(crate) mod xray_wire {
     }
 
     /// The payloads of every uncompressed frame in a gRPC response body.
-    pub fn grpc_unframe(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    pub fn grpc_unframe(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let mut payloads = Vec::new();
         let mut pos = 0usize;
         while pos < body.len() {
+            // Frame byte 0 is the compression flag: only uncompressed
+            // frames are understood, and a compressed one must fail
+            // closed rather than be misparsed as payload.
+            if body[pos] != 0 {
+                return Err(format!(
+                    "unsupported gRPC frame compression flag {}",
+                    body[pos]
+                ));
+            }
             let len = usize::try_from(u32::from_be_bytes(
-                body.get(pos + 1..pos + 5)?.try_into().ok()?,
+                body.get(pos + 1..pos + 5)
+                    .ok_or("truncated gRPC frame")?
+                    .try_into()
+                    .map_err(|_| "truncated gRPC frame")?,
             ))
-            .ok()?;
-            let end = pos.checked_add(5)?.checked_add(len)?;
-            payloads.push(body.get(pos + 5..end)?.to_vec());
+            .map_err(|_| "oversized gRPC frame")?;
+            let end = pos
+                .checked_add(5)
+                .and_then(|start| start.checked_add(len))
+                .ok_or("oversized gRPC frame")?;
+            payloads.push(
+                body.get(pos + 5..end)
+                    .ok_or("truncated gRPC frame")?
+                    .to_vec(),
+            );
             pos = end;
         }
-        Some(payloads)
+        Ok(payloads)
     }
 
     /// The balancer override target of a GetBalancerInfo response payload:
@@ -718,6 +862,7 @@ pub(crate) mod xray_wire {
 /// endpoint has no credential — loopback bind is the whole boundary, as
 /// documented for the Xray API.
 pub struct XrayRoutingControl {
+    runtime_path: std::path::PathBuf,
     endpoint: String,
     /// The `host:port` authority behind `endpoint`, for the raw HTTP/2
     /// connection: gRPC trailers carry the status, and the HTTP client we
@@ -734,14 +879,18 @@ impl std::fmt::Debug for XrayRoutingControl {
 }
 
 impl XrayRoutingControl {
-    pub fn new(endpoint: String) -> Result<Self, String> {
+    pub fn new(endpoint: String, runtime_path: std::path::PathBuf) -> Result<Self, String> {
         let addr = endpoint
             .strip_prefix("http://")
             .ok_or_else(|| {
                 format!("xray routing endpoint is not an http loopback url: {endpoint}")
             })?
             .to_string();
-        Ok(Self { endpoint, addr })
+        Ok(Self {
+            endpoint,
+            addr,
+            runtime_path,
+        })
     }
 
     async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -773,7 +922,7 @@ impl XrayRoutingControl {
             ));
         }
         let payloads = xray_wire::grpc_unframe(&body)
-            .ok_or_else(|| format!("xray routing api {method} returned a malformed frame"))?;
+            .map_err(|e| format!("xray routing api {method} returned an unusable frame: {e}"))?;
         Ok(payloads.into_iter().next().unwrap_or_default())
     }
 
@@ -1050,7 +1199,11 @@ pub(crate) mod fake {
                 let Some(members) = st.selectors.get(&tag) else {
                     return (404, "{}".into());
                 };
-                let now = st.current.get(&tag).cloned().unwrap_or_default();
+                let now = if st.mode == Mode::WrongReadback {
+                    members.first().cloned().unwrap_or_default()
+                } else {
+                    st.current.get(&tag).cloned().unwrap_or_default()
+                };
                 (
                     200,
                     serde_json::json!({
@@ -1139,7 +1292,10 @@ pub(crate) mod fake {
     }
 
     fn handle_xray(state: &Arc<StdMutex<XrayState>>, path: &str, body: &[u8]) -> (u8, Vec<u8>) {
-        let frames = xray_wire::grpc_unframe(body).unwrap_or_default();
+        let frames = match xray_wire::grpc_unframe(body) {
+            Ok(frames) => frames,
+            Err(_) => return (2, Vec::new()),
+        };
         let payload: &[u8] = frames.first().map(|f| f.as_slice()).unwrap_or(&[]);
         let mut st = state.lock().unwrap();
         let method = path.rsplit('/').next().unwrap_or_default();
@@ -1365,10 +1521,16 @@ mod tests {
         let state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("kb"));
         let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
         let before = built.config.clone();
-        let launch = materialize_launch(CoreEngine::SingBox, &built.config, &groups)
-            .await
-            .unwrap()
-            .unwrap();
+        let launch = materialize_launch(
+            CoreEngine::SingBox,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(built.config, before, "the semantic config is untouched");
         let clash_api = &launch.config["experimental"]["clash_api"];
         let controller = clash_api["external_controller"].as_str().unwrap();
@@ -1378,10 +1540,16 @@ mod tests {
         assert_eq!(secret.len(), 64);
         assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(clash_api["access_control_allow_private_network"], false);
-        let again = materialize_launch(CoreEngine::SingBox, &built.config, &groups)
-            .await
-            .unwrap()
-            .unwrap();
+        let again = materialize_launch(
+            CoreEngine::SingBox,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let secret2 = again.config["experimental"]["clash_api"]["secret"]
             .as_str()
             .unwrap();
@@ -1397,10 +1565,16 @@ mod tests {
         let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
         let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
         let before = built.config.clone();
-        let launch = materialize_launch(CoreEngine::Xray, &built.config, &groups)
-            .await
-            .unwrap()
-            .unwrap();
+        let launch = materialize_launch(
+            CoreEngine::Xray,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(built.config, before);
         assert_eq!(launch.config["api"]["services"][0], "RoutingService");
         let inbound = launch.config["inbounds"]
@@ -1426,9 +1600,15 @@ mod tests {
             let state = group_state(engine, mode, None);
             let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
             assert!(groups.is_empty());
-            let launch = materialize_launch(engine, &built.config, &groups)
-                .await
-                .unwrap();
+            let launch = materialize_launch(
+                engine,
+                &built.config,
+                &groups,
+                std::path::Path::new("runtime.json"),
+                &[],
+            )
+            .await
+            .unwrap();
             assert!(launch.is_none(), "{engine:?} auto-only launch is untouched");
         }
         // No groups at all (the plain profile launch every diagnostic and
@@ -1438,10 +1618,16 @@ mod tests {
         let built = build_core_config_for_state(&state, None, "", HOST).unwrap();
         let _ = profile;
         assert!(
-            materialize_launch(CoreEngine::SingBox, &built.config, &[])
-                .await
-                .unwrap()
-                .is_none()
+            materialize_launch(
+                CoreEngine::SingBox,
+                &built.config,
+                &[],
+                std::path::Path::new("runtime.json"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1452,18 +1638,30 @@ mod tests {
         let mut owned = built.config.clone();
         owned["experimental"]["clash_api"]["external_controller"] =
             serde_json::json!("127.0.0.1:9999");
-        let err = materialize_launch(CoreEngine::SingBox, &owned, &groups)
-            .await
-            .unwrap_err();
+        let err = materialize_launch(
+            CoreEngine::SingBox,
+            &owned,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert!(err.message.contains("clash_api"), "{err:?}");
 
         let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
         let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
         let mut owned = built.config.clone();
         owned["api"] = serde_json::json!({ "tag": "api", "services": ["HandlerService"] });
-        let err = materialize_launch(CoreEngine::Xray, &owned, &groups)
-            .await
-            .unwrap_err();
+        let err = materialize_launch(
+            CoreEngine::Xray,
+            &owned,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert!(err.message.contains("api surface"), "{err:?}");
     }
 
@@ -1492,6 +1690,18 @@ mod tests {
             xray_wire::override_target(&response).as_deref(),
             Some("ksg:00000001")
         );
+
+        // A compressed frame (flag byte 1) is rejected by name, never
+        // misparsed as payload.
+        let compressed = [1u8, 0, 0, 0, 0];
+        let err = xray_wire::grpc_unframe(&compressed).unwrap_err();
+        assert!(err.contains("compression"), "{err}");
+        // And an uncompressed frame round-trips.
+        let framed = xray_wire::grpc_frame(b"hello");
+        assert_eq!(
+            xray_wire::grpc_unframe(&framed).unwrap(),
+            vec![b"hello".to_vec()]
+        );
     }
 
     fn one_group(tag: &str, desired: &str, members: &[&str]) -> Vec<ManualGroupControl> {
@@ -1511,8 +1721,12 @@ mod tests {
         )]);
         let fake = spawn_clash(0, "s3cret".into(), selectors, Mode::Normal).await;
         let port = fake.port;
-        let control =
-            SingBoxClashControl::new(format!("http://127.0.0.1:{port}"), "s3cret".into()).unwrap();
+        let control = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{port}"),
+            "s3cret".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
         let groups = one_group("proxy", "ksg:00000001", &["ksg:00000000", "ksg:00000001"]);
         apply_and_verify_startup(&control, &groups, Duration::from_secs(2))
             .await
@@ -1531,8 +1745,12 @@ mod tests {
             "the bearer secret rode every request: {:?}",
             fake.state.lock().unwrap().seen
         );
-        let impostor =
-            SingBoxClashControl::new(format!("http://127.0.0.1:{port}"), "wrong".into()).unwrap();
+        let impostor = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{port}"),
+            "wrong".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
         assert!(impostor.select("proxy", "ksg:00000000").await.is_err());
         fake.handle.abort();
     }
@@ -1551,19 +1769,23 @@ mod tests {
                 .trim_end_matches('/')
                 .to_string(),
             "s3cret".into(),
+            std::path::PathBuf::new(),
         )
         .unwrap();
-        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(300))
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
             .await
             .unwrap_err();
         assert!(err.contains("readback"), "{err}");
         fake.handle.abort();
 
         let fake = spawn_clash(0, "s3cret".into(), selectors, Mode::RejectSelect).await;
-        let control =
-            SingBoxClashControl::new(format!("http://127.0.0.1:{}", fake.port), "s3cret".into())
-                .unwrap();
-        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(300))
+        let control = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            "s3cret".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
             .await
             .unwrap_err();
         assert!(err.contains("HTTP 500"), "{err}");
@@ -1583,7 +1805,11 @@ mod tests {
         );
 
         let fake = spawn_xray(0, balancers.clone(), Mode::Normal).await;
-        let control = XrayRoutingControl::new(format!("http://127.0.0.1:{}", fake.port)).unwrap();
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
         apply_and_verify_startup(&control, &groups, Duration::from_secs(2))
             .await
             .unwrap();
@@ -1594,20 +1820,49 @@ mod tests {
         fake.handle.abort();
 
         let fake = spawn_xray(0, balancers.clone(), Mode::WrongReadback).await;
-        let control = XrayRoutingControl::new(format!("http://127.0.0.1:{}", fake.port)).unwrap();
-        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(300))
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
             .await
             .unwrap_err();
         assert!(err.contains("readback"), "{err}");
         fake.handle.abort();
 
         let fake = spawn_xray(0, balancers, Mode::RejectSelect).await;
-        let control = XrayRoutingControl::new(format!("http://127.0.0.1:{}", fake.port)).unwrap();
-        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(300))
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
             .await
             .unwrap_err();
         assert!(err.contains("gRPC status 2"), "{err}");
         fake.handle.abort();
+    }
+
+    /// The staged-core file suffix this platform's `fetch-binaries.sh`
+    /// stages: exactly one name per core, so a directory holding another
+    /// platform's binary (or a stray prefix match) is never selected.
+    fn staged_core_suffix() -> String {
+        let triple = match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+            ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+            ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+            ("aarch64", "windows") => "aarch64-pc-windows-msvc",
+            ("x86_64", "macos") => "x86_64-apple-darwin",
+            ("aarch64", "macos") => "aarch64-apple-darwin",
+            (arch, os) => return format!("{arch}-{os}"),
+        };
+        let exe = if std::env::consts::OS == "windows" {
+            ".exe"
+        } else {
+            ""
+        };
+        format!("{triple}{exe}")
     }
 
     fn find_staged_core(engine: CoreEngine) -> Option<std::path::PathBuf> {
@@ -1618,26 +1873,45 @@ mod tests {
         if let Ok(p) = std::env::var(env_key)
             && !p.is_empty()
         {
+            // Canonicalize before any use as a working directory: the
+            // returned path's parent anchors the core's geo-data lookup,
+            // and a relative or symlinked spelling must resolve once.
             let path = std::path::PathBuf::from(&p);
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|e| {
+                panic!("{env_key} is set to '{p}', but it cannot be resolved: {e}")
+            });
             assert!(
-                path.exists(),
-                "{env_key} is set to '{p}', but it does not exist"
+                canonical.is_file(),
+                "{env_key} is set to '{p}', but it is not a file"
             );
-            return Some(path);
+            return Some(canonical);
         }
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/binaries");
-        let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with(prefix))
-            })
-            .collect();
-        candidates.sort();
-        candidates.into_iter().next()
+        let candidate = dir.join(format!("{prefix}{}", staged_core_suffix()));
+        let staged = std::fs::metadata(&candidate).ok().and_then(|meta| {
+            let executable = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            (meta.is_file() && meta.len() > 0 && executable)
+                .then(|| std::fs::canonicalize(&candidate).ok())
+                .flatten()
+        });
+        if staged.is_none() && std::env::var("KASUMI_REQUIRE_REAL_CORES").is_ok_and(|v| v == "1") {
+            panic!(
+                "KASUMI_REQUIRE_REAL_CORES=1 but no staged {} core at {}",
+                engine_name(engine),
+                candidate.display()
+            );
+        }
+        staged
     }
 
     /// Run one real core on a materialized Manual-group launch config and
@@ -1660,10 +1934,16 @@ mod tests {
         drop(probe);
         let root = ActiveTarget::proxy_group("pg1");
         let (built, groups) = control_groups_for(&state, &root);
-        let launch = materialize_launch(engine, &built.config, &groups)
-            .await
-            .unwrap()
-            .expect("a Manual group materializes a control endpoint");
+        let launch = materialize_launch(
+            engine,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[built.plan.ports.socks, built.plan.ports.http],
+        )
+        .await
+        .unwrap()
+        .expect("a Manual group materializes a control endpoint");
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.json");
         std::fs::write(
@@ -1754,6 +2034,97 @@ mod tests {
             .unwrap();
         assert_eq!(adopted.control_groups, artifact.control_groups);
         assert_eq!(adopted.config_hash().unwrap(), record.config_hash);
+    }
+
+    #[test]
+    fn listener_port_scan_and_ephemeral_exclusion() {
+        let config = serde_json::json!({
+            "inbounds": [
+                { "tag": "socks-in", "listen_port": 10808 },
+                { "tag": "api", "port": 10085 },
+                { "tag": "tun-in", "type": "tun" },
+            ]
+        });
+        assert_eq!(config_listener_ports(&config), vec![10808, 10085]);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_port_never_lands_on_a_reserved_one() {
+        let first = loopback_ephemeral_port(&[]).await.unwrap();
+        for _ in 0..20 {
+            assert_ne!(
+                loopback_ephemeral_port(&[first]).await.unwrap(),
+                first,
+                "the reserved port is excluded on every draw"
+            );
+        }
+    }
+
+    /// A control whose select always lands just past any deadline: the
+    /// proof must fail on time, not eventually succeed.
+    struct SlowControl;
+
+    #[async_trait::async_trait]
+    impl ProxyGroupControl for SlowControl {
+        async fn select(&self, _group_tag: &str, _member_tag: &str) -> Result<(), String> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        }
+
+        async fn selected(&self, _group_tag: &str) -> Result<Option<String>, String> {
+            Ok(Some("ksg:00000001".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_success_past_the_deadline_is_a_failure() {
+        let groups = one_group("proxy", "ksg:00000001", &["ksg:00000000", "ksg:00000001"]);
+        let started = std::time::Instant::now();
+        let err = apply_and_verify_startup(&SlowControl, &groups, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the proof gave up at the deadline, not when the slow call returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_only_pre_control_record_loads_without_a_projection() {
+        use crate::lifecycle::{
+            JudgedRecord, build_judged_candidate, load_or_reconstruct_judged_artifact,
+            write_judged_record,
+        };
+        use crate::platform::Platform;
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::AutoLatency, None);
+        let artifact =
+            build_judged_candidate(&platform, &state, ActiveTarget::proxy_group("pg1"), 5).unwrap();
+        assert!(artifact.control_groups.is_empty());
+        write_judged_record(&platform, &artifact).await.unwrap();
+        let record_path = platform.paths().judged_refresh_record();
+        let text = crate::fs::read_text(&platform, &record_path).await.unwrap();
+        let record: JudgedRecord = serde_json::from_str(&text).unwrap();
+        assert!(record.control_groups.is_empty());
+
+        // The saved state no longer rebuilds the artifact at all (its
+        // members are gone): an Auto-only record needs no projection
+        // rebuild, so the staged-hash-verified artifact still loads.
+        let mut broken = state.clone();
+        broken.profiles.clear();
+        let loaded = load_or_reconstruct_judged_artifact(&platform, &broken, &record)
+            .await
+            .unwrap();
+        assert!(loaded.control_groups.is_empty());
+        assert_eq!(loaded.config_hash().unwrap(), record.config_hash);
+        assert!(
+            !crate::group_control::config_needs_manual_projection(
+                CoreEngine::SingBox,
+                &loaded.config.config
+            ),
+            "the urltest shape is Auto, not Manual"
+        );
     }
 
     #[tokio::test]

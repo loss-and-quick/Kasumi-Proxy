@@ -133,6 +133,19 @@ impl BackendPaths {
         self.run_dir.join("singbox-cache.db")
     }
 
+    /// The per-run launch config a materialized control plane starts the
+    /// core from. Beside the canonical semantic configs (which never carry
+    /// control ports or secrets), under `run_dir` with the same ownership
+    /// as the cache file; written owner-only and removed whenever the run
+    /// ends, fails, or is replaced.
+    pub fn runtime_config(&self, engine: CoreEngine) -> PathBuf {
+        let name = match engine {
+            CoreEngine::SingBox => "singbox.launch.json",
+            CoreEngine::Xray => "xray.launch.json",
+        };
+        self.run_dir.join(name)
+    }
+
     /// Provider meta per subscription; see [`crate::sub_meta`].
     pub fn sub_meta(&self) -> PathBuf {
         self.data_dir.join("sub-meta.json")

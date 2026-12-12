@@ -31,6 +31,8 @@ use crate::sub_cookies::SubCookies;
 use crate::updater::LifecycleControl;
 use crate::{asset_update, sub_update};
 
+use kasumi_log::ks_warn;
+
 use self::lifecycle::{LifecycleCmd, RunningPath};
 use self::status::ProbeVerdict;
 
@@ -164,6 +166,11 @@ pub struct Service {
     /// confirm the persisted member inside this window is not a successful
     /// start, whatever else came up.
     startup_selection_timeout: std::time::Duration,
+    /// A Manual startup selection proof is in flight against the
+    /// just-started core. While it runs, status must not promote the core
+    /// to Connected: until the persisted member is read back, the core may
+    /// still be serving its own default member.
+    startup_proof_pending: AtomicBool,
     /// The last validated shell projection, keyed by the exact document bytes
     /// it came from, so unchanged status ticks skip the full re-parse.
     shell_cache: Mutex<Option<CachedShell>>,
@@ -177,6 +184,24 @@ impl Service {
             .await
             .map(|c| c.cores)
             .unwrap_or_default();
+        // A runtime launch config is per-run material (control port and,
+        // on sing-box, its secret): a previous process's file must not
+        // survive into this boot, whatever state that process left.
+        for engine in [
+            kasumi_core::enums::CoreEngine::SingBox,
+            kasumi_core::enums::CoreEngine::Xray,
+        ] {
+            let path = platform.paths().runtime_config(engine);
+            if let Err(e) = platform.remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                let shown = path.display();
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "removing the stale runtime launch config {shown} failed: {e}"
+                );
+            }
+        }
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         Arc::new(Self {
             platform,
@@ -216,6 +241,7 @@ impl Service {
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             startup_selection_timeout: std::time::Duration::from_secs(10),
+            startup_proof_pending: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
         })
     }

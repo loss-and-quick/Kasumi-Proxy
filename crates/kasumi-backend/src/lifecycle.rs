@@ -198,7 +198,7 @@ pub async fn build_launch_snapshot(
 /// revision it was built from. Installing it never re-reads saved state and
 /// never re-selects a target — a later edit is a new verdict's business, so
 /// an edit landing between verdict and execution cannot be started unjudged.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JudgedArtifact {
     pub config: CoreConfig,
     pub root: kasumi_core::proxy_group::ActiveTarget,
@@ -216,6 +216,22 @@ pub struct JudgedArtifact {
     /// judge a different artifact. Ports and secrets are materialized from
     /// it at install time and are never stored here.
     pub control_groups: Vec<crate::group_control::ManualGroupControl>,
+}
+
+/// The artifact's config is a full core document (credentials included);
+/// show its identity fields, never the document. `CoreConfig`'s own Debug
+/// already redacts it; this keeps the artifact redacted even if a future
+/// field joins the struct.
+impl std::fmt::Debug for JudgedArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JudgedArtifact")
+            .field("config", &self.config)
+            .field("root", &self.root)
+            .field("stable_identity", &self.stable_identity)
+            .field("revision", &self.revision)
+            .field("control_groups", &self.control_groups)
+            .finish()
+    }
 }
 
 impl JudgedArtifact {
@@ -621,8 +637,12 @@ pub async fn load_or_reconstruct_judged_artifact(
             // it beside the record it was derived for. A rebuild that
             // cannot reproduce the hash fails closed: installing without
             // the selection proof would leave a core-chosen member live.
+            // The rebuild is owed only when the config carries a Manual
+            // shape: an Auto-only pre-control record legitimately has an
+            // empty projection, and its staged hash was already verified
+            // above, so it installs exactly as loaded.
             if artifact.control_groups.is_empty()
-                && crate::group_control::config_has_groups(
+                && crate::group_control::config_needs_manual_projection(
                     artifact.config.engine(),
                     &artifact.config.config,
                 )
@@ -638,16 +658,18 @@ pub async fn load_or_reconstruct_judged_artifact(
                         "judged artifact carries proxy groups but its pre-control-plane record has no selection projection and the saved state at the recorded revision cannot rebuild it ({e}); refusing to install it"
                     ))
                 })?;
-                let hash_matches = candidate
-                    .config_hash()
-                    .is_ok_and(|hash| hash == record.config_hash);
-                if !hash_matches {
-                    return Err(err(
-                        "judged artifact carries proxy groups but the saved state at the recorded revision rebuilds to a different hash; refusing to install it without its selection projection",
-                    ));
+                if !candidate.control_groups.is_empty() {
+                    let hash_matches = candidate
+                        .config_hash()
+                        .is_ok_and(|hash| hash == record.config_hash);
+                    if !hash_matches {
+                        return Err(err(
+                            "judged artifact carries proxy groups but the saved state at the recorded revision rebuilds to a different hash; refusing to install it without its selection projection",
+                        ));
+                    }
+                    artifact.control_groups = candidate.control_groups;
+                    write_judged_record(platform, &artifact).await?;
                 }
-                artifact.control_groups = candidate.control_groups;
-                write_judged_record(platform, &artifact).await?;
             }
             Ok(artifact)
         }
