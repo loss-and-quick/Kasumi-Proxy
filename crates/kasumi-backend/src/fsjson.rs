@@ -173,7 +173,7 @@ pub mod os {
             }
             // SAFETY: a valid, owned handle from a successful create.
             let std_file = unsafe { std::fs::File::from_raw_handle(handle as _) };
-            return Ok(tokio::fs::File::from_std(std_file));
+            Ok(tokio::fs::File::from_std(std_file))
         }
         #[cfg(unix)]
         {
