@@ -49,8 +49,8 @@ pub(super) struct RunningPath {
 /// platform already records Connecting inside it) and cleared on drop —
 /// except in hold-closed mode: when the proof failed AND tearing the core
 /// down failed too, the core may still be up serving its default member,
-/// so the gate stays shut until a confirmed stop
-/// (`note_data_path_stopped`) or a later successful start releases it.
+/// so the gate stays shut until a confirmed shutdown
+/// (`release_startup_proof_gate`) or a later successful start releases it.
 struct StartupProofGuard<'a> {
     service: &'a Service,
     hold_closed: bool,
@@ -283,11 +283,13 @@ impl Service {
                         // Only once the data path is down: drop the running-config
                         // baseline and clear the stale-assets flag.
                         self.note_data_path_stopped();
+                        self.release_startup_proof_gate();
                         self.assets_stale.store(false, Ordering::SeqCst);
                         Ok(())
                     }
                     (Err(clear_err), Ok(())) => {
                         self.note_data_path_stopped();
+                        self.release_startup_proof_gate();
                         self.assets_stale.store(false, Ordering::SeqCst);
                         Err(clear_err)
                     }
@@ -359,6 +361,7 @@ impl Service {
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
+        self.release_startup_proof_gate();
         *self.starting_root.lock().await = Some(root.clone());
         // The replaced run's runtime config (either engine's) ends here:
         // a stale launch file must never be mistaken for this run's.
@@ -901,12 +904,19 @@ impl Service {
         }
     }
 
-    /// Drop the running-config baseline: with nothing running there is nothing
-    /// that could be stale, so the pending flag clears too.
-    pub(super) fn note_data_path_stopped(&self) {
-        // A confirmed stop is where a gate held closed by a failed
-        // teardown finally releases: nothing is serving any more.
+    /// Release a startup-proof gate held closed by a failed teardown.
+    /// Called only where a stop is confirmed — never from
+    /// `note_data_path_stopped`, which also runs after failed teardowns
+    /// (the watchdog's reap): the gate tracks whether an unverified core
+    /// may still be serving, not whether the baseline was dropped.
+    pub(super) fn release_startup_proof_gate(&self) {
         self.startup_proof_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// Drop the running-config baseline: with nothing running there is nothing
+    /// that could be stale, so the pending flag clears too. The proof gate
+    /// is not part of this record — see `release_startup_proof_gate`.
+    pub(super) fn note_data_path_stopped(&self) {
         *self.running_config.lock().unwrap() = None;
         // The old core's verdict (and its latency) says nothing about the next one.
         self.reset_connectivity();

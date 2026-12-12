@@ -393,13 +393,23 @@ impl Service {
     async fn tear_down_dead_data_path(&self, guard: tokio::sync::MutexGuard<'_, ()>) {
         // Teardown that fails leaves the zombie the watchdog is here to clear, and
         // nothing else would say so.
-        if let Err(e) = self.platform.stop_data_path(StopDataPath::default()).await {
-            ks_warn!(
-                LIFECYCLE_AREA,
-                "could not tear the dead data path down: {e}"
-            );
-        }
+        let stopped = match self.platform.stop_data_path(StopDataPath::default()).await {
+            Ok(()) => true,
+            Err(e) => {
+                ks_warn!(
+                    LIFECYCLE_AREA,
+                    "could not tear the dead data path down: {e}"
+                );
+                false
+            }
+        };
         self.note_data_path_stopped();
+        // The baseline record drops either way; the proof gate releases
+        // only on a confirmed shutdown — a failed teardown may leave an
+        // unverified core serving, and the gate is what says so.
+        if stopped {
+            self.release_startup_proof_gate();
+        }
         drop(guard);
         self.emit_status().await;
     }

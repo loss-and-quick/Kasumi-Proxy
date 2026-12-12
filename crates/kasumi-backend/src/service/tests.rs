@@ -2022,6 +2022,17 @@ async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() 
         "status does not promote the still-running unverified core"
     );
 
+    // The watchdog reaps the still-running unverified core; its teardown
+    // failing must not release the gate: `note_data_path_stopped` drops
+    // the baseline record, but a failed stop is not a confirmed shutdown.
+    platform.core_dead.store(true, Ordering::SeqCst);
+    let sample = watchdog_sample(&svc).await;
+    assert!(svc.reap_dead_data_path(&sample).await);
+    assert!(
+        svc.startup_proof_pending.load(Ordering::SeqCst),
+        "a failed watchdog teardown leaves the gate shut"
+    );
+
     // A later confirmed stop is the cleanup that releases the gate.
     platform.fail_finalize_stop.store(false, Ordering::SeqCst);
     svc.dispatch(Command::Stop).await.unwrap();
