@@ -19,7 +19,7 @@ use kasumi_core::singbox_config::build_singbox_bridge_config;
 use kasumi_core::tun::TunOptions;
 use kasumi_core::tun2socks_config::build_tun2socks_config;
 
-use crate::commands::{CommandError, build_profile_config, err, state_error};
+use crate::commands::{CommandError, err, state_error};
 use crate::fs::{
     create_dir_all, exists, list_names, read_text, remove_dir_all, remove_file, rename_file,
     write_text,
@@ -114,9 +114,9 @@ pub async fn resolve_and_write_config(
     platform: &dyn Platform,
     profile_id: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
-) -> Result<(CoreConfig, String), CommandError> {
+) -> Result<(CoreConfig, kasumi_core::proxy_group::ActiveTarget), CommandError> {
     let paths = platform.paths();
-    let (built, id) = build_config_snapshot(platform, profile_id, state_write).await?;
+    let (built, root) = build_config_snapshot(platform, profile_id, state_write).await?;
     let engine = built.engine();
     let cfg_path = match engine {
         CoreEngine::SingBox => &paths.singbox_config,
@@ -126,7 +126,7 @@ pub async fn resolve_and_write_config(
     write_text_atomic(platform, cfg_path, &cfg_text)
         .await
         .map_err(|e| err(e.to_string()))?;
-    Ok((built, id))
+    Ok((built, root))
 }
 
 /// Build and geo-preflight the config for `profile_id` (else the active
@@ -138,28 +138,36 @@ pub async fn build_config_snapshot(
     platform: &dyn Platform,
     profile_id: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
-) -> Result<(CoreConfig, String), CommandError> {
+) -> Result<(CoreConfig, kasumi_core::proxy_group::ActiveTarget), CommandError> {
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
         None => crate::state::try_read_app_state(platform).await,
     }
     .map_err(state_error)?
     .ok_or_else(|| err("app-state not found"))?;
-    let id = profile_id
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| state.active_id.clone())
-        .unwrap_or_default();
-    let built = build_profile_config(platform, &state, &id)?;
-    // The plan names the profile it runs, so the shell records it with the data path
-    // and a later process can tell what the core dials.
-    let built = CoreConfig {
-        plan: built.plan.for_profile(&id),
-        ..built
+    // An explicit id builds that profile; otherwise the state's typed active
+    // target decides, a proxy group included. The legacy `active_id` is the
+    // fallback for a state whose typed field was never materialized. The
+    // plan names the root it runs (see `build_root_config`), so the shell
+    // records it with the data path and a later process can tell what the
+    // core dials.
+    let root = match profile_id.filter(|s| !s.is_empty()) {
+        Some(id) => kasumi_core::proxy_group::ActiveTarget::profile(id),
+        None => state
+            .active_target
+            .clone()
+            .or_else(|| {
+                state
+                    .active_id
+                    .clone()
+                    .map(kasumi_core::proxy_group::ActiveTarget::profile)
+            })
+            .ok_or_else(|| err("no active profile or proxy group"))?,
     };
+    let built = crate::commands::build_root_config(platform, &state, &root)?;
     let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
     validate_geo_assets(platform, built.engine(), &cfg_text).await?;
-    Ok((built, id))
+    Ok((built, root))
 }
 
 /// One exact build a restart verdict was judged against: the tuned
@@ -206,31 +214,42 @@ pub struct RunningBaseline {
 }
 
 /// Build the candidate artifact for `root` from one committed state snapshot
-/// (tuned, plan naming its profile) without the geo-asset preflight. A
-/// verdict compares candidates first and preflights only a restart it will
-/// actually perform, so an unchanged running build never fails on a geo
-/// asset that disappeared since it started.
+/// (tuned, plan naming its root) without the geo-asset preflight. A verdict
+/// compares candidates first and preflights only a restart it will actually
+/// perform, so an unchanged running build never fails on a geo asset that
+/// disappeared since it started. A profile root carries its stable identity
+/// for retry matching across id churn; a group root never borrows one — its
+/// stable group id is the identity, bound by root equality and hash.
 pub fn build_judged_candidate(
     platform: &dyn Platform,
     state: &kasumi_core::state::AppState,
     root: kasumi_core::proxy_group::ActiveTarget,
     revision: u64,
 ) -> Result<JudgedArtifact, CommandError> {
-    let profile_id = root
-        .profile_id()
-        .ok_or_else(|| err("a judged refresh artifact needs a profile root"))?;
-    let profile = state
-        .profiles
-        .iter()
-        .find(|p| p.meta().id == profile_id)
-        .ok_or_else(|| err(format!("profile not found: {profile_id}")))?;
-    let stable_identity = kasumi_core::proxy_group::ProfileIdentity::from_profile(profile);
-    let mut built = build_profile_config(platform, state, profile_id)?;
-    built.plan = built.plan.for_profile(profile_id);
+    use kasumi_core::proxy_group::ActiveTarget;
+    let stable_identity = match &root {
+        ActiveTarget::Profile { id } => {
+            let profile = state
+                .profiles
+                .iter()
+                .find(|p| p.meta().id == id.as_str())
+                .ok_or_else(|| err(format!("profile not found: {id}")))?;
+            Some(kasumi_core::proxy_group::ProfileIdentity::from_profile(
+                profile,
+            ))
+        }
+        ActiveTarget::ProxyGroup { id } => {
+            if !state.proxy_groups.iter().any(|g| g.id == *id) {
+                return Err(err(format!("proxy group not found: {id}")));
+            }
+            None
+        }
+    };
+    let built = crate::commands::build_root_config(platform, state, &root)?;
     Ok(JudgedArtifact {
         config: built,
         root,
-        stable_identity: Some(stable_identity),
+        stable_identity,
         revision,
     })
 }
@@ -331,30 +350,37 @@ impl JudgedRecord {
         }
     }
 
-    /// The record's root must agree with its plan: a profile root names that
-    /// profile in the plan. A proxy-group root is rejected outright until
-    /// judged installs support group artifacts — internal consistency alone
-    /// (a group root with `profileId: None`) must never load, since the
-    /// semantic hash does not see the root. A record edited on disk to point
+    /// The record's root must agree with its plan. A profile root names that
+    /// profile in the plan's legacy `profileId` (and in its typed projection
+    /// when the plan carries one — records written before the projection
+    /// existed have none and bind on `profileId` alone). A proxy-group root
+    /// names no profile and must agree with the plan's typed projection
+    /// exactly: the projection is what makes a swapped group root visible,
+    /// since internal consistency alone (a group root with `profileId: None`
+    /// and no projection) must never load. A record edited on disk to point
     /// at another root fails closed here.
     pub fn check_root_binding(&self) -> Result<(), CommandError> {
-        if let kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id } = &self.root {
-            return Err(err(format!(
-                "judged refresh record names proxy-group root {id:?}, which judged installs do not support yet; refusing to install it"
-            )));
-        }
+        use kasumi_core::proxy_group::ActiveTarget;
         let bound = match &self.root {
-            kasumi_core::proxy_group::ActiveTarget::Profile { id } => {
+            ActiveTarget::Profile { id } => {
                 self.plan.profile_id.as_deref() == Some(id.as_str())
+                    && self
+                        .plan
+                        .active_target
+                        .as_ref()
+                        .is_none_or(|target| target == &self.root)
             }
-            kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. } => false,
+            ActiveTarget::ProxyGroup { .. } => {
+                self.plan.profile_id.is_none()
+                    && self.plan.active_target.as_ref() == Some(&self.root)
+            }
         };
         if bound {
             Ok(())
         } else {
             Err(err(format!(
-                "judged refresh record root {:?} does not match its plan profile {:?}; refusing to install it",
-                self.root, self.plan.profile_id
+                "judged refresh record root {:?} does not match its plan (profileId: {:?}, activeTarget: {:?}); refusing to install it",
+                self.root, self.plan.profile_id, self.plan.active_target
             )))
         }
     }
@@ -1115,8 +1141,11 @@ mod tests {
             .unwrap();
 
         // No explicit id → uses active_id.
-        let (built, built_id) = resolve_and_write_config(&p, None, None).await.unwrap();
-        assert_eq!(built_id, id);
+        let (built, built_root) = resolve_and_write_config(&p, None, None).await.unwrap();
+        assert_eq!(
+            built_root,
+            kasumi_core::proxy_group::ActiveTarget::profile(id)
+        );
         let plan = &built.plan;
         assert_eq!(plan.engine, CoreEngine::Xray);
         assert_eq!(
@@ -1340,8 +1369,78 @@ mod tests {
         assert!(read_judged_record(&p).await.unwrap().is_none());
     }
 
+    /// A Manual Xray group over two member profiles, selected as the active
+    /// target. Returns the state and the group root.
+    fn manual_group_state() -> (
+        kasumi_core::state::AppState,
+        kasumi_core::proxy_group::ActiveTarget,
+    ) {
+        use kasumi_core::enums::CoreEngine;
+        use kasumi_core::proxy_group::{
+            ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+            ProxyGroupMode, ProxyGroupOrigin,
+        };
+        let mut m1 = crate::testutil::vless_at(443);
+        m1.meta_mut().id = "m1".into();
+        let mut m2 = crate::testutil::vless_at(8443);
+        m2.meta_mut().id = "m2".into();
+        let member = |key: &str, prof: &kasumi_core::profile::Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(prof.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(prof),
+            source_tag: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![m1.clone(), m2.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k1", &m1), member("k2", &m2)],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        let root = ActiveTarget::proxy_group("pg1");
+        state.active_target = Some(root.clone());
+        (state, root)
+    }
+
     #[tokio::test]
-    async fn a_group_root_is_refused_rather_than_fallen_back() {
+    async fn a_group_root_builds_a_judged_artifact_that_roundtrips() {
+        let (p, _d) = TestPlatform::new();
+        let (state, root) = manual_group_state();
+        let artifact = build_judged_artifact(&p, &state, root.clone(), 7)
+            .await
+            .unwrap();
+        // A group root borrows no profile identity and names no profile in
+        // its plan; the typed projection carries the stable group id.
+        assert_eq!(artifact.stable_identity, None);
+        assert_eq!(artifact.config.plan.profile_id, None);
+        assert_eq!(artifact.config.plan.active_target, Some(root.clone()));
+        assert!(
+            artifact.config_text().unwrap().contains("group:pg1"),
+            "the compiled group balancer tag is in the config"
+        );
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+        assert!(record.matches(&artifact).unwrap());
+        assert_eq!(record.root, root);
+        let loaded = load_judged_artifact(&p, &record).await.unwrap();
+        assert_eq!(loaded.root, root);
+        assert_eq!(
+            loaded.config_hash().unwrap(),
+            artifact.config_hash().unwrap()
+        );
+        assert_eq!(loaded.revision, 7);
+    }
+
+    #[tokio::test]
+    async fn a_missing_group_root_fails_the_candidate_build() {
         let (p, _d) = TestPlatform::new();
         let state = default_app_state();
         let err = build_judged_artifact(
@@ -1352,7 +1451,42 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.message.contains("profile root"), "{err}");
+        assert!(err.message.contains("proxy group not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_group_artifact_reconstructs_exactly_when_the_stage_is_lost() {
+        let (p, _d) = TestPlatform::new();
+        let (state, root) = manual_group_state();
+        let artifact = build_judged_artifact(&p, &state, root.clone(), 4)
+            .await
+            .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+
+        // The staged config is lost (the record stays): reconstruction from
+        // the state at the recorded revision rebuilds the exact artifact.
+        std::fs::remove_file(p.paths().judged_refresh_staged()).unwrap();
+        let loaded = load_or_reconstruct_judged_artifact(&p, &state, &record)
+            .await
+            .unwrap();
+        assert_eq!(loaded.root, root);
+        assert_eq!(
+            loaded.config_hash().unwrap(),
+            artifact.config_hash().unwrap()
+        );
+
+        // A state whose member endpoint moved no longer rebuilds to the
+        // recorded hash: reconstruction fails closed instead of installing
+        // a different build under the recorded root.
+        std::fs::remove_file(p.paths().judged_refresh_staged()).unwrap();
+        let mut moved = state.clone();
+        moved.profiles[0] = crate::testutil::vless_at(9443);
+        moved.profiles[0].meta_mut().id = "m1".into();
+        let err = load_or_reconstruct_judged_artifact(&p, &moved, &record)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("does not rebuild"), "{err}");
     }
     #[tokio::test]
     async fn a_record_whose_root_disagrees_with_its_plan_fails_closed() {
@@ -1398,7 +1532,29 @@ mod tests {
         assert!(err.message.contains("judged-refresh.json"), "{err}");
     }
     #[tokio::test]
-    async fn a_group_root_record_is_rejected_at_load() {
+    async fn a_group_root_record_swapped_to_another_group_fails_closed() {
+        let (p, _d) = TestPlatform::new();
+        let (state, root) = manual_group_state();
+        let artifact = build_judged_artifact(&p, &state, root, 3).await.unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        // Root-only tamper: the record now names another group while its
+        // plan projection still names the judged one.
+        let mut record = read_judged_record(&p).await.unwrap().unwrap();
+        record.root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg2");
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("does not match its plan"), "{err}");
+
+        // Root + plan projection tampered together: the group projection is
+        // part of the semantic hash, so the staged config no longer matches
+        // the recorded hash either.
+        record.plan.active_target =
+            Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg2"));
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("hash"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_group_root_record_without_root_projection_fails_closed() {
         let (p, _d) = TestPlatform::new();
         let prof = sample_vless();
         let id = prof.meta().id.clone();
@@ -1416,12 +1572,14 @@ mod tests {
         write_judged_record(&p, &artifact).await.unwrap();
 
         // Hash-invisible tamper: root becomes a group and the plan names no
-        // profile — internally consistent, still unsupported at load.
+        // profile and carries no typed projection — the shape a group
+        // projection-less record would take. It must never load.
         let mut record = read_judged_record(&p).await.unwrap().unwrap();
         record.root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1");
         record.plan.profile_id = None;
+        record.plan.active_target = None;
         let err = load_judged_artifact(&p, &record).await.unwrap_err();
-        assert!(err.message.contains("proxy-group"), "{err}");
+        assert!(err.message.contains("does not match its plan"), "{err}");
     }
     #[tokio::test]
     async fn a_record_without_deferred_ports_deserializes_as_authorized() {

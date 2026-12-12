@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::chain::chain_hops;
 use crate::contract::{ReadinessIssue, ReadinessReport};
 use crate::core::resolve_core;
-use crate::core_config::{build_core_config, build_core_config_for_state};
+use crate::core_config::build_core_config_for_state;
 use crate::data_path_plan::HostTraits;
 use crate::enums::{CoreEngine, wire_value};
 use crate::profile::{Profile, Protocol};
@@ -369,20 +369,12 @@ pub fn check_readiness_with(
         if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            // Profile roots build through the profile-only path (the same one
-            // backend launch uses), so a group-targeting rule reports the
-            // same refusal here as at startup; group roots use the full plan.
-            let built_result = match &root {
-                ReadinessRoot::Profile { profile, .. } => build_core_config(
-                    profile,
-                    &state.settings,
-                    &crate::route::resolve_route(state, profile),
-                    &state.profiles,
-                    srs_dir,
-                    host,
-                ),
-                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
-            };
+            // Every root builds through the state-aware path (the same one
+            // backend launch uses), so readiness compiles exactly the groups
+            // a start would — a profile root whose rules target a group is
+            // checked against that group's compilation, not refused early.
+            let built_result =
+                build_core_config_for_state(state, root.profile_override(), srs_dir, host);
             match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);
@@ -427,17 +419,8 @@ where
         if let Some(msg) = refused {
             check.set_config_error(msg);
         } else {
-            let built_result = match &root {
-                ReadinessRoot::Profile { profile, .. } => build_core_config(
-                    profile,
-                    &state.settings,
-                    &crate::route::resolve_route(state, profile),
-                    &state.profiles,
-                    srs_dir,
-                    host,
-                ),
-                _ => build_core_config_for_state(state, root.profile_override(), srs_dir, host),
-            };
+            let built_result =
+                build_core_config_for_state(state, root.profile_override(), srs_dir, host);
             match built_result {
                 Ok(mut built) => {
                     tune(engine, &mut built.config);

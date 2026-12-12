@@ -154,9 +154,15 @@ pub struct DataPathPlan {
     pub tun: TunPlan,
     pub ports: LocalPorts,
     /// The profile this plan runs; a shell records it with the data path so a later
-    /// process can tell what the core dials. `None` in a plan built without one.
+    /// process can tell what the core dials. `None` in a plan built without one,
+    /// and for a proxy-group root (which names no single profile).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// The typed root this plan runs. A durable judged record binds its root
+    /// against this projection: the semantic hash does not see a profile id,
+    /// so without it a group root could be swapped on disk invisibly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_target: Option<crate::proxy_group::ActiveTarget>,
     /// The launch policies resolved with this plan (see [`LaunchPolicy`]).
     /// `None` only on a plan deserialized from before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,13 +203,22 @@ impl DataPathPlan {
             tun,
             ports: LocalPorts::from_settings(s),
             profile_id: None,
+            active_target: None,
             policy: Some(LaunchPolicy::from_settings(s)),
         }
     }
 
     /// The plan for `profile_id`: the same build, naming the profile it runs.
-    pub fn for_profile(mut self, profile_id: &str) -> Self {
-        self.profile_id = Some(profile_id.to_owned());
+    pub fn for_profile(self, profile_id: &str) -> Self {
+        self.for_root(crate::proxy_group::ActiveTarget::profile(profile_id))
+    }
+
+    /// The plan for a typed root: the same build, naming the target it runs.
+    /// A profile root also fills the legacy `profile_id` naming; a group root
+    /// leaves it `None` because the group dials no single profile.
+    pub fn for_root(mut self, root: crate::proxy_group::ActiveTarget) -> Self {
+        self.profile_id = root.profile_id().map(str::to_owned);
+        self.active_target = Some(root);
         self
     }
 

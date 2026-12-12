@@ -1571,16 +1571,23 @@ fn build_singbox_profile_targets(
                                 .into(),
                         );
                     }
+                    // Emit under the registry tag, not the raw id: a member
+                    // rides its stable tag, and a raw id could squat another
+                    // member's assigned tag (skipping that member entirely).
+                    let emitted_tag = plan
+                        .and_then(|p| p.emitted.tag_for_profile(&id))
+                        .unwrap_or(&id)
+                        .to_string();
                     let mut target = build_singbox_outbound(profile, s);
                     if let Some(o) = target.as_object_mut() {
-                        o.insert("tag".into(), id.clone().into());
+                        o.insert("tag".into(), emitted_tag.clone().into());
                     }
                     if matches!(profile, Profile::Wireguard(_)) {
                         endpoints.push(target);
                     } else {
                         outbounds.push(target);
                     }
-                    resolved.insert(id.clone(), id);
+                    resolved.insert(id.clone(), emitted_tag);
                 }
                 _ => {
                     resolved.insert(id, "proxy".to_string());
@@ -1618,6 +1625,7 @@ pub fn apply_singbox_cache_file(config: &mut Value, path: &str, s: &AdvancedSett
 /// hop through the next. Hops not yet in the config are appended — wireguard ones
 /// to `endpoints`, the rest to `outbounds` — tagged by profile id like the routing
 /// targets (`emitted` holds the tags already present).
+#[allow(clippy::too_many_arguments)]
 fn attach_chain(
     p: &Profile,
     ob: &mut Value,
@@ -1626,7 +1634,15 @@ fn attach_chain(
     outbounds: &mut Vec<Value>,
     endpoints: &mut Vec<Value>,
     emitted: &mut std::collections::HashSet<String>,
+    plan: Option<&crate::routing_plan::CompiledRoutingPlan>,
 ) -> Result<(), String> {
+    // A hop that rides as a group member dials its stable member tag, never
+    // its raw (churning) profile id; without a plan, ids are the tags.
+    let tag_of = |id: &str| -> String {
+        plan.and_then(|plan| plan.emitted.tag_for_profile(id))
+            .unwrap_or(id)
+            .to_string()
+    };
     let hops = chain_hops(p, profiles)?;
     let Some(first) = hops.first() else {
         return Ok(());
@@ -1634,9 +1650,9 @@ fn attach_chain(
     if let Err(conflict) = crate::core::chain_forced_core(p, profiles) {
         return Err(conflict.to_string());
     }
-    ob["detour"] = first.meta().id.as_str().into();
+    ob["detour"] = tag_of(first.meta().id.as_str()).as_str().into();
     for (i, hop) in hops.iter().enumerate() {
-        let tag = &hop.meta().id;
+        let tag = &tag_of(hop.meta().id.as_str());
         if !emitted.insert(tag.clone()) {
             continue;
         }
@@ -1650,7 +1666,7 @@ fn attach_chain(
         let mut hop_ob = build_singbox_outbound(hop, s);
         hop_ob["tag"] = tag.as_str().into();
         if let Some(next) = hops.get(i + 1) {
-            hop_ob["detour"] = next.meta().id.as_str().into();
+            hop_ob["detour"] = tag_of(next.meta().id.as_str()).as_str().into();
         }
         if matches!(hop, Profile::Wireguard(_)) {
             endpoints.push(hop_ob);
@@ -1766,6 +1782,7 @@ pub fn build_singbox_config_rooted(
             &mut hop_outbounds,
             &mut hop_endpoints,
             &mut emitted,
+            plan,
         )?;
     }
     for target in targets
@@ -1774,7 +1791,15 @@ pub fn build_singbox_config_rooted(
         .chain(targets.endpoints.iter_mut())
     {
         let id = target["tag"].as_str().unwrap_or_default().to_string();
-        if let Some(tp) = profiles.iter().find(|x| x.meta().id == id) {
+        // Targets carry registry tags now; resolve the profile back through
+        // the registry. With a plan, only a registered mapping may match —
+        // an unregistered profile whose raw id equals a generated tag must
+        // never claim another profile's outbound (and its hops). Without a
+        // plan, tags are raw ids.
+        if let Some(tp) = profiles.iter().find(|x| match plan {
+            Some(plan) => plan.emitted.tag_for_profile(&x.meta().id) == Some(id.as_str()),
+            None => x.meta().id == id,
+        }) {
             attach_chain(
                 tp,
                 target,
@@ -1783,11 +1808,12 @@ pub fn build_singbox_config_rooted(
                 &mut hop_outbounds,
                 &mut hop_endpoints,
                 &mut emitted,
+                plan,
             )?;
         }
     }
     // Compiled group members build as ordinary profile outbounds under the
-    // tags the plan's registry assigned (profile ids on sing-box); the
+    // stable tags the plan's registry assigned; the
     // active profile's own outbound is the `proxy` one, so a member naming
     // it needs no second outbound. Chains attach like rule targets.
     let active_id = profile_root.map(|p| p.meta().id.as_str());
@@ -1819,12 +1845,17 @@ pub fn build_singbox_config_rooted(
                 member_outbounds.push(ob);
             }
         }
-        for target in member_outbounds
-            .iter_mut()
-            .chain(member_endpoints.iter_mut())
-        {
-            let id = target["tag"].as_str().unwrap_or_default().to_string();
-            if let Some(tp) = profiles.iter().find(|x| x.meta().id == id) {
+        for member in plan.groups.groups.iter().flat_map(|g| g.members.iter()) {
+            let pid = member.profile_id.as_str();
+            let tag = plan.emitted.tag_for_profile(pid).unwrap_or(pid);
+            let Some(target) = member_outbounds
+                .iter_mut()
+                .chain(member_endpoints.iter_mut())
+                .find(|o| o["tag"] == tag)
+            else {
+                continue;
+            };
+            if let Some(tp) = profiles.iter().find(|x| x.meta().id == pid) {
                 attach_chain(
                     tp,
                     target,
@@ -1833,6 +1864,7 @@ pub fn build_singbox_config_rooted(
                     &mut hop_outbounds,
                     &mut hop_endpoints,
                     &mut emitted,
+                    Some(plan),
                 )?;
             }
         }

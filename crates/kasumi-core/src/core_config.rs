@@ -44,14 +44,25 @@ impl CoreConfig {
     /// runtime profile id is excluded: it is naming, not semantics — a
     /// subscription refresh can re-create the same profile under a fresh id,
     /// and the stable root binding lives in the judged record's validation,
-    /// not in this hash. A serialization failure is an error, never an empty
-    /// hash two different builds could accidentally share.
+    /// not in this hash. A proxy-group root projection stays in the hash: a
+    /// group id is stable domain identity (never re-created by a refresh),
+    /// so binding it here makes a swapped group root hash-visible. A
+    /// serialization failure is an error, never an empty hash two different
+    /// builds could accidentally share.
     pub fn semantic_hash(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         let mut plan = serde_json::to_value(&self.plan)
             .map_err(|e| format!("cannot serialize plan for hashing: {e}"))?;
         if let Some(obj) = plan.as_object_mut() {
             obj.remove("profileId");
+            let profile_root = obj
+                .get("activeTarget")
+                .and_then(|target| target.get("kind"))
+                .and_then(|kind| kind.as_str())
+                == Some("profile");
+            if profile_root {
+                obj.remove("activeTarget");
+            }
         }
         let canonical = serde_json::json!({
             "engine": self.engine(),
@@ -559,6 +570,36 @@ mod tests {
         let mut report = a.clone();
         report.plan.ports.socks += 1;
         assert_ne!(a.semantic_hash(), report.semantic_hash());
+    }
+
+    #[test]
+    fn semantic_hash_binds_a_group_root_but_not_a_profile_id() {
+        let s = AdvancedSettings::default();
+        let p = parse_share_link("vless://u@e.x:443?type=tcp&sni=s#P", None).unwrap();
+        let a = build_core_config(&p, &s, &[], std::slice::from_ref(&p), "", HOST).unwrap();
+
+        // A profile root projection is naming only (ids churn on refresh):
+        // the same build under another profile id or profile projection
+        // hashes identically, as the legacy `profileId` always did.
+        let mut renamed = a.clone();
+        renamed.plan = renamed
+            .plan
+            .for_root(crate::proxy_group::ActiveTarget::profile("other"));
+        assert_eq!(a.semantic_hash(), renamed.semantic_hash());
+
+        // A proxy-group root is stable domain identity: naming another group
+        // is a different artifact and must hash differently, so a record
+        // whose root was swapped on disk cannot load under the old hash.
+        let mut g1 = a.clone();
+        g1.plan = g1
+            .plan
+            .for_root(crate::proxy_group::ActiveTarget::proxy_group("pg1"));
+        let mut g2 = a.clone();
+        g2.plan = g2
+            .plan
+            .for_root(crate::proxy_group::ActiveTarget::proxy_group("pg2"));
+        assert_ne!(g1.semantic_hash(), g2.semantic_hash());
+        assert_ne!(a.semantic_hash(), g1.semantic_hash());
     }
 
     #[test]

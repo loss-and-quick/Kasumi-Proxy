@@ -58,6 +58,8 @@ struct RecordingPlatform {
     fail_sync_dir: AtomicBool,
     /// An error the platform state probe reports, when set.
     state_error: StdMutex<Option<String>>,
+    /// Protocols `unavailable_protocols` reports; none unless a test sets them.
+    unavailable: StdMutex<&'static [kasumi_core::profile::Protocol]>,
 }
 
 impl RecordingPlatform {
@@ -101,6 +103,7 @@ impl RecordingPlatform {
                 fail_os_proxy: AtomicBool::new(false),
                 fail_sync_dir: AtomicBool::new(false),
                 state_error: StdMutex::new(None),
+                unavailable: StdMutex::new(&[]),
             }),
             dir,
         )
@@ -120,6 +123,9 @@ impl Platform for RecordingPlatform {
             proxy_modes: true,
             app_routing: AppRouting::PerProcess,
         }
+    }
+    fn unavailable_protocols(&self) -> &'static [kasumi_core::profile::Protocol] {
+        *self.unavailable.lock().unwrap()
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
@@ -1388,6 +1394,256 @@ async fn seed_two(platform: &RecordingPlatform) {
     crate::state::seed_app_state(platform, &state)
         .await
         .unwrap();
+}
+
+/// A state whose active target is a Manual group over profiles `a` and `b`.
+fn group_active_state() -> kasumi_core::state::AppState {
+    use kasumi_core::proxy_group::{
+        ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+        ProxyGroupMode, ProxyGroupOrigin,
+    };
+    let mut a = crate::testutil::vless_at(443);
+    a.meta_mut().id = "a".into();
+    let mut b = crate::testutil::vless_at(8443);
+    b.meta_mut().id = "b".into();
+    let member = |key: &str, prof: &kasumi_core::profile::Profile| ProxyGroupMember {
+        key: key.into(),
+        profile_id: Some(prof.meta().id.clone()),
+        identity: ProfileIdentity::from_profile(prof),
+        source_tag: None,
+    };
+    let mut state = default_app_state();
+    state.profiles = vec![a.clone(), b.clone()];
+    state.proxy_groups = vec![ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine: CoreEngine::Xray,
+        origin: ProxyGroupOrigin::User,
+        mode: ProxyGroupMode::Manual,
+        membership: ProxyGroupMembership::Explicit,
+        members: vec![member("ka", &a), member("kb", &b)],
+        selected_member_key: Some("ka".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    }];
+    state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+    state
+}
+
+async fn seed_group_active(platform: &RecordingPlatform) {
+    crate::state::seed_app_state(platform, &group_active_state())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn start_with_a_group_active_target_records_the_typed_root() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        running.root,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")
+    );
+    // A group root names no running profile anywhere in status.
+    assert_eq!(svc.running_profile_id(), None);
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.running_id, None);
+    assert!(!status.pending_restart);
+    let cfg = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
+    assert!(
+        cfg.contains("group:pg1"),
+        "the group config was written: {cfg}"
+    );
+}
+
+#[tokio::test]
+async fn pending_restart_diffs_a_running_group_root() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+
+    // A settings edit lands in the group build: restart pending. Reverting it
+    // settles again — with a group active there is no profile id to fall back
+    // to, so the diff must run against the group build itself.
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(!pending_restart(&svc).await);
+
+    // Selection gap: the saved state stops building (its group is gone). The
+    // restart is owed, but the working group core keeps running untouched.
+    let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {
+        panic!()
+    };
+    let mut gap = reply.state;
+    gap.proxy_groups.clear();
+    crate::state::seed_app_state(&*platform, &gap)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    assert!(pending_restart(&svc).await);
+    assert!(platform.running.load(Ordering::SeqCst));
+    assert_eq!(
+        svc.running_config.lock().unwrap().clone().unwrap().root,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")
+    );
+
+    // Restoring the group (and reverting the edit) settles the pending flag
+    // against the still-running build, without any restart.
+    crate::state::seed_app_state(&*platform, &group_active_state())
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(!pending_restart(&svc).await);
+}
+
+#[tokio::test]
+async fn a_restart_into_an_unavailable_rule_group_member_leaves_the_core_untouched() {
+    use kasumi_core::proxy_group::{
+        ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+        ProxyGroupOrigin, RouteTarget,
+    };
+    use kasumi_core::route::{RouteBlockRef, RuleBlock};
+    use kasumi_core::state::{RoutingMode, RoutingRule};
+
+    let (platform, _d) = RecordingPlatform::new();
+    let mut root_profile =
+        kasumi_core::share::parse_share_link("tuic://u:pw@t.example:443?sni=t.example#Root", None)
+            .unwrap();
+    root_profile.meta_mut().id = "root".into();
+    let mut state = default_app_state();
+    state.profiles = vec![root_profile];
+    state.active_id = Some("root".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(platform.running.load(Ordering::SeqCst));
+
+    // The saved state now routes to a group whose only member this platform
+    // cannot run (the Android/Naive shape): the replacement build must
+    // refuse before any teardown, judged candidate included.
+    *platform.unavailable.lock().unwrap() = &[kasumi_core::profile::Protocol::Naive];
+    let mut naive =
+        kasumi_core::share::parse_share_link("naive+https://u:p@n.example:443#NaiveNode", None)
+            .unwrap();
+    naive.meta_mut().id = "naive-member".into();
+    let mut changed = state.clone();
+    changed.profiles.push(naive.clone());
+    changed.proxy_groups = vec![ProxyGroup {
+        id: "pg1".into(),
+        name: "Group".into(),
+        engine: CoreEngine::SingBox,
+        origin: ProxyGroupOrigin::User,
+        mode: ProxyGroupMode::Manual,
+        membership: ProxyGroupMembership::Explicit,
+        members: vec![ProxyGroupMember {
+            key: "k1".into(),
+            profile_id: Some("naive-member".into()),
+            identity: ProfileIdentity::from_profile(&naive),
+            source_tag: None,
+        }],
+        selected_member_key: Some("k1".into()),
+        probe_url: None,
+        probe_interval_secs: None,
+    }];
+    changed.settings.routing_mode = RoutingMode::Rules;
+    let mut rule = RoutingRule {
+        id: "r1".into(),
+        remarks: "to group".into(),
+        enabled: true,
+        outbound_tag: String::new(),
+        target: None,
+        domain: Some(vec!["x.example".into()]),
+        ip: None,
+        port: None,
+        network: None,
+        protocol: None,
+        process: None,
+        package_name: None,
+        source_ip: None,
+    };
+    rule.set_route_target(RouteTarget::proxy_group("pg1"));
+    changed.rule_blocks = vec![RuleBlock {
+        id: "b1".into(),
+        name: "block1".into(),
+        rules: vec![rule],
+        source_sub_id: None,
+    }];
+    changed.routes[0].blocks = vec![RouteBlockRef {
+        block_id: "b1".into(),
+        enabled: true,
+    }];
+    crate::state::seed_app_state(&*platform, &changed)
+        .await
+        .unwrap();
+
+    platform.calls.lock().unwrap().clear();
+    let err = svc
+        .dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("Naive isn't available on Android"),
+        "{err}"
+    );
+    // The refusal landed in the build, before bring-up's first visible
+    // effect: no OS-proxy clear, no stop, no start — the working core, its
+    // OS proxy and the running baseline are exactly as they were.
+    assert!(
+        platform.calls.lock().unwrap().is_empty(),
+        "{:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert!(platform.running.load(Ordering::SeqCst));
+    assert_eq!(
+        svc.running_config.lock().unwrap().clone().unwrap().root,
+        kasumi_core::proxy_group::ActiveTarget::profile("root")
+    );
+}
+
+#[tokio::test]
+async fn a_group_probe_is_never_attributed_to_a_saved_profile() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let _core = FakeCoreSocks::attach(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    set_settings(&svc, |s| {
+        s.delay_test_url = Some("http://probe.example/generate_204".into())
+    })
+    .await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    let reply = probe(&svc).await;
+    assert_eq!(reply.profile_id, None, "a group root names no profile");
+    assert!(reply.latency_ms.is_some());
+
+    // The user saves a different profile as active (restart still pending):
+    // the running group core's probe must not borrow that profile's name.
+    save_active(&svc, "b").await;
+    let reply = probe(&svc).await;
+    assert_eq!(reply.profile_id, None);
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.active_id.as_deref(), Some("b"));
+    assert_eq!(status.latency_ms, None);
+    assert_eq!(status.service.state, RunState::Connected);
 }
 
 /// Save `id` as the active profile without restarting — the first half of a

@@ -42,7 +42,7 @@ pub fn group_tag(id: &str) -> String {
 /// Tags a routing rule may name that are never a member outbound.
 const SPECIAL_TAGS: [&str; 3] = ["proxy", "direct", "block"];
 
-/// Reserved prefix of generated Xray member outbound tags.
+/// Reserved prefix of generated member outbound tags (both engines).
 pub const XRAY_MEMBER_TAG_PREFIX: &str = "ksg:";
 
 // ---------------------------------------------------------------------------
@@ -104,8 +104,9 @@ impl TagOwner {
 #[derive(Debug, Clone, Default)]
 pub struct EmittedTags {
     by_tag: HashMap<String, TagOwner>,
-    /// Canonical emitted tag per profile id (member tag on Xray, raw id
-    /// elsewhere): what hops dial and selector lists name.
+    /// Canonical emitted tag per profile id (its stable member tag when it
+    /// rides as a group member, raw id elsewhere): what hops dial and
+    /// selector lists name.
     by_profile: HashMap<String, String>,
     /// Member tag per profile id, for dialer purposes: a hop dials the
     /// member outbound, never the root profile's shared `proxy` alias.
@@ -160,7 +161,7 @@ impl EmittedTags {
     }
 
     /// The emitted tag for a profile (its member tag when it rides as a
-    /// group member on Xray, otherwise its raw id), when the plan emits it.
+    /// group member, otherwise its raw id), when the plan emits it.
     pub fn tag_for_profile(&self, profile_id: &str) -> Option<&str> {
         self.by_profile.get(profile_id).map(String::as_str)
     }
@@ -172,10 +173,11 @@ impl EmittedTags {
 
     /// Xray owner-aware prefix policy: balancer selectors and observatory
     /// subjects match outbound tags by prefix, so no other emitted tag may
-    /// extend a member tag (`ksg:00000000:a-backup` would be captured by the
-    /// `ksg:00000000:a` selector entry) — that would silently route a
-    /// non-member into the group. Sing-box selectors match exactly, so this
-    /// check is Xray-only and exact-tag semantics elsewhere are unchanged.
+    /// extend a member tag (a profile tagged `ksg:00000000-backup` would be
+    /// captured by the `ksg:00000000` selector entry) — that would silently
+    /// route a non-member into the group. Sing-box selectors match exactly,
+    /// so this check is Xray-only and exact-tag semantics elsewhere are
+    /// unchanged.
     pub fn check_selector_prefixes(&self) -> Result<(), GroupBuildError> {
         for (member_tag, owner) in &self.by_tag {
             if !matches!(owner, TagOwner::Member { .. }) {
@@ -206,11 +208,13 @@ impl EmittedTags {
 pub struct CompiledGroupMember {
     pub key: String,
     pub profile_id: String,
-    /// The member outbound's tag in a built config. On sing-box this is the
-    /// profile id; on Xray a namespaced `ksg:<fixed-width index>:<profile id>`
-    /// tag, because Xray balancer selectors and observatory subjects match by
-    /// prefix and a raw id would also select unrelated outbounds. The
-    /// registry owns collision checks against this namespace.
+    /// The member outbound's tag in a built config: a namespaced
+    /// `ksg:<fixed-width index>` tag on both engines — never the profile id,
+    /// which is re-created on every subscription refresh and would change
+    /// the built config (and semantic hash) for an unchanged group. Xray
+    /// balancer selectors and observatory subjects also match by prefix, and
+    /// a raw id would select unrelated outbounds. The registry owns
+    /// collision checks against this namespace.
     pub tag: String,
 }
 
@@ -798,8 +802,14 @@ pub fn compile_routing_plan(
         compiled.push(compiled_group);
     }
 
-    // 4. Assign Xray member tags (sing-box members keep their profile ids).
-    if engine == CoreEngine::Xray {
+    // 4. Assign stable member tags on both engines: the fixed-width index
+    // only, never the profile id. Profile ids are re-created on every
+    // subscription refresh, so embedding one in the tag would change the
+    // built config (and its semantic hash) for an unchanged group — the
+    // refresh judge would restart the core on every fetch. The index is
+    // assigned in deterministic resolution order, so an unchanged group
+    // keeps its tags; an endpoint change still changes the outbound body.
+    {
         let mut index_by_pid: HashMap<String, usize> = HashMap::new();
         for group in compiled.iter_mut() {
             for member in group.members.iter_mut() {
@@ -807,7 +817,7 @@ pub fn compile_routing_plan(
                 let index = *index_by_pid
                     .entry(member.profile_id.clone())
                     .or_insert(next);
-                member.tag = format!("ksg:{index:08x}:{}", member.profile_id);
+                member.tag = format!("ksg:{index:08x}");
             }
         }
     }
@@ -1314,21 +1324,54 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(
-            plan.groups.root().unwrap().members[0].tag,
-            "ksg:00000000:block"
-        );
+        assert_eq!(plan.groups.root().unwrap().members[0].tag, "ksg:00000000");
 
-        // Sing-box emits the raw id, so the same member collides with `block`.
+        // Sing-box namespaces member tags the same way, so a member whose
+        // profile id is `block` is judged by its emitted tag, not its id.
         state.proxy_groups[0].engine = CoreEngine::SingBox;
-        let err = compile_routing_plan(
+        let plan = compile_routing_plan(
             &state,
             CoreEngine::SingBox,
             Some(&ActiveTarget::proxy_group("pg1")),
             &[],
         )
-        .unwrap_err();
-        assert!(matches!(err, GroupBuildError::TagCollision { .. }), "{err}");
+        .unwrap();
+        assert_eq!(plan.groups.root().unwrap().members[0].tag, "ksg:00000000");
+    }
+
+    #[test]
+    fn member_id_churn_keeps_group_build_and_hash_stable() {
+        for engine in [CoreEngine::Xray, CoreEngine::SingBox] {
+            let mut state = two_member_state(engine, ProxyGroupMode::Manual);
+            state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+            let before = crate::core_config::build_core_config_for_state(
+                &state,
+                None,
+                "",
+                crate::data_path_plan::TEST_HOST,
+            )
+            .unwrap();
+
+            // The same member re-created under a fresh profile id (what
+            // every subscription refresh does): the built config and its
+            // semantic hash must not move.
+            let mut churned = state.clone();
+            churned.profiles[0].meta_mut().id = "a2".into();
+            churned.proxy_groups[0].members[0].profile_id = Some("a2".into());
+            let after = crate::core_config::build_core_config_for_state(
+                &churned,
+                None,
+                "",
+                crate::data_path_plan::TEST_HOST,
+            )
+            .unwrap();
+            assert_eq!(before.config, after.config, "{engine:?} config churned");
+            assert_eq!(
+                before.semantic_hash().unwrap(),
+                after.semantic_hash().unwrap(),
+                "{engine:?} hash churned"
+            );
+        }
     }
 
     #[test]
@@ -1431,9 +1474,12 @@ mod tests {
         let cfg = build(&state);
         let selector = tagged(&cfg, "proxy").unwrap();
         assert_eq!(selector["type"], "selector");
-        assert_eq!(selector["outbounds"], serde_json::json!(["a", "b"]));
+        assert_eq!(
+            selector["outbounds"],
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
+        );
         assert!(selector.get("default").is_none());
-        assert!(tagged(&cfg, "a").is_some() && tagged(&cfg, "b").is_some());
+        assert!(tagged(&cfg, "ksg:00000000").is_some() && tagged(&cfg, "ksg:00000001").is_some());
         // Changing only the persisted selection changes nothing semantically.
         state.proxy_groups[0].selected_member_key = Some("k1".into());
         assert_eq!(build(&state), cfg);
@@ -1468,10 +1514,10 @@ mod tests {
         assert!(balancers[0].get("fallbackTag").is_none());
         assert_eq!(
             balancers[0]["selector"],
-            serde_json::json!(["ksg:00000000:a", "ksg:00000001:b"])
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
         );
-        assert_eq!(tagged_count(&cfg, "ksg:00000000:a"), 1);
-        assert_eq!(tagged_count(&cfg, "ksg:00000001:b"), 1);
+        assert_eq!(tagged_count(&cfg, "ksg:00000000"), 1);
+        assert_eq!(tagged_count(&cfg, "ksg:00000001"), 1);
         state.proxy_groups[0].selected_member_key = Some("k1".into());
         assert_eq!(build(&state), cfg);
     }
@@ -1490,7 +1536,7 @@ mod tests {
         assert_eq!(obs["probeURL"], "https://probe.example/check");
         assert_eq!(
             obs["subjectSelector"],
-            serde_json::json!(["ksg:00000000:a", "ksg:00000001:b"])
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
         );
         assert!(!serde_json::to_string(&cfg).unwrap().contains("secret"));
     }
@@ -1510,8 +1556,8 @@ mod tests {
             .find(|r| r["balancerTag"] == "group:pg1")
             .expect("balancer rule");
         assert!(group_rule.get("outboundTag").is_none());
-        assert_eq!(tagged_count(&cfg, "ksg:00000000:a"), 1);
-        assert_eq!(tagged_count(&cfg, "ksg:00000001:b"), 1);
+        assert_eq!(tagged_count(&cfg, "ksg:00000000"), 1);
+        assert_eq!(tagged_count(&cfg, "ksg:00000001"), 1);
         assert_eq!(tagged_count(&cfg, "proxy"), 1);
     }
 
@@ -1528,9 +1574,85 @@ mod tests {
         let cfg = build(&state);
         let selector = tagged(&cfg, "group:pg1").unwrap();
         assert_eq!(selector["type"], "selector");
-        assert_eq!(selector["outbounds"], serde_json::json!(["a", "b"]));
+        assert_eq!(
+            selector["outbounds"],
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
+        );
         let route_rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(route_rules.iter().any(|r| r["outbound"] == "group:pg1"));
+    }
+
+    #[test]
+    fn singbox_profile_target_uses_registry_tag_not_raw_id() {
+        // A's raw id equals the stable tag the registry assigns to B. The
+        // profile-target builder must emit A under its registry tag, or B's
+        // member outbound is skipped as already emitted and both selector
+        // entries resolve to A.
+        let a = profile("ksg:00000001", "vless://u@a.example:443?type=tcp#A");
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        state.proxy_groups = vec![group(
+            "pg1",
+            CoreEngine::SingBox,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a), member("k2", &b)],
+        )];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        with_rules(
+            &mut state,
+            vec![rule("r1", RouteTarget::profile("ksg:00000001"))],
+        );
+        let cfg = build(&state);
+        assert_eq!(
+            tagged_count(&cfg, "ksg:00000000"),
+            1,
+            "A emitted once, as member"
+        );
+        assert_eq!(
+            tagged_count(&cfg, "ksg:00000001"),
+            1,
+            "B emitted once, as member"
+        );
+        let selector = tagged(&cfg, "proxy").unwrap();
+        assert_eq!(
+            selector["outbounds"],
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
+        );
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| r["outbound"] == "ksg:00000000"));
+    }
+
+    #[test]
+    fn singbox_target_chain_lookup_ignores_unregistered_raw_tag_collisions() {
+        // An unemitted profile whose raw id equals a generated member tag
+        // must not claim that member's outbound in the chain-attachment
+        // lookup (its own via hops would attach to the wrong profile).
+        let mut rogue = profile("ksg:00000000", "vless://u@c.example:443?type=tcp#C");
+        rogue.meta_mut().via = Some("hopx".into());
+        let mut a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        a.meta_mut().via = Some("hopy".into());
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let hopx = profile("hopx", "vless://u@x.example:443?type=tcp#X");
+        let hopy = profile("hopy", "vless://u@y.example:443?type=tcp#Y");
+        let mut state = default_app_state();
+        state.profiles = vec![rogue, a.clone(), b.clone(), hopx, hopy];
+        state.proxy_groups = vec![group(
+            "pg1",
+            CoreEngine::SingBox,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a), member("k2", &b)],
+        )];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        with_rules(&mut state, vec![rule("r1", RouteTarget::profile("a"))]);
+        let cfg = build(&state);
+        let a_out = tagged(&cfg, "ksg:00000000").unwrap();
+        assert_eq!(
+            a_out["detour"], "hopy",
+            "the member's own hop attaches, not the rogue profile's"
+        );
+        assert_eq!(tagged_count(&cfg, "hopy"), 1);
+        assert_eq!(tagged_count(&cfg, "hopx"), 0, "rogue hops never attach");
     }
 
     #[test]
@@ -1569,19 +1691,22 @@ mod tests {
         state.profiles[1].meta_mut().via = Some("a".into());
         state.active_target = Some(ActiveTarget::proxy_group("pg1"));
         let cfg = build(&state);
-        assert_eq!(tagged_count(&cfg, "ksg:00000000:a"), 1);
-        let b = tagged(&cfg, "ksg:00000001:b").unwrap();
+        assert_eq!(tagged_count(&cfg, "ksg:00000000"), 1);
+        let b = tagged(&cfg, "ksg:00000001").unwrap();
         assert_eq!(
             b["streamSettings"]["sockopt"]["dialerProxy"],
-            "ksg:00000000:a"
+            "ksg:00000000"
         );
 
         let mut state = two_member_state(CoreEngine::SingBox, ProxyGroupMode::Manual);
         state.profiles[1].meta_mut().via = Some("a".into());
         state.active_target = Some(ActiveTarget::proxy_group("pg1"));
         let cfg = build(&state);
-        assert_eq!(tagged_count(&cfg, "a"), 1);
-        assert_eq!(tagged(&cfg, "b").unwrap()["detour"], "a");
+        assert_eq!(tagged_count(&cfg, "ksg:00000000"), 1);
+        assert_eq!(
+            tagged(&cfg, "ksg:00000001").unwrap()["detour"],
+            "ksg:00000000"
+        );
     }
 
     #[test]
@@ -1601,7 +1726,7 @@ mod tests {
         let balancer = &cfg["routing"]["balancers"][0];
         assert_eq!(
             balancer["selector"],
-            serde_json::json!(["ksg:00000000:node", "ksg:00000001:node-backup"])
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
         );
     }
 
