@@ -44,13 +44,7 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import {
-  errorMessage,
-  isErrorSaveFailed,
-  isRestartFailed,
-  isSuperseded,
-  ReportedError,
-} from "./errors";
+import { errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -707,16 +701,6 @@ export const useAppStore = create<Store>((set, get) => {
       // active data-path when affected; we just reflect the result.
       next = await bridge.applySubscription(id);
     } catch (e: unknown) {
-      if (isRestartFailed(e)) {
-        // The refresh committed; only the automatic restart failed. Adopt the
-        // canonical state (never setSubError — this was not a fetch failure)
-        // and surface the backend's own restart error, distinct from a
-        // generic update failure.
-        const canonical = await bridge.readState().catch(() => null);
-        if (canonical) applyState(canonical);
-        get().notify(errorMessage(e));
-        return;
-      }
       // A superseded update fetched the old source, and a failed error-save
       // must not come back through setSubError by id either (the source may have
       // changed since). Both still surface the failure below.

@@ -307,18 +307,11 @@ pub(crate) async fn update_subscription(
             .await;
             drop(_g);
             match applied {
-                Ok(Some(out)) => {
-                    if let Some(failure) = out.restart_failure {
-                        // The refresh committed and is on disk; only the
-                        // automatic restart failed. Report that distinctly —
-                        // never as a fetch failure, never as plain success.
-                        return Err(CommandError {
-                            code: CommandErrorCode::RestartFailed,
-                            message: format!("subscription refreshed, but {failure}"),
-                        });
-                    }
-                    Ok(SubscriptionOutcome::Committed(out.committed))
-                }
+                // A failed automatic restart still returns the committed
+                // snapshot: the refreshed state is on disk, the retry marker
+                // is recorded, and the stopped status (published by the
+                // lifecycle) reports the failure — never a fetch failure.
+                Ok(Some(out)) => Ok(SubscriptionOutcome::Committed(out.committed)),
                 Ok(None) => {
                     // Nothing was committed by this call: report the current
                     // snapshot as-is, under the write lock so the revision
@@ -1053,28 +1046,40 @@ enum RefreshVerdict {
 /// may have been re-created). `None` when neither resolves to a profile the
 /// refreshed state still holds.
 fn recorded_successor_id(
+    prev: &AppState,
     record: &crate::lifecycle::JudgedRecord,
     refreshed: &HashMap<String, Option<String>>,
     next: &AppState,
 ) -> Option<String> {
-    record
-        .root
-        .profile_id()
-        .and_then(|rid| {
-            refreshed
-                .get(rid)
-                .cloned()
-                .unwrap_or_else(|| Some(rid.to_owned()))
-        })
-        .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id))
-        .or_else(|| {
-            record.stable_profile.as_ref().and_then(|stable| {
-                next.profiles
-                    .iter()
-                    .find(|p| stable.matches_profile(p))
-                    .map(|p| p.meta().id.clone())
-            })
-        })
+    let rid = record.root.profile_id()?;
+    match refreshed.get(rid) {
+        // An explicit removal mapping is authoritative: never substitute a
+        // look-alike profile from the refreshed state for it.
+        Some(None) => None,
+        Some(Some(new_id)) => next
+            .profiles
+            .iter()
+            .find(|p| p.meta().id == *new_id)
+            .map(|p| p.meta().id.clone()),
+        None => {
+            // No mapping evidence: only accept a fallback that matches the
+            // recorded stable identity AND belongs to the recorded profile's
+            // subscription source (identity alone ignores ownership).
+            let prev_profile = prev.profiles.iter().find(|p| p.meta().id == rid);
+            next.profiles
+                .iter()
+                .find(|p| {
+                    let identity_ok = record
+                        .stable_profile
+                        .as_ref()
+                        .is_none_or(|stable| stable.matches_profile(p));
+                    let source_ok =
+                        prev_profile.is_none_or(|pp| pp.meta().sub_id == p.meta().sub_id);
+                    identity_ok && source_ok
+                })
+                .map(|p| p.meta().id.clone())
+        }
+    }
 }
 
 /// Judge a committed refresh against the build that actually runs.
@@ -1129,7 +1134,7 @@ async fn judge_refresh(
                 // the stale recorded artifact itself.
                 if let Some(successor_id) = record
                     .as_ref()
-                    .and_then(|record| recorded_successor_id(record, refreshed, next))
+                    .and_then(|record| recorded_successor_id(prev, record, refreshed, next))
                 {
                     next_id = Some(successor_id);
                 }
@@ -1149,7 +1154,7 @@ async fn judge_refresh(
             let Some(record) = &record else {
                 return RefreshVerdict::Nothing;
             };
-            let Some(pid) = recorded_successor_id(record, refreshed, next) else {
+            let Some(pid) = recorded_successor_id(prev, record, refreshed, next) else {
                 return RefreshVerdict::Nothing;
             };
             (pid, false, None)
@@ -1199,22 +1204,14 @@ async fn judge_refresh(
         Some(baseline) => active_config_changed(&baseline.config, &candidate.config),
         None => fetch_changed,
     };
-    // A candidate whose local ports differ from the running core's but match
-    // the previous saved build's carries a port edit saved before this fetch
-    // (the fetch itself never changes ports): installing it would apply that
-    // pending edit unjudged alongside the endpoint change. Defer the
-    // automatic restart; reconciliation keeps the pending restart flagged.
-    if let Some(baseline) = &running_baseline
-        && candidate.config.plan.ports != baseline.config.plan.ports
-        && prev_id.as_ref().is_some_and(|pid| {
-            crate::commands::build_profile_config(platform, prev, pid)
-                .map(|prev_cfg| prev_cfg.plan.ports == candidate.config.plan.ports)
-                .unwrap_or(false)
-        })
-    {
-        return RefreshVerdict::Nothing;
-    }
-    if !(moved || retry_owed || (running_differs && fetch_changed)) {
+    // A validated record whose confirmed successor changed endpoint is a new
+    // candidate at this revision, even with nothing running: judge it like a
+    // fetch change. An unchanged successor keeps the exact-hash retry.
+    let successor_changed = prev_id.is_none()
+        && record
+            .as_ref()
+            .is_some_and(|record| record.config_hash != candidate_hash);
+    if !(moved || successor_changed || retry_owed || (running_differs && fetch_changed)) {
         return RefreshVerdict::Nothing;
     }
     // Persist the candidate durably before preflight: a preflight (or
@@ -1226,6 +1223,25 @@ async fn judge_refresh(
             "staging the judged artifact failed; it is recorded for retry where possible: {}",
             e.message
         ));
+    }
+    // The successor relationship is now durable (record persisted above);
+    // permission to install is separate: defer while the candidate's local
+    // ports carry a pre-refresh pending edit (they differ from the running
+    // core's but match the previous saved build's — or, with no previous
+    // root, simply from the running core's). Repeated refreshes re-resolve
+    // the successor from the record and defer again instead of degrading to
+    // Stop; a fetch that removes the successor still takes ordinary Stop.
+    let ports_pending = running_baseline.is_some_and(|baseline| {
+        candidate.config.plan.ports != baseline.config.plan.ports
+            && match &prev_id {
+                Some(pid) => crate::commands::build_profile_config(platform, prev, pid)
+                    .map(|prev_cfg| prev_cfg.plan.ports == candidate.config.plan.ports)
+                    .unwrap_or(false),
+                None => true,
+            }
+    });
+    if ports_pending {
+        return RefreshVerdict::Nothing;
     }
     // A restart is really needed: only now does preflight get a say.
     match crate::lifecycle::preflight_judged_artifact(platform, &candidate).await {
@@ -4546,7 +4562,10 @@ mod tests {
 
         let mut lc = RecordingLifecycle::running(&running).with_platform(p.sibling());
         lc.fail_install = true;
-        let err = update_subscription(
+        // The committed snapshot is returned alongside the restart failure
+        // (recorded for retry, reported via status) — never a fetch-style
+        // error, and the subscription's last_error stays clear.
+        let outcome = update_subscription(
             &p,
             &lc,
             &Mutex::new(()),
@@ -4555,8 +4574,11 @@ mod tests {
             "s1",
         )
         .await
-        .unwrap_err();
-        assert_eq!(err.code, CommandErrorCode::RestartFailed, "{err}");
+        .unwrap();
+        assert!(
+            matches!(outcome, SubscriptionOutcome::Committed(_)),
+            "{outcome:?}"
+        );
 
         // The committed refresh is on disk and adoptable; nothing was
         // recorded against the subscription as a fetch failure.

@@ -6,7 +6,6 @@ import {
   errorMessage,
   isCommandError,
   isErrorSaveFailed,
-  isRestartFailed,
   isStateSchemaTooNew,
   isStateUnreadable,
   isSuperseded,
@@ -48,14 +47,6 @@ describe("isErrorSaveFailed", () => {
     expect(isErrorSaveFailed(new CommandFailure("errorSaveFailed", "could not save"))).toBe(true);
     expect(isErrorSaveFailed(new CommandFailure("superseded", "source changed"))).toBe(false);
     expect(isErrorSaveFailed(new Error("other"))).toBe(false);
-  });
-});
-
-describe("isRestartFailed", () => {
-  it("is true only for the restart-failed code", () => {
-    expect(isRestartFailed(new CommandFailure("restartFailed", "restart failed"))).toBe(true);
-    expect(isRestartFailed(new CommandFailure("superseded", "source changed"))).toBe(false);
-    expect(isRestartFailed(new Error("other"))).toBe(false);
   });
 });
 

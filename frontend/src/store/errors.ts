@@ -55,11 +55,6 @@ export const isSuperseded = (error: unknown): boolean => errorCode(error) === "s
 export const isErrorSaveFailed = (error: unknown): boolean =>
   errorCode(error) === "errorSaveFailed";
 
-/** Whether the subscription committed but the automatic restart onto the refreshed
- *  build failed. The refreshed state is on disk and must be adopted, the restart
- *  failure reported, and nothing recorded against the subscription by id. */
-export const isRestartFailed = (error: unknown): boolean => errorCode(error) === "restartFailed";
-
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

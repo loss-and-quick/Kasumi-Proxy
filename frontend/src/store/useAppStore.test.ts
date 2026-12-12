@@ -2451,18 +2451,15 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
   });
 
-  it("updateSub adopts the committed state when the restart failed, without setSubError", async () => {
+  it("updateSub adopts the committed snapshot when the restart failed, without setSubError", async () => {
     const sub = makeSub({ id: "s1", remarks: "QuietSub", lastError: "HTTP 404", count: 1 });
     bridge.readState.mockResolvedValue(snap(makeState({ subscriptions: [sub] })));
     await useAppStore.getState().hydrate();
     useAppStore.setState({ toasts: [], recentActivity: [] });
     bridge.mutate.mockClear();
-    const { CommandFailure } = await import("./errors");
-    bridge.applySubscription.mockRejectedValue(
-      new CommandFailure("restartFailed", "restarting onto the refreshed build failed: boom"),
-    );
-    // The committed refresh is on disk with the new count.
-    bridge.readState.mockResolvedValue(
+    // The backend returns the committed snapshot alongside the restart
+    // failure (reported via status), never a fetch-style error.
+    bridge.applySubscription.mockResolvedValue(
       snap(makeState({ subscriptions: [{ ...sub, count: 7, lastError: null }] })),
     );
 
@@ -2473,12 +2470,6 @@ describe("useAppStore", () => {
     );
     expect(useAppStore.getState().subscriptions[0].count).toBe(7);
     expect(useAppStore.getState().subscriptions[0].lastError ?? null).toBeNull();
-    // The backend's distinct restart error is shown verbatim, not the generic
-    // update-failed toast a failed fetch would get.
-    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain(
-      "restarting onto the refreshed build failed: boom",
-    );
-    expect(useAppStore.getState().recentActivity).toEqual([]);
     expect(useAppStore.getState().updatingSubs.has("s1")).toBe(false);
   });
 
