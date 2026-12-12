@@ -4467,7 +4467,10 @@ mod tests {
             .with_baseline(baseline)
             .with_platform(p.sibling());
         let mut fetched = crate::testutil::vless_at(443);
-        fetched.meta_mut().id = "m1".into();
+        // Fresh replacement id for the unchanged member: subscription
+        // ingestion re-creates ids on every fetch; an unchanged endpoint
+        // must still compare unchanged (stable member tags).
+        fetched.meta_mut().id = "m2".into();
         fetched.meta_mut().sub_id = Some("s1".into());
         let out = apply(
             &p,
