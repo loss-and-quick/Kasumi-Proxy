@@ -106,6 +106,20 @@ impl Service {
     /// published in status, and the newest saved build is never started as a
     /// fallback under the record's name.
     pub(super) async fn recover_then_auto_start(&self) {
+        // Boot recovery must not launch a core the user opted out of at boot:
+        // with autoStart off, leave the retry record untouched for a later
+        // explicit/resume recovery instead of treating the skipped launch as
+        // an install. An unreadable shell keeps the previous flow (recovery
+        // itself re-reads state and fails closed on errors).
+        if let Ok(Some(state)) = self.cached_state_shell().await
+            && !state.settings.auto_start
+        {
+            ks_debug!(
+                SERVICE_AREA,
+                "boot judged-refresh recovery deferred: autoStart is off"
+            );
+            return;
+        }
         match self.recover_judged_refresh().await {
             Ok(_) => {
                 self.maybe_auto_start().await;
