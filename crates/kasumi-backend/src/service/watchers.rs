@@ -128,13 +128,17 @@ impl Service {
         // next start: never spend the claim starting the newest saved build
         // past it (the boot recovery gate, or a watcher's recover-first path,
         // settles the record before any auto-start may proceed).
-        if crate::lifecycle::read_judged_record(&*self.platform)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return;
+        match crate::lifecycle::read_judged_record(&*self.platform).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                // An unreadable record is not an absent one: block the
+                // auto-start and publish the error instead of falling back
+                // to the newest saved build.
+                *self.judged_recovery_error.lock().unwrap() =
+                    Some(format!("judged refresh recovery failed: {e}"));
+                return;
+            }
         }
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
@@ -203,7 +207,11 @@ impl Service {
         // does not fall through to the boot auto-start past it either.
         match self.recover_judged_refresh().await {
             Ok(JudgedRecovery::Installed) => return true,
-            Ok(JudgedRecovery::Nothing | JudgedRecovery::Stale) => {}
+            // Cleanup-only (the artifact already runs): the ordinary resume
+            // re-pin below still applies.
+            Ok(
+                JudgedRecovery::Nothing | JudgedRecovery::Stale | JudgedRecovery::AlreadyRunning,
+            ) => {}
             Err(e) => {
                 ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
                 *self.judged_recovery_error.lock().unwrap() =

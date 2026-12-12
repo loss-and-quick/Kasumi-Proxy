@@ -316,16 +316,22 @@ impl JudgedRecord {
     }
 
     /// The record's root must agree with its plan: a profile root names that
-    /// profile in the plan; a group root names none there. A record edited
-    /// on disk to point at another root fails closed here.
+    /// profile in the plan. A proxy-group root is rejected outright until
+    /// judged installs support group artifacts — internal consistency alone
+    /// (a group root with `profileId: None`) must never load, since the
+    /// semantic hash does not see the root. A record edited on disk to point
+    /// at another root fails closed here.
     pub fn check_root_binding(&self) -> Result<(), CommandError> {
+        if let kasumi_core::proxy_group::ActiveTarget::ProxyGroup { id } = &self.root {
+            return Err(err(format!(
+                "judged refresh record names proxy-group root {id:?}, which judged installs do not support yet; refusing to install it"
+            )));
+        }
         let bound = match &self.root {
             kasumi_core::proxy_group::ActiveTarget::Profile { id } => {
                 self.plan.profile_id.as_deref() == Some(id.as_str())
             }
-            kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. } => {
-                self.plan.profile_id.is_none()
-            }
+            kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. } => false,
         };
         if bound {
             Ok(())
@@ -439,6 +445,7 @@ pub async fn load_judged_artifact(
     platform: &dyn Platform,
     record: &JudgedRecord,
 ) -> Result<JudgedArtifact, CommandError> {
+    record.check_root_binding()?;
     let path = platform.paths().judged_refresh_staged();
     let bytes = platform
         .read_file(&path)
@@ -447,7 +454,6 @@ pub async fn load_judged_artifact(
         .ok_or_else(|| err("the staged judged config is missing"))?;
     let config: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| err(format!("staged judged config is not valid JSON: {e}")))?;
-    record.check_root_binding()?;
     let artifact = JudgedArtifact {
         config: CoreConfig {
             plan: record.plan.clone(),
@@ -465,6 +471,49 @@ pub async fn load_judged_artifact(
     }
     validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await?;
     Ok(artifact)
+}
+
+/// Load the recorded artifact, reconstructing its staged config from the
+/// saved state when the staged file is missing or no longer matches. The
+/// reconstruction is offline and exact: the caller passes the state snapshot
+/// at the record's own revision, and the rebuilt candidate must match the
+/// record on root, stable identity and semantic hash — any mismatch fails
+/// closed and nothing is installed or re-staged. On a match the stage and
+/// record are rewritten for the rebuilt artifact and preflighted, so the
+/// caller installs precisely what the record names.
+pub async fn load_or_reconstruct_judged_artifact(
+    platform: &dyn Platform,
+    state: &kasumi_core::state::AppState,
+    record: &JudgedRecord,
+) -> Result<JudgedArtifact, CommandError> {
+    record.check_root_binding()?;
+    match load_judged_artifact(platform, record).await {
+        Ok(artifact) => Ok(artifact),
+        Err(load_err) => {
+            let candidate = build_judged_candidate(
+                platform,
+                state,
+                record.root.clone(),
+                record.revision,
+            )
+            .map_err(|e| {
+                err(format!(
+                    "judged artifact cannot be loaded ({load_err}) or reconstructed offline ({e}); refusing to install it"
+                ))
+            })?;
+            let hash_matches = candidate
+                .config_hash()
+                .is_ok_and(|hash| hash == record.config_hash && record.retries(&candidate, &hash));
+            if !hash_matches {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the saved state at the recorded revision does not rebuild to the recorded hash; refusing to install it"
+                )));
+            }
+            write_judged_record(platform, &candidate).await?;
+            preflight_judged_artifact(platform, &candidate).await?;
+            Ok(candidate)
+        }
+    }
 }
 
 // ---------- geo assets (geodat2srs) ----------
@@ -1289,5 +1338,31 @@ mod tests {
             "{err}"
         );
         assert!(err.message.contains("judged-refresh.json"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_group_root_record_is_rejected_at_load() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            3,
+        )
+        .await
+        .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+
+        // Hash-invisible tamper: root becomes a group and the plan names no
+        // profile — internally consistent, still unsupported at load.
+        let mut record = read_judged_record(&p).await.unwrap().unwrap();
+        record.root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1");
+        record.plan.profile_id = None;
+        let err = load_judged_artifact(&p, &record).await.unwrap_err();
+        assert!(err.message.contains("proxy-group"), "{err}");
     }
 }

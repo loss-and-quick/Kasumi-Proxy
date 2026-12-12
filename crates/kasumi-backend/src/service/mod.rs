@@ -134,6 +134,12 @@ pub struct Service {
     /// status surfaces it beside process liveness. Cleared by the next
     /// successful start.
     judged_recovery_error: StdMutex<Option<String>>,
+    /// Why invalidating a judged record (deliberate Stop/Start) failed, when
+    /// it did. Tracked apart from the recovery error: a successful start must
+    /// not erase it while the obstructed record survives, because recovery
+    /// could still resurrect that artifact. Cleared only by a successful
+    /// invalidation.
+    judged_invalidation_error: StdMutex<Option<String>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -183,6 +189,7 @@ impl Service {
             #[cfg(test)]
             judged_pause_after_check: std::sync::Mutex::new(None),
             judged_recovery_error: StdMutex::new(None),
+            judged_invalidation_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),

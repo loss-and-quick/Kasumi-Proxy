@@ -83,15 +83,6 @@ impl Service {
                 return None;
             }
         };
-        // A failed boot recovery of a judged refresh artifact is published
-        // here beside process liveness: the core it names is not running and
-        // no fallback build was started in its place.
-        if let Some(msg) = self.judged_recovery_error.lock().unwrap().clone() {
-            service.error = Some(match &service.error {
-                Some(platform_err) => format!("{platform_err}; {msg}"),
-                None => msg,
-            });
-        }
         // Status is answered from process truth, so an unreadable saved state does not
         // stop it: the state-derived parts fall away and the failure itself is reported
         // in `state_error`, so a client can tell "nothing selected" from "cannot read".
@@ -161,6 +152,25 @@ impl Service {
                     }
                 }
             }
+        }
+        // Judged-refresh error context (a failed boot recovery, or a record
+        // invalidation that could not be completed) is combined *after* the
+        // connectivity refinement above: an Unreachable verdict writes
+        // `service.error` and must not overwrite this context away, and a
+        // platform error must not swallow it either.
+        let judged_context: Vec<String> = [
+            self.judged_recovery_error.lock().unwrap().clone(),
+            self.judged_invalidation_error.lock().unwrap().clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !judged_context.is_empty() {
+            let context = judged_context.join("; ");
+            service.error = Some(match &service.error {
+                Some(existing) => format!("{existing}; {context}"),
+                None => context,
+            });
         }
         let core = match service.engine {
             Some(kasumi_core::enums::CoreEngine::Xray) => self.cores.xray.clone(),

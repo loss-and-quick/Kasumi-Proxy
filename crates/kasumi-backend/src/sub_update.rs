@@ -1048,6 +1048,35 @@ enum RefreshVerdict {
     Install(Box<crate::lifecycle::JudgedArtifact>),
 }
 
+/// Where a recorded judged root points in the refreshed state: through the
+/// refresh map by runtime id first, then by stable profile identity (the id
+/// may have been re-created). `None` when neither resolves to a profile the
+/// refreshed state still holds.
+fn recorded_successor_id(
+    record: &crate::lifecycle::JudgedRecord,
+    refreshed: &HashMap<String, Option<String>>,
+    next: &AppState,
+) -> Option<String> {
+    record
+        .root
+        .profile_id()
+        .and_then(|rid| {
+            refreshed
+                .get(rid)
+                .cloned()
+                .unwrap_or_else(|| Some(rid.to_owned()))
+        })
+        .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id))
+        .or_else(|| {
+            record.stable_profile.as_ref().and_then(|stable| {
+                next.profiles
+                    .iter()
+                    .find(|p| stable.matches_profile(p))
+                    .map(|p| p.meta().id.clone())
+            })
+        })
+}
+
 /// Judge a committed refresh against the build that actually runs.
 ///
 /// The candidate replacement is built from the committed `next` snapshot and
@@ -1083,11 +1112,35 @@ async fn judge_refresh(
     // in the refreshed state.
     let (next_id, moved, prev_id) = match &running_id {
         Some(running_id) => {
-            let next_id = refreshed
+            let mut next_id = refreshed
                 .get(running_id)
                 .cloned()
                 .unwrap_or_else(|| Some(running_id.clone()))
                 .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id));
+            if next_id.is_none() {
+                // The running profile is gone from the refreshed state — but
+                // a recorded replacement may have been re-created under a new
+                // id by this very fetch. Resolve the recorded root first: an
+                // owed valid retry there takes priority and must not stop the
+                // working core into nothing.
+                if let Some(owed_id) = record
+                    .as_ref()
+                    .and_then(|record| recorded_successor_id(record, refreshed, next))
+                    && let Ok(candidate) = crate::lifecycle::build_judged_candidate(
+                        platform,
+                        next,
+                        ActiveTarget::profile(owed_id.clone()),
+                        revision,
+                    )
+                    && candidate.config_hash().is_ok_and(|hash| {
+                        record
+                            .as_ref()
+                            .is_some_and(|r| r.retries(&candidate, &hash))
+                    })
+                {
+                    next_id = Some(owed_id);
+                }
+            }
             let Some(next_id) = next_id else {
                 return RefreshVerdict::Stop;
             };
@@ -1103,14 +1156,10 @@ async fn judge_refresh(
             let Some(record) = &record else {
                 return RefreshVerdict::Nothing;
             };
-            let Some(pid) = record
-                .root
-                .profile_id()
-                .filter(|id| next.profiles.iter().any(|p| p.meta().id == *id))
-            else {
+            let Some(pid) = recorded_successor_id(record, refreshed, next) else {
                 return RefreshVerdict::Nothing;
             };
-            (pid.to_owned(), false, None)
+            (pid, false, None)
         }
     };
     let candidate = match crate::lifecycle::build_judged_candidate(
@@ -4944,6 +4993,82 @@ mod tests {
         assert_eq!(
             installed[0].0, out2.revision,
             "installed at the new judged revision"
+        );
+    }
+    #[tokio::test]
+    async fn an_owed_recorded_retry_wins_over_stopping_the_working_core() {
+        let (p, _d) = TestPlatform::new();
+        // A runs (sub-owned, port 443); B (port 8443) was judged and recorded
+        // but its install failed, so the core still dials A.
+        let mut a = crate::testutil::vless_at(443);
+        a.meta_mut().id = "a".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![a];
+        state.active_id = Some("a".into());
+        seed_app_state(&p, &state).await.unwrap();
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline_a = baseline_for(&p, &seeded, "a").await;
+
+        let mut fetched_b = crate::testutil::vless_at(8443);
+        fetched_b.meta_mut().id = "b1".into();
+        fetched_b.meta_mut().sub_id = Some("s1".into());
+        let mut lc1 = RecordingLifecycle::running("a")
+            .with_baseline(baseline_a)
+            .with_platform(p.sibling());
+        lc1.fail_install = true;
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched_b],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("first apply commits");
+        assert!(
+            out1.restart_failure.is_some(),
+            "B install failed and was recorded"
+        );
+
+        // Next fetch re-creates B as B-prime under a fresh id; A is gone from
+        // the refreshed state entirely. The owed recorded retry must win over
+        // stopping the still-working A core into nothing.
+        let committed = read_app_state_or_skip(&p).await.unwrap();
+        let baseline_b = baseline_for(&p, &committed, "b1").await;
+        let mut fetched_b2 = crate::testutil::vless_at(8443);
+        fetched_b2.meta_mut().id = "b2".into();
+        fetched_b2.meta_mut().sub_id = Some("s1".into());
+        let lc2 = RecordingLifecycle::running("a")
+            .with_baseline(baseline_b)
+            .with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched_b2],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second apply commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert_eq!(
+            lc2.installed.lock().unwrap().len(),
+            1,
+            "owed retry installs"
+        );
+        assert!(
+            !lc2.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            "working core must not be stopped: {:?}",
+            lc2.calls.lock().unwrap()
         );
     }
 }

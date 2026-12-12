@@ -48,6 +48,10 @@ impl RunningPath {
 pub(super) enum JudgedRecovery {
     Nothing,
     Installed,
+    /// The recorded artifact was already running with a valid OS proxy; only
+    /// its leftover record was cleaned up. Callers with their own work to do
+    /// (a resume re-pin) must not treat this as a completed install.
+    AlreadyRunning,
     Stale,
 }
 
@@ -327,10 +331,11 @@ impl Service {
         match crate::lifecycle::clear_judged_record(&*self.platform).await {
             Ok(()) => {
                 *self.judged_recovery_error.lock().unwrap() = None;
+                *self.judged_invalidation_error.lock().unwrap() = None;
                 Ok(())
             }
             Err(e) => {
-                *self.judged_recovery_error.lock().unwrap() = Some(format!(
+                *self.judged_invalidation_error.lock().unwrap() = Some(format!(
                     "judged record removal failed; recovery may resurrect a stopped core: {e}"
                 ));
                 Err(e)
@@ -393,9 +398,14 @@ impl Service {
                 "OS proxy apply failed after restart; the judged artifact is recorded for retry",
             ));
         }
-        crate::lifecycle::clear_judged_record(&*self.platform).await?;
-        self.judged_recovery_error.lock().unwrap().take();
+        // The judged build is running either way from here: always settle
+        // the pending-restart decision, and only then surface a cleanup
+        // failure — as its own error, never as if the build had not started.
+        let clear_result = crate::lifecycle::clear_judged_record(&*self.platform).await;
         self.settle_pending_restart().await;
+        clear_result?;
+        self.judged_recovery_error.lock().unwrap().take();
+        self.judged_invalidation_error.lock().unwrap().take();
         ks_info!(AREA, "restart complete");
         Ok(())
     }
@@ -485,6 +495,8 @@ impl Service {
                 snapshot.revision
             );
             crate::lifecycle::clear_judged_record(&*self.platform).await?;
+            self.judged_recovery_error.lock().unwrap().take();
+            self.judged_invalidation_error.lock().unwrap().take();
             return Ok(JudgedRecovery::Stale);
         }
         // Already running exactly this artifact with a valid OS proxy: the
@@ -495,10 +507,18 @@ impl Service {
         };
         if already && self.os_proxy_valid.load(Ordering::SeqCst) {
             crate::lifecycle::clear_judged_record(&*self.platform).await?;
-            return Ok(JudgedRecovery::Installed);
+            self.judged_recovery_error.lock().unwrap().take();
+            self.judged_invalidation_error.lock().unwrap().take();
+            return Ok(JudgedRecovery::AlreadyRunning);
         }
-        let artifact = crate::lifecycle::load_judged_artifact(&*self.platform, &record).await?;
+        let artifact = crate::lifecycle::load_or_reconstruct_judged_artifact(
+            &*self.platform,
+            &snapshot.state,
+            &record,
+        )
+        .await?;
         self.install_judged_artifact(&artifact).await?;
+        self.judged_recovery_error.lock().unwrap().take();
         Ok(JudgedRecovery::Installed)
     }
 
