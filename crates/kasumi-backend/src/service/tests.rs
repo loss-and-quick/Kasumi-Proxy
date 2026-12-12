@@ -3795,3 +3795,138 @@ async fn recovery_reconstruction_fails_closed_on_hash_mismatch() {
         "nothing starts on a reconstruction mismatch"
     );
 }
+
+#[tokio::test]
+async fn process_restart_recovery_of_a_deferred_record_starts_nothing() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let outcome = {
+        let _g = svc.serialize.lock().await;
+        svc.recover_judged_refresh().await.unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
+    {
+        let _g = svc.serialize.lock().await;
+        svc.recover_then_auto_start().await;
+    }
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "deferred recovery must not start anything: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    let record = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .expect("deferred record retained across recovery");
+    assert!(record.deferred_ports);
+    assert_eq!(record.config_hash, artifact.config_hash().unwrap());
+}
+
+#[tokio::test]
+async fn explicit_start_runs_the_deferred_config_and_clears_the_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        platform.started.lock().unwrap().as_ref().unwrap().ports,
+        artifact.config.plan.ports,
+        "explicit Start is the authorization: the deferred config runs"
+    );
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "manual start supersedes and clears the deferred record"
+    );
+}
+
+#[tokio::test]
+async fn stop_suppresses_a_deferred_record_without_resurrection() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "deliberate Stop suppresses the deferred record"
+    );
+    let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let outcome = {
+        let _g = restarted.serialize.lock().await;
+        restarted.recover_judged_refresh().await.unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
+}
+
+#[tokio::test]
+async fn a_resume_repin_authorizes_a_deferred_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    // Variant (a): the resume re-pin's Restart(None) counts as an explicit
+    // safety authorization — it rebuilds from saved state (the deferred
+    // config) and its Start arm clears the record.
+    let handled = {
+        let _g = svc.serialize.lock().await;
+        svc.restart_if_up_locked().await
+    };
+    assert!(handled);
+    let starts: Vec<String> = platform
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("start:"))
+        .cloned()
+        .collect();
+    assert_eq!(starts.len(), 1, "re-pin starts exactly once: {starts:?}");
+    assert_eq!(
+        platform.started.lock().unwrap().as_ref().unwrap().ports,
+        artifact.config.plan.ports
+    );
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "the authorizing re-pin superseded the deferred record"
+    );
+}

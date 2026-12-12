@@ -48,6 +48,10 @@ impl RunningPath {
 pub(super) enum JudgedRecovery {
     Nothing,
     Installed,
+    /// The recorded artifact carries a still-unstarted ports edit: it stays
+    /// on record untouched (no install, no clear, no reconstruction) until an
+    /// explicit Start/Restart/Stop authorizes or suppresses it.
+    Deferred,
     /// The recorded artifact was already running with a valid OS proxy; only
     /// its leftover record was cleaned up. Callers with their own work to do
     /// (a resume re-pin) must not treat this as a completed install.
@@ -530,6 +534,13 @@ impl Service {
             self.judged_recovery_error.lock().unwrap().take();
             self.judged_invalidation_error.lock().unwrap().take();
             return Ok(JudgedRecovery::Stale);
+        }
+        if record.deferred_ports {
+            // Deferred: the candidate carries a pending ports edit nobody has
+            // authorized a restart for. Recovery neither installs nor clears
+            // nor reconstructs it; the record stays until an explicit user
+            // lifecycle action (Start/Restart/Stop) settles it.
+            return Ok(JudgedRecovery::Deferred);
         }
         // Already running exactly this artifact: the record only outlived
         // its clear. Require the record's root binding to validate, the

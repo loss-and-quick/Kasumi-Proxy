@@ -219,14 +219,23 @@ impl Service {
         // A judged refresh artifact on record is recovered first, exactly as
         // recorded — never retried as a bare Restart(None) onto whatever is
         // saved now (which would also clear the record as a manual start).
+        // The one exception is a deferred record (below): the resume re-pin
+        // Restart(None) is itself the explicit safety authorization.
         // A failed recovery fails closed and reports handled, so the caller
         // does not fall through to the boot auto-start past it either.
         match self.recover_judged_refresh().await {
             Ok(JudgedRecovery::Installed) => return true,
             // Cleanup-only (the artifact already runs): the ordinary resume
-            // re-pin below still applies.
+            // re-pin below still applies. A deferred record falls through the
+            // same way *by design*: the resume re-pin below is an explicit
+            // safety restart from saved state, which counts as authorization
+            // (its Start arm supersedes and clears the deferred record) —
+            // unlike refresh/boot recovery, which never authorize on their own.
             Ok(
-                JudgedRecovery::Nothing | JudgedRecovery::Stale | JudgedRecovery::AlreadyRunning,
+                JudgedRecovery::Nothing
+                | JudgedRecovery::Stale
+                | JudgedRecovery::AlreadyRunning
+                | JudgedRecovery::Deferred,
             ) => {}
             Err(e) => {
                 ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");

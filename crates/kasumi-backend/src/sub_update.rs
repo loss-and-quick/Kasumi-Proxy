@@ -1235,27 +1235,14 @@ async fn judge_refresh(
         && record
             .as_ref()
             .is_some_and(|record| record.config_hash != candidate_hash);
-    if !(moved || successor_changed || retry_owed || (running_differs && fetch_changed)) {
-        return RefreshVerdict::Nothing;
-    }
-    // Persist the candidate durably before preflight: a preflight (or
-    // staging) failure below then leaves a retryable record for exactly
-    // this artifact, and the next verdict retries it — an identical fetch
-    // must not degrade to `Nothing` and strand the old endpoint forever.
-    if let Err(e) = crate::lifecycle::persist_judged_candidate(platform, &candidate).await {
-        return RefreshVerdict::Invalid(format!(
-            "staging the judged artifact failed; it is recorded for retry where possible: {}",
-            e.message
-        ));
-    }
-    // The successor relationship is now durable (record persisted above);
-    // permission to install is separate: defer while the candidate's local
-    // ports carry a pre-refresh pending edit (they differ from the running
-    // core's but match the previous saved build's — or, with no previous
-    // root, simply from the running core's). Repeated refreshes re-resolve
-    // the successor from the record and defer again instead of degrading to
-    // Stop; a fetch that removes the successor still takes ordinary Stop.
-    let ports_pending = running_baseline.is_some_and(|baseline| {
+    // Authorization is a separate axis from the verdict, computed *before*
+    // persisting: a candidate carrying a still-unstarted ports edit (its
+    // ports differ from the running core's but already match the previous
+    // saved build's) is deferred — recorded, never installed by a refresh.
+    // With a known baseline the current ports decide (reverting them to the
+    // baseline's authorizes again); with no baseline the recorded deferral
+    // is sticky and a dead core can never turn deferred into authorized.
+    let ports_pending_now = running_baseline.as_ref().is_some_and(|baseline| {
         candidate.config.plan.ports != baseline.config.plan.ports
             && match &prev_id {
                 Some(pid) => crate::commands::build_profile_config(platform, prev, pid)
@@ -1264,7 +1251,30 @@ async fn judge_refresh(
                 None => true,
             }
     });
-    if ports_pending {
+    let defer = match &running_baseline {
+        Some(_) => ports_pending_now,
+        None => record.as_ref().is_some_and(|r| r.deferred_ports),
+    };
+    // Both retry gates (exact-hash owed retry and the changed successor)
+    // require authorization; deferral persists the candidate and stops here.
+    // A deferred successor still replaces the record's hash/revision, so a
+    // later authorized verdict never installs a stale config by accident.
+    let wants_install =
+        moved || successor_changed || retry_owed || (running_differs && fetch_changed);
+    if !wants_install {
+        return RefreshVerdict::Nothing;
+    }
+    // Persist the candidate durably before preflight: a preflight (or
+    // staging) failure below then leaves a retryable record for exactly
+    // this artifact, and the next verdict retries it — an identical fetch
+    // must not degrade to `Nothing` and strand the old endpoint forever.
+    if let Err(e) = crate::lifecycle::persist_judged_candidate(platform, &candidate, defer).await {
+        return RefreshVerdict::Invalid(format!(
+            "staging the judged artifact failed; it is recorded for retry where possible: {}",
+            e.message
+        ));
+    }
+    if defer {
         return RefreshVerdict::Nothing;
     }
     // A restart is really needed: only now does preflight get a say.
@@ -4886,6 +4896,10 @@ mod tests {
             .await
             .unwrap()
             .expect("candidate recorded before preflight");
+        assert!(
+            !record.deferred_ports,
+            "an authorized preflight failure stays authorized (deferred=false)"
+        );
 
         // The environment is fixed; an identical fetch retries the same artifact.
         std::fs::write(p.paths().dat_dir.join("geosite.dat"), b"geo").unwrap();
@@ -5236,5 +5250,268 @@ mod tests {
         .unwrap();
         assert_eq!(installed[0].1, expected.config_hash().unwrap());
         assert_eq!(installed[0].0, out2.revision);
+    }
+    #[tokio::test]
+    async fn pending_ports_defer_the_candidate_and_stick_without_a_baseline() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline = baseline_for(&p, &seeded, &id).await;
+
+        // The user saved a ports edit that was never restarted onto.
+        let mut edited = seeded.clone();
+        edited.settings.local_socks_port = Some(21080);
+        seed_app_state(&p, &edited).await.unwrap();
+
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+
+        let lc1 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline.clone())
+            .with_platform(p.sibling());
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched.clone()],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("refresh commits");
+        assert!(out1.restart_failure.is_none(), "{:?}", out1.restart_failure);
+        assert!(
+            lc1.installed.lock().unwrap().is_empty(),
+            "deferred candidate must not install on refresh"
+        );
+        let record = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .expect("deferred candidate recorded");
+        assert!(record.deferred_ports, "record carries the deferral");
+
+        // Baseline lost (watchdog cleared it / core died): unknown baseline
+        // never turns a deferred record authorized — identical fetch still
+        // installs nothing.
+        let lc2 = RecordingLifecycle::running(&id).with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second refresh commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert!(
+            lc2.installed.lock().unwrap().is_empty(),
+            "sticky deferral survives baseline loss"
+        );
+    }
+
+    #[tokio::test]
+    async fn reverting_ports_to_the_baseline_authorizes_the_deferred_candidate() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline = baseline_for(&p, &seeded, &id).await;
+
+        let mut edited = seeded.clone();
+        edited.settings.local_socks_port = Some(21080);
+        seed_app_state(&p, &edited).await.unwrap();
+
+        let mut fetched = crate::testutil::vless_at(8443);
+        fetched.meta_mut().id = id.clone();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        let lc1 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline.clone())
+            .with_platform(p.sibling());
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("first refresh commits");
+        assert!(out1.restart_failure.is_none());
+        let deferred = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .expect("deferred record");
+        assert!(deferred.deferred_ports);
+
+        // Ports reverted to the running baseline's; the next fetch changes
+        // the profile endpoint, so the ordinary verdict authorizes again.
+        let mut reverted = read_app_state_or_skip(&p).await.unwrap();
+        reverted.settings.local_socks_port = None;
+        seed_app_state(&p, &reverted).await.unwrap();
+
+        let mut fetched2 = crate::testutil::vless_at(9443);
+        fetched2.meta_mut().id = id.clone();
+        fetched2.meta_mut().sub_id = Some("s1".into());
+        let lc2 = RecordingLifecycle::running(&id)
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched2],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second refresh commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert_eq!(
+            lc2.installed.lock().unwrap().len(),
+            1,
+            "reverted ports authorize the install"
+        );
+        let record = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!record.deferred_ports, "re-judged record is authorized");
+    }
+
+    #[tokio::test]
+    async fn a_deferred_successor_while_dead_updates_the_record_and_stays_deferred() {
+        let (p, _d) = TestPlatform::new();
+        let mut a = crate::testutil::vless_at(443);
+        a.meta_mut().id = "a".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", "u")];
+        state.profiles = vec![a];
+        state.active_id = Some("a".into());
+        seed_app_state(&p, &state).await.unwrap();
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline_a = baseline_for(&p, &seeded, "a").await;
+
+        // Pending ports edit, then a refresh whose replacement defers.
+        let mut edited = seeded.clone();
+        edited.settings.local_socks_port = Some(21080);
+        seed_app_state(&p, &edited).await.unwrap();
+        let mut fetched_b = crate::testutil::vless_at(8443);
+        fetched_b.meta_mut().id = "b1".into();
+        fetched_b.meta_mut().sub_id = Some("s1".into());
+        let lc1 = RecordingLifecycle::running("a")
+            .with_baseline(baseline_a)
+            .with_platform(p.sibling());
+        let out1 = apply(
+            &p,
+            &lc1,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched_b],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("first refresh commits");
+        assert!(out1.restart_failure.is_none(), "{:?}", out1.restart_failure);
+        assert!(
+            lc1.installed.lock().unwrap().is_empty(),
+            "deferred: nothing installs"
+        );
+        let record1 = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record1.deferred_ports);
+
+        // The core dies (nothing running, no baseline) and the next fetch
+        // re-creates the replacement as B-prime with a changed endpoint:
+        // the record must update to B-prime and stay deferred.
+        let mut fetched_b2 = crate::testutil::vless_at(9443);
+        fetched_b2.meta_mut().id = "b2".into();
+        fetched_b2.meta_mut().sub_id = Some("s1".into());
+        let lc2 = RecordingLifecycle::new().with_platform(p.sibling());
+        let out2 = apply(
+            &p,
+            &lc2,
+            &StateWriteLock::new(),
+            &stored,
+            vec![fetched_b2],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("second refresh commits");
+        assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
+        assert!(
+            lc2.installed.lock().unwrap().is_empty(),
+            "dead-core deferred successor must not install"
+        );
+        let record2 = crate::lifecycle::read_judged_record(&p)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            record2.deferred_ports,
+            "still deferred after successor update"
+        );
+        assert_ne!(
+            record2.config_hash, record1.config_hash,
+            "record updated to B-prime"
+        );
+        assert_eq!(record2.root, ActiveTarget::profile("b2"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_successor_without_a_record_still_stops() {
+        let (p, _d) = TestPlatform::new();
+        let id = seed_running_profile(&p, 443).await;
+        let stored = sub("s1", "u");
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        let baseline = baseline_for(&p, &seeded, &id).await;
+
+        // The fetch replaces the sub profile with an unrelated identity; the
+        // running profile has no successor and no record ever pointed at one.
+        let mut other = crate::testutil::vless_at(9555);
+        other.meta_mut().id = "other".into();
+        other.meta_mut().remarks = "Elsewhere".into();
+        other.meta_mut().sub_id = Some("s1".into());
+        let lc = RecordingLifecycle::running(&id)
+            .with_baseline(baseline)
+            .with_platform(p.sibling());
+        let out = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            vec![other],
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply commits");
+        assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
+        assert!(
+            lc.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            "no successor and no record: ordinary Stop"
+        );
+        assert!(lc.installed.lock().unwrap().is_empty());
     }
 }

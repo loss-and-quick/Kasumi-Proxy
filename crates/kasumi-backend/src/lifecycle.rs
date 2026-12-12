@@ -283,6 +283,14 @@ pub struct JudgedRecord {
     /// write, which is exactly what reconstruction exists for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invalidated: bool,
+    /// The candidate carries a still-unstarted local-ports edit: a refresh
+    /// recorded it but must not install it. Only an explicit Start/Restart/
+    /// Stop (or a resume re-pin, which restarts from saved state) may ever
+    /// run this config; automatic retry and boot recovery stay deferred.
+    /// Independent of `invalidated` (a failed Stop invalidation), which
+    /// suppresses recovery for the opposite reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_ports: bool,
 }
 
 impl JudgedRecord {
@@ -295,6 +303,7 @@ impl JudgedRecord {
             plan: artifact.config.plan.clone(),
             tun: artifact.config.tun,
             invalidated: false,
+            deferred_ports: false,
         })
     }
 
@@ -402,9 +411,11 @@ pub async fn read_judged_record(
 pub async fn persist_judged_candidate(
     platform: &dyn Platform,
     artifact: &JudgedArtifact,
+    deferred_ports: bool,
 ) -> Result<(), CommandError> {
     let paths = platform.paths();
-    let record = JudgedRecord::of(artifact)?;
+    let mut record = JudgedRecord::of(artifact)?;
+    record.deferred_ports = deferred_ports;
     let bytes = serde_json::to_vec(&record).map_err(|e| err(e.to_string()))?;
     platform
         .write_file_atomic(&paths.judged_refresh_record(), &bytes)
@@ -518,6 +529,14 @@ pub async fn load_or_reconstruct_judged_artifact(
     record: &JudgedRecord,
 ) -> Result<JudgedArtifact, CommandError> {
     record.check_root_binding()?;
+    // Defense in depth: a deferred record must never reach loading or
+    // reconstruction, let alone install — only an explicit user lifecycle
+    // action may authorize its config.
+    if record.deferred_ports {
+        return Err(err(
+            "judged refresh record is deferred (it carries a pending ports edit); refusing to load or reconstruct it",
+        ));
+    }
     match load_judged_artifact(platform, record).await {
         Ok(artifact) => Ok(artifact),
         Err(load_err) => {
@@ -1403,5 +1422,55 @@ mod tests {
         record.plan.profile_id = None;
         let err = load_judged_artifact(&p, &record).await.unwrap_err();
         assert!(err.message.contains("proxy-group"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_record_without_deferred_ports_deserializes_as_authorized() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            5,
+        )
+        .await
+        .unwrap();
+        write_judged_record(&p, &artifact).await.unwrap();
+        // Strip the field as an older build's record would look.
+        let bytes = std::fs::read(p.paths().judged_refresh_record()).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        doc.as_object_mut().unwrap().remove("deferredPorts");
+        let record: JudgedRecord = serde_json::from_value(doc).unwrap();
+        assert!(!record.deferred_ports, "absent field means authorized");
+        assert!(!record.invalidated, "invalidated axis untouched");
+    }
+
+    #[tokio::test]
+    async fn load_or_reconstruct_refuses_a_deferred_record() {
+        let (p, _d) = TestPlatform::new();
+        let prof = sample_vless();
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.active_id = Some(id.clone());
+        state.profiles = vec![prof];
+        let artifact = build_judged_artifact(
+            &p,
+            &state,
+            kasumi_core::proxy_group::ActiveTarget::profile(id),
+            5,
+        )
+        .await
+        .unwrap();
+        persist_judged_candidate(&p, &artifact, true).await.unwrap();
+        let record = read_judged_record(&p).await.unwrap().unwrap();
+        assert!(record.deferred_ports);
+        let err = load_or_reconstruct_judged_artifact(&p, &state, &record)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("deferred"), "{err}");
     }
 }
