@@ -209,33 +209,45 @@ impl Service {
     /// Restart the data-path if it's up or coming up — re-pinning routing and rebuilding
     /// the core after the network or system changed under it. Returns whether it ran, so
     /// a caller can fall back to the boot auto-start. Takes the lifecycle lock itself.
+    /// This is the resume path: its re-pin counts as explicit authorization
+    /// for a deferred record.
     async fn restart_if_up(&self) -> bool {
         let _g = self.serialize.lock().await;
-        self.restart_if_up_locked().await
+        self.restart_if_up_locked(true).await
     }
 
     /// [`Self::restart_if_up`] for a caller that holds the lifecycle lock.
-    pub(super) async fn restart_if_up_locked(&self) -> bool {
+    /// `authorize_deferred` is true only for the resume re-pin (an explicit
+    /// safety restart from saved state); ordinary uplink changes pass false
+    /// and never authorize a deferred candidate.
+    pub(super) async fn restart_if_up_locked(&self, authorize_deferred: bool) -> bool {
         // A judged refresh artifact on record is recovered first, exactly as
         // recorded — never retried as a bare Restart(None) onto whatever is
         // saved now (which would also clear the record as a manual start).
-        // The one exception is a deferred record (below): the resume re-pin
-        // Restart(None) is itself the explicit safety authorization.
-        // A failed recovery fails closed and reports handled, so the caller
-        // does not fall through to the boot auto-start past it either.
+        // The one exception is a deferred record on the resume path (below):
+        // that re-pin Restart(None) is itself the explicit safety
+        // authorization. A failed recovery fails closed and reports handled,
+        // so the caller does not fall through to the boot auto-start past it
+        // either.
         match self.recover_judged_refresh().await {
             Ok(JudgedRecovery::Installed) => return true,
-            // Cleanup-only (the artifact already runs): the ordinary resume
-            // re-pin below still applies. A deferred record falls through the
-            // same way *by design*: the resume re-pin below is an explicit
-            // safety restart from saved state, which counts as authorization
-            // (its Start arm supersedes and clears the deferred record) —
-            // unlike refresh/boot recovery, which never authorize on their own.
+            Ok(JudgedRecovery::Deferred) => {
+                if !authorize_deferred {
+                    // An ordinary network change never authorizes a deferred
+                    // candidate: leave the authorized running build alone
+                    // and report handled, so neither a re-pin onto the
+                    // unstarted ports nor a fallthrough auto-start happens.
+                    return true;
+                }
+                // Resume re-pin: fall through — the Restart(None) below is
+                // an explicit safety restart from saved state, which counts
+                // as authorization (its Start arm supersedes and clears the
+                // deferred record).
+            }
+            // Cleanup-only (the artifact already runs): the ordinary re-pin
+            // below still applies.
             Ok(
-                JudgedRecovery::Nothing
-                | JudgedRecovery::Stale
-                | JudgedRecovery::AlreadyRunning
-                | JudgedRecovery::Deferred,
+                JudgedRecovery::Nothing | JudgedRecovery::Stale | JudgedRecovery::AlreadyRunning,
             ) => {}
             Err(e) => {
                 ks_warn!(SERVICE_AREA, "judged refresh recovery failed: {e}");
@@ -284,7 +296,9 @@ impl Service {
                     .as_ref()
                     .map(|r| r.config.plan.clone());
                 let handled = if this.platform.uplink_change_restarts(plan.as_ref()) {
-                    this.restart_if_up_locked().await
+                    // An uplink change is not an explicit user action: it
+                    // never authorizes a deferred candidate.
+                    this.restart_if_up_locked(false).await
                 } else {
                     this.data_path_up_or_coming().await
                 };

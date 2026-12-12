@@ -438,7 +438,7 @@ impl Service {
                 let this2 = Arc::clone(&this);
                 tokio::spawn(async move {
                     let _g = this2.serialize.lock().await;
-                    if !this2.restart_if_up_locked().await {
+                    if !this2.restart_if_up_locked(false).await {
                         this2.maybe_auto_start().await;
                     }
                     drop(_g);
