@@ -1624,6 +1624,38 @@ mod tests {
     }
 
     #[test]
+    fn singbox_target_chain_lookup_ignores_unregistered_raw_tag_collisions() {
+        // An unemitted profile whose raw id equals a generated member tag
+        // must not claim that member's outbound in the chain-attachment
+        // lookup (its own via hops would attach to the wrong profile).
+        let mut rogue = profile("ksg:00000000", "vless://u@c.example:443?type=tcp#C");
+        rogue.meta_mut().via = Some("hopx".into());
+        let mut a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        a.meta_mut().via = Some("hopy".into());
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let hopx = profile("hopx", "vless://u@x.example:443?type=tcp#X");
+        let hopy = profile("hopy", "vless://u@y.example:443?type=tcp#Y");
+        let mut state = default_app_state();
+        state.profiles = vec![rogue, a.clone(), b.clone(), hopx, hopy];
+        state.proxy_groups = vec![group(
+            "pg1",
+            CoreEngine::SingBox,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a), member("k2", &b)],
+        )];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        with_rules(&mut state, vec![rule("r1", RouteTarget::profile("a"))]);
+        let cfg = build(&state);
+        let a_out = tagged(&cfg, "ksg:00000000").unwrap();
+        assert_eq!(
+            a_out["detour"], "hopy",
+            "the member's own hop attaches, not the rogue profile's"
+        );
+        assert_eq!(tagged_count(&cfg, "hopy"), 1);
+        assert_eq!(tagged_count(&cfg, "hopx"), 0, "rogue hops never attach");
+    }
+
+    #[test]
     fn typed_profile_named_like_a_group_builds_as_a_profile_on_both_engines() {
         for engine in [CoreEngine::Xray, CoreEngine::SingBox] {
             let p = profile("group:pg1", "vless://u@a.example:443?type=tcp#A");

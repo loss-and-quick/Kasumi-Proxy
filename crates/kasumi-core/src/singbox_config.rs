@@ -1792,11 +1792,13 @@ pub fn build_singbox_config_rooted(
     {
         let id = target["tag"].as_str().unwrap_or_default().to_string();
         // Targets carry registry tags now; resolve the profile back through
-        // the registry (raw id when there is no plan).
-        if let Some(tp) = profiles.iter().find(|x| {
-            plan.and_then(|p| p.emitted.tag_for_profile(&x.meta().id))
-                .unwrap_or(&x.meta().id)
-                == id
+        // the registry. With a plan, only a registered mapping may match —
+        // an unregistered profile whose raw id equals a generated tag must
+        // never claim another profile's outbound (and its hops). Without a
+        // plan, tags are raw ids.
+        if let Some(tp) = profiles.iter().find(|x| match plan {
+            Some(plan) => plan.emitted.tag_for_profile(&x.meta().id) == Some(id.as_str()),
+            None => x.meta().id == id,
         }) {
             attach_chain(
                 tp,
