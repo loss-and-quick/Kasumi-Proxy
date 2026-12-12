@@ -3339,7 +3339,7 @@ async fn a_canonical_write_failure_finalizes_stopped_and_resume_recovers_the_jud
     platform.calls.lock().unwrap().clear();
     let handled = {
         let _g = restarted.serialize.lock().await;
-        restarted.restart_if_up_locked().await
+        restarted.restart_if_up_locked(false).await
     };
     assert!(handled);
     let starts: Vec<String> = platform
@@ -3390,7 +3390,7 @@ async fn watcher_first_with_a_tampered_record_never_starts_anything() {
     // recover-first inside the watcher path fails closed.
     let handled = {
         let _g = svc.serialize.lock().await;
-        svc.restart_if_up_locked().await
+        svc.restart_if_up_locked(false).await
     };
     assert!(handled);
     {
@@ -3712,7 +3712,7 @@ async fn an_already_running_recovery_does_not_suppress_the_resume_repin() {
 
     let handled = {
         let _g = svc.serialize.lock().await;
-        svc.restart_if_up_locked().await
+        svc.restart_if_up_locked(false).await
     };
     assert!(handled);
     // Cleanup-only recovery fell through to the ordinary resume re-pin.
@@ -3906,7 +3906,7 @@ async fn a_resume_repin_authorizes_a_deferred_record() {
     // config) and its Start arm clears the record.
     let handled = {
         let _g = svc.serialize.lock().await;
-        svc.restart_if_up_locked().await
+        svc.restart_if_up_locked(true).await
     };
     assert!(handled);
     let starts: Vec<String> = platform
@@ -3929,4 +3929,98 @@ async fn a_resume_repin_authorizes_a_deferred_record() {
             .is_none(),
         "the authorizing re-pin superseded the deferred record"
     );
+}
+
+#[tokio::test]
+async fn a_deferred_record_survives_an_unrelated_revision_advance() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+
+    // An unrelated settings edit advances the saved revision past the
+    // record: stale cleanup must not delete the deferral.
+    let mut newer = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    newer.settings.local_socks_port = Some(21081);
+    crate::state::seed_app_state(&*platform, &newer)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let outcome = {
+        let _g = svc.serialize.lock().await;
+        svc.recover_judged_refresh().await.unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
+    {
+        let _g = svc.serialize.lock().await;
+        svc.recover_then_auto_start().await;
+    }
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "boot must not start the deferred ports after an unrelated edit: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    let record = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .expect("deferred record retained across the revision advance");
+    assert!(record.deferred_ports);
+    assert_eq!(record.config_hash, artifact.config_hash().unwrap());
+}
+
+#[tokio::test]
+async fn an_uplink_repin_does_not_authorize_a_deferred_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running_ports = platform.started.lock().unwrap().as_ref().unwrap().ports;
+    let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
+    crate::lifecycle::persist_judged_candidate(&*platform, &artifact, true)
+        .await
+        .unwrap();
+    platform.calls.lock().unwrap().clear();
+
+    // An ordinary uplink change (authorize_deferred=false) must neither
+    // re-pin onto the unstarted ports nor clear the deferred record.
+    let handled = {
+        let _g = svc.serialize.lock().await;
+        svc.restart_if_up_locked(false).await
+    };
+    assert!(handled);
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "uplink re-pin must not start the deferred config: {:?}",
+        platform.calls.lock().unwrap()
+    );
+    assert_eq!(
+        platform.started.lock().unwrap().as_ref().unwrap().ports,
+        running_ports,
+        "the authorized running build is untouched"
+    );
+    let record = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .expect("deferred record retained after the uplink change");
+    assert!(record.deferred_ports);
 }
