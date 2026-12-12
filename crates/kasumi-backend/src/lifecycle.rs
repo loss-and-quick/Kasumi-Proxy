@@ -431,13 +431,17 @@ pub async fn clear_judged_record(platform: &dyn Platform) -> Result<(), CommandE
     let mut removed_parents: Vec<std::path::PathBuf> = Vec::new();
     for path in [paths.judged_refresh_record(), paths.judged_refresh_staged()] {
         match platform.remove_file(&path).await {
-            Ok(()) => {
-                if let Some(parent) = path.parent() {
-                    removed_parents.push(parent.to_path_buf());
-                }
-            }
+            Ok(()) => {}
+            // Already absent — still collect the parent: a previous clear
+            // may have removed the file without its unlink being durable.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
+            Err(e) => {
+                failures.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            removed_parents.push(parent.to_path_buf());
         }
     }
     // Persist the unlinks (distinct parents only): a crash must not resurrect
@@ -448,8 +452,11 @@ pub async fn clear_judged_record(platform: &dyn Platform) -> Result<(), CommandE
         if dir.as_os_str().is_empty() {
             continue;
         }
-        if let Err(e) = platform.sync_dir(&dir).await {
-            failures.push(format!("sync {}: {e}", dir.display()));
+        match platform.sync_dir(&dir).await {
+            Ok(()) => {}
+            // A missing directory holds no record to persist.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("sync {}: {e}", dir.display())),
         }
     }
     if failures.is_empty() {
