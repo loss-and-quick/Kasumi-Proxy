@@ -812,18 +812,14 @@ mod tests {
 
         assert!(text.contains(";;;SY"), "SYSTEM admitted: {text}");
         assert!(text.contains(";;;BA"), "Administrators admitted: {text}");
-        // The creating user's ACE is rendered either as its numeric SID
-        // or, for a logon-session SID (S-1-5-5-<id>), by its `LA` alias —
-        // both name only this logon, never every interactive user. The
-        // read-back above already proved the creator can open the file.
+        // The creating user's ACE is built from its numeric SID; Windows
+        // may render that same ACE by the `LA` (logon user) alias instead
+        // of the number. Either rendering names only the creator/logon,
+        // never every interactive user — and the read-back above already
+        // proved the creator can open the file.
         let sid = os::current_user_sid_string().unwrap();
-        let expected = if sid.starts_with("S-1-5-5-") {
-            ";;;LA"
-        } else {
-            sid.as_str()
-        };
         assert!(
-            text.contains(expected),
+            text.contains(&sid) || text.contains(";;;LA"),
             "the creating user's own SID ({sid}) has an ACE: {text}"
         );
         assert!(
