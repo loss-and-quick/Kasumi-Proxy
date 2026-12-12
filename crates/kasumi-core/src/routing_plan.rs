@@ -1583,6 +1583,47 @@ mod tests {
     }
 
     #[test]
+    fn singbox_profile_target_uses_registry_tag_not_raw_id() {
+        // A's raw id equals the stable tag the registry assigns to B. The
+        // profile-target builder must emit A under its registry tag, or B's
+        // member outbound is skipped as already emitted and both selector
+        // entries resolve to A.
+        let a = profile("ksg:00000001", "vless://u@a.example:443?type=tcp#A");
+        let b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        state.proxy_groups = vec![group(
+            "pg1",
+            CoreEngine::SingBox,
+            ProxyGroupMode::Manual,
+            vec![member("k1", &a), member("k2", &b)],
+        )];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        with_rules(
+            &mut state,
+            vec![rule("r1", RouteTarget::profile("ksg:00000001"))],
+        );
+        let cfg = build(&state);
+        assert_eq!(
+            tagged_count(&cfg, "ksg:00000000"),
+            1,
+            "A emitted once, as member"
+        );
+        assert_eq!(
+            tagged_count(&cfg, "ksg:00000001"),
+            1,
+            "B emitted once, as member"
+        );
+        let selector = tagged(&cfg, "proxy").unwrap();
+        assert_eq!(
+            selector["outbounds"],
+            serde_json::json!(["ksg:00000000", "ksg:00000001"])
+        );
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| r["outbound"] == "ksg:00000000"));
+    }
+
+    #[test]
     fn typed_profile_named_like_a_group_builds_as_a_profile_on_both_engines() {
         for engine in [CoreEngine::Xray, CoreEngine::SingBox] {
             let p = profile("group:pg1", "vless://u@a.example:443?type=tcp#A");

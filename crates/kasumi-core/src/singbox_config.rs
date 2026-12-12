@@ -1571,16 +1571,23 @@ fn build_singbox_profile_targets(
                                 .into(),
                         );
                     }
+                    // Emit under the registry tag, not the raw id: a member
+                    // rides its stable tag, and a raw id could squat another
+                    // member's assigned tag (skipping that member entirely).
+                    let emitted_tag = plan
+                        .and_then(|p| p.emitted.tag_for_profile(&id))
+                        .unwrap_or(&id)
+                        .to_string();
                     let mut target = build_singbox_outbound(profile, s);
                     if let Some(o) = target.as_object_mut() {
-                        o.insert("tag".into(), id.clone().into());
+                        o.insert("tag".into(), emitted_tag.clone().into());
                     }
                     if matches!(profile, Profile::Wireguard(_)) {
                         endpoints.push(target);
                     } else {
                         outbounds.push(target);
                     }
-                    resolved.insert(id.clone(), id);
+                    resolved.insert(id.clone(), emitted_tag);
                 }
                 _ => {
                     resolved.insert(id, "proxy".to_string());
@@ -1784,7 +1791,13 @@ pub fn build_singbox_config_rooted(
         .chain(targets.endpoints.iter_mut())
     {
         let id = target["tag"].as_str().unwrap_or_default().to_string();
-        if let Some(tp) = profiles.iter().find(|x| x.meta().id == id) {
+        // Targets carry registry tags now; resolve the profile back through
+        // the registry (raw id when there is no plan).
+        if let Some(tp) = profiles.iter().find(|x| {
+            plan.and_then(|p| p.emitted.tag_for_profile(&x.meta().id))
+                .unwrap_or(&x.meta().id)
+                == id
+        }) {
             attach_chain(
                 tp,
                 target,
