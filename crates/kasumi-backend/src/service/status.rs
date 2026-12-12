@@ -336,17 +336,19 @@ impl Service {
         if let Some(starting) = self.starting_root.lock().await.clone() {
             return starting.profile_id().map(str::to_owned);
         }
-        match self.running_profile_id() {
-            Some(id) => Some(id),
-            // The verdict then names no profile, which status reads as "says nothing
-            // about the active one" — the conservative answer, not a guessed profile.
-            None => match self.cached_state_shell().await {
-                Ok(state) => state.and_then(|s| s.active_id),
-                Err(e) => {
-                    ks_debug!(STATE_AREA, "probe verdict names no profile: {e}");
-                    None
-                }
-            },
+        // A running baseline this process started answers for itself: a group
+        // root names no profile, and the saved selection must not borrow the
+        // verdict (the user may have switched the saved selection to a
+        // profile whose restart is still pending).
+        if let Some(running) = self.running_config.lock().unwrap().clone() {
+            return running.root.profile_id().map(str::to_owned);
+        }
+        match self.cached_state_shell().await {
+            Ok(state) => state.and_then(|s| s.active_id),
+            Err(e) => {
+                ks_debug!(STATE_AREA, "probe verdict names no profile: {e}");
+                None
+            }
         }
     }
 
