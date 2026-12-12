@@ -208,6 +208,23 @@ fn select_root<'a>(
     })
 }
 
+/// The compiled routing plan a launch for `root` would build from this
+/// state, without building its config: the same selection and reachability
+/// rules decide it, so a caller materializing launch-only runtime state
+/// (control endpoints, ports, secrets) derives that state from exactly the
+/// groups the semantic config compiles — never from a second reachability
+/// pass of its own.
+pub fn compiled_routing_plan_for_root(
+    state: &AppState,
+    root: &ActiveTarget,
+) -> Result<Option<CompiledRoutingPlan>, String> {
+    let selected = match root {
+        ActiveTarget::Profile { id } => select_root(state, Some(id.as_str()), None)?,
+        ActiveTarget::ProxyGroup { id } => select_root(state, None, Some(id.as_str()))?,
+    };
+    compile_for(state, &selected)
+}
+
 fn compile_for(
     state: &AppState,
     selected: &SelectedRoot,
