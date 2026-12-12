@@ -555,7 +555,7 @@ async fn an_ordinary_restart_clears_a_published_refresh_restart_failure() {
             .service
             .error
             .as_deref()
-            .map_or(true, |e| !e.contains("refresh restart failed")),
+            .is_none_or(|e| !e.contains("refresh restart failed")),
         "ordinary restart superseded the published failure: {:?}",
         status.service.error
     );
