@@ -277,6 +277,12 @@ pub struct JudgedRecord {
     pub stable_profile: Option<kasumi_core::proxy_group::ProfileIdentity>,
     pub plan: kasumi_core::data_path_plan::DataPathPlan,
     pub tun: TunEngine,
+    /// A deliberate Stop failed to remove this record: automatic recovery
+    /// must stay suppressed (durably, across restarts) until a later
+    /// explicit start supersedes it — distinct from an interrupted staging
+    /// write, which is exactly what reconstruction exists for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalidated: bool,
 }
 
 impl JudgedRecord {
@@ -288,6 +294,7 @@ impl JudgedRecord {
             stable_profile: artifact.stable_identity.clone(),
             plan: artifact.config.plan.clone(),
             tun: artifact.config.tun,
+            invalidated: false,
         })
     }
 
@@ -421,11 +428,28 @@ pub async fn persist_judged_candidate(
 pub async fn clear_judged_record(platform: &dyn Platform) -> Result<(), CommandError> {
     let paths = platform.paths();
     let mut failures: Vec<String> = Vec::new();
+    let mut removed_parents: Vec<std::path::PathBuf> = Vec::new();
     for path in [paths.judged_refresh_record(), paths.judged_refresh_staged()] {
         match platform.remove_file(&path).await {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    removed_parents.push(parent.to_path_buf());
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => failures.push(format!("{}: {e}", path.display())),
+        }
+    }
+    // Persist the unlinks (distinct parents only): a crash must not resurrect
+    // a cleared record while the saved state still matches its revision.
+    removed_parents.sort();
+    removed_parents.dedup();
+    for dir in removed_parents {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if let Err(e) = platform.sync_dir(&dir).await {
+            failures.push(format!("sync {}: {e}", dir.display()));
         }
     }
     if failures.is_empty() {
@@ -501,6 +525,14 @@ pub async fn load_or_reconstruct_judged_artifact(
                     "judged artifact cannot be loaded ({load_err}) or reconstructed offline ({e}); refusing to install it"
                 ))
             })?;
+            if record.stable_profile.is_some() && candidate.stable_identity != record.stable_profile
+            {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the rebuilt \
+                     candidate's stable identity conflicts with the recorded one; \
+                     refusing to install it"
+                )));
+            }
             let hash_matches = candidate
                 .config_hash()
                 .is_ok_and(|hash| hash == record.config_hash && record.retries(&candidate, &hash));
