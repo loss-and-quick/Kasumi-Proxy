@@ -100,6 +100,8 @@ pub mod os {
             if owner_only {
                 options.mode(0o600);
             }
+            #[cfg(not(unix))]
+            let _ = owner_only;
             let mut file = match options.open(&tmp).await {
                 Ok(f) => f,
                 Err(e) => {
