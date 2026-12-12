@@ -312,24 +312,29 @@ pub(crate) async fn update_subscription(
                 false,
             )
             .await;
+            // Publish the restart outcome while still holding `serialize`:
+            // a concurrent successful judged restart clears the published
+            // failure under the same lock, so this older report can never
+            // overwrite that newer success after the lock is released.
+            if let Ok(Some(out)) = &applied {
+                if let Some(failure) = &out.restart_failure {
+                    ks_warn!(AREA, "subscription refresh restart failed: {failure}");
+                }
+                lifecycle
+                    .report_refresh_restart(
+                        out.restart_failure
+                            .clone()
+                            .map(|f| format!("subscription refresh restart failed: {f}")),
+                    )
+                    .await;
+            }
             drop(_g);
             match applied {
                 // A failed automatic restart still returns the committed
                 // snapshot: the refreshed state is on disk, the retry marker
-                // is recorded, and the stopped status (published by the
-                // lifecycle) reports the failure — never a fetch failure.
-                Ok(Some(out)) => {
-                    if let Some(failure) = &out.restart_failure {
-                        ks_warn!(AREA, "subscription refresh restart failed: {failure}");
-                    }
-                    let failure = out.restart_failure;
-                    lifecycle
-                        .report_refresh_restart(
-                            failure.map(|f| format!("subscription refresh restart failed: {f}")),
-                        )
-                        .await;
-                    Ok(SubscriptionOutcome::Committed(out.committed))
-                }
+                // is recorded, and the lifecycle status reports the failure
+                // — never a fetch failure.
+                Ok(Some(out)) => Ok(SubscriptionOutcome::Committed(out.committed)),
                 Ok(None) => {
                     // Nothing was committed by this call: report the current
                     // snapshot as-is, under the write lock so the revision
