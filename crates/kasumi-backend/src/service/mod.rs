@@ -84,6 +84,9 @@ pub struct Service {
     /// stopped. Deliberately in-memory (not the on-disk config): the start path
     /// may tune the written file further, so a disk diff would never settle.
     running_config: StdMutex<Option<RunningPath>>,
+    /// The root a start in flight is bringing up, published after teardown
+    /// so probes cannot attribute the starting core to a saved profile.
+    starting_root: Mutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
     /// Whether the running data path no longer matches the saved settings (one
     /// restart applies them). Recomputed on mutations and lifecycle edges only;
     /// `current_status` just reports it.
@@ -175,6 +178,7 @@ impl Service {
             probe_seq: AtomicU64::new(0),
             stored_probe_seq: AtomicU64::new(0),
             running_config: StdMutex::new(None),
+            starting_root: Mutex::new(None),
             pending_restart: AtomicBool::new(false),
             assets_stale: AtomicBool::new(false),
             os_proxy_blocked: Mutex::new(false),

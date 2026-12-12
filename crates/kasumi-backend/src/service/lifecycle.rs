@@ -83,11 +83,14 @@ pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::M
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
-        {
+        let result = {
             let _g = self.serialize.lock().await;
-            self.run_lifecycle(lc).await?;
-        }
+            self.run_lifecycle(lc).await
+        };
+        // Publish even on failure: subscribers must see the stopped state and
+        // warning immediately, not only on the next periodic push.
         self.emit_status().await;
+        result?;
         Ok(Response::Ok)
     }
 
@@ -231,6 +234,7 @@ impl Service {
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
+        *self.starting_root.lock().await = Some(root.clone());
         if let Some(text) = canonical_text {
             let cfg_path = match built.engine() {
                 kasumi_core::enums::CoreEngine::SingBox => &self.platform.paths().singbox_config,
@@ -251,11 +255,17 @@ impl Service {
                         SERVICE_AREA,
                         "finalizing stop after canonical write failure failed: {stop_err}"
                     );
+                } else {
+                    // Stopped is final on this path, as on a normal Stop:
+                    // asset staleness must not survive into the next status.
+                    self.assets_stale.store(false, Ordering::SeqCst);
                 }
+                *self.starting_root.lock().await = None;
                 return Err(err(format!("writing the core config failed: {e}")));
             }
         }
         if let Err(e) = self.platform.start_data_path(&built.plan).await {
+            *self.starting_root.lock().await = None;
             ks_error!(AREA, "{verb} failed: {e}");
             // A failed bring-up must not leave a previously-set OS proxy
             // pointing at a dead port.
@@ -286,22 +296,21 @@ impl Service {
             *blocked = false;
             // Supersede live actions captured for the replaced data path.
             self.os_proxy_generation.fetch_add(1, Ordering::SeqCst);
-            let os_proxy_applied = match self
-                .platform
-                .set_os_proxy(built.plan.mode, &built.plan)
-                .await
-            {
+            let applied_mode = built.plan.mode;
+            let plan = built.plan.clone();
+            // Publish baseline BEFORE the OS-proxy await (still under
+            // `os_proxy_blocked`): the core can already accept probes, and a
+            // probe starting during the wait must attribute to the group
+            // actually running, not fall back to a saved profile.
+            self.note_data_path_started(built, root);
+            *self.starting_root.lock().await = None;
+            let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
                 Err(e) => {
                     ks_warn!(SERVICE_AREA, "OS proxy apply after start failed: {e}");
                     false
                 }
             };
-            let applied_mode = built.plan.mode;
-            // Publish baseline and validity while still holding `os_proxy_blocked`
-            // so a concurrent live action cannot observe/publish a newer invalid
-            // state that this earlier start result would overwrite.
-            self.note_data_path_started(built, root);
             if os_proxy_applied {
                 self.os_proxy_valid.store(true, Ordering::SeqCst);
             } else {
