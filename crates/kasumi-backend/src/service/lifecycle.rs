@@ -514,6 +514,16 @@ impl Service {
             // (the record itself stays durable until a manual start clears it).
             return Ok(JudgedRecovery::Nothing);
         }
+        if record.deferred_ports {
+            // Deferred: the candidate carries a pending ports edit nobody has
+            // authorized a restart for. Recovery neither installs nor clears
+            // nor reconstructs it — checked before the stale-revision cleanup
+            // below, so an unrelated settings edit advancing the revision can
+            // never delete the deferral and let boot auto-start run the
+            // unstarted ports. The record stays until an explicit Start/
+            // Restart/Stop settles it.
+            return Ok(JudgedRecovery::Deferred);
+        }
         let snapshot = {
             let _write = self.state_write.lock().await;
             crate::state::try_read_state_snapshot(&*self.platform)
@@ -534,13 +544,6 @@ impl Service {
             self.judged_recovery_error.lock().unwrap().take();
             self.judged_invalidation_error.lock().unwrap().take();
             return Ok(JudgedRecovery::Stale);
-        }
-        if record.deferred_ports {
-            // Deferred: the candidate carries a pending ports edit nobody has
-            // authorized a restart for. Recovery neither installs nor clears
-            // nor reconstructs it; the record stays until an explicit user
-            // lifecycle action (Start/Restart/Stop) settles it.
-            return Ok(JudgedRecovery::Deferred);
         }
         // Already running exactly this artifact: the record only outlived
         // its clear. Require the record's root binding to validate, the
