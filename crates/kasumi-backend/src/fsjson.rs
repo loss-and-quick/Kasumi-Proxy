@@ -77,9 +77,66 @@ pub mod os {
         stage_bytes_atomic_mode(path, data, inject_write_err, true).await
     }
 
+    /// The current process token's user SID as a string (`S-1-5-...`).
+    /// Fails closed: an owner-only file whose owner cannot be named is
+    /// not created at all, rather than created under a group alias.
+    #[cfg(windows)]
+    pub(crate) fn current_user_sid_string() -> std::io::Result<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{TOKEN_QUERY, TOKEN_USER, TokenUser};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows_sys::core::PWSTR;
+
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut needed: u32 = 0;
+            // Sizing call: fails with ERROR_INSUFFICIENT_BUFFER by design.
+            let _ = windows_sys::Win32::Security::GetTokenInformation(
+                token,
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if needed == 0 {
+                CloseHandle(token);
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            let ok = windows_sys::Win32::Security::GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            let mut sid_string: PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_string) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *sid_string.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_string, len);
+            let text = String::from_utf16_lossy(slice);
+            windows_sys::Win32::Foundation::LocalFree(sid_string as *mut std::ffi::c_void);
+            Ok(text)
+        }
+    }
+
     /// A protected-DACL security descriptor for owner-only file creation:
-    /// SYSTEM and Administrators full, the interactive user full, and
-    /// nothing inherited from a shared or portable parent directory.
+    /// SYSTEM and Administrators full, the creating user (by SID) full,
+    /// and nothing inherited from a shared or portable parent directory.
     /// Holds the `LocalAlloc`'d descriptor for its lifetime.
     #[cfg(windows)]
     struct FileSecurity {
@@ -95,9 +152,14 @@ pub mod os {
             };
             use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
-            let mut sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;IU)"
-                .encode_utf16()
-                .collect();
+            // The creating user's own SID, never a well-known group alias:
+            // `IU` would admit every interactive logon on the machine, and
+            // SY/BA alone would shut the standard-user GUI out of its own
+            // launch config. SYSTEM (the privileged helper's identity)
+            // keeps full access either way.
+            let sid = current_user_sid_string()?;
+            let sddl_text = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+            let mut sddl: Vec<u16> = sddl_text.encode_utf16().collect();
             sddl.push(0);
             let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
             let ok = unsafe {
@@ -749,7 +811,16 @@ mod tests {
         unsafe { LocalFree(sddl as *mut std::ffi::c_void) };
 
         assert!(text.contains(";;;SY"), "SYSTEM admitted: {text}");
-        assert!(text.contains(";;;IU"), "interactive user admitted: {text}");
+        assert!(text.contains(";;;BA"), "Administrators admitted: {text}");
+        let sid = os::current_user_sid_string().unwrap();
+        assert!(
+            text.contains(&sid),
+            "the creating user's own SID is admitted: {text}"
+        );
+        assert!(
+            !text.contains(";;;IU"),
+            "no interactive-user group ACE (that is every logon): {text}"
+        );
         assert!(
             !text.contains(";;;WD"),
             "no Everyone ACE on a shared/portable dir: {text}"
