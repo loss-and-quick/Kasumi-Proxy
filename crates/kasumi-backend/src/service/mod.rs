@@ -147,6 +147,11 @@ pub struct Service {
     /// could still resurrect that artifact. Cleared only by a successful
     /// invalidation.
     judged_invalidation_error: StdMutex<Option<String>>,
+    /// Why the latest subscription refresh's restart onto the refreshed
+    /// build failed, when it did. The refresh still commits and returns its
+    /// snapshot; this keeps the failure observable in status until a later
+    /// successful restart clears it.
+    refresh_restart_error: StdMutex<Option<String>>,
     /// Cookies providers set, shared by every subscription fetch and nothing else.
     sub_cookies: Arc<SubCookies>,
     /// Whether the unreadable-state warning was already logged for the current
@@ -200,6 +205,7 @@ impl Service {
             judged_pause_after_check: std::sync::Mutex::new(None),
             judged_recovery_error: StdMutex::new(None),
             judged_invalidation_error: StdMutex::new(None),
+            refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             shell_cache: Mutex::new(None),

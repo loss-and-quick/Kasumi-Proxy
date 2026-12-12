@@ -172,6 +172,13 @@ pub(crate) async fn tick(
                                 sub.remarks
                             );
                         }
+                        lifecycle
+                            .report_refresh_restart(
+                                out.restart_failure
+                                    .clone()
+                                    .map(|f| format!("subscription refresh restart failed: {f}")),
+                            )
+                            .await;
                         // The provider may have renamed it.
                         let remarks = out
                             .committed
@@ -311,7 +318,18 @@ pub(crate) async fn update_subscription(
                 // snapshot: the refreshed state is on disk, the retry marker
                 // is recorded, and the stopped status (published by the
                 // lifecycle) reports the failure — never a fetch failure.
-                Ok(Some(out)) => Ok(SubscriptionOutcome::Committed(out.committed)),
+                Ok(Some(out)) => {
+                    if let Some(failure) = &out.restart_failure {
+                        ks_warn!(AREA, "subscription refresh restart failed: {failure}");
+                    }
+                    let failure = out.restart_failure;
+                    lifecycle
+                        .report_refresh_restart(
+                            failure.map(|f| format!("subscription refresh restart failed: {f}")),
+                        )
+                        .await;
+                    Ok(SubscriptionOutcome::Committed(out.committed))
+                }
                 Ok(None) => {
                     // Nothing was committed by this call: report the current
                     // snapshot as-is, under the write lock so the revision
@@ -1459,6 +1477,8 @@ mod tests {
         /// `(revision, config hash)` of every artifact actually installed.
         installed: StdMutex<Vec<(u64, String)>>,
         fail_install: bool,
+        /// Every `report_refresh_restart` payload, in order.
+        refresh_reports: StdMutex<Vec<Option<String>>>,
     }
 
     impl RecordingLifecycle {
@@ -1470,6 +1490,7 @@ mod tests {
                 platform: None,
                 installed: StdMutex::new(vec![]),
                 fail_install: false,
+                refresh_reports: StdMutex::new(vec![]),
             }
         }
 
@@ -1494,6 +1515,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LifecycleControl for RecordingLifecycle {
+        async fn report_refresh_restart(&self, failure: Option<String>) {
+            self.refresh_reports.lock().unwrap().push(failure);
+        }
         async fn start(&self, id: Option<String>) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("start:{id:?}"));
             Ok(())
@@ -4588,6 +4612,15 @@ mod tests {
         let sub = after.subscriptions.iter().find(|s| s.id == "s1").unwrap();
         assert!(sub.last_error.is_none(), "{sub:?}");
         assert!(lc.installed.lock().unwrap().is_empty());
+        // The failure reason is published for status, not dropped with the
+        // committed-snapshot return.
+        let reports = lc.refresh_reports.lock().unwrap();
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.as_deref().is_some_and(|f| f.contains("restart failed"))),
+            "restart failure published: {reports:?}"
+        );
     }
 
     #[tokio::test]

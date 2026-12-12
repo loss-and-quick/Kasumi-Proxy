@@ -428,6 +428,7 @@ impl Service {
         clear_result?;
         self.judged_recovery_error.lock().unwrap().take();
         self.judged_invalidation_error.lock().unwrap().take();
+        self.refresh_restart_error.lock().unwrap().take();
         ks_info!(AREA, "restart complete");
         Ok(())
     }
@@ -809,6 +810,10 @@ impl Service {
 
 #[async_trait::async_trait]
 impl LifecycleControl for Service {
+    async fn report_refresh_restart(&self, failure: Option<String>) {
+        *self.refresh_restart_error.lock().unwrap() = failure;
+    }
+
     async fn start(&self, profile_id: Option<String>) -> Result<(), String> {
         self.run_lifecycle(LifecycleCmd::Start(profile_id))
             .await

@@ -182,6 +182,7 @@ impl Service {
         let judged_context: Vec<String> = [
             self.judged_recovery_error.lock().unwrap().clone(),
             self.judged_invalidation_error.lock().unwrap().clone(),
+            self.refresh_restart_error.lock().unwrap().clone(),
         ]
         .into_iter()
         .flatten()

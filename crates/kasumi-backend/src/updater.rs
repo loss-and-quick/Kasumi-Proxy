@@ -64,6 +64,11 @@ pub trait LifecycleControl: Send + Sync {
     ) -> Result<(), String> {
         Err("installing a judged artifact is not supported by this lifecycle".into())
     }
+    /// Publish (or clear, with `None`) the reason a subscription refresh's
+    /// restart onto the refreshed build failed, so status surfaces it
+    /// instead of the refresh reading as a clean success. Cleared by the
+    /// next successful restart.
+    async fn report_refresh_restart(&self, _failure: Option<String>) {}
     /// Data the running core loaded at start changed on disk; it applies on the
     /// next start, which the user is told is pending.
     async fn note_assets_changed(&self) {}
