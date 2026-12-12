@@ -44,6 +44,17 @@ pub(super) struct RunningPath {
     pub control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
 }
 
+/// Clears [`Service::startup_proof_pending`] on drop: the proof gate is
+/// raised synchronously before the first await past core-up and released
+/// on success, failure, and every early return alike.
+struct StartupProofGuard<'a>(&'a Service);
+
+impl Drop for StartupProofGuard<'_> {
+    fn drop(&mut self) {
+        self.0.startup_proof_pending.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Restrict a runtime launch config to its owner: it carries the control
 /// endpoint and, on sing-box, the per-run secret. Unix modes only — other
 /// platforms rely on the data directory's own ACLs.
@@ -370,9 +381,11 @@ impl Service {
             if let Some(parent) = runtime_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
+            // Owner-only from creation: the temp sibling is born 0600 on
+            // Unix, so the secret is never in a umask-default file.
             if let Err(e) = self
                 .platform
-                .write_file_atomic(&runtime_path, text.as_bytes())
+                .write_file_atomic_owner_only(&runtime_path, text.as_bytes())
                 .await
             {
                 if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
@@ -388,7 +401,6 @@ impl Service {
                     "writing the runtime launch config failed: {e}"
                 )));
             }
-            restrict_runtime_config(&runtime_path).await;
             launch_plan.launch_config = Some(runtime_path);
         }
         if let Err(e) = self.platform.start_data_path(&launch_plan).await {
@@ -423,21 +435,28 @@ impl Service {
         // just-started core down — leaving it running would keep serving
         // whatever member the core chose for itself. No state-write lock
         // is held here; the serializer is the only guard, as everywhere
-        // else in bring_up.
+        // else in bring_up. The proof flag is raised synchronously here —
+        // before the first await past core-up — and the guard clears it on
+        // every exit path, so status has no ungated window.
+        let proof_guard = if control.is_some() {
+            self.startup_proof_pending.store(true, Ordering::SeqCst);
+            Some(StartupProofGuard(self))
+        } else {
+            None
+        };
         if let Some((running_control, groups)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
             // window, so the secret's permissions are owner-only for the
             // whole run.
             restrict_runtime_config(running_control.runtime_path()).await;
-            self.startup_proof_pending.store(true, Ordering::SeqCst);
             let proof = crate::group_control::apply_and_verify_startup(
                 running_control,
                 groups,
                 self.startup_selection_timeout,
             )
             .await;
-            self.startup_proof_pending.store(false, Ordering::SeqCst);
+            drop(proof_guard);
             if let Err(e) = proof {
                 ks_error!(
                     AREA,
@@ -468,7 +487,7 @@ impl Service {
                     // The core may still be running: report both failures
                     // and do not claim a stopped baseline over it.
                     Err(stop_err) => err(format!(
-                        "proxy-group startup selection verification failed: {e};                          tearing the core down also failed: {stop_err}"
+                        "proxy-group startup selection verification failed: {e}; tearing the core down also failed: {stop_err}"
                     )),
                 });
             }

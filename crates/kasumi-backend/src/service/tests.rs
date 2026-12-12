@@ -1912,11 +1912,22 @@ async fn runtime_launch_config_is_removed_on_stop_and_on_replacement() {
         "replacement removed the previous runtime launch config"
     );
 
-    // A fresh group start writes it again; an explicit stop removes it.
+    // A fresh group start writes it again (owner-only from creation,
+    // also across the replace); an explicit stop removes it.
     svc.dispatch(Command::Start { profile_id: None })
         .await
         .unwrap();
     assert!(crate::fs::exists(&*platform, &runtime).await);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the replaced runtime launch config is still owner-only"
+        );
+    }
     svc.dispatch(Command::Stop).await.unwrap();
     assert!(
         !crate::fs::exists(&*platform, &runtime).await,

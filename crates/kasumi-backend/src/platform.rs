@@ -532,6 +532,17 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
+    /// [`Platform::write_file_atomic`] for secret-bearing files: the temp
+    /// sibling is created owner-only before any byte lands in it, so the
+    /// rename never publishes a world-readable moment or file.
+    async fn write_file_atomic_owner_only(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::fsjson::os::write_bytes_atomic_stage_owner_only(path, bytes).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+
     /// Write `bytes` into a temp sibling and flush + `sync_all`, returning the temp
     /// path without renaming it into place.
     async fn stage_file_atomic(

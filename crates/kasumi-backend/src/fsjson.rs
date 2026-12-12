@@ -60,6 +60,32 @@ pub mod os {
     where
         F: FnOnce() -> std::io::Result<()>,
     {
+        stage_bytes_atomic_mode(path, data, inject_write_err, false).await
+    }
+
+    /// [`stage_bytes_atomic_with`] with the temp file created owner-only
+    /// (mode 0600 where the platform supports it): the bytes are secret
+    /// from the first write, not just after a later chmod.
+    pub(crate) async fn stage_bytes_atomic_with_owner_only<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<PathBuf>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        stage_bytes_atomic_mode(path, data, inject_write_err, true).await
+    }
+
+    async fn stage_bytes_atomic_mode<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+        owner_only: bool,
+    ) -> std::io::Result<PathBuf>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
         if path.file_name().is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -68,12 +94,13 @@ pub mod os {
         }
         let tmp = temp_sibling(path);
         let write_res: std::io::Result<()> = async {
-            let mut file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .await
-            {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if owner_only {
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&tmp).await {
                 Ok(f) => f,
                 Err(e) => {
                     inject_write_err()?;
@@ -120,6 +147,27 @@ pub mod os {
 
     pub(crate) async fn write_bytes_atomic_stage(path: &Path, data: &[u8]) -> std::io::Result<()> {
         write_bytes_atomic_stage_with(path, data, || Ok(())).await
+    }
+
+    /// [`write_bytes_atomic_stage`] with the temp file created owner-only:
+    /// secret bytes never sit in a umask-default temp file.
+    pub(crate) async fn write_bytes_atomic_stage_owner_only(
+        path: &Path,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        write_bytes_atomic_stage_with_owner_only(path, data, || Ok(())).await
+    }
+
+    pub(crate) async fn write_bytes_atomic_stage_with_owner_only<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        let tmp = stage_bytes_atomic_with_owner_only(path, data, inject_write_err).await?;
+        commit_staged_file(&tmp, path).await
     }
 
     /// Atomic write of raw bytes (temp sibling, flush + `sync_all`, rename, `sync_dir`).

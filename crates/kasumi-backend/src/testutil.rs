@@ -344,6 +344,22 @@ impl Platform for TestPlatform {
         Ok(())
     }
 
+    async fn write_file_atomic_owner_only(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let fault = self.io_faults.lock().unwrap().write.clone();
+        crate::fsjson::os::write_bytes_atomic_stage_with_owner_only(path, bytes, || {
+            check_fault(&fault, path, "write")
+        })
+        .await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+
     async fn stage_file_atomic(
         &self,
         path: &std::path::Path,
