@@ -134,15 +134,36 @@ impl Service {
             } else {
                 let verdict = self.connectivity.lock().unwrap().clone();
                 // A verdict on another profile's core says nothing about this one.
-                if verdict.profile_id == active_id {
+                // An anonymous (group) verdict is trusted while a group owns the
+                // probed generation (starting root during bring-up, else the
+                // running baseline), even after the saved selection switched —
+                // but its latency is never attributed to that profile.
+                let generation_group = match self.starting_root.lock().await.clone() {
+                    Some(root) => root.group_id().is_some(),
+                    None => self
+                        .running_config
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|r| r.root.group_id().is_some()),
+                };
+                let verdict_applies = match &verdict.profile_id {
+                    Some(id) => active_id.as_deref() == Some(id.as_str()),
+                    None => generation_group || active_id.is_none(),
+                };
+                if verdict_applies {
                     match verdict.connectivity {
                         Connectivity::Reachable {
                             latency_ms: ms,
                             checked_at_ms,
                         } => {
                             service.state = RunState::Connected;
-                            latency_ms = Some(ms);
-                            latency_checked_at_ms = Some(checked_at_ms);
+                            if verdict.profile_id.is_some()
+                                && verdict.profile_id.as_deref() == active_id.as_deref()
+                            {
+                                latency_ms = Some(ms);
+                                latency_checked_at_ms = Some(checked_at_ms);
+                            }
                         }
                         Connectivity::Unreachable(reason) => {
                             service.state = RunState::NoInternet;
@@ -304,6 +325,12 @@ impl Service {
     /// running core with, else (a core still coming up, or one that outlived the
     /// process that started it) the saved active one.
     async fn probed_profile(&self) -> Option<String> {
+        // A start in flight publishes its root first: probes reaching the
+        // starting core attribute to it (a group names no profile), never to
+        // whatever profile the saved selection currently names.
+        if let Some(starting) = self.starting_root.lock().await.clone() {
+            return starting.profile_id().map(str::to_owned);
+        }
         match self.running_profile_id() {
             Some(id) => Some(id),
             // The verdict then names no profile, which status reads as "says nothing
