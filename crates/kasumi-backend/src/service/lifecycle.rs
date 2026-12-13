@@ -369,8 +369,14 @@ impl Service {
                     );
                 }
                 let os_proxy_applied = self.bring_up(built, root, verb, materialized).await?;
+                // Member convergence settles regardless of the OS-proxy
+                // outcome: a selection committed during the start (while
+                // no baseline existed to plan against) must still converge
+                // or flag pending here. The OS-proxy result stays its own
+                // fact — only a fully applied start supersedes a published
+                // refresh restart failure.
+                self.settle_pending_restart().await;
                 if os_proxy_applied {
-                    self.settle_pending_restart().await;
                     // The data path restarted successfully (judged record
                     // invalidation above already ran separately): a refresh
                     // restart failure published earlier is superseded.
