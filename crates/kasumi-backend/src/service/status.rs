@@ -272,6 +272,7 @@ impl Service {
         let judged_context: Vec<String> = [
             self.judged_recovery_error.lock().unwrap().clone(),
             self.judged_invalidation_error.lock().unwrap().clone(),
+            self.user_stop_marker_error.lock().unwrap().clone(),
             self.refresh_restart_error
                 .lock()
                 .unwrap()
@@ -895,6 +896,50 @@ impl Service {
         root.is_group().then_some(root)
     }
 
+    /// Whether the orphaned core's recorded control endpoint verifiably
+    /// refuses connections. The coordinates come from the runtime launch
+    /// config the previous process materialized; without them (or on any
+    /// probe outcome other than a refused connect) loss is unverified and
+    /// the caller must leave the core alone.
+    async fn orphan_endpoint_verified_dead(&self, record: &crate::lifecycle::JudgedRecord) -> bool {
+        let engine = record.plan.engine;
+        let path = self.platform.paths().runtime_config(engine);
+        let Ok(Some(bytes)) = self.platform.read_file(&path).await else {
+            return false;
+        };
+        let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let addr = match engine {
+            kasumi_core::enums::CoreEngine::SingBox => cfg
+                .pointer("/experimental/clash_api/external_controller")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            kasumi_core::enums::CoreEngine::Xray => cfg["inbounds"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|ib| ib["tag"] == "api").map(|ib| {
+                        (
+                            ib["listen"].as_str().unwrap_or("127.0.0.1").to_string(),
+                            ib["port"].as_u64(),
+                        )
+                    })
+                })
+                .and_then(|(listen, port)| port.map(|p| format!("{listen}:{p}"))),
+        };
+        let Some(addr) = addr else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        )
+    }
+
     pub(super) async fn recover_orphaned_group_session(&self) -> bool {
         if self.startup_proof_pending.load(Ordering::SeqCst)
             || self.user_stop_suppressed_now().await
@@ -920,11 +965,11 @@ impl Service {
         // routing, group changes made since) ride an automatic restart
         // nobody judged — so the orphan is left exactly as found. The
         // typed root still feeds status and suppression decisions.
-        match crate::lifecycle::read_judged_record(&*self.platform).await {
+        let record = match crate::lifecycle::read_judged_record(&*self.platform).await {
             Ok(Some(record)) if record.invalidated || record.deferred_ports => {
                 return false;
             }
-            Ok(Some(_)) => {}
+            Ok(Some(record)) => record,
             Ok(None) => {
                 ks_debug!(
                     crate::targets::LIFECYCLE,
@@ -939,6 +984,18 @@ impl Service {
                 );
                 return false;
             }
+        };
+        // This process merely lacks a local control handle for the surviving
+        // core; that is not endpoint loss. Only a verified refusal against
+        // the recorded runtime endpoint may spend a reinstall on it —
+        // anything else (listener alive, coordinates gone, probe timeout)
+        // leaves the healthy core exactly as found.
+        if !self.orphan_endpoint_verified_dead(&record).await {
+            ks_debug!(
+                crate::targets::LIFECYCLE,
+                "orphaned group core endpoint could not be verified dead; leaving it running"
+            );
+            return false;
         }
         match self
             .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)

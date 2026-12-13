@@ -171,6 +171,11 @@ pub struct Service {
     /// could still resurrect that artifact. Cleared only by a successful
     /// invalidation.
     judged_invalidation_error: StdMutex<Option<String>>,
+    /// Why clearing the durable user-stop marker failed at the last start,
+    /// when it did. Tracked apart from the judged-record invalidation
+    /// error: a surviving marker suppresses automatic recovery, so its
+    /// warning must outlive (and never overwrite) the record warning.
+    user_stop_marker_error: StdMutex<Option<String>>,
     /// Why the latest subscription refresh's restart onto the refreshed
     /// build failed, when it did. The refresh still commits and returns its
     /// snapshot; this keeps the failure observable in status until a later
@@ -296,6 +301,7 @@ impl Service {
             judged_pause_after_check: std::sync::Mutex::new(None),
             judged_recovery_error: StdMutex::new(None),
             judged_invalidation_error: StdMutex::new(None),
+            user_stop_marker_error: StdMutex::new(None),
             refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),

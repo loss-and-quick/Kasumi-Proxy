@@ -7098,6 +7098,36 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
     crate::lifecycle::write_judged_record(&*platform, &artifact)
         .await
         .unwrap();
+    // Without verifiable endpoint coordinates the surviving core is left
+    // alone: a missing local handle is not endpoint loss.
+    assert!(
+        !svc.recover_orphaned_group_session().await,
+        "no verifiable endpoint loss, no orphan reinstall"
+    );
+    assert_eq!(platform.start_count(), 0);
+    // Point the recorded runtime endpoint at a dead port (bind-then-drop):
+    // the refused probe verifies the loss, and recovery proceeds.
+    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let runtime_path = platform.paths.runtime_config(artifact.config.engine());
+    std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &runtime_path,
+        serde_json::json!({
+            "inbounds": [{
+                "tag": "api",
+                "listen": "127.0.0.1",
+                "port": dead_port,
+                "protocol": "dokodemo-door",
+                "settings": { "address": "127.0.0.1" }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
     assert!(
         svc.recover_orphaned_group_session().await,
         "the orphaned group session is recovered once via its judged record"
@@ -8282,7 +8312,7 @@ async fn start_marker_removal_failure_surfaces_and_the_next_start_retries() {
         .unwrap();
     assert!(svc.running_config.lock().unwrap().is_some());
     let slot = svc
-        .judged_invalidation_error
+        .user_stop_marker_error
         .lock()
         .unwrap()
         .clone()
@@ -8299,7 +8329,7 @@ async fn start_marker_removal_failure_surfaces_and_the_next_start_retries() {
     svc.dispatch(Command::Start { profile_id: None })
         .await
         .unwrap();
-    let slot = svc.judged_invalidation_error.lock().unwrap().clone();
+    let slot = svc.user_stop_marker_error.lock().unwrap().clone();
     assert!(
         slot.as_deref()
             .is_none_or(|s| !s.contains("user-stop marker removal failed")),

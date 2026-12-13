@@ -900,28 +900,39 @@ impl Service {
             self.note_data_path_started(built, root, control, groups);
             // The start landed: any recorded user-stop intent is spent. A
             // removal failure is not fatal to the start, but it is honest
-            // suppression state: surface it in status (not just the log)
-            // for as long as the marker survives, and let the next
-            // authorized start retry the removal.
-            match self
-                .platform
-                .remove_file(&self.platform.paths().user_stop_marker())
-                .await
+            // suppression state: surface it in its own status slot (never
+            // overwriting or cleared by the judged-record warning) for as
+            // long as the marker survives, and let the next authorized
+            // start retry the removal. The parent directory is synced after
+            // a successful unlink (and after NotFound, so a previously
+            // unsynced deletion is retried) — an unsynced deletion could
+            // resurrect the marker after a crash and suppress the next
+            // process's boot recovery.
+            let marker_path = self.platform.paths().user_stop_marker();
+            let removal = self.platform.remove_file(&marker_path).await;
+            let removal_failed = match &removal {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(format!("user-stop marker removal failed: {e}")),
+            };
+            let sync_failed = if removal_failed.is_none()
+                && let Some(parent) = marker_path.parent().filter(|p| !p.as_os_str().is_empty())
             {
-                Ok(()) => {
-                    let mut slot = self.judged_invalidation_error.lock().unwrap();
-                    if slot
-                        .as_deref()
-                        .is_some_and(|msg| msg.contains("user-stop marker removal failed"))
-                    {
-                        slot.take();
-                    }
+                match self.platform.sync_dir(parent).await {
+                    Ok(()) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(format!("user-stop marker removal failed: {e}")),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    let msg = format!("user-stop marker removal failed: {e}");
+            } else {
+                None
+            };
+            match removal_failed.or(sync_failed) {
+                Some(msg) => {
                     ks_warn!(SERVICE_AREA, "{msg}");
-                    *self.judged_invalidation_error.lock().unwrap() = Some(msg);
+                    *self.user_stop_marker_error.lock().unwrap() = Some(msg);
+                }
+                None => {
+                    self.user_stop_marker_error.lock().unwrap().take();
                 }
             }
             *self.starting_root.lock().await = None;
