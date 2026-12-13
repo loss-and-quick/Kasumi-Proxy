@@ -21,8 +21,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,18 @@ fn wait_for_traffic_marker(
         "timed out after {:?} waiting for marker '{}'. Last resp: {:?}, Last err: {:?}.\nLog tail:\n{}",
         timeout, expected_marker, last_response, last_error, tail
     );
+}
+
+/// Serializes the real-core tests that allocate inbound ports by probing
+/// and releasing them: two such tests running in parallel can be handed
+/// the same just-released port, and the second core then dies on bind.
+/// The lock is held for the whole test, core lifetime included.
+static INBOUND_PORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn inbound_port_test_guard() -> MutexGuard<'static, ()> {
+    INBOUND_PORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn allocate_kasumi_inbound_ports() -> (u16, u16, u16) {
@@ -869,6 +881,7 @@ fn test_emitted_config_burst_observatory_retained() {
 
 #[test]
 fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
+    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -958,6 +971,7 @@ fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
 
 #[test]
 fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
+    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1047,6 +1061,7 @@ fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
 
 #[test]
 fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_without_recursion() {
+    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1781,6 +1796,7 @@ fn no_cost_leastload_balancer_is_unchanged() {
 
 #[test]
 fn compiled_config_with_costs_accepted_by_pinned_xray() {
+    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core test",
