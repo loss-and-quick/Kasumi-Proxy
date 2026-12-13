@@ -146,6 +146,11 @@ pub struct Service {
     /// a test can commit in exactly that gap.
     #[cfg(test)]
     member_publish_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the other pauses: holds a member-switch
+    /// decision right after its snapshot read, inside the state-write
+    /// critical section, so a test can try to commit in that gap.
+    #[cfg(test)]
+    member_decision_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Test seam armed on this service only (see the watermark pause): holds
     /// a judged install at its revision guard so a test can commit an edit
     /// in the verdict→execution gap.
@@ -249,6 +254,8 @@ impl Service {
             run_generation_counter: AtomicU64::new(0),
             #[cfg(test)]
             member_publish_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            member_decision_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             watermark_pause: std::sync::Mutex::new(None),
             #[cfg(test)]

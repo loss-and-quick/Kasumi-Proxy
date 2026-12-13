@@ -1477,6 +1477,25 @@ impl Service {
             .map(|running| running.generation)
     }
 
+    /// Test seam: hold a member-switch decision right after its snapshot
+    /// read, inside the publication critical section, so a test can try to
+    /// commit a newer revision in exactly the gap the section must close.
+    #[cfg(test)]
+    async fn pause_after_decision_snapshot(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.member_decision_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
     /// Test seam: hold a member-switch application right after its RPCs
     /// returned, before the publication lock, so a test can commit a newer
     /// revision in exactly the gap the publication must validate against.
@@ -1499,11 +1518,14 @@ impl Service {
     /// Apply live member switches on the running core. The RPCs run under
     /// `member_switch_lock` alone — never under `state_write` or
     /// `reconcile_lock` — so writers keep committing while a switch is in
-    /// flight. Publication is the atomic counterpoint: under `state_write`
-    /// the saved revision is re-read and only then are outcomes stored, so
-    /// a newer commit either lands before publication (this attempt is
-    /// superseded and publishes no decision of its own) or after it (its
-    /// own reconciliation converges from the published state). Every plan
+    /// flight. Two short `state_write` sections bracket them: the decision
+    /// (latest-snapshot adoption, convergence planning, empty-plan return)
+    /// and the publication (revision re-read, then outcome store). No
+    /// commit can land inside either section, so a newer commit either
+    /// lands before a section (the attempt replans from it, or is
+    /// superseded at publication and publishes no decision of its own)
+    /// or after it (its own reconciliation converges from the published
+    /// state). Every plan
     /// also carries its run generation: an outcome decided against a
     /// replaced run publishes nothing into the replacement, whose startup
     /// proof already established its effective members. Returns whether
@@ -1522,54 +1544,64 @@ impl Service {
         let mut first_pass = true;
         loop {
             iterations += 1;
-            // Latest-snapshot adoption comes before any convergence or
-            // bookkeeping: this attempt may itself be the delayed tail of
-            // an older reconciliation, and replanning from its triggering
-            // snapshot could "converge" a desire the saved state no longer
-            // holds — clearing a real failure behind a false match. The
-            // saved document is the only desire source a stale call may
-            // act on; when it has moved on, this attempt replans
-            // exclusively from it (with no explicit selection of its own).
-            match crate::state::try_read_state_snapshot(&*self.platform).await {
-                Ok(Some(saved)) if saved.revision != revision => {
-                    revision = saved.revision;
-                    attempt_state = saved.state;
-                    explicit_group = None;
-                    plans = Vec::new();
-                    first_pass = true;
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => return changed,
-                Err(_) => return changed,
-            }
-            // Decide against the entries as they are now, not as they were
-            // when the triggering reconciliation ran: while this attempt
-            // waited for the control lock, another reconciliation may have
-            // converged the same desire, failed it, or replaced the whole
-            // baseline. Replanning here (the gate inside
-            // `member_switch_plans` decides convergence vs replay) keeps
-            // exactly one RPC per unpublished desire. Structural against
-            // the current baseline means the new run's own
-            // settle/reconcile owns what follows.
-            let stale_plans =
-                !plans.is_empty() && self.current_run_generation() != Some(plans[0].run_generation);
-            if first_pass || plans.is_empty() || stale_plans {
-                first_pass = false;
-                match self
-                    .converge_member_plans(&attempt_state, revision, explicit_group.as_deref())
-                    .await
-                {
-                    Some(new_plans) => plans = new_plans,
-                    None => return changed,
-                }
-                if plans.is_empty() {
-                    return changed;
-                }
-            }
-            // Capture the control client together with its run identity:
-            // after a replacement the plans' generation no longer matches
-            // and the loop replans instead of RPCing the wrong core.
+            // Decision phase, atomic under `state_write`: latest-snapshot
+            // adoption, convergence planning and the empty-plan return all
+            // happen inside one critical section, so no newer commit can
+            // land between the snapshot read and the decision it feeds. A
+            // delayed attempt therefore never replans from its triggering
+            // snapshot (which could "converge" a desire the saved state no
+            // longer holds and clear a real failure behind a false match),
+            // and a new selection's own reconciliation — which must commit
+            // under the same lock — cannot wedge itself between the read
+            // and the empty-plan return either. The RPCs below run after
+            // the section releases; publication re-acquires it to validate
+            // and store, exactly as before.
             let (generation, control) = {
+                let _write = self.state_write.lock().await;
+                match crate::state::try_read_state_snapshot(&*self.platform).await {
+                    Ok(Some(saved)) => {
+                        if saved.revision != revision {
+                            revision = saved.revision;
+                            attempt_state = saved.state;
+                            explicit_group = None;
+                            plans = Vec::new();
+                            first_pass = true;
+                        }
+                    }
+                    Ok(None) => return changed,
+                    Err(_) => return changed,
+                }
+                #[cfg(test)]
+                self.pause_after_decision_snapshot(revision).await;
+                // Decide against the entries as they are now, not as they
+                // were when the triggering reconciliation ran: while this
+                // attempt waited for the control lock, another
+                // reconciliation may have converged the same desire, failed
+                // it, or replaced the whole baseline. Replanning here (the
+                // gate inside `member_switch_plans` decides convergence vs
+                // replay) keeps exactly one RPC per unpublished desire.
+                // Structural against the current baseline means the new
+                // run's own settle/reconcile owns what follows. An empty
+                // plan set returns here, still inside the section.
+                let stale_plans = !plans.is_empty()
+                    && self.current_run_generation() != Some(plans[0].run_generation);
+                if first_pass || plans.is_empty() || stale_plans {
+                    first_pass = false;
+                    match self
+                        .converge_member_plans(&attempt_state, revision, explicit_group.as_deref())
+                        .await
+                    {
+                        Some(new_plans) => plans = new_plans,
+                        None => return changed,
+                    }
+                    if plans.is_empty() {
+                        return changed;
+                    }
+                }
+                // Capture the control client together with its run identity
+                // inside the same section: after a replacement the plans'
+                // generation no longer matches and the loop replans instead
+                // of RPCing the wrong core.
                 let running = self.running_config.lock().unwrap();
                 match running.as_ref() {
                     Some(running) => (running.generation, running.control.clone()),

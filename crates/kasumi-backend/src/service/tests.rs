@@ -2631,6 +2631,97 @@ async fn a_superseded_verified_rollback_keeps_its_failure_diagnostic() {
 }
 
 #[tokio::test]
+async fn a_commit_between_snapshot_read_and_convergence_cannot_wedge_a_stale_pass() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let older = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Publish a failed mismatch first: desired kb, effective ka, error.
+    platform.set_control_mode(crate::group_control::fake::Mode::RejectSelect);
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let failed = runtime_group(&svc, "pg1").await;
+    assert_eq!(failed.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(failed.effective_member_key.as_deref(), Some("ka"));
+    assert!(failed.effective_known && failed.error.is_some());
+    let selects_after_failure = xray_select_count(&platform);
+    platform.set_control_mode(crate::group_control::fake::Mode::Normal);
+    let failed_revision = older.revision + 1;
+
+    // A delayed ka-era reconciliation enters its decision phase, reads the
+    // latest snapshot (the kb failure's revision) and parks *inside* the
+    // state-write critical section, before convergence planning runs.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *svc.member_decision_pause.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+        revision: failed_revision,
+        reached,
+        release: release_rx,
+    });
+    let delayed_svc = svc.clone();
+    let delayed = tokio::spawn(async move {
+        Service::reconcile_committed(
+            &delayed_svc,
+            &crate::state::CommittedState {
+                revision: older.revision,
+                state: older.state,
+                origin: crate::state::CommitOrigin::UiMutation,
+                durability_warning: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("the delayed pass reaches its decision snapshot")
+        .unwrap();
+
+    // A new explicit selection tries to commit exactly in that gap. The
+    // decision section holds state_write, so the commit cannot land until
+    // the stale pass has finished deciding — it cannot wedge between the
+    // snapshot read and convergence.
+    let explicit_svc = svc.clone();
+    let explicit =
+        tokio::spawn(async move { select_group_member(&explicit_svc, "pg1", "kb").await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let saved = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.revision, failed_revision,
+        "the new commit is serialized behind the decision section"
+    );
+    let during = runtime_group(&svc, "pg1").await;
+    assert_eq!(during.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(during.effective_member_key.as_deref(), Some("ka"));
+    assert!(during.effective_known && during.error.is_some());
+    assert_eq!(xray_select_count(&platform), selects_after_failure);
+
+    drop(release);
+    explicit.await.unwrap().unwrap();
+    delayed.await.unwrap();
+
+    // The delayed pass decided empty from the latest snapshot and returned
+    // inside its section; the explicit selection then converged cleanly.
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(pg.effective_member_key.as_deref(), Some("kb"));
+    assert!(pg.effective_known && pg.error.is_none());
+    assert_eq!(
+        xray_select_count(&platform),
+        selects_after_failure + 1,
+        "exactly one RPC: the explicit retry"
+    );
+}
+
+#[tokio::test]
 async fn a_stale_committed_selection_does_not_switch_the_running_group() {
     let (platform, _d) = RecordingPlatform::new();
     seed_group_active(&platform).await;
