@@ -352,9 +352,10 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
   };
 }
 
-/** Parse the wire`s materialized Manual groups: desired beside proven-effective,
- *  with the failure that keeps them apart. Malformed entries are dropped — a
- *  status frame must never fail to parse over its group detail. */
+/** Parse the wire's materialized groups: desired beside proven-effective,
+ *  with the failure that keeps them apart and each member's core-reported
+ *  health. Malformed entries are dropped — a status frame must never fail
+ *  to parse over its group detail. */
 function parseProxyGroupRuntimeStatuses(value: unknown): ProxyGroupRuntimeStatus[] {
   if (!Array.isArray(value)) return [];
   const out: ProxyGroupRuntimeStatus[] = [];
@@ -369,6 +370,27 @@ function parseProxyGroupRuntimeStatuses(value: unknown): ProxyGroupRuntimeStatus
       effectiveMemberKey: typeof g.effectiveMemberKey === "string" ? g.effectiveMemberKey : null,
       effectiveKnown: g.effectiveKnown === true,
       error: typeof g.error === "string" ? g.error : null,
+      members: parseProxyGroupMemberHealthStatuses(g.members),
+      healthError: typeof g.healthError === "string" ? g.healthError : null,
+      stale: g.stale === true,
+    });
+  }
+  return out;
+}
+
+function parseProxyGroupMemberHealthStatuses(value: unknown): ProxyGroupRuntimeStatus["members"] {
+  if (!Array.isArray(value)) return [];
+  const out: NonNullable<ProxyGroupRuntimeStatus["members"]> = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    if (typeof m.memberKey !== "string") continue;
+    out.push({
+      memberKey: m.memberKey,
+      alive: typeof m.alive === "boolean" ? m.alive : null,
+      delayMs: typeof m.delayMs === "number" ? m.delayMs : null,
+      lastError: typeof m.lastError === "string" ? m.lastError : null,
+      stale: m.stale === true,
     });
   }
   return out;
