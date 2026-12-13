@@ -347,6 +347,15 @@ pub trait Platform: Send + Sync {
         None
     }
 
+    /// The typed root the recorded data path was started with, for a process
+    /// that did not start it. A proxy-group root names no profile, so
+    /// `running_profile_id` cannot express it; the typed projection is what
+    /// tells a later process the running core dials a group. `None` when the
+    /// record is absent or predates the projection. Default: no record.
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        None
+    }
+
     /// Probe installed cores and runtime features.
     async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities>;
 

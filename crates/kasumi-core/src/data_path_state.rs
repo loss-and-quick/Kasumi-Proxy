@@ -55,6 +55,13 @@ pub struct DataPathState {
     /// existed, which then says "unknown" rather than guessing the saved selection.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub profile_id: Option<String>,
+    /// The typed root the data path was started with. A proxy-group root names
+    /// no profile, so `profile_id` alone cannot tell a later process that the
+    /// running core dials a group (and that its control session, if any, is
+    /// another process's). Absent in documents written before the field
+    /// existed; those predate group roots, so `profile_id` was complete then.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub active_target: Option<crate::proxy_group::ActiveTarget>,
 }
 
 /// Which of a data path's tuns an external helper bridges.
@@ -117,6 +124,7 @@ impl Default for DataPathState {
             force_tun: false,
             started_at: None,
             profile_id: None,
+            active_target: None,
         }
     }
 }
@@ -207,6 +215,7 @@ mod tests {
             force_tun: true,
             started_at: Some(1_700_000_000),
             profile_id: Some("p1".into()),
+            active_target: Some(crate::proxy_group::ActiveTarget::Profile { id: "p1".into() }),
         }
     }
 
@@ -235,6 +244,34 @@ mod tests {
         v.as_object_mut().unwrap().remove("profile_id");
         let read = DataPathState::from_json(v.to_string().as_bytes()).unwrap();
         assert!(read.profile_id.is_none());
+    }
+
+    #[test]
+    fn a_group_root_round_trips_typed_without_a_profile() {
+        // A later process must tell a group root from "no profile": the
+        // typed projection carries it while profile_id stays empty.
+        let mut doc = sample();
+        doc.profile_id = None;
+        doc.active_target = Some(crate::proxy_group::ActiveTarget::proxy_group("pg1"));
+        let parsed = DataPathState::from_json(doc.to_json().as_bytes()).expect("round-trips");
+        assert_eq!(parsed.active_target, doc.active_target);
+        assert_eq!(parsed.profile_id, None);
+        // A plan for that root stamps the same projection into its record.
+        let plan = crate::data_path_plan::DataPathPlan::resolve(
+            CoreEngine::SingBox,
+            &crate::state::AdvancedSettings::default(),
+            crate::data_path_plan::HostTraits {
+                proxy_modes: true,
+                app_routing: crate::data_path_plan::AppRouting::PerProcess,
+            },
+        )
+        .for_root(crate::proxy_group::ActiveTarget::proxy_group("pg1"));
+        let recorded = plan.state(RunState::Connecting);
+        assert_eq!(
+            recorded.active_target,
+            Some(crate::proxy_group::ActiveTarget::proxy_group("pg1"))
+        );
+        assert_eq!(recorded.profile_id, None);
     }
 
     #[test]

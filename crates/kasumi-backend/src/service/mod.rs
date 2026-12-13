@@ -195,6 +195,27 @@ pub struct Service {
     /// The last validated shell projection, keyed by the exact document bytes
     /// it came from, so unchanged status ticks skip the full re-parse.
     shell_cache: Mutex<Option<CachedShell>>,
+    /// Proxy-group health collection and control-session recovery budget:
+    /// consecutive dead-endpoint polls and recovery attempts since the last
+    /// successful collection. Bounds session recovery so a core whose
+    /// endpoint never comes back is restarted a bounded number of times,
+    /// never in a loop.
+    group_health: StdMutex<GroupHealthRuntime>,
+}
+
+/// The bounded-recovery ledger for proxy-group control sessions.
+#[derive(Default)]
+pub(super) struct GroupHealthRuntime {
+    /// Consecutive health polls that found the endpoint not listening
+    /// while the core itself is up.
+    consecutive_dead_polls: u32,
+    /// Recovery restarts attempted since the last successful collection.
+    recovery_attempts_since_success: u32,
+    /// When the last recovery restart was attempted.
+    last_recovery_at: Option<std::time::Instant>,
+    /// The run generation the last recovery was attempted for (0 for a
+    /// cross-process orphan with no in-memory run).
+    last_recovery_generation: u64,
 }
 
 impl Service {
@@ -270,6 +291,7 @@ impl Service {
             startup_selection_timeout: std::time::Duration::from_secs(10),
             startup_proof_pending: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
+            group_health: StdMutex::new(GroupHealthRuntime::default()),
         })
     }
 

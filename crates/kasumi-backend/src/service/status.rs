@@ -7,13 +7,31 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use kasumi_core::contract::{
-    ConnectionProbe, FetchMode, ProxyGroupRuntimeStatus, PushFrame, RunState, ServiceStatus,
+    ConnectionProbe, FetchMode, ProxyGroupMemberHealthStatus, ProxyGroupRuntimeStatus, PushFrame,
+    RunState, ServiceStatus,
 };
 use kasumi_core::proxy_group::ProxyGroupMode;
 use kasumi_core::state::{DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
 
+use crate::group_control::ProxyGroupControl;
 use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
 use kasumi_log::{Area, ks_debug, ks_warn};
+
+/// How often the watchdog collects proxy-group health from the running
+/// core. One bounded collection per tick at most, on the existing watchdog
+/// task — health polling owns no lifecycle of its own.
+pub(super) const GROUP_HEALTH_INTERVAL: Duration = Duration::from_secs(10);
+/// A health collection older than this is stale in status: three missed
+/// polls mean the verdicts may no longer describe the core.
+pub(super) const GROUP_HEALTH_STALE_MS: u64 = 30_000;
+/// Consecutive polls that find the control endpoint not listening (while
+/// the core itself is up) before the session counts as lost. A single
+/// refusal, and every timeout, stays a health error only.
+const GROUP_HEALTH_DEAD_POLLS: u32 = 3;
+/// Minimum spacing between control-session recovery restarts.
+const GROUP_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Recovery restarts allowed between successful health collections.
+const GROUP_RECOVERY_MAX_ATTEMPTS: u32 = 2;
 
 const PLATFORM_AREA: Area = Area::new("kasumi::platform");
 const STATE_AREA: Area = Area::new("kasumi::state");
@@ -236,10 +254,6 @@ impl Service {
         })
     }
 
-    /// The running core's materialized Manual groups as the wire status
-    /// carries them: desired beside proven-effective, with the failure
-    /// that keeps them apart. Empty while nothing runs — a stopped group's
-    /// desire lives in saved state alone and nothing is effective.
     pub(super) fn proxy_group_statuses(
         &self,
         core_live: bool,
@@ -262,22 +276,567 @@ impl Service {
         {
             return Vec::new();
         }
+        let now_ms = crate::updater::now_ms() as u64;
         running
             .groups
             .iter()
-            .map(|group| ProxyGroupRuntimeStatus {
-                group_id: group.group_id.clone(),
-                mode: ProxyGroupMode::Manual,
-                desired_member_key: group.desired_member_key.clone(),
-                effective_member_key: if group.effective_known {
-                    group.effective_member_key.clone()
-                } else {
-                    None
-                },
-                effective_known: group.effective_known,
-                error: group.error.clone(),
+            .map(|group| {
+                let stale = group
+                    .health_checked_at_ms
+                    .is_none_or(|checked| now_ms.saturating_sub(checked) > GROUP_HEALTH_STALE_MS);
+                let manual = group.mode == ProxyGroupMode::Manual;
+                ProxyGroupRuntimeStatus {
+                    group_id: group.group_id.clone(),
+                    mode: group.mode,
+                    // An Auto group has no desired member, by definition.
+                    desired_member_key: if manual {
+                        group.desired_member_key.clone()
+                    } else {
+                        None
+                    },
+                    effective_member_key: if group.effective_known {
+                        group.effective_member_key.clone()
+                    } else {
+                        None
+                    },
+                    effective_known: group.effective_known,
+                    error: group.error.clone(),
+                    members: group
+                        .members
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (key, _tag))| {
+                            let health = group.health.get(index);
+                            ProxyGroupMemberHealthStatus {
+                                member_key: key.clone(),
+                                alive: health.and_then(|h| h.alive),
+                                delay_ms: health.and_then(|h| h.delay_ms),
+                                last_error: health.and_then(|h| h.last_error.clone()),
+                                stale,
+                            }
+                        })
+                        .collect(),
+                    health_error: group.health_error.clone(),
+                    stale,
+                }
             })
             .collect()
+    }
+
+    /// Whether the running baseline materialized any group whose health
+    /// is worth collecting, with the run's generation.
+    pub(super) fn group_health_generation(&self) -> Option<u64> {
+        let running = self.running_config.lock().unwrap();
+        let running = running.as_ref()?;
+        (!running.groups.is_empty()).then_some(running.generation)
+    }
+
+    /// Collect one round of core-reported group health into the running
+    /// baseline. Observation only: this never selects a Manual member,
+    /// never writes saved state and never restarts the core by itself —
+    /// the one exception is bounded control-session recovery when the
+    /// endpoint is verifiably gone while the core is up (see
+    /// [`Self::recover_control_session`]). Runs outside every lifecycle
+    /// and state lock; the outcome publishes only into the run the
+    /// collection started against, so a replacement run's state is never
+    /// overwritten by a stale answer. Returns whether published status
+    /// changed, so the caller emits on real changes only.
+    pub(super) async fn poll_group_health(&self) -> bool {
+        if self.startup_proof_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let (generation, control) = {
+            let running = self.running_config.lock().unwrap();
+            let Some(running) = running.as_ref() else {
+                return false;
+            };
+            if running.groups.is_empty() {
+                return false;
+            }
+            (running.generation, running.control.clone())
+        };
+        let Some(control) = control else {
+            // Materialized groups without a control session is a lost
+            // session by construction: count it like a dead endpoint.
+            return self.note_dead_poll(generation).await;
+        };
+        let collected = tokio::time::timeout(Duration::from_secs(8), control.health()).await;
+        match collected {
+            Ok(Ok(health)) => match self.publish_group_health(generation, &health) {
+                Some(changed) => {
+                    // A collection that actually landed in this run re-arms
+                    // the recovery budget; a superseded run's late answer
+                    // must not reset the replacement run's ledger.
+                    let mut runtime = self.group_health.lock().unwrap();
+                    runtime.consecutive_dead_polls = 0;
+                    runtime.recovery_attempts_since_success = 0;
+                    changed
+                }
+                None => false,
+            },
+            Ok(Err(e)) => self.note_poll_failure(generation, &control, e).await,
+            Err(_) => {
+                self.note_poll_failure(generation, &control, "health collection timed out".into())
+                    .await
+            }
+        }
+    }
+
+    /// Publish one successful collection into the run it was collected
+    /// from. A Manual group's effective member is switch-owned and never
+    /// touched here; an Auto group's effective member is the core's own
+    /// reported choice (its `now`, else the lowest-delay alive member in
+    /// the core's own verdicts).
+    fn publish_group_health(
+        &self,
+        generation: u64,
+        health: &crate::group_control::ControlHealth,
+    ) -> Option<bool> {
+        let now_ms = crate::updater::now_ms() as u64;
+        let mut running = self.running_config.lock().unwrap();
+        let running = running.as_mut()?;
+        if running.generation != generation {
+            return None;
+        }
+        let mut changed = false;
+        for entry in &mut running.groups {
+            let new_health: Vec<super::lifecycle::LiveMemberHealth> = entry
+                .members
+                .iter()
+                .map(|(_, tag)| match health.members.get(tag) {
+                    Some(obs) => super::lifecycle::LiveMemberHealth {
+                        alive: obs.alive,
+                        delay_ms: obs.delay_ms,
+                        last_error: obs.last_error.clone(),
+                    },
+                    None => super::lifecycle::LiveMemberHealth::default(),
+                })
+                .collect();
+            if entry.health != new_health {
+                entry.health = new_health;
+                changed = true;
+            }
+            if entry.health_checked_at_ms != Some(now_ms) {
+                entry.health_checked_at_ms = Some(now_ms);
+                changed = true;
+            }
+            if entry.health_error.is_some() {
+                entry.health_error = None;
+                changed = true;
+            }
+            if entry.mode == ProxyGroupMode::AutoLatency {
+                let effective = match health.current.get(&entry.config_tag) {
+                    Some(tag) => entry.key_for_tag(tag).map(str::to_string),
+                    None => entry
+                        .members
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| {
+                            entry
+                                .health
+                                .get(*index)
+                                .and_then(|h| h.alive)
+                                .unwrap_or(false)
+                        })
+                        .min_by_key(|(index, _)| {
+                            entry
+                                .health
+                                .get(*index)
+                                .and_then(|h| h.delay_ms)
+                                .unwrap_or(u64::MAX)
+                        })
+                        .map(|(_, (key, _))| key.clone()),
+                };
+                let known = effective.is_some();
+                if entry.effective_member_key != effective || entry.effective_known != known {
+                    entry.effective_member_key = effective;
+                    entry.effective_known = known;
+                    changed = true;
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    /// Record a failed collection: the failure becomes each group's
+    /// health error (member verdicts keep their last values and go stale
+    /// by age). Only an endpoint that is verifiably not listening while
+    /// the core itself is up counts toward session-loss recovery; a
+    /// timeout or a refusal from a still-listening endpoint never does.
+    async fn note_poll_failure(
+        &self,
+        generation: u64,
+        control: &crate::group_control::RunningControl,
+        error: String,
+    ) -> bool {
+        let message: String = error.chars().take(160).collect();
+        let changed = {
+            let mut running = self.running_config.lock().unwrap();
+            let Some(running) = running.as_mut() else {
+                return false;
+            };
+            if running.generation != generation {
+                return false;
+            }
+            let mut changed = false;
+            for entry in &mut running.groups {
+                if entry.health_error.as_deref() != Some(message.as_str()) {
+                    entry.health_error = Some(message.clone());
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if self.endpoint_listening(control).await {
+            self.group_health.lock().unwrap().consecutive_dead_polls = 0;
+            return changed;
+        }
+        // Not listening: session loss only if the core itself is still up.
+        // A dead core is the watchdog reap's business, not recovery's.
+        if !self.data_path_up().await {
+            self.group_health.lock().unwrap().consecutive_dead_polls = 0;
+            return changed;
+        }
+        self.note_dead_poll(generation).await || changed
+    }
+
+    /// Count one dead-endpoint poll for `generation` and, at the bound,
+    /// run the bounded recovery. Returns whether anything changed.
+    async fn note_dead_poll(&self, generation: u64) -> bool {
+        // A failure collected against a superseded run counts for nothing:
+        // the replacement run's session may be perfectly healthy.
+        let current = self
+            .running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.generation);
+        if current != Some(generation) {
+            return false;
+        }
+        let dead = {
+            let mut runtime = self.group_health.lock().unwrap();
+            runtime.consecutive_dead_polls = runtime.consecutive_dead_polls.saturating_add(1);
+            runtime.consecutive_dead_polls
+        };
+        if dead >= GROUP_HEALTH_DEAD_POLLS {
+            self.recover_control_session(generation).await;
+        }
+        false
+    }
+
+    /// Whether the run's own control endpoint accepts a TCP connection.
+    /// Connects only to the endpoint this run materialized — a refused
+    /// connection proves the listener is gone, a timeout proves nothing.
+    async fn endpoint_listening(&self, control: &crate::group_control::RunningControl) -> bool {
+        let addr = control.endpoint_addr();
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Whether a recovery restart may be attempted for `generation`
+    /// inside the budget, marking the attempt when it may.
+    fn claim_recovery_budget(&self, generation: u64) -> bool {
+        let mut runtime = self.group_health.lock().unwrap();
+        if runtime.recovery_attempts_since_success >= GROUP_RECOVERY_MAX_ATTEMPTS {
+            return false;
+        }
+        if runtime.last_recovery_generation == generation
+            && runtime
+                .last_recovery_at
+                .is_some_and(|at| at.elapsed() < GROUP_RECOVERY_COOLDOWN)
+        {
+            return false;
+        }
+        runtime.recovery_attempts_since_success += 1;
+        runtime.last_recovery_at = Some(Instant::now());
+        runtime.last_recovery_generation = generation;
+        runtime.consecutive_dead_polls = 0;
+        true
+    }
+
+    /// Bounded recovery for a lost control session of run `generation`:
+    /// the endpoint is gone while the core is up. Recovery goes through
+    /// the lifecycle serializer (the one lifecycle owner) and restarts
+    /// the current running baseline with a freshly materialized endpoint
+    /// — never a connection to the unverified stale port, never a new
+    /// build from saved state. A judged record on file owns the next
+    /// start instead: deferred or user-invalidated records suppress
+    /// recovery outright, any other record recovers through the judged
+    /// path. A user Stop suppresses it by construction: the run this was
+    /// decided against no longer exists.
+    pub(super) async fn recover_control_session(&self, generation: u64) -> bool {
+        if self.startup_proof_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !self.claim_recovery_budget(generation) {
+            return false;
+        }
+        let _serialize = self.serialize.lock().await;
+        // Re-verify under the serializer: the run, its liveness and the
+        // absence of a proof in flight must all still hold.
+        if self.startup_proof_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let running = self.running_config.lock().unwrap().clone();
+        let Some(running) = running else {
+            return false;
+        };
+        if running.generation != generation || running.groups.is_empty() {
+            return false;
+        }
+        if !self.data_path_up().await {
+            return false;
+        }
+        match crate::lifecycle::read_judged_record(&*self.platform).await {
+            Ok(Some(record)) if record.invalidated || record.deferred_ports => {
+                ks_debug!(
+                    crate::targets::LIFECYCLE,
+                    "control-session recovery suppressed by a judged record decision"
+                );
+                return false;
+            }
+            Ok(Some(_)) => {
+                return match self.recover_judged_refresh().await {
+                    Ok(_) => true,
+                    Err(e) => {
+                        ks_warn!(
+                            crate::targets::SERVICE,
+                            "control-session recovery via the judged artifact failed: {e}"
+                        );
+                        false
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "control-session recovery refused: the judged record cannot be read: {e}"
+                );
+                return false;
+            }
+        }
+        // No judged record: restart the exact running baseline (its own
+        // config and root) with a fresh endpoint. The projections are the
+        // running entries' own key/tag mapping — nothing is re-read from
+        // saved state, so a pending edit cannot ride this restart in.
+        let engine = running.config.engine();
+        let manual_groups: Vec<crate::group_control::ManualGroupControl> = running
+            .groups
+            .iter()
+            .filter(|entry| entry.mode == ProxyGroupMode::Manual)
+            .map(|entry| {
+                let desired_key = entry.desired_member_key.clone().unwrap_or_else(|| {
+                    entry
+                        .members
+                        .first()
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_default()
+                });
+                crate::group_control::ManualGroupControl {
+                    group_id: entry.group_id.clone(),
+                    name: entry.name.clone(),
+                    config_tag: entry.config_tag.clone(),
+                    desired_member_tag: entry
+                        .tag_for_key(&desired_key)
+                        .unwrap_or_default()
+                        .to_string(),
+                    member_tags: entry.members.iter().map(|(_, tag)| tag.clone()).collect(),
+                    desired_member_key: Some(desired_key),
+                    members: entry
+                        .members
+                        .iter()
+                        .map(
+                            |(key, tag)| crate::group_control::ManualGroupMemberControl {
+                                key: key.clone(),
+                                tag: tag.clone(),
+                                profile_id: entry
+                                    .launch_members
+                                    .iter()
+                                    .find(|(k, _)| k == key)
+                                    .map(|(_, p)| p.clone())
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .collect(),
+                }
+            })
+            .collect();
+        let health_groups: Vec<crate::group_control::GroupHealthControl> = running
+            .groups
+            .iter()
+            .map(|entry| crate::group_control::GroupHealthControl {
+                group_id: entry.group_id.clone(),
+                name: entry.name.clone(),
+                config_tag: entry.config_tag.clone(),
+                mode: entry.mode,
+                members: entry
+                    .members
+                    .iter()
+                    .map(
+                        |(key, tag)| crate::group_control::ManualGroupMemberControl {
+                            key: key.clone(),
+                            tag: tag.clone(),
+                            profile_id: entry
+                                .launch_members
+                                .iter()
+                                .find(|(k, _)| k == key)
+                                .map(|(_, p)| p.clone())
+                                .unwrap_or_default(),
+                        },
+                    )
+                    .collect(),
+            })
+            .collect();
+        let runtime_path = self.platform.paths().runtime_config(engine);
+        let reserved_ports = [
+            running.config.plan.ports.socks,
+            running.config.plan.ports.http,
+            running.config.plan.ports.force,
+            running.config.plan.ports.pac,
+        ];
+        let materialized = match crate::group_control::materialize_launch(
+            engine,
+            &running.config.config,
+            &manual_groups,
+            &health_groups,
+            &runtime_path,
+            &reserved_ports,
+        )
+        .await
+        {
+            Ok(materialized) => materialized,
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "control-session recovery could not re-materialize the endpoint: {e}"
+                );
+                return false;
+            }
+        };
+        match self
+            .bring_up(
+                running.config.clone(),
+                running.root.clone(),
+                "restart",
+                materialized,
+            )
+            .await
+        {
+            Ok(_) => {
+                self.settle_pending_restart().await;
+                true
+            }
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "control-session recovery restart of the running baseline failed: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// The typed running root recorded cross-process, when this process
+    /// has no baseline for the run but a core is up dialing a group: its
+    /// control session belongs to the process that started it (or to no
+    /// one), so group supervision here has no verified session.
+    pub(super) async fn orphaned_group_root(
+        &self,
+    ) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        if self.running_config.lock().unwrap().is_some() {
+            return None;
+        }
+        let root = self.platform.running_root().await?;
+        root.is_group().then_some(root)
+    }
+
+    /// Bounded recovery for a cross-process orphaned group core (see
+    /// [`Self::orphaned_group_root`]): judged policy first (a deferred or
+    /// invalidated record suppresses), otherwise install the judged
+    /// artifact for the recorded root built from the saved state at its
+    /// current revision — the recorded root, never the saved selection if
+    /// it has since moved. Budgeted like in-process recovery.
+    pub(super) async fn recover_orphaned_group_session(&self) -> bool {
+        if self.startup_proof_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !self.claim_recovery_budget(0) {
+            return false;
+        }
+        let _serialize = self.serialize.lock().await;
+        let Some(root) = self.orphaned_group_root().await else {
+            return false;
+        };
+        if !self.data_path_up().await {
+            return false;
+        }
+        match crate::lifecycle::read_judged_record(&*self.platform).await {
+            Ok(Some(record)) if record.invalidated || record.deferred_ports => {
+                return false;
+            }
+            Ok(Some(_)) => {
+                return match self.recover_judged_refresh().await {
+                    Ok(_) => true,
+                    Err(e) => {
+                        ks_warn!(
+                            crate::targets::SERVICE,
+                            "orphaned group recovery via the judged artifact failed: {e}"
+                        );
+                        false
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "orphaned group recovery refused: the judged record cannot be read: {e}"
+                );
+                return false;
+            }
+        }
+        let snapshot = {
+            let _write = self.state_write.lock().await;
+            match crate::state::try_read_state_snapshot(&*self.platform).await {
+                Ok(Some(snapshot)) => snapshot,
+                _ => return false,
+            }
+        };
+        let artifact = match crate::lifecycle::build_judged_artifact(
+            &*self.platform,
+            &snapshot.state,
+            root,
+            snapshot.revision,
+        )
+        .await
+        {
+            Ok(artifact) => artifact,
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "orphaned group recovery could not build the recorded root: {e}"
+                );
+                return false;
+            }
+        };
+        match self.install_judged_artifact(&artifact).await {
+            Ok(()) => true,
+            Err(e) => {
+                ks_warn!(
+                    crate::targets::SERVICE,
+                    "orphaned group recovery install failed: {e}"
+                );
+                false
+            }
+        }
     }
 
     pub(super) async fn emit_status(&self) {

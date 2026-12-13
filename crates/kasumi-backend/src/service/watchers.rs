@@ -21,7 +21,7 @@ use crate::{asset_update, sub_update, updater};
 
 use super::Service;
 use super::lifecycle::{JudgedRecovery, LifecycleCmd};
-use super::status::{Connectivity, ProbeOrigin};
+use super::status::{Connectivity, GROUP_HEALTH_INTERVAL, ProbeOrigin};
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a healthy connection is re-checked over the network. The local
@@ -418,6 +418,8 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut last_probe = None;
+            let mut last_group_poll: Option<Instant> = None;
+            let mut group_poll_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut last_offload_bypass = false;
             // One warn per outage, not one per tick: a corrupt document would otherwise
             // repeat the same line every 5 s for as long as it stays broken.
@@ -442,6 +444,33 @@ impl Service {
                         this.emit_status().await;
                     }
                     continue;
+                }
+                // Proxy-group health rides this same watchdog on its own
+                // bounded cadence, independent of the connectivity-check
+                // setting below: one collection task in flight at a time,
+                // its result published into the run it started against. A
+                // core this process did not start (no baseline) dialing a
+                // recorded group has no verified control session here, so
+                // the bounded orphan recovery gets the same cadence.
+                let group_due = last_group_poll
+                    .is_none_or(|t: Instant| t.elapsed() >= GROUP_HEALTH_INTERVAL)
+                    && group_poll_handle.as_ref().is_none_or(|h| h.is_finished());
+                if group_due && this.group_health_generation().is_some() {
+                    last_group_poll = Some(Instant::now());
+                    let poll = Arc::clone(&this);
+                    group_poll_handle = Some(tokio::spawn(async move {
+                        if poll.poll_group_health().await {
+                            poll.emit_status().await;
+                        }
+                    }));
+                } else if group_due && this.orphaned_group_root().await.is_some() {
+                    last_group_poll = Some(Instant::now());
+                    let recover = Arc::clone(&this);
+                    group_poll_handle = Some(tokio::spawn(async move {
+                        if recover.recover_orphaned_group_session().await {
+                            recover.emit_status().await;
+                        }
+                    }));
                 }
                 // Process is up: probe end-to-end connectivity (outside the lifecycle
                 // lock — it can take seconds) and re-emit only when the verdict changes.

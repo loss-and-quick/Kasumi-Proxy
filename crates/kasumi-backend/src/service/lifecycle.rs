@@ -58,15 +58,27 @@ pub(super) struct RunningPath {
     pub generation: u64,
 }
 
-/// One materialized Manual group's live selection state for a run: the
+/// One member's health verdict as the running core last reported it,
+/// beside its stable key. Observation only — health never selects.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct LiveMemberHealth {
+    pub alive: Option<bool>,
+    pub delay_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// One materialized group's live state for a run: for a Manual group, the
 /// committed desire last reconciled, the member last verified effective
-/// in the running core, and the failure that keeps them apart. Keys are
-/// stable member keys; tags are the running config's own names. In-memory
-/// only — a restart re-proves the effective member at startup instead of
-/// trusting a previous process's word for it.
+/// in the running core, and the failure that keeps them apart; for an
+/// Auto group, the core's own effective choice as last collected. Both
+/// carry per-member health verdicts from the core's probe surface. Keys
+/// are stable member keys; tags are the running config's own names.
+/// In-memory only — a restart re-proves the effective member at startup
+/// instead of trusting a previous process's word for it.
 #[derive(Debug, Clone)]
 pub(super) struct LiveGroupState {
     pub group_id: String,
+    pub mode: kasumi_core::proxy_group::ProxyGroupMode,
     /// The group's name at launch.
     pub name: String,
     /// Launch-time key -> profile resolution, in launch member order.
@@ -100,6 +112,13 @@ pub(super) struct LiveGroupState {
     /// The next convergence may re-attempt the current desire once — that
     /// completes the interrupted attempt, it does not replay a failure.
     pub superseded: bool,
+    /// Per-member health in launch member order, as last collected.
+    /// Unknown (all `None`) until the first successful collection.
+    pub health: Vec<LiveMemberHealth>,
+    /// When the last successful health collection landed (epoch ms).
+    pub health_checked_at_ms: Option<u64>,
+    /// Why the latest health collection failed, when it did.
+    pub health_error: Option<String>,
 }
 
 /// Whether a freshly compiled group diverged structurally from the launch
@@ -123,8 +142,6 @@ fn group_structurally_diverged(
 }
 
 impl LiveGroupState {
-    /// The entry a successful startup proof publishes: desired and
-    /// effective are the proven launch selection, known by construction.
     fn from_launch(group: &crate::group_control::ManualGroupControl, revision: u64) -> Self {
         let desired_member_key = group.desired_member_key.clone().or_else(|| {
             group
@@ -135,6 +152,7 @@ impl LiveGroupState {
         });
         Self {
             group_id: group.group_id.clone(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
             name: group.name.clone(),
             launch_members: group
                 .members
@@ -156,17 +174,60 @@ impl LiveGroupState {
             // this desire, so it counts as the last published attempt.
             last_attempted_member_key: desired_member_key,
             superseded: false,
+            health: group
+                .members
+                .iter()
+                .map(|_| LiveMemberHealth::default())
+                .collect(),
+            health_checked_at_ms: None,
+            health_error: None,
         }
     }
 
-    fn tag_for_key(&self, key: &str) -> Option<&str> {
+    /// The entry an Auto group's launch publishes: no desire exists, and
+    /// the effective member is unknown until the first health collection
+    /// reports the core's own choice.
+    fn from_health_launch(group: &crate::group_control::GroupHealthControl, revision: u64) -> Self {
+        Self {
+            group_id: group.group_id.clone(),
+            mode: group.mode,
+            name: group.name.clone(),
+            launch_members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.profile_id.clone()))
+                .collect(),
+            config_tag: group.config_tag.clone(),
+            members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.tag.clone()))
+                .collect(),
+            effective_member_key: None,
+            desired_member_key: None,
+            effective_known: false,
+            error: None,
+            revision,
+            last_attempted_member_key: None,
+            superseded: false,
+            health: group
+                .members
+                .iter()
+                .map(|_| LiveMemberHealth::default())
+                .collect(),
+            health_checked_at_ms: None,
+            health_error: None,
+        }
+    }
+
+    pub(super) fn tag_for_key(&self, key: &str) -> Option<&str> {
         self.members
             .iter()
             .find(|(member_key, _)| member_key == key)
             .map(|(_, tag)| tag.as_str())
     }
 
-    fn key_for_tag(&self, tag: &str) -> Option<&str> {
+    pub(super) fn key_for_tag(&self, tag: &str) -> Option<&str> {
         self.members
             .iter()
             .find(|(_, member_tag)| member_tag == tag)
@@ -361,7 +422,7 @@ impl Service {
                 // install happens inside bring_up only after the old core
                 // stopped, so a failed stop never leaves a new config beside
                 // the still-running old core.
-                let (built, root, control_groups) =
+                let (built, root, control_groups, health_groups) =
                     build_launch_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
                         .await?;
                 ks_info!(
@@ -388,6 +449,7 @@ impl Service {
                     built.engine(),
                     &built.config,
                     &control_groups,
+                    &health_groups,
                     &runtime_path,
                     &reserved_ports,
                 )
@@ -494,7 +556,7 @@ impl Service {
     /// down instead of leaving its own chosen member effective. Returns
     /// whether the OS proxy apply landed; publishing the baseline happens
     /// under the OS-proxy lock either way, as before.
-    async fn bring_up(
+    pub(super) async fn bring_up(
         &self,
         built: CoreConfig,
         root: ActiveTarget,
@@ -504,7 +566,11 @@ impl Service {
         let (launch_config, control) = match launch {
             Some(materialized) => (
                 Some(materialized.config),
-                Some((materialized.control, materialized.groups)),
+                Some((
+                    materialized.control,
+                    materialized.groups,
+                    materialized.health_groups,
+                )),
             ),
             None => (None, None),
         };
@@ -572,7 +638,7 @@ impl Service {
         // core starts from it via the plan, and it is removed when this
         // run ends, fails, or is replaced.
         let mut launch_plan = built.plan.clone();
-        if let (Some(config), Some((running_control, _))) = (&launch_config, &control) {
+        if let (Some(config), Some((running_control, ..))) = (&launch_config, &control) {
             let text = serde_json::to_string_pretty(config).map_err(|e| err(e.to_string()))?;
             let runtime_path = running_control.runtime_path().to_path_buf();
             // `run_dir` exists on every real shell (boot init creates it);
@@ -648,7 +714,7 @@ impl Service {
         // else in bring_up. The proof gate was raised before the platform
         // start; it releases only after proof + verdict reset on success,
         // or after a confirmed teardown on failure.
-        if let Some((running_control, groups)) = &control {
+        if let Some((running_control, groups, _)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
             // window, so the secret's permissions are owner-only for the
@@ -724,15 +790,23 @@ impl Service {
             // probe starting during the wait must attribute to the group
             // actually running, not fall back to a saved profile.
             let (control, groups) = match control {
-                Some((control, groups)) => {
+                Some((control, manual_groups, health_groups)) => {
                     let revision = self.last_reconciled_revision.load(Ordering::SeqCst);
-                    (
-                        Some(std::sync::Arc::new(control)),
-                        groups
-                            .iter()
-                            .map(|group| LiveGroupState::from_launch(group, revision))
-                            .collect(),
-                    )
+                    let mut entries: Vec<LiveGroupState> = manual_groups
+                        .iter()
+                        .map(|group| LiveGroupState::from_launch(group, revision))
+                        .collect();
+                    // Auto groups publish health entries beside the proven
+                    // Manual ones; a Manual group already in the list keeps
+                    // its switch-managed entry.
+                    for group in &health_groups {
+                        if group.mode == kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+                            && !entries.iter().any(|e| e.group_id == group.group_id)
+                        {
+                            entries.push(LiveGroupState::from_health_launch(group, revision));
+                        }
+                    }
+                    (Some(std::sync::Arc::new(control)), entries)
                 }
                 None => (None, Vec::new()),
             };
@@ -856,6 +930,7 @@ impl Service {
             artifact.config.engine(),
             &artifact.config.config,
             &artifact.control_groups,
+            &artifact.health_groups,
             &runtime_path,
             &reserved_ports,
         )
@@ -1037,7 +1112,7 @@ impl Service {
         Ok(JudgedRecovery::Installed)
     }
 
-    async fn data_path_up(&self) -> bool {
+    pub(super) async fn data_path_up(&self) -> bool {
         self.platform
             .service_state()
             .await
@@ -1113,7 +1188,7 @@ impl Service {
     /// Re-diff the fresh baseline against the saved state. The start built its
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
-    async fn settle_pending_restart(&self) {
+    pub(super) async fn settle_pending_restart(&self) {
         // The reconcile lock is taken before `state_write`, matching the
         // order the apply path below it uses, so deciding one generation
         // stays atomic without inverting lock order anywhere. Both locks
@@ -1303,10 +1378,14 @@ impl Service {
         let (member_switches, member_state_changed) = if !running.groups.is_empty() {
             match kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root) {
                 Ok(Some(plan)) => {
+                    // Structural divergence is a Manual live-switch boundary;
+                    // an Auto entry carries no selection to switch, so its
+                    // rename/remap does not demand a restart here.
                     diverged = running.groups.iter().any(|entry| {
-                        plan.groups
-                            .by_id(&entry.group_id)
-                            .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+                        entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                            && plan.groups.by_id(&entry.group_id).is_some_and(|compiled| {
+                                group_structurally_diverged(compiled, entry)
+                            })
                     });
                     self.member_switch_plans(
                         &plan,
@@ -1363,19 +1442,18 @@ impl Service {
         }
     }
 
-    /// Whether any tracked group is in a state a member-switch apply
-    /// should look at: superseded (its last attempt never published a
-    /// verified outcome), unknown, or desired != effective. Cheap lock-only
-    /// check so reconciles with nothing to converge skip the apply path.
     pub(super) fn member_attention_needed(&self) -> bool {
         let running = self.running_config.lock().unwrap();
         let Some(running) = running.as_ref() else {
             return false;
         };
+        // Only Manual entries converge by switching; an Auto entry's
+        // unknown effective member is health knowledge, not switch work.
         running.groups.iter().any(|entry| {
-            entry.superseded
-                || !entry.effective_known
-                || entry.effective_member_key != entry.desired_member_key
+            entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                && (entry.superseded
+                    || !entry.effective_known
+                    || entry.effective_member_key != entry.desired_member_key)
         })
     }
 
@@ -1546,9 +1624,11 @@ impl Service {
         let plan = kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root)
             .ok()??;
         if running.groups.iter().any(|entry| {
-            plan.groups
-                .by_id(&entry.group_id)
-                .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+            entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                && plan
+                    .groups
+                    .by_id(&entry.group_id)
+                    .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
         }) {
             return None;
         }

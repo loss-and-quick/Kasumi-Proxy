@@ -52,6 +52,9 @@ struct RecordingPlatform {
     core_dead: AtomicBool,
     /// The profile the recorded data path names, as a fresh process would read it.
     recorded_profile: StdMutex<Option<String>>,
+    /// The typed root the recorded data path names, as a fresh process
+    /// would read it cross-process.
+    recorded_root: StdMutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
     /// When set, `start_data_path` fails with this typed cause instead of starting.
     start_state_error: StdMutex<Option<kasumi_core::state::StateReadError>>,
     /// When set, `set_os_proxy` fails after recording the attempt.
@@ -128,8 +131,10 @@ impl RecordingPlatform {
                 };
                 let mut selectors = std::collections::HashMap::new();
                 for outbound in outbounds {
-                    if outbound.get("type").and_then(|t| t.as_str()) == Some("selector")
-                        && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
+                    if matches!(
+                        outbound.get("type").and_then(|t| t.as_str()),
+                        Some("selector") | Some("urltest")
+                    ) && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
                         && let Some(members) = outbound.get("outbounds").and_then(|m| m.as_array())
                     {
                         selectors.insert(
@@ -223,6 +228,7 @@ impl RecordingPlatform {
                 fail_stop: AtomicBool::new(false),
                 fail_finalize_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
+                recorded_root: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
                 start_state_error: StdMutex::new(None),
                 fail_os_proxy: AtomicBool::new(false),
@@ -368,6 +374,7 @@ impl Platform for RecordingPlatform {
             return Err(anyhow::anyhow!("config missing: {}", cfg_path.display()));
         }
         self.running.store(true, Ordering::SeqCst);
+        *self.recorded_root.lock().unwrap() = plan.active_target.clone();
         self.spawn_control_fake(plan).await;
         Ok(())
     }
@@ -407,6 +414,9 @@ impl Platform for RecordingPlatform {
     }
     async fn running_profile_id(&self) -> Option<String> {
         self.recorded_profile.lock().unwrap().clone()
+    }
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        self.recorded_root.lock().unwrap().clone()
     }
     async fn data_path_healthy(&self) -> Option<bool> {
         self.core_dead.load(Ordering::SeqCst).then_some(false)
@@ -3223,10 +3233,13 @@ async fn manual_selection_on_an_auto_group_is_rejected_without_persisting() {
         .unwrap();
     assert_eq!(after.revision, before.revision, "nothing was committed");
     assert_eq!(after.state.proxy_groups[0].selected_member_key, None);
-    assert!(
-        svc.current_status().await.unwrap().proxy_groups.is_empty(),
-        "an Auto group materializes no Manual runtime state"
-    );
+    // The Auto group reports runtime health state, but no Manual
+    // selection state: no desire, nothing a switch could have applied.
+    let groups = svc.current_status().await.unwrap().proxy_groups;
+    assert_eq!(groups.len(), 1, "the Auto group is materialized for health");
+    assert_eq!(groups[0].mode, ProxyGroupMode::AutoLatency);
+    assert_eq!(groups[0].desired_member_key, None);
+    assert_eq!(groups[0].error, None);
 }
 
 /// A root Manual group (`pg1`) plus a second Manual group (`pg2`) reached
@@ -6581,4 +6594,445 @@ async fn an_uplink_retry_respects_auto_start_off_for_a_stopped_core() {
             .is_some(),
         "the retry record is preserved when startup is disabled"
     );
+}
+
+fn auto_group_state(engine: CoreEngine) -> kasumi_core::state::AppState {
+    let mut state = group_active_state();
+    let group = &mut state.proxy_groups[0];
+    group.engine = engine;
+    group.mode = kasumi_core::proxy_group::ProxyGroupMode::AutoLatency;
+    group.selected_member_key = None;
+    group.probe_url = Some("https://www.gstatic.com/generate_204".into());
+    group.probe_interval_secs = Some(120);
+    state
+}
+
+fn kill_control_fakes(platform: &RecordingPlatform) {
+    for handle in platform.control_handles.lock().unwrap().drain(..) {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn singbox_auto_group_reports_the_core_choice_and_member_health() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::SingBox))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Before any collection the Auto group has no desire and no known
+    // effective member; its verdicts are unknown and stale.
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        group.mode,
+        kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+    );
+    assert_eq!(group.desired_member_key, None);
+    assert_eq!(group.effective_member_key, None);
+    assert!(!group.effective_known);
+    assert!(group.stale);
+    assert_eq!(group.members.len(), 2);
+    assert!(group.members.iter().all(|m| m.alive.is_none() && m.stale));
+
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    let group_tag = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    {
+        let clash = platform.clash_state().expect("sing-box fake");
+        let mut st = clash.lock().unwrap();
+        st.histories.insert(tag_a.clone(), vec![0]);
+        st.histories.insert(tag_b.clone(), vec![120]);
+        st.current.insert(group_tag.clone(), tag_b.clone());
+    }
+    assert!(
+        svc.poll_group_health().await,
+        "the first collection publishes new verdicts"
+    );
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("kb"),
+        "the core's own urltest choice is the effective member"
+    );
+    assert!(group.effective_known);
+    assert!(!group.stale);
+    let ka = group.members.iter().find(|m| m.member_key == "ka").unwrap();
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(ka.alive, Some(false));
+    assert_eq!(ka.delay_ms, None);
+    assert_eq!(kb.alive, Some(true));
+    assert_eq!(kb.delay_ms, Some(120));
+    // A group verdict is never attributed to a saved profile: the run's
+    // latency stays the connectivity probe's, and no profile is named.
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.running_id, None);
+
+    // The core moves its choice; the next collection follows it.
+    {
+        let clash = platform.clash_state().unwrap();
+        let mut st = clash.lock().unwrap();
+        st.histories.insert(tag_a.clone(), vec![55]);
+        st.current.insert(group_tag, tag_a);
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+}
+
+#[tokio::test]
+async fn xray_auto_group_effective_member_comes_from_observatory_verdicts() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(
+        svc.running_config
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .control
+            .is_some(),
+        "an Auto-only launch materializes a control endpoint for polling"
+    );
+
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().expect("xray fake");
+        let mut st = xray.lock().unwrap();
+        st.observations
+            .insert(tag_a.clone(), (false, 0, "connection refused".into()));
+        st.observations
+            .insert(tag_b.clone(), (true, 87, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.desired_member_key, None, "Auto has no desired member");
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("kb"),
+        "the only alive member in the core's verdicts is effective"
+    );
+    let ka = group.members.iter().find(|m| m.member_key == "ka").unwrap();
+    assert_eq!(ka.alive, Some(false));
+    assert_eq!(ka.last_error.as_deref(), Some("connection refused"));
+    assert_eq!(ka.delay_ms, None);
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(kb.alive, Some(true));
+    assert_eq!(kb.delay_ms, Some(87));
+
+    // A lower-delay alive verdict moves the core's leastPing choice.
+    {
+        let xray = platform.xray_state().unwrap();
+        let mut st = xray.lock().unwrap();
+        st.observations
+            .insert(tag_a.clone(), (true, 40, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+}
+
+#[tokio::test]
+async fn manual_group_health_poll_never_switches_or_restarts() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // The undesired member looks healthier: polling must still only
+    // observe, never select it.
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().unwrap();
+        let mut st = xray.lock().unwrap();
+        st.seen.clear();
+        st.observations.insert(tag_b, (true, 10, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.desired_member_key.as_deref(), Some("ka"));
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("ka"),
+        "health alone never moves a Manual group's effective member"
+    );
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(kb.alive, Some(true), "the verdict is still reported");
+    assert!(
+        !platform
+            .xray_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .any(|line| line.contains("OverrideBalancerTarget")),
+        "no selection RPC rode the health collection"
+    );
+    assert_eq!(platform.start_count(), starts, "no restart rode it either");
+}
+
+#[tokio::test]
+async fn failed_health_collection_surfaces_stale_and_error_without_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // One failed collection: error visible, verdicts stale by age, and
+    // no restart — a transient failure is not a lost session.
+    kill_control_fakes(&platform);
+    assert!(
+        svc.poll_group_health().await,
+        "the failure itself publishes"
+    );
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(
+        group.health_error.is_some(),
+        "the collection failure is named"
+    );
+    {
+        let mut running = svc.running_config.lock().unwrap();
+        let entry = &mut running.as_mut().unwrap().groups[0];
+        entry.health_checked_at_ms = Some(crate::updater::now_ms() as u64 - 31_000);
+    }
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(group.stale, "aged verdicts read stale, never fresh");
+    assert!(group.members.iter().all(|m| m.stale));
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "a transient health failure never restarts the core"
+    );
+}
+
+#[tokio::test]
+async fn lost_control_session_recovers_once_and_stays_bounded() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 1);
+
+    // Endpoint gone, core up: the recovery bound is three dead polls,
+    // then exactly one restart of the running baseline.
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "session loss restarted the baseline exactly once"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the recovered run is the new baseline"
+    );
+    // The recovered session collects again (publishing its first
+    // verdicts, which also re-arms the recovery budget).
+    svc.poll_group_health().await;
+
+    // Boundedness: when the restarted run's endpoint never comes back
+    // (the platform serves nothing on the next start either), recovery
+    // does not loop — the failed proof tears the run down and polling
+    // stays quiet.
+    *platform.control_mode.lock().unwrap() = None;
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    let starts = platform.start_count();
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "no further restart attempts once the budget is spent"
+    );
+}
+
+#[tokio::test]
+async fn deferred_judged_record_and_user_stop_suppress_session_recovery() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // A deferred judged record on file owns the next start: recovery
+    // must not restart past it.
+    let state = group_active_state();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        1,
+    )
+    .unwrap();
+    let mut record = crate::lifecycle::JudgedRecord::of(&artifact).unwrap();
+    record.deferred_ports = true;
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "a deferred record suppresses control-session recovery"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the authorized run keeps running untouched"
+    );
+
+    // A user Stop suppresses recovery outright: nothing is running, so
+    // polling is a no-op and never resurrects the core.
+    svc.dispatch(Command::Stop).await.unwrap();
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "Stop is never recovered past"
+    );
+}
+
+#[tokio::test]
+async fn health_collection_finishing_after_replacement_never_stamps_the_new_run() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].engine = CoreEngine::SingBox;
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A slow collection starts against run one; the run is replaced
+    // while it is in flight.
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    {
+        let clash = platform.clash_state().unwrap();
+        let mut st = clash.lock().unwrap();
+        st.health_delay = Duration::from_millis(500);
+        st.histories.insert(tag_a, vec![77]);
+    }
+    let polling = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.poll_group_health().await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    let _ = polling.await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // The replaced run starts clean: the stale collection neither
+    // stamped its health nor its error.
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(
+        group.members.iter().all(|m| m.alive.is_none()),
+        "a superseded collection never publishes into the replacement run"
+    );
+    assert_eq!(group.health_error, None);
+}
+
+#[tokio::test]
+async fn orphaned_group_core_recovers_its_session_cross_process() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    // A core from a previous process is up dialing the group; this
+    // process has no baseline and no control session for it.
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(svc.running_config.lock().unwrap().is_none());
+
+    assert!(
+        svc.recover_orphaned_group_session().await,
+        "the orphaned group session is recovered once"
+    );
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        running.root,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")
+    );
+    assert_eq!(platform.start_count(), 1);
+    assert!(
+        !svc.recover_orphaned_group_session().await,
+        "with a baseline published there is no orphan left to recover"
+    );
+    assert_eq!(platform.start_count(), 1);
+}
+
+#[tokio::test]
+async fn orphaned_group_core_recovery_respects_a_deferred_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    // Even the orphan recovery path must not install past a deferral.
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &group_active_state(),
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        1,
+    )
+    .unwrap();
+    let mut record = crate::lifecycle::JudgedRecord::of(&artifact).unwrap();
+    record.deferred_ports = true;
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    assert!(!svc.recover_orphaned_group_session().await);
+    assert_eq!(
+        platform.start_count(),
+        0,
+        "nothing was started past the deferral"
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
 }

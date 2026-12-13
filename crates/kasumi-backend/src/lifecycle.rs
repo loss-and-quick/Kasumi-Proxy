@@ -139,7 +139,7 @@ pub async fn build_config_snapshot(
     profile_id: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, kasumi_core::proxy_group::ActiveTarget), CommandError> {
-    let (built, root, _) = build_launch_snapshot(platform, profile_id, state_write).await?;
+    let (built, root, ..) = build_launch_snapshot(platform, profile_id, state_write).await?;
     Ok((built, root))
 }
 
@@ -155,6 +155,7 @@ pub async fn build_launch_snapshot(
         CoreConfig,
         kasumi_core::proxy_group::ActiveTarget,
         Vec<crate::group_control::ManualGroupControl>,
+        Vec<crate::group_control::GroupHealthControl>,
     ),
     CommandError,
 > {
@@ -190,7 +191,9 @@ pub async fn build_launch_snapshot(
         kasumi_core::core_config::compiled_routing_plan_for_root(&state, &root).map_err(err)?;
     let control_groups =
         crate::group_control::manual_control_groups(built.engine(), &built.config, plan.as_ref())?;
-    Ok((built, root, control_groups))
+    let health_groups =
+        crate::group_control::health_control_groups(built.engine(), &built.config, plan.as_ref())?;
+    Ok((built, root, control_groups, health_groups))
 }
 
 /// One exact build a restart verdict was judged against: the tuned
@@ -216,6 +219,11 @@ pub struct JudgedArtifact {
     /// judge a different artifact. Ports and secrets are materialized from
     /// it at install time and are never stored here.
     pub control_groups: Vec<crate::group_control::ManualGroupControl>,
+    /// Every materialized group's health projection (see
+    /// [`crate::group_control::GroupHealthControl`]), persisted beside the
+    /// Manual projection so an install re-materializes the health surface
+    /// for Auto groups too. Never part of the semantic hash.
+    pub health_groups: Vec<crate::group_control::GroupHealthControl>,
 }
 
 /// The artifact's config is a full core document (credentials included);
@@ -296,12 +304,15 @@ pub fn build_judged_candidate(
         kasumi_core::core_config::compiled_routing_plan_for_root(state, &root).map_err(err)?;
     let control_groups =
         crate::group_control::manual_control_groups(built.engine(), &built.config, plan.as_ref())?;
+    let health_groups =
+        crate::group_control::health_control_groups(built.engine(), &built.config, plan.as_ref())?;
     Ok(JudgedArtifact {
         config: built,
         root,
         stable_identity,
         revision,
         control_groups,
+        health_groups,
     })
 }
 
@@ -368,6 +379,12 @@ pub struct JudgedRecord {
     /// the recorded hash before installs may rely on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_groups: Vec<crate::group_control::ManualGroupControl>,
+    /// Every materialized group's health projection, beside the Manual
+    /// one. Records written before health collection carry none; recovery
+    /// rebuilds it from the state at the record's revision like the
+    /// selection projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_groups: Vec<crate::group_control::GroupHealthControl>,
 }
 
 impl JudgedRecord {
@@ -382,6 +399,7 @@ impl JudgedRecord {
             invalidated: false,
             deferred_ports: false,
             control_groups: artifact.control_groups.clone(),
+            health_groups: artifact.health_groups.clone(),
         })
     }
 
@@ -591,6 +609,7 @@ pub async fn load_judged_artifact(
         stable_identity: record.stable_profile.clone(),
         revision: record.revision,
         control_groups: record.control_groups.clone(),
+        health_groups: record.health_groups.clone(),
     };
     if artifact.config_hash()? != record.config_hash {
         return Err(err(
@@ -601,6 +620,11 @@ pub async fn load_judged_artifact(
         artifact.config.engine(),
         &artifact.config.config,
         &artifact.control_groups,
+    )?;
+    crate::group_control::validate_health_groups(
+        artifact.config.engine(),
+        &artifact.config.config,
+        &artifact.health_groups,
     )?;
     validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await?;
     Ok(artifact)
@@ -644,8 +668,12 @@ pub async fn load_or_reconstruct_judged_artifact(
             // A record from before the live-switch stage carries the
             // selection projection without its member key/tag mapping;
             // live switching cannot translate keys through it, so it is
-            // rebuilt the same hash-bound way.
-            if (artifact.control_groups.is_empty()
+            // rebuilt the same hash-bound way. The same applies to the
+            // health projection: a record from before health collection
+            // carries none even when its config materializes groups, and
+            // installing it as loaded would leave an Auto group with no
+            // endpoint to poll.
+            let needs_projection = (artifact.control_groups.is_empty()
                 && crate::group_control::config_needs_manual_projection(
                     artifact.config.engine(),
                     &artifact.config.config,
@@ -654,7 +682,12 @@ pub async fn load_or_reconstruct_judged_artifact(
                     .control_groups
                     .iter()
                     .any(|group| group.members.is_empty())
-            {
+                || (artifact.health_groups.is_empty()
+                    && crate::group_control::config_has_groups(
+                        artifact.config.engine(),
+                        &artifact.config.config,
+                    ));
+            if needs_projection {
                 let candidate = build_judged_candidate(
                     platform,
                     state,
@@ -666,7 +699,7 @@ pub async fn load_or_reconstruct_judged_artifact(
                         "judged artifact carries proxy groups but its pre-control-plane record has no selection projection and the saved state at the recorded revision cannot rebuild it ({e}); refusing to install it"
                     ))
                 })?;
-                if !candidate.control_groups.is_empty() {
+                if !candidate.control_groups.is_empty() || !candidate.health_groups.is_empty() {
                     let hash_matches = candidate
                         .config_hash()
                         .is_ok_and(|hash| hash == record.config_hash);
@@ -675,7 +708,17 @@ pub async fn load_or_reconstruct_judged_artifact(
                             "judged artifact carries proxy groups but the saved state at the recorded revision rebuilds to a different hash; refusing to install it without its selection projection",
                         ));
                     }
-                    artifact.control_groups = candidate.control_groups;
+                    if artifact.control_groups.is_empty()
+                        || artifact
+                            .control_groups
+                            .iter()
+                            .any(|group| group.members.is_empty())
+                    {
+                        artifact.control_groups = candidate.control_groups;
+                    }
+                    if artifact.health_groups.is_empty() {
+                        artifact.health_groups = candidate.health_groups;
+                    }
                     write_judged_record(platform, &artifact).await?;
                 }
             }
@@ -714,6 +757,11 @@ pub async fn load_or_reconstruct_judged_artifact(
             {
                 return Err(err(format!(
                     "judged artifact cannot be loaded ({load_err}) and the rebuilt candidate's selection projection conflicts with the recorded one; refusing to install it"
+                )));
+            }
+            if !record.health_groups.is_empty() && candidate.health_groups != record.health_groups {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the rebuilt candidate's health projection conflicts with the recorded one; refusing to install it"
                 )));
             }
             write_judged_record(platform, &candidate).await?;
