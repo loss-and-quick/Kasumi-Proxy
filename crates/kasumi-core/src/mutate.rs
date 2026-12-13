@@ -23,8 +23,8 @@ use crate::proxy_group::{
 };
 use crate::route::{
     DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
-    reuse_equivalent_folded_block, same_block, set_profile_route, unique_block_id, unique_route_id,
-    upsert_route,
+    portable_outbound, reuse_equivalent_folded_block, same_block, set_profile_route,
+    unique_block_id, unique_route_id, upsert_route,
 };
 use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
@@ -1097,9 +1097,15 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 _ => unique_route_id(state, "route"),
             };
             let mut block_refs = Vec::new();
+            // Block dedup compares destinations resolved with this state's
+            // stored profiles, so an imported portable rule only reuses a
+            // local block whose rules read the same way here.
+            let profile_ids: std::collections::HashSet<String> =
+                state.profiles.iter().map(|p| p.meta().id.clone()).collect();
             for incoming in &package.blocks {
                 let same = state.rule_blocks.iter().find(|b| {
-                    b.source_sub_id.is_none() && same_block(b, &incoming.name, &incoming.rules)
+                    b.source_sub_id.is_none()
+                        && same_block(b, &incoming.name, &incoming.rules, &profile_ids)
                 });
                 let block_id = match same {
                     Some(existing) => existing.id.clone(),
@@ -1119,6 +1125,11 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                     enabled: incoming.enabled,
                 });
             }
+            // A portable final names only a special outbound; anything else
+            // (a group or profile tag in a hand-built package) flattens to
+            // the proxy here instead of becoming a typed target that names
+            // nothing on this device.
+            let final_outbound = portable_outbound(&package.final_outbound);
             let route = Route {
                 id: route_id,
                 name: package.name.clone(),
@@ -1126,8 +1137,8 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 profiles: Vec::new(),
                 groups: Vec::new(),
                 blocks: block_refs,
-                final_outbound: package.final_outbound.clone(),
-                final_target: Some(RouteTarget::from_legacy_tag(&package.final_outbound)),
+                final_outbound: final_outbound.clone(),
+                final_target: Some(RouteTarget::from_legacy_tag(&final_outbound)),
                 source_sub_id: None,
             };
             state.routes.push(route);

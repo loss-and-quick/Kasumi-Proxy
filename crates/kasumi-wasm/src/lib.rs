@@ -111,6 +111,10 @@ pub enum WasmRequest {
     BuildRouteShare {
         route: Box<Route>,
         blocks: Vec<RuleBlock>,
+        /// Stored profile ids of the exporting state, for the same
+        /// stored-profile precedence as the backend command.
+        #[serde(rename = "profileIds")]
+        profile_ids: Vec<String>,
     },
     ParseRoutePackage {
         text: String,
@@ -317,8 +321,14 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
         WasmRequest::SwitchProfileProtocol { profile, protocol } => {
             serde_json::to_value(switch_protocol(&profile, protocol)).map_err(|e| e.to_string())
         }
-        WasmRequest::BuildRouteShare { route, blocks } => {
-            serde_json::to_value(build_route_share(&route, &blocks)).map_err(|e| e.to_string())
+        WasmRequest::BuildRouteShare {
+            route,
+            blocks,
+            profile_ids,
+        } => {
+            let profile_ids: std::collections::HashSet<String> = profile_ids.into_iter().collect();
+            serde_json::to_value(build_route_share(&route, &blocks, &profile_ids))
+                .map_err(|e| e.to_string())
         }
         WasmRequest::ParseRoutePackage { text } => {
             serde_json::to_value(parse_route_package(&text)).map_err(|e| e.to_string())

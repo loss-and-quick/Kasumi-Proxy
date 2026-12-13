@@ -336,8 +336,8 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return r.kind === "profile" ? r.value : wrongKind(r, "profile");
     },
 
-    async buildRouteShare(route, blocks) {
-      const r = await dispatch({ cmd: "buildRouteShare", route, blocks });
+    async buildRouteShare(route, blocks, profileIds) {
+      const r = await dispatch({ cmd: "buildRouteShare", route, blocks, profileIds });
       return r.kind === "routeShare" ? r.value : wrongKind(r, "routeShare");
     },
 

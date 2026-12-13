@@ -80,6 +80,7 @@ describe("routes", () => {
     const share = await buildRouteShare(
       route("work", ["b"], { profiles: ["p1"], finalOutbound: "direct" }),
       blocks,
+      ["p1"],
     );
     expect(share.exportJson).not.toContain("p1");
     expect(share.namesProfiles).toBe(true);
@@ -95,13 +96,45 @@ describe("routes", () => {
     const directShare = await buildRouteShare(
       route("r", ["b"], { finalOutbound: "direct" }),
       blocks,
+      [],
     );
     const flat = JSON.parse(directShare.flatJson);
     expect(flat.map((r: RoutingRule) => r.outboundTag)).toEqual(["direct", "direct"]);
     expect(flat[1].network).toBe("tcp,udp");
-    const proxiedShare = await buildRouteShare(route("r", ["b"]), blocks);
+    const proxiedShare = await buildRouteShare(route("r", ["b"]), blocks, []);
     const proxied = JSON.parse(proxiedShare.flatJson);
     expect(proxied).toHaveLength(1);
+  });
+
+  it("exports legacy-only destinations naming stored profiles as profiles", async () => {
+    const blocks: RuleBlock[] = [
+      { id: "b", name: "B", rules: [rule("x", { outboundTag: "active" })] },
+    ];
+    // Stored profile `active` behind legacy-only rule and final tags: both
+    // flatten to the proxy and the share warns a profile reference is lost.
+    const share = await buildRouteShare(route("r", ["b"], { finalOutbound: "active" }), blocks, [
+      "active",
+    ]);
+    expect(share.namesProfiles).toBe(true);
+    const pkg = await parseRoutePackage(share.exportJson);
+    expect(pkg?.finalOutbound).toBe("proxy");
+    expect(pkg?.blocks[0].rules[0].outboundTag).toBe("proxy");
+    const flat = JSON.parse(share.flatJson) as RoutingRule[];
+    expect(flat.map((r) => r.outboundTag)).toEqual(["proxy"]);
+
+    // Without that stored profile the same tags read as the active proxy.
+    const bare = await buildRouteShare(route("r", ["b"], { finalOutbound: "active" }), blocks, []);
+    expect(bare.namesProfiles).toBe(false);
+
+    // A typed/legacy mismatch resolves with the stored-profile precedence:
+    // a legacy `active` edit over a typed direct final exports as the
+    // profile (proxy), not as the typed direct.
+    const mismatched = await buildRouteShare(
+      route("r", ["b"], { finalOutbound: "active", finalTarget: { kind: "direct" } }),
+      blocks,
+      ["active"],
+    );
+    expect((await parseRoutePackage(mismatched.exportJson))?.finalOutbound).toBe("proxy");
   });
 
   it("a block shared by two routes is one node both routes pass through", () => {

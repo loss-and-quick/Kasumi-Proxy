@@ -233,8 +233,12 @@ export function switchProfileProtocol(profile: Profile, protocol: Protocol): Pro
   return callWasm<Profile>({ op: "switchProfileProtocol", profile, protocol });
 }
 
-export function buildRouteShare(route: Route, blocks: RuleBlock[]): Promise<RouteSharePayload> {
-  return callWasm<RouteSharePayload>({ op: "buildRouteShare", route, blocks });
+export function buildRouteShare(
+  route: Route,
+  blocks: RuleBlock[],
+  profileIds: string[],
+): Promise<RouteSharePayload> {
+  return callWasm<RouteSharePayload>({ op: "buildRouteShare", route, blocks, profileIds });
 }
 
 export function parseRoutePackage(text: string): Promise<RoutePackage | null> {
