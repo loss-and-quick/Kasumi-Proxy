@@ -1735,6 +1735,7 @@ impl Service {
                 .unwrap_or_else(|_| crate::group_control::MemberSwitchOutcome {
                     effective_member_tag: None,
                     effective_known: false,
+                    transient: false,
                     error: Some(format!(
                         "live member switch for proxy group \"{}\" timed out and could not be verified",
                         plan.group_id
@@ -1872,8 +1873,9 @@ impl Service {
                                 entry.superseded = confirmed_newer && desire_changed;
                             }
                             if root_group_id.as_deref() == Some(entry.group_id.as_str())
-                                && before_effective
+                                && (before_effective
                                     != (entry.effective_known, entry.effective_member_key.clone())
+                                    || outcome.transient)
                             {
                                 root_path_changed = true;
                             }
@@ -1892,7 +1894,10 @@ impl Service {
             if root_path_changed && self.reset_connectivity() {
                 changed = true;
             }
-            if published_current {
+            // A batch interrupted mid-way (per-RPC revalidation stopped it)
+            // is not complete, even at the same revision: fall through to
+            // the replan path for the remaining switches.
+            if published_current && outcomes.len() == plans.len() {
                 return changed;
             }
             // Superseded: converge to the newest desire in this same

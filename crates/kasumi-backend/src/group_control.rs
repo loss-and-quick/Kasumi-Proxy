@@ -678,6 +678,10 @@ pub struct MemberSwitchOutcome {
     pub effective_member_tag: Option<String>,
     pub effective_known: bool,
     pub error: Option<String>,
+    /// The core may have sat on a temporary member during this attempt
+    /// (a rollback was needed): probes from that window describe the
+    /// temporary path, not the final one.
+    pub transient: bool,
 }
 
 /// Switch one materialized Manual group to `desired_tag` on the live core
@@ -706,6 +710,7 @@ pub async fn switch_member(
         async move {
             let Some(previous_tag) = previous else {
                 return MemberSwitchOutcome {
+                    transient: true,
                     effective_member_tag: None,
                     effective_known: false,
                     error: Some(failure),
@@ -718,11 +723,13 @@ pub async fn switch_member(
                 let failure = format!("{failure}; rollback selection failed: {e}");
                 return match control.selected(config_tag).await {
                     Ok(Some(tag)) => MemberSwitchOutcome {
+                        transient: true,
                         effective_member_tag: Some(tag),
                         effective_known: true,
                         error: Some(failure),
                     },
                     _ => MemberSwitchOutcome {
+                        transient: true,
                         effective_member_tag: None,
                         effective_known: false,
                         error: Some(failure),
@@ -731,16 +738,19 @@ pub async fn switch_member(
             }
             match control.selected(config_tag).await {
                 Ok(Some(tag)) if tag == previous_tag => MemberSwitchOutcome {
+                    transient: true,
                     effective_member_tag: Some(tag),
                     effective_known: true,
                     error: Some(format!("{failure}; rolled back to the previous member")),
                 },
                 Ok(Some(tag)) => MemberSwitchOutcome {
+                    transient: true,
                     effective_member_tag: Some(tag),
                     effective_known: true,
                     error: Some(format!("{failure}; rollback readback names another member")),
                 },
                 _ => MemberSwitchOutcome {
+                    transient: true,
                     effective_member_tag: None,
                     effective_known: false,
                     error: Some(format!(
@@ -776,6 +786,7 @@ pub async fn switch_member(
     if let Some(tag) = &readback {
         if tag == desired_tag {
             return MemberSwitchOutcome {
+                transient: false,
                 effective_member_tag: Some(tag.clone()),
                 effective_known: true,
                 error: None,
@@ -790,6 +801,7 @@ pub async fn switch_member(
                 })
             });
             return MemberSwitchOutcome {
+                transient: false,
                 effective_member_tag: Some(tag.clone()),
                 effective_known: true,
                 error: Some(failure),
@@ -805,6 +817,7 @@ pub async fn switch_member(
             rollback(failure).await
         } else {
             MemberSwitchOutcome {
+                transient: true,
                 effective_member_tag: Some(tag.clone()),
                 effective_known: true,
                 error: Some(failure),
@@ -2272,13 +2285,10 @@ mod tests {
             state.settings.local_http_port = Some(http.local_addr().unwrap().port());
             let socks_port = state.settings.local_socks_port.unwrap();
             let http_port = state.settings.local_http_port.unwrap();
-            let derived = [
-                kasumi_core::state::force_socks_port(socks_port, http_port),
-                state
-                    .settings
-                    .local_pac_port
-                    .unwrap_or(kasumi_core::state::DEFAULT_LOCAL_PAC_PORT),
-            ];
+            // Only listeners this ProxyOnly launch actually binds: the
+            // derived force port. (PAC binds only in Pac mode; probing its
+            // fixed default port here could retry forever on a busy port.)
+            let derived = [kasumi_core::state::force_socks_port(socks_port, http_port)];
             let mut reserved = true;
             for port in derived {
                 if port == socks_port || port == http_port {
