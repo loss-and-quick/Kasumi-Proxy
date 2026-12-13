@@ -37,7 +37,11 @@ pub fn is_due(updated_ms: i64, last_attempt: Option<i64>, now: i64, interval_ms:
 #[async_trait::async_trait]
 pub trait LifecycleControl: Send + Sync {
     async fn start(&self, profile_id: Option<String>) -> Result<(), String>;
-    async fn stop(&self) -> Result<(), String>;
+    /// Internal teardown (a refresh removed the running profile): stops
+    /// the core without recording user-stop intent. Deliberately not named
+    /// `stop` — a user Stop and an automatic teardown have opposite
+    /// suppression semantics and must never be confused.
+    async fn teardown(&self) -> Result<(), String>;
     async fn restart(&self, profile_id: Option<String>) -> Result<(), String>;
     async fn reload_app_filter(&self) -> Result<(), String>;
     /// The profile the running core was started with — what is dialing — so a caller

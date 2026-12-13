@@ -1523,7 +1523,18 @@ impl XrayRoutingControl {
         let mut body = Vec::new();
         loop {
             match recv_stream.data().await {
-                Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                Some(Ok(chunk)) => {
+                    // Hand the consumed capacity straight back: the peer's
+                    // send window (64KiB by default) only refills as the
+                    // receiver releases it, so a larger health response
+                    // would otherwise stall mid-stream.
+                    let consumed = chunk.len();
+                    recv_stream
+                        .flow_control()
+                        .release_capacity(consumed)
+                        .map_err(|e| format!("xray routing api {method} response failed: {e}"))?;
+                    body.extend_from_slice(&chunk);
+                }
                 None => break,
                 Some(Err(e)) => {
                     return Err(format!("xray routing api {method} response failed: {e}"));
@@ -2710,6 +2721,36 @@ mod tests {
                 .any(|line| line.contains("ObservatoryService/GetOutboundStatus")),
             "the collection rode the observatory service: {:?}",
             fake.state.lock().unwrap().seen
+        );
+        fake.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fake_xray_health_reads_past_the_default_flow_window() {
+        // The observatory answer for a few thousand members far exceeds
+        // the 64KiB default HTTP/2 flow-control window: without releasing
+        // consumed capacity per chunk the read stalls mid-stream.
+        let balancers =
+            std::collections::HashMap::from([("group:pg1".to_string(), vec!["t1".to_string()])]);
+        let fake = spawn_xray(0, balancers, Mode::Normal).await;
+        {
+            let mut st = fake.state.lock().unwrap();
+            for i in 0..4000 {
+                st.set_observation(&format!("bulk-member-{i:05}"), (true, 33, String::new()));
+            }
+        }
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let health = control.health().await.unwrap();
+        assert_eq!(health.members.len(), 4000);
+        assert!(
+            health
+                .members
+                .iter()
+                .all(|(_, obs)| obs.alive == Some(true) && obs.delay_ms == Some(33))
         );
         fake.handle.abort();
     }

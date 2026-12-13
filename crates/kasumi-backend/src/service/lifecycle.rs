@@ -31,7 +31,13 @@ const LIVE_MEMBER_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub(super) enum LifecycleCmd {
     Start(Option<String>),
+    /// An explicit user stop: records durable stop intent first and
+    /// suppresses automatic starts until an explicit successful start.
     Stop,
+    /// An internal teardown (a subscription refresh removed the running
+    /// profile): stops the core without recording user-stop intent, so
+    /// boot/recovery stay authorized afterwards.
+    Teardown,
     Restart(Option<String>),
     ReloadAppFilter,
 }
@@ -392,6 +398,19 @@ pub(super) struct WatermarkPause {
 #[cfg(test)]
 pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Interpret a marker read: only an authoritative NotFound (or a clean
+/// empty read) says the marker is absent. Every other error — permission,
+/// IsADirectory, host-unreachable, an unnamed platform kind — counts as
+/// present, because suppressing automatic starts on uncertain evidence
+/// is the fail-closed direction on every platform.
+fn marker_read_is_present(read: std::io::Result<Option<Vec<u8>>>) -> bool {
+    match read {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
@@ -414,6 +433,7 @@ impl Service {
         let verb = match &cmd {
             LifecycleCmd::Start(_) => "start",
             LifecycleCmd::Stop => "stop",
+            LifecycleCmd::Teardown => "teardown",
             LifecycleCmd::Restart(_) => "restart",
             LifecycleCmd::ReloadAppFilter => "reload-app-filter",
         };
@@ -486,82 +506,8 @@ impl Service {
                 ks_info!(AREA, "{verb} complete");
                 Ok(())
             }
-            LifecycleCmd::Stop => {
-                // The durable stop-intent marker lands before anything else:
-                // if it cannot be recorded, the stop fails closed here — no
-                // record invalidation, no teardown — leaving the previously
-                // authorized state exactly as it was and the failure visible.
-                // Once recorded, the intent suppresses every automatic
-                // start/recovery path (this process and the next) until a
-                // successful start removes it, however the rest of this stop
-                // then fares.
-                let marker_path = self.platform.paths().user_stop_marker();
-                if let Some(parent) = marker_path.parent() {
-                    let _ = self.platform.create_dir_all(parent).await;
-                }
-                if let Err(e) = self
-                    .platform
-                    .write_file_atomic(&marker_path, b"user-stop\n")
-                    .await
-                {
-                    ks_warn!(
-                        SERVICE_AREA,
-                        "recording the user stop intent failed; stop not performed: {e}"
-                    );
-                    return Err(err(format!(
-                        "recording the user stop intent failed; the stop was not performed: {e}"
-                    )));
-                }
-                self.user_stop_suppressed.store(true, Ordering::SeqCst);
-                // An explicit user stop invalidates any judged refresh
-                // artifact on record *first*: even if the platform stop then
-                // fails, a later recovery must never resurrect a core the
-                // user just stopped. The stop itself always proceeds; a
-                // failed invalidation is reported (and kept in status)
-                // instead of silently claiming a clean stop.
-                let clear_result = self.invalidate_judged_record().await;
-                {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    // A stopped core must never leave the OS pointed at a dead port.
-                    if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(SERVICE_AREA, "OS proxy clear on stop failed: {e}");
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                }
-                let stop_result = self
-                    .platform
-                    .stop_data_path(StopDataPath::default())
-                    .await
-                    .map_err(|e| err(e.to_string()));
-                // The stop was attempted: no runtime launch config (which
-                // may hold a control secret) outlives it, success or not.
-                // A still-running core already loaded its config, so
-                // unlinking the path cannot disturb it.
-                self.remove_runtime_configs().await;
-                match (clear_result, stop_result) {
-                    (Ok(()), Ok(())) => {
-                        // Only once the data path is down: drop the running-config
-                        // baseline and clear the stale-assets flag.
-                        self.note_data_path_stopped();
-                        self.release_startup_proof_gate();
-                        self.assets_stale.store(false, Ordering::SeqCst);
-                        Ok(())
-                    }
-                    (Err(clear_err), Ok(())) => {
-                        self.note_data_path_stopped();
-                        self.release_startup_proof_gate();
-                        self.assets_stale.store(false, Ordering::SeqCst);
-                        Err(clear_err)
-                    }
-                    (Ok(()), Err(stop_err)) => Err(stop_err),
-                    (Err(clear_err), Err(stop_err)) => {
-                        Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
-                    }
-                }
-            }
+            LifecycleCmd::Stop => self.stop_data_path_command(true).await,
+            LifecycleCmd::Teardown => self.stop_data_path_command(false).await,
             LifecycleCmd::ReloadAppFilter => {
                 // The filter is part of what a start builds (the core config, or the OS
                 // routing in front of an external helper), so applying it is a restart.
@@ -572,6 +518,105 @@ impl Service {
                 Box::pin(self.run_lifecycle(LifecycleCmd::Restart(None))).await
             }
         }
+    }
+
+    /// Stop the data path (user stop or internal teardown). The two differ
+    /// only in intent recording: a user stop lands the durable marker
+    /// first (fail-closed if it cannot be recorded or verified visible),
+    /// while an internal teardown records nothing and suppresses nothing.
+    async fn stop_data_path_command(&self, user_stop: bool) -> Result<(), CommandError> {
+        let mut marker_sync_warning: Option<String> = None;
+        if user_stop {
+            let marker_path = self.platform.paths().user_stop_marker();
+            if let Some(parent) = marker_path.parent() {
+                let _ = self.platform.create_dir_all(parent).await;
+            }
+            match self
+                .platform
+                .write_file_atomic(&marker_path, b"user-stop\n")
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    // A failure after the rename (the parent-directory sync
+                    // inside write_file_atomic) still published the marker:
+                    // the stop intent IS recorded, so this stop proceeds and
+                    // the sync failure rides along as a warning — claiming
+                    // "not performed" while suppression is active would lie.
+                    if matches!(self.platform.read_file(&marker_path).await, Ok(Some(_))) {
+                        marker_sync_warning = Some(format!(
+                            "user-stop marker recorded but its directory sync failed: {e}"
+                        ));
+                    } else {
+                        ks_warn!(
+                            SERVICE_AREA,
+                            "recording the user stop intent failed; stop not performed: {e}"
+                        );
+                        return Err(err(format!(
+                            "recording the user stop intent failed; the stop was not performed: {e}"
+                        )));
+                    }
+                }
+            }
+            self.user_stop_suppressed.store(true, Ordering::SeqCst);
+        }
+        // An explicit user stop invalidates any judged refresh
+        // artifact on record *first*: even if the platform stop then
+        // fails, a later recovery must never resurrect a core the
+        // user just stopped. The stop itself always proceeds; a
+        // failed invalidation is reported (and kept in status)
+        // instead of silently claiming a clean stop.
+        let clear_result = self.invalidate_judged_record().await;
+        {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            // A stopped core must never leave the OS pointed at a dead port.
+            if let Err(e) = self.platform.clear_os_proxy().await {
+                ks_warn!(SERVICE_AREA, "OS proxy clear on stop failed: {e}");
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+        }
+        let stop_result = self
+            .platform
+            .stop_data_path(StopDataPath::default())
+            .await
+            .map_err(|e| err(e.to_string()));
+        // The stop was attempted: no runtime launch config (which
+        // may hold a control secret) outlives it, success or not.
+        // A still-running core already loaded its config, so
+        // unlinking the path cannot disturb it.
+        self.remove_runtime_configs().await;
+        let result = match (clear_result, stop_result) {
+            (Ok(()), Ok(())) => {
+                // Only once the data path is down: drop the running-config
+                // baseline and clear the stale-assets flag.
+                self.note_data_path_stopped();
+                self.release_startup_proof_gate();
+                self.assets_stale.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            (Err(clear_err), Ok(())) => {
+                self.note_data_path_stopped();
+                self.release_startup_proof_gate();
+                self.assets_stale.store(false, Ordering::SeqCst);
+                Err(clear_err)
+            }
+            (Ok(()), Err(stop_err)) => Err(stop_err),
+            (Err(clear_err), Err(stop_err)) => {
+                Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
+            }
+        };
+        if let Some(warning) = marker_sync_warning {
+            ks_warn!(SERVICE_AREA, "{warning}");
+            let mut slot = self.judged_invalidation_error.lock().unwrap();
+            match &*slot {
+                Some(existing) => *slot = Some(format!("{existing}; {warning}")),
+                None => *slot = Some(warning),
+            }
+        }
+        result
     }
 
     /// Tear down whatever runs and bring `built` up: clear the OS proxy,
@@ -843,19 +888,30 @@ impl Service {
             };
             self.note_data_path_started(built, root, control, groups);
             // The start landed: any recorded user-stop intent is spent. A
-            // removal failure is warned, not fatal — the in-memory flag is
-            // already clear, and a stale marker only ever over-suppresses
-            // automatic paths until the next successful start retries.
-            if let Err(e) = self
+            // removal failure is not fatal to the start, but it is honest
+            // suppression state: surface it in status (not just the log)
+            // for as long as the marker survives, and let the next
+            // authorized start retry the removal.
+            match self
                 .platform
                 .remove_file(&self.platform.paths().user_stop_marker())
                 .await
-                && e.kind() != std::io::ErrorKind::NotFound
             {
-                ks_warn!(
-                    SERVICE_AREA,
-                    "removing the user-stop marker after a successful start failed: {e}"
-                );
+                Ok(()) => {
+                    let mut slot = self.judged_invalidation_error.lock().unwrap();
+                    if slot
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("user-stop marker removal failed"))
+                    {
+                        slot.take();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let msg = format!("user-stop marker removal failed: {e}");
+                    ks_warn!(SERVICE_AREA, "{msg}");
+                    *self.judged_invalidation_error.lock().unwrap() = Some(msg);
+                }
             }
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
@@ -886,24 +942,14 @@ impl Service {
         Ok(os_proxy_applied)
     }
 
-    /// Whether the durable user-stop intent marker is present. An
-    /// unreadable marker file counts as present: suppressing automatic
-    /// starts on uncertain evidence is the fail-closed direction. A
-    /// missing path — or a directory squatting on it, which is not a
-    /// marker anyone wrote — counts as absent.
+    /// Whether the durable user-stop intent marker is present. Any read
+    /// outcome other than a clean NotFound counts as present: on Windows
+    /// the same missing-file condition can surface as a different io
+    /// error kind, and an unreadable marker must fail closed (suppress)
+    /// rather than fail open. Only an authoritative NotFound says absent.
     pub(super) async fn user_stop_marker_present(&self) -> bool {
         let path = self.platform.paths().user_stop_marker();
-        match self.platform.read_file(&path).await {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || e.kind() == std::io::ErrorKind::IsADirectory =>
-            {
-                false
-            }
-            Err(_) => true,
-        }
+        marker_read_is_present(self.platform.read_file(&path).await)
     }
 
     /// Whether automatic recovery/start paths are suppressed by user stop
@@ -984,6 +1030,16 @@ impl Service {
         &self,
         artifact: &crate::lifecycle::JudgedArtifact,
     ) -> Result<(), CommandError> {
+        // An automatic judged install never overrides a recorded user
+        // stop, and never spends it: only an explicit Start clears the
+        // marker (in bring_up, after its own successful start). This gate
+        // is what stands between a subscription refresh and a core the
+        // user already stopped.
+        if self.user_stop_marker_present().await {
+            return Err(err(
+                "a recorded user stop suppresses automatic judged installs until an explicit start",
+            ));
+        }
         #[cfg(test)]
         self.pause_before_judged_install(artifact.revision).await;
         let hash = artifact.config_hash()?;
@@ -1203,6 +1259,25 @@ impl Service {
             &record,
         )
         .await?;
+        // Budget admission lives here, at the install boundary this helper
+        // owns: every cleanup outcome above (Nothing/Deferred/Stale/
+        // AlreadyRunning) is free, while an actual reinstall is claimed
+        // against the bounded recovery budget before it starts. A failed
+        // install has therefore spent its attempt; pre-install read/load/
+        // preflight failures above have not. Callers hold the serializer,
+        // so no concurrent recovery can overrun the claim.
+        let generation = self
+            .running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.generation)
+            .unwrap_or(0);
+        if !self.claim_recovery_budget(generation) {
+            return Err(err(
+                "automatic judged reinstall refused: the recovery budget is exhausted",
+            ));
+        }
         self.install_judged_artifact(&artifact).await?;
         self.judged_recovery_error.lock().unwrap().take();
         Ok(JudgedRecovery::Installed)
@@ -2312,8 +2387,8 @@ impl LifecycleControl for Service {
             .await
             .map_err(|e| e.message)
     }
-    async fn stop(&self) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::Stop)
+    async fn teardown(&self) -> Result<(), String> {
+        self.run_lifecycle(LifecycleCmd::Teardown)
             .await
             .map_err(|e| e.message)
     }
@@ -2352,5 +2427,36 @@ impl LifecycleControl for Service {
     }
     async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
         self.reconcile_committed(committed).await;
+    }
+}
+
+#[cfg(test)]
+mod marker_read_tests {
+    use super::marker_read_is_present;
+
+    #[test]
+    fn only_not_found_says_the_marker_is_absent() {
+        assert!(marker_read_is_present(Ok(Some(b"user-stop\n".to_vec()))));
+        assert!(!marker_read_is_present(Ok(None)));
+        for kind in [std::io::ErrorKind::NotFound] {
+            assert!(
+                !marker_read_is_present(Err(std::io::Error::new(kind, "gone"))),
+                "{kind:?} is the one authoritative absence"
+            );
+        }
+        // Platform-neutral: every other kind suppresses, on Windows
+        // included (where a missing file need not surface as NotFound).
+        for kind in [
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                marker_read_is_present(Err(std::io::Error::new(kind, "boom"))),
+                "{kind:?} must fail closed"
+            );
+        }
     }
 }

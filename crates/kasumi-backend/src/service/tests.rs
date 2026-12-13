@@ -7286,6 +7286,10 @@ async fn stop_marker_write_failure_fails_closed_without_touching_anything() {
     // Recovery remains in its previous authorized state: the lost
     // endpoint still runs the recovery path (first the on-file judged
     // record's AlreadyRunning cleanup, then the bare-baseline restart).
+    // The obstructing directory itself reads as a present marker (any
+    // non-NotFound read fails closed), so remove it — the failed write
+    // never recorded a marker to speak of.
+    std::fs::remove_dir(&marker).unwrap();
     kill_control_fakes(&platform);
     for _ in 0..3 {
         svc.poll_group_health().await;
@@ -7985,4 +7989,284 @@ async fn failed_start_leaves_the_stop_marker_and_suppression_in_place() {
         "a failed start never spends the stop marker"
     );
     assert!(svc.user_stop_suppressed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn judged_reinstall_budget_is_claimed_at_the_install_boundary() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    // Every reinstall gets the core up but fails the OS-proxy apply, so
+    // the artifact stays recorded for retry — the loop admission must
+    // bound, not the watchdog's polling cadence.
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+
+    for attempt in 1..=2 {
+        let _g = svc.serialize.lock().await;
+        let result = svc.recover_judged_refresh().await;
+        assert!(
+            result.is_err(),
+            "install attempt {attempt} reaches the OS-proxy failure"
+        );
+        assert_eq!(
+            platform.start_count(),
+            attempt,
+            "attempt {attempt} actually brought the core up"
+        );
+        assert_eq!(
+            svc.group_health
+                .lock()
+                .unwrap()
+                .recovery_attempts_since_success,
+            attempt as u32,
+            "an actual install attempt spends exactly one budget unit"
+        );
+    }
+    // Third recovery: budget exhausted at the install boundary — no new
+    // start, no further spend.
+    {
+        let _g = svc.serialize.lock().await;
+        let result = svc.recover_judged_refresh().await;
+        assert!(
+            result.is_err(),
+            "the budget refusal is an error, not a silent skip"
+        );
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "no third reinstall was attempted"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        2,
+        "a refused admission spends nothing"
+    );
+
+    // Cleanup stays free even at exhausted budget: advance the saved
+    // revision past the record and the stale drop still lands.
+    set_settings(&svc, |s| s.fragment = true).await;
+    let outcome = {
+        let _g = svc.serialize.lock().await;
+        svc.recover_judged_refresh().await.unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Stale);
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "the stale record was dropped at exhausted budget"
+    );
+    assert_eq!(platform.start_count(), 2, "cleanup restarted nothing");
+}
+
+#[tokio::test]
+async fn automatic_judged_install_never_overrides_or_spends_a_recorded_user_stop() {
+    use crate::updater::LifecycleControl as _;
+
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+    let marker = platform.paths.user_stop_marker();
+    assert!(matches!(platform.read_file(&marker).await, Ok(Some(_))));
+    let starts = platform.start_count();
+
+    // A subscription refresh judged a changed artifact and tries to
+    // install it automatically: the recorded stop wins, the marker
+    // survives, and nothing starts.
+    let mut changed = group_active_state();
+    changed.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &changed)
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    let err = svc.install_judged(artifact).await.unwrap_err();
+    assert!(err.contains("user stop"), "{err}");
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "no automatic install started"
+    );
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the marker is neither spent nor removed by an automatic install"
+    );
+}
+
+#[tokio::test]
+async fn internal_teardown_stops_without_recording_user_stop_intent() {
+    use crate::updater::LifecycleControl as _;
+
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc.running_config.lock().unwrap().is_some());
+
+    // The refresh-removed-profile teardown: core stops, no marker, no
+    // suppression — boot auto-start stays authorized in a fresh process.
+    svc.teardown().await.unwrap();
+    assert!(svc.running_config.lock().unwrap().is_none());
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(None)),
+        "an internal teardown never creates a user-stop marker"
+    );
+    assert!(!svc.user_stop_suppressed.load(Ordering::SeqCst));
+
+    let svc2 = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    {
+        let _g = svc2.serialize.lock().await;
+        svc2.recover_then_auto_start().await;
+    }
+    assert!(
+        svc2.running_config.lock().unwrap().is_some(),
+        "auto-start proceeds after an internal teardown"
+    );
+}
+
+#[tokio::test]
+async fn marker_sync_failure_after_rename_still_performs_the_stop_with_a_warning() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+
+    // Every directory sync fails from here: the marker's rename publishes
+    // it, then its parent sync reports the failure.
+    platform.fail_sync_dir.store(true, Ordering::SeqCst);
+    let result = svc.dispatch(Command::Stop).await;
+    platform.fail_sync_dir.store(false, Ordering::SeqCst);
+
+    if let Err(e) = &result {
+        assert!(
+            !e.message.contains("was not performed"),
+            "a published marker must never be reported as not performed: {e:?}"
+        );
+    }
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the marker is visible despite the sync failure"
+    );
+    assert!(
+        svc.user_stop_suppressed_now().await,
+        "suppression is honestly active"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("stop:")),
+        "the stop itself proceeded"
+    );
+    let invalidation = svc
+        .judged_invalidation_error
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sync warning is kept in status");
+    assert!(
+        invalidation.contains("user-stop marker recorded but its directory sync failed"),
+        "{invalidation}"
+    );
+}
+
+#[tokio::test]
+async fn start_marker_removal_failure_surfaces_and_the_next_start_retries() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+
+    // The marker path is occupied by a directory: the start succeeds but
+    // removing the marker fails, and that failure must be visible, with
+    // suppression honestly still in effect.
+    let marker = platform.paths.user_stop_marker();
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc.running_config.lock().unwrap().is_some());
+    let slot = svc
+        .judged_invalidation_error
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the removal failure is surfaced, not only logged");
+    assert!(slot.contains("user-stop marker removal failed"), "{slot}");
+    assert!(
+        svc.user_stop_suppressed_now().await,
+        "while the marker remains, suppression stays honest"
+    );
+
+    // Clearing the obstruction and starting again retries the removal
+    // and clears the surfaced failure.
+    std::fs::remove_dir(&marker).unwrap();
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let slot = svc.judged_invalidation_error.lock().unwrap().clone();
+    assert!(
+        slot.as_deref()
+            .is_none_or(|s| !s.contains("user-stop marker removal failed")),
+        "a successful retry clears the marker-removal failure: {slot:?}"
+    );
+    assert!(!svc.user_stop_suppressed_now().await);
 }

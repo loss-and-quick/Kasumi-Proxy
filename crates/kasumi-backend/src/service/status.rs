@@ -627,7 +627,7 @@ impl Service {
 
     /// Whether a recovery restart may be attempted for `generation`
     /// inside the budget, marking the attempt when it may.
-    fn claim_recovery_budget(&self, generation: u64) -> bool {
+    pub(super) fn claim_recovery_budget(&self, generation: u64) -> bool {
         let mut runtime = self.group_health.lock().unwrap();
         if runtime.recovery_attempts_since_success >= GROUP_RECOVERY_MAX_ATTEMPTS {
             return false;
@@ -644,18 +644,6 @@ impl Service {
         runtime.last_recovery_generation = generation;
         runtime.consecutive_dead_polls = 0;
         true
-    }
-
-    /// Count a recovery restart that has actually been attempted through
-    /// the judged path, after the fact and under the serializer: cleanup
-    /// outcomes (AlreadyRunning/Stale/Nothing) never reach this.
-    fn record_recovery_attempt(&self, generation: u64) {
-        let mut runtime = self.group_health.lock().unwrap();
-        runtime.recovery_attempts_since_success =
-            runtime.recovery_attempts_since_success.saturating_add(1);
-        runtime.last_recovery_at = Some(Instant::now());
-        runtime.last_recovery_generation = generation;
-        runtime.consecutive_dead_polls = 0;
     }
 
     pub(super) async fn recover_control_session(&self, generation: u64) -> bool {
@@ -741,13 +729,8 @@ impl Service {
             // lands here, under the serializer this function holds, so no
             // concurrent recovery can overrun the budget in between.
             return match self.recover_judged_refresh().await {
-                Ok(super::lifecycle::JudgedRecovery::Installed) => {
-                    self.record_recovery_attempt(generation);
-                    true
-                }
                 Ok(_) => true,
                 Err(e) => {
-                    self.record_recovery_attempt(generation);
                     ks_warn!(
                         crate::targets::SERVICE,
                         "control-session recovery via the judged artifact failed: {e}"
@@ -952,13 +935,8 @@ impl Service {
             }
         }
         match self.recover_judged_refresh().await {
-            Ok(super::lifecycle::JudgedRecovery::Installed) => {
-                self.record_recovery_attempt(0);
-                true
-            }
             Ok(_) => true,
             Err(e) => {
-                self.record_recovery_attempt(0);
                 ks_warn!(
                     crate::targets::SERVICE,
                     "orphaned group recovery via the judged artifact failed: {e}"

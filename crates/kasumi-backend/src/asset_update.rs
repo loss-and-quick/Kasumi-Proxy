@@ -394,8 +394,8 @@ mod tests {
             self.calls.lock().unwrap().push(format!("start:{id:?}"));
             Ok(())
         }
-        async fn stop(&self) -> Result<(), String> {
-            self.calls.lock().unwrap().push("stop".into());
+        async fn teardown(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("teardown".into());
             Ok(())
         }
         async fn restart(&self, id: Option<String>) -> Result<(), String> {

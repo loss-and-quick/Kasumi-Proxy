@@ -177,7 +177,7 @@ impl BackendPaths {
     /// a failed Stop (record removal, flagging, or teardown all failing)
     /// must not let the next process resurrect what the user stopped.
     pub fn user_stop_marker(&self) -> PathBuf {
-        self.run_dir.join("user-stop")
+        self.data_dir.join("user-stop")
     }
 
     /// The random Happ HWID used when the device yields none; see [`crate::identity`].
