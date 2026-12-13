@@ -1313,6 +1313,7 @@ impl Service {
                         revision,
                         explicit_group.as_deref(),
                         live && !diverged,
+                        running.generation,
                     )
                 }
                 Ok(None) => (Vec::new(), false),
@@ -1397,12 +1398,20 @@ impl Service {
         revision: u64,
         explicit_group: Option<&str>,
         live: bool,
+        checked_generation: u64,
     ) -> (Vec<MemberSwitchPlan>, bool) {
         use kasumi_core::proxy_group::ProxyGroupMode;
         let mut running = self.running_config.lock().unwrap();
         let Some(running) = running.as_mut() else {
             return (Vec::new(), false);
         };
+        // The compatibility checks behind this plan ran against the caller's
+        // cloned baseline; if the run was replaced since, those checks say
+        // nothing about the current baseline — plan nothing here and let
+        // the replacement's own settle/reconcile decide.
+        if running.generation != checked_generation {
+            return (Vec::new(), false);
+        }
         let run_generation = running.generation;
         let mut changed = false;
         let mut plans = Vec::new();
@@ -1427,6 +1436,13 @@ impl Service {
             let desired_key = desired.key.clone();
             let desired_tag = entry.tag_for_key(&desired_key).map(str::to_string);
             if entry.desired_member_key.as_deref() != Some(desired_key.as_str()) {
+                // The desire changed: any failed attempt at the PREVIOUS
+                // desire no longer suppresses a later return to it (via
+                // upsert/restore, which carry no explicit group). An
+                // uninterrupted failed desire stays suppressed below.
+                if entry.last_attempted_member_key == entry.desired_member_key {
+                    entry.last_attempted_member_key = None;
+                }
                 entry.desired_member_key = Some(desired_key.clone());
                 changed = true;
             }
@@ -1536,7 +1552,7 @@ impl Service {
         }) {
             return None;
         }
-        Some(self.member_switch_plans(&plan, revision, explicit_group, true))
+        Some(self.member_switch_plans(&plan, revision, explicit_group, true, running.generation))
     }
 
     /// Whether the baseline currently in `running_config` is the run the
