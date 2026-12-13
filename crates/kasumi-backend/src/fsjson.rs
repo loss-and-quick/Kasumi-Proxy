@@ -846,7 +846,9 @@ mod tests {
             };
             let mut sid_string: windows_sys::core::PWSTR = std::ptr::null_mut();
             assert_ne!(
-                unsafe { ConvertSidToStringSidW(sid_ptr, &mut sid_string) },
+                unsafe {
+                    ConvertSidToStringSidW(sid_ptr as *mut std::ffi::c_void, &mut sid_string)
+                },
                 0,
                 "ConvertSidToStringSidW failed"
             );
