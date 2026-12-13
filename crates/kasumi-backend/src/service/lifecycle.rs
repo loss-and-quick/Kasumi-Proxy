@@ -2438,12 +2438,13 @@ mod marker_read_tests {
     fn only_not_found_says_the_marker_is_absent() {
         assert!(marker_read_is_present(Ok(Some(b"user-stop\n".to_vec()))));
         assert!(!marker_read_is_present(Ok(None)));
-        for kind in [std::io::ErrorKind::NotFound] {
-            assert!(
-                !marker_read_is_present(Err(std::io::Error::new(kind, "gone"))),
-                "{kind:?} is the one authoritative absence"
-            );
-        }
+        assert!(
+            !marker_read_is_present(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "gone"
+            ))),
+            "NotFound is the one authoritative absence"
+        );
         // Platform-neutral: every other kind suppresses, on Windows
         // included (where a missing file need not surface as NotFound).
         for kind in [
