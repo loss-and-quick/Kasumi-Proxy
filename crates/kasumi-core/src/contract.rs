@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
+use crate::proxy_group::ProxyGroupMode;
 use crate::state::{AppState, Group, PortCollision, StateReadError};
 pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
@@ -266,6 +267,42 @@ pub struct ServiceStatus {
     /// both as `activeId: null`.
     #[serde(default)]
     pub state_error: Option<StateReadError>,
+    /// The Manual proxy groups the running core materialized (as its root or
+    /// through a routing rule) and their desired/effective members. Empty
+    /// while nothing runs or the run materialized no Manual group: an Auto
+    /// group has no desired member and reports no effective member here.
+    #[serde(default)]
+    pub proxy_groups: Vec<ProxyGroupRuntimeStatus>,
+}
+
+/// One materialized Manual group's runtime selection state, as proven
+/// against the running core. `desired_member_key` is the committed
+/// (persisted) Manual selection resolved against the running build;
+/// `effective_member_key` is the member the core was last verified to
+/// apply. A failed live switch keeps the previous effective member and
+/// carries the reason in `error`, leaving desired != effective visible
+/// instead of pretending the switch landed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGroupRuntimeStatus {
+    pub group_id: String,
+    pub mode: ProxyGroupMode,
+    /// The committed Manual selection (the group's first member when the
+    /// persisted selection is unset), as a stable member key.
+    pub desired_member_key: Option<String>,
+    /// The member last verified live in the running core, as a stable
+    /// member key; `null` while no verified readback names one.
+    pub effective_member_key: Option<String>,
+    /// Whether `effective_member_key` is proven knowledge (startup proof
+    /// or a verified live readback) rather than the absence of knowledge:
+    /// after an ambiguous switch whose rollback could not be verified the
+    /// core's member is unknown, and this is false with a null key.
+    pub effective_known: bool,
+    /// Why the last live switch did not land (desired != effective), when
+    /// it did not. Carried beside the preserved effective member so the
+    /// divergence is never silent.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Reply to the on-demand connectivity probe. It names the profile whose core
@@ -396,6 +433,11 @@ pub struct BackupRestored {
 pub struct StateReply {
     pub revision: u64,
     pub state: AppState,
+    /// The running core's materialized Manual groups at this revision,
+    /// after its reconciliation ran — the desired/effective pair for the
+    /// committed selection beside the state that carries the desire.
+    #[serde(default)]
+    pub proxy_groups: Vec<ProxyGroupRuntimeStatus>,
 }
 
 /// A condition preventing or impeding proxy startup.
@@ -443,6 +485,14 @@ mod tests {
             latency_ms: Some(42),
             latency_checked_at_ms: Some(1_700_000_000_000),
             state_error: None,
+            proxy_groups: vec![ProxyGroupRuntimeStatus {
+                group_id: "pg1".into(),
+                mode: ProxyGroupMode::Manual,
+                desired_member_key: Some("kb".into()),
+                effective_member_key: Some("ka".into()),
+                effective_known: true,
+                error: Some("switch failed".into()),
+            }],
         };
         let v: serde_json::Value = serde_json::to_value(&status).unwrap();
         // Flattened ServiceState fields + camelCase keys, error omitted when None.
