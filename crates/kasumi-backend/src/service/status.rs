@@ -77,6 +77,14 @@ impl Service {
     /// `None` when the platform's state probe fails. Both shells use it for the
     /// initial frame a client gets on connect.
     pub async fn current_status(&self) -> Option<ServiceStatus> {
+        // Capture the run identity before sampling liveness: the frame must
+        // never pair one run's engine with another run's verified groups.
+        let run_generation = self
+            .running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.generation);
         let mut service = match self.platform.service_state().await {
             Ok(service) => service,
             // The caller gets no frame at all, so a probe that keeps failing looks
@@ -224,7 +232,7 @@ impl Service {
             latency_ms,
             latency_checked_at_ms,
             state_error,
-            proxy_groups: self.proxy_group_statuses(core_live),
+            proxy_groups: self.proxy_group_statuses(core_live, run_generation),
         })
     }
 
@@ -232,7 +240,11 @@ impl Service {
     /// carries them: desired beside proven-effective, with the failure
     /// that keeps them apart. Empty while nothing runs — a stopped group's
     /// desire lives in saved state alone and nothing is effective.
-    pub(super) fn proxy_group_statuses(&self, core_live: bool) -> Vec<ProxyGroupRuntimeStatus> {
+    pub(super) fn proxy_group_statuses(
+        &self,
+        core_live: bool,
+        expected_generation: Option<u64>,
+    ) -> Vec<ProxyGroupRuntimeStatus> {
         // A dead core's cached effective members are not knowledge: with no
         // process running, nothing is verified effective (the watchdog
         // still cleans the baseline up afterwards).
@@ -243,6 +255,13 @@ impl Service {
         let Some(running) = running.as_ref() else {
             return Vec::new();
         };
+        // The caller sampled liveness for one run; if the baseline has since
+        // been replaced, this frame would mix runs — omit the groups.
+        if let Some(generation) = expected_generation
+            && running.generation != generation
+        {
+            return Vec::new();
+        }
         running
             .groups
             .iter()

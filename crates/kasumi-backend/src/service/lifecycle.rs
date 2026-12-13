@@ -183,6 +183,10 @@ pub(super) struct MemberSwitchPlan {
     pub desired_member_key: String,
     pub desired_member_tag: String,
     pub previous_member_tag: Option<String>,
+    /// The key last verified effective for this group, when known. Two keys
+    /// can resolve to one tag; a readback confirming the previous tag must
+    /// preserve this key, not whichever key the launch mapping lists first.
+    pub previous_member_key: Option<String>,
     /// The running baseline this switch was decided against. An outcome
     /// may only publish into that same run; a replacement run's startup
     /// proof already established its own effective members.
@@ -1486,6 +1490,11 @@ impl Service {
                     .as_deref()
                     .filter(|_| entry.effective_known)
                     .and_then(|key| entry.tag_for_key(key).map(str::to_string)),
+                previous_member_key: if entry.effective_known {
+                    entry.effective_member_key.clone()
+                } else {
+                    None
+                },
                 run_generation,
             });
         }
@@ -1700,6 +1709,19 @@ impl Service {
             let mut outcomes: Vec<(MemberSwitchPlan, crate::group_control::MemberSwitchOutcome)> =
                 Vec::with_capacity(plans.len());
             for plan in &plans {
+                // Revalidate before each RPC: a commit landing mid-batch may
+                // have superseded this plan (or replaced the run), and an
+                // obsolete selection the core cannot undo must not be sent.
+                // Completed outcomes still publish below; the loop replans
+                // from the newest state instead.
+                if self.current_run_generation() != Some(plan.run_generation)
+                    || !matches!(
+                        crate::state::try_read_state_snapshot(&*self.platform).await,
+                        Ok(Some(saved)) if saved.revision == revision
+                    )
+                {
+                    break;
+                }
                 let outcome = tokio::time::timeout(
                     LIVE_MEMBER_SWITCH_TIMEOUT,
                     crate::group_control::switch_member(
@@ -1731,6 +1753,7 @@ impl Service {
             // commit can land between the revision read and the store, so
             // the outcome either publishes at its own revision or is
             // superseded by a strictly newer one — never a torn mix.
+            let mut root_path_changed = false;
             let (published_current, superseding) = {
                 let _write = self.state_write.lock().await;
                 let snapshot = crate::state::try_read_state_snapshot(&*self.platform).await;
@@ -1738,6 +1761,9 @@ impl Service {
                 let mut published_any = false;
                 {
                     let mut running = self.running_config.lock().unwrap();
+                    let root_group_id = running
+                        .as_ref()
+                        .and_then(|r| r.root.group_id().map(str::to_string));
                     if let Some(running) = running.as_mut() {
                         for (plan, outcome) in &outcomes {
                             if running.generation != plan.run_generation {
@@ -1757,9 +1783,20 @@ impl Service {
                                 Some(tag) if tag == plan.desired_member_tag => {
                                     Some(plan.desired_member_key.clone())
                                 }
+                                // A refusal/rollback readback confirms the
+                                // previous tag: preserve the key that was
+                                // verified effective for it, even when another
+                                // key resolves to the same tag.
+                                Some(tag) if Some(tag) == plan.previous_member_tag.as_deref() => {
+                                    plan.previous_member_key
+                                        .clone()
+                                        .or_else(|| entry.key_for_tag(tag).map(str::to_string))
+                                }
                                 Some(tag) => entry.key_for_tag(tag).map(str::to_string),
                                 None => None,
                             };
+                            let before_effective =
+                                (entry.effective_known, entry.effective_member_key.clone());
                             let saved_desire = match &snapshot {
                                 Ok(Some(saved)) => {
                                     group_desired_key(&saved.state, &plan.group_id).map(Some)
@@ -1834,6 +1871,12 @@ impl Service {
                                 entry.error = outcome.error.clone();
                                 entry.superseded = confirmed_newer && desire_changed;
                             }
+                            if root_group_id.as_deref() == Some(entry.group_id.as_str())
+                                && before_effective
+                                    != (entry.effective_known, entry.effective_member_key.clone())
+                            {
+                                root_path_changed = true;
+                            }
                             entry.revision = revision;
                             published_any = true;
                         }
@@ -1846,6 +1889,9 @@ impl Service {
                 };
                 (current, superseding)
             };
+            if root_path_changed && self.reset_connectivity() {
+                changed = true;
+            }
             if published_current {
                 return changed;
             }

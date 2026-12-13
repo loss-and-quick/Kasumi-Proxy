@@ -364,7 +364,7 @@ impl Service {
                     .await;
                 Ok(Response::State(Box::new(crate::commands::StateReply {
                     revision: committed.revision,
-                    proxy_groups: self.proxy_group_statuses(self.core_live().await),
+                    proxy_groups: self.proxy_group_statuses(self.core_live().await, None),
                     state: committed.state,
                 })))
             }
@@ -418,14 +418,14 @@ impl Service {
                     sub_update::SubscriptionOutcome::Committed(committed) => {
                         crate::commands::StateReply {
                             revision: committed.revision,
-                            proxy_groups: self.proxy_group_statuses(core_live),
+                            proxy_groups: self.proxy_group_statuses(core_live, None),
                             state: committed.state,
                         }
                     }
                     sub_update::SubscriptionOutcome::Current { revision, state } => {
                         crate::commands::StateReply {
                             revision,
-                            proxy_groups: self.proxy_group_statuses(core_live),
+                            proxy_groups: self.proxy_group_statuses(core_live, None),
                             state,
                         }
                     }
@@ -505,7 +505,7 @@ impl Service {
     ) -> Result<Response, CommandError> {
         match result {
             Ok(Response::State(mut reply)) => {
-                reply.proxy_groups = self.proxy_group_statuses(self.core_live().await);
+                reply.proxy_groups = self.proxy_group_statuses(self.core_live().await, None);
                 Ok(Response::State(reply))
             }
             other => other,
