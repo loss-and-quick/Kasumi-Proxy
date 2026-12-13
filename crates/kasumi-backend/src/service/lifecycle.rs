@@ -1522,6 +1522,26 @@ impl Service {
         let mut first_pass = true;
         loop {
             iterations += 1;
+            // Latest-snapshot adoption comes before any convergence or
+            // bookkeeping: this attempt may itself be the delayed tail of
+            // an older reconciliation, and replanning from its triggering
+            // snapshot could "converge" a desire the saved state no longer
+            // holds — clearing a real failure behind a false match. The
+            // saved document is the only desire source a stale call may
+            // act on; when it has moved on, this attempt replans
+            // exclusively from it (with no explicit selection of its own).
+            match crate::state::try_read_state_snapshot(&*self.platform).await {
+                Ok(Some(saved)) if saved.revision != revision => {
+                    revision = saved.revision;
+                    attempt_state = saved.state;
+                    explicit_group = None;
+                    plans = Vec::new();
+                    first_pass = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return changed,
+                Err(_) => return changed,
+            }
             // Decide against the entries as they are now, not as they were
             // when the triggering reconciliation ran: while this attempt
             // waited for the control lock, another reconciliation may have
@@ -1544,31 +1564,6 @@ impl Service {
                 }
                 if plans.is_empty() {
                     return changed;
-                }
-            }
-            // Advisory pre-RPC check: a newer commit already landed, so
-            // this attempt is stale news — adopt the newest desire (its
-            // queued reconciliation will re-decide the same state) without
-            // touching the core for the older one. The binding check is
-            // the publication below; this one only saves a wasted RPC.
-            if let Ok(Some(snapshot)) = crate::state::try_read_state_snapshot(&*self.platform).await
-                && snapshot.revision > revision
-            {
-                match self
-                    .converge_member_plans(&snapshot.state, snapshot.revision, None)
-                    .await
-                {
-                    Some(new_plans) => {
-                        attempt_state = snapshot.state;
-                        revision = snapshot.revision;
-                        explicit_group = None;
-                        plans = new_plans;
-                        if plans.is_empty() || iterations >= 16 {
-                            return changed;
-                        }
-                        continue;
-                    }
-                    None => return changed,
                 }
             }
             // Capture the control client together with its run identity:
@@ -1659,14 +1654,53 @@ impl Service {
                             } else if outcome.effective_known && key.is_some() {
                                 // Superseded, but the readback is verified
                                 // knowledge about the core: publish the
-                                // member, never this attempt's decision or
-                                // error. The newer desire converges from
-                                // here on its own reconciliation.
+                                // member. This attempt's *decision* never
+                                // publishes, but its failure diagnostic
+                                // does when the newest desire is still the
+                                // attempted member and the verified member
+                                // differs (e.g. a verified rollback): the
+                                // divergence must stay explained, not
+                                // collapse to desired != effective with no
+                                // error. When the desire has since changed,
+                                // the old error belongs to the old decision
+                                // and is dropped.
+                                let saved_desire = match &snapshot {
+                                    Ok(Some(saved)) => saved
+                                        .state
+                                        .proxy_groups
+                                        .iter()
+                                        .find(|g| g.id == plan.group_id)
+                                        .map(|g| {
+                                            g.selected_member_key.clone().or_else(|| {
+                                                g.members.first().map(|m| m.key.clone())
+                                            })
+                                        }),
+                                    _ => None,
+                                };
+                                let effective_key = key.clone();
                                 entry.effective_member_key = key;
                                 entry.effective_known = true;
                                 entry.last_attempted_member_key =
                                     Some(plan.desired_member_key.clone());
                                 entry.superseded = false;
+                                match &saved_desire {
+                                    Some(Some(desired))
+                                        if *desired == plan.desired_member_key
+                                            && effective_key.as_deref()
+                                                != Some(plan.desired_member_key.as_str()) =>
+                                    {
+                                        entry.error = outcome.error.clone();
+                                    }
+                                    Some(Some(_)) => {
+                                        entry.error = None;
+                                    }
+                                    _ if effective_key.as_deref()
+                                        != Some(plan.desired_member_key.as_str()) =>
+                                    {
+                                        entry.error = outcome.error.clone();
+                                    }
+                                    _ => {}
+                                }
                             } else {
                                 // Superseded with no verified outcome: the
                                 // remote may already apply this attempt's

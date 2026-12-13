@@ -2470,6 +2470,167 @@ async fn background_commits_do_not_retry_a_failed_switch_but_explicit_selection_
 }
 
 #[tokio::test]
+async fn a_delayed_old_reconciliation_cannot_false_converge_a_failed_switch() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    // The ka-era generation, captured before the failed switch below.
+    let older = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+
+    platform.set_control_mode(crate::group_control::fake::Mode::RejectSelect);
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(
+        pg.effective_known && pg.error.is_some(),
+        "the failed mismatch"
+    );
+    let selects_after_failure = xray_select_count(&platform);
+    platform.set_control_mode(crate::group_control::fake::Mode::Normal);
+
+    // A delayed reconciliation carrying the older (ka) snapshot arrives
+    // after the failure published. It must not replan from its own stale
+    // state: that would match ka==ka, clear the error and report a false
+    // convergence while the persisted desire is still kb.
+    Service::reconcile_committed(
+        &svc,
+        &crate::state::CommittedState {
+            revision: older.revision,
+            state: older.state,
+            origin: crate::state::CommitOrigin::UiMutation,
+            durability_warning: None,
+        },
+    )
+    .await;
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        pg.desired_member_key.as_deref(),
+        Some("kb"),
+        "the stale call did not rewrite the desire"
+    );
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.effective_known, "the verified previous member stands");
+    assert!(
+        pg.error.is_some(),
+        "the failure diagnostic survives the stale call"
+    );
+    assert_eq!(
+        xray_select_count(&platform),
+        selects_after_failure,
+        "no stale RPC ran"
+    );
+
+    // The explicit retry path still converges afterwards.
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.effective_member_key.as_deref(), Some("kb"));
+    assert!(pg.effective_known && pg.error.is_none());
+}
+
+#[tokio::test]
+async fn a_superseded_verified_rollback_keeps_its_failure_diagnostic() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let ka_tag = running_group_tag(&svc, "pg1", "ka");
+    let base_revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+
+    // The switch's readback fails once after the selection applied, so
+    // the switch rolls back to `ka` and verifies it — a verified outcome
+    // whose error explains desired kb != effective ka.
+    platform.set_fail_next_readbacks(1);
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *svc.member_publish_pause.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+        revision: base_revision + 1,
+        reached,
+        release: release_rx,
+    });
+    let switch_svc = svc.clone();
+    let switching =
+        tokio::spawn(async move { select_group_member(&switch_svc, "pg1", "kb").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("the switch reaches the publish gap")
+        .unwrap();
+
+    // An unrelated commit lands in the gap (fragment on): the desire is
+    // still kb, so supersession must not silently drop the rollback's
+    // failure diagnostic.
+    let frag_svc = svc.clone();
+    let frag = tokio::spawn(async move { set_settings(&frag_svc, |s| s.fragment = true).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let saved = crate::state::try_read_state_snapshot(&*platform)
+            .await
+            .unwrap()
+            .unwrap();
+        if saved.revision > base_revision + 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unrelated commit never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(release);
+    switching.await.unwrap().unwrap();
+    frag.await.unwrap();
+
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(
+        pg.effective_member_key.as_deref(),
+        Some("ka"),
+        "verified rollback member"
+    );
+    assert!(pg.effective_known);
+    let error = pg
+        .error
+        .expect("the rollback diagnostic survives supersession");
+    assert!(error.contains("rolled back"), "{error}");
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(ka_tag.as_str())
+    );
+    // Startup select + switch select + rollback select, and no more.
+    let selects = xray_select_count(&platform);
+    assert_eq!(selects, 3);
+
+    // Returning the build to baseline (another unrelated commit) still
+    // does not retry the published attempt or clear its diagnostic.
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert_eq!(xray_select_count(&platform), selects);
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.error.is_some());
+
+    // Only the explicit selection retries it.
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.effective_member_key.as_deref(), Some("kb"));
+    assert!(pg.effective_known && pg.error.is_none());
+}
+
+#[tokio::test]
 async fn a_stale_committed_selection_does_not_switch_the_running_group() {
     let (platform, _d) = RecordingPlatform::new();
     seed_group_active(&platform).await;
