@@ -5152,7 +5152,7 @@ async fn judged_install_starts_the_exact_artifact_and_clears_the_record() {
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     let expected_hash = artifact.config_hash().unwrap();
 
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
 
     // The canonical config is byte-for-byte the judged artifact's text, the
     // baseline is that build, and no retry record survives a landed install.
@@ -5208,7 +5208,7 @@ async fn judged_install_aborts_when_the_saved_revision_advances_in_the_gap() {
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -5298,7 +5298,10 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
     let expected_hash = artifact.config_hash().unwrap();
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
 
-    let err = svc.install_judged_artifact(&artifact).await.unwrap_err();
+    let err = svc
+        .install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         err.message.contains("OS proxy"),
         "OS proxy failure must be explicit: {err}"
@@ -5447,7 +5450,7 @@ async fn recovery_of_an_already_running_artifact_only_clears_the_record() {
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
     // Simulate a crash between the successful install and clearing its record.
     crate::lifecycle::write_judged_record(&*platform, &artifact)
         .await
@@ -5587,7 +5590,9 @@ async fn user_stop_invalidates_the_judged_record_even_when_platform_stop_fails()
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
-    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    svc.install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         crate::lifecycle::read_judged_record(&*platform)
             .await
@@ -5629,7 +5634,9 @@ async fn manual_start_supersedes_a_recorded_judged_artifact() {
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
-    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    svc.install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         crate::lifecycle::read_judged_record(&*platform)
             .await
@@ -5724,7 +5731,7 @@ async fn an_edit_after_the_final_revision_check_never_starts_unjudged() {
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -5820,7 +5827,10 @@ async fn a_canonical_write_failure_finalizes_stopped_and_resume_recovers_the_jud
     std::fs::create_dir(&cfg_path).unwrap();
     platform.calls.lock().unwrap().clear();
 
-    let err = svc.install_judged_artifact(&artifact).await.unwrap_err();
+    let err = svc
+        .install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         err.message.contains("writing the core config failed"),
         "{err}"
@@ -6069,7 +6079,7 @@ async fn a_cleanup_failure_after_install_still_settles_and_reports_separately() 
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -6215,7 +6225,7 @@ async fn an_already_running_recovery_does_not_suppress_the_resume_repin() {
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
     // Crash-before-clear simulation: the record is back, the artifact runs.
     crate::lifecycle::write_judged_record(&*platform, &artifact)
         .await
@@ -8269,4 +8279,133 @@ async fn start_marker_removal_failure_surfaces_and_the_next_start_retries() {
         "a successful retry clears the marker-removal failure: {slot:?}"
     );
     assert!(!svc.user_stop_suppressed_now().await);
+}
+
+#[tokio::test]
+async fn judged_install_budget_ignores_pre_start_failures() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1");
+
+    // Pre-start failure one: the saved revision advances past the
+    // artifact before its install ever reaches bring_up.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root.clone(),
+        snapshot.revision,
+    )
+    .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    let err = svc
+        .install_judged_artifact(&stale_artifact, true)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("advanced to revision"), "{err:?}");
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "a revision-mismatch failure spends no recovery budget"
+    );
+
+    // Pre-start failure two: materialization refuses the launch copy.
+    platform.inject_clash_api.store(true, Ordering::SeqCst);
+    let mut singbox_state = group_active_state();
+    singbox_state.proxy_groups[0].engine = CoreEngine::SingBox;
+    crate::state::seed_app_state(&*platform, &singbox_state)
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused_artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root.clone(),
+        snapshot.revision,
+    )
+    .unwrap();
+    let err = svc
+        .install_judged_artifact(&refused_artifact, true)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("clash_api"), "{err:?}");
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "a materialization failure spends no recovery budget"
+    );
+    platform.inject_clash_api.store(false, Ordering::SeqCst);
+    assert_eq!(
+        platform.start_count(),
+        0,
+        "neither failure reached bring_up"
+    );
+
+    // An eligible record now installs for real — and fails only at the
+    // OS-proxy apply, past the admission point. Two such actual
+    // failures fit the budget; the third recovery is refused.
+    crate::state::seed_app_state(&*platform, &group_active_state())
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root,
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+    for attempt in 1..=2 {
+        let _g = svc.serialize.lock().await;
+        assert!(
+            svc.recover_judged_refresh().await.is_err(),
+            "actual install attempt {attempt} reaches the OS-proxy failure"
+        );
+        assert_eq!(platform.start_count(), attempt);
+        assert_eq!(
+            svc.group_health
+                .lock()
+                .unwrap()
+                .recovery_attempts_since_success,
+            attempt as u32,
+            "each actual install spends exactly one attempt"
+        );
+    }
+    {
+        let _g = svc.serialize.lock().await;
+        assert!(svc.recover_judged_refresh().await.is_err());
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "the budget refuses the third actual install"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        2,
+        "the refusal itself spends nothing"
+    );
 }

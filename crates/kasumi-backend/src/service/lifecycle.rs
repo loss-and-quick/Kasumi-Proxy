@@ -1029,6 +1029,7 @@ impl Service {
     pub(super) async fn install_judged_artifact(
         &self,
         artifact: &crate::lifecycle::JudgedArtifact,
+        recovery_install: bool,
     ) -> Result<(), CommandError> {
         // An automatic judged install never overrides a recorded user
         // stop, and never spends it: only an explicit Start clears the
@@ -1084,6 +1085,28 @@ impl Service {
             &reserved_ports,
         )
         .await?;
+        // Recovery-budget admission lives here, immediately before the
+        // teardown inside bring_up and after every preparatory failure
+        // above (revision guards, record write, materialization): those
+        // spend no cap and no cooldown, while any outcome from bring_up
+        // onward has spent exactly one attempt. Subscription-refresh
+        // installs pass recovery_install=false and are never charged.
+        // Callers hold the serializer, so no concurrent recovery can
+        // overrun the claim.
+        if recovery_install {
+            let generation = self
+                .running_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|running| running.generation)
+                .unwrap_or(0);
+            if !self.claim_recovery_budget(generation) {
+                return Err(err(
+                    "automatic judged reinstall refused: the recovery budget is exhausted",
+                ));
+            }
+        }
         let os_proxy_applied = self
             .bring_up(
                 artifact.config.clone(),
@@ -1259,26 +1282,7 @@ impl Service {
             &record,
         )
         .await?;
-        // Budget admission lives here, at the install boundary this helper
-        // owns: every cleanup outcome above (Nothing/Deferred/Stale/
-        // AlreadyRunning) is free, while an actual reinstall is claimed
-        // against the bounded recovery budget before it starts. A failed
-        // install has therefore spent its attempt; pre-install read/load/
-        // preflight failures above have not. Callers hold the serializer,
-        // so no concurrent recovery can overrun the claim.
-        let generation = self
-            .running_config
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|running| running.generation)
-            .unwrap_or(0);
-        if !self.claim_recovery_budget(generation) {
-            return Err(err(
-                "automatic judged reinstall refused: the recovery budget is exhausted",
-            ));
-        }
-        self.install_judged_artifact(&artifact).await?;
+        self.install_judged_artifact(&artifact, true).await?;
         self.judged_recovery_error.lock().unwrap().take();
         Ok(JudgedRecovery::Installed)
     }
@@ -2416,7 +2420,7 @@ impl LifecycleControl for Service {
         &self,
         artifact: crate::lifecycle::JudgedArtifact,
     ) -> Result<(), String> {
-        self.install_judged_artifact(&artifact)
+        self.install_judged_artifact(&artifact, false)
             .await
             .map_err(|e| e.message)
     }
