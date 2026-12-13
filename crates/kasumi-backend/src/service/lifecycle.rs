@@ -357,6 +357,17 @@ impl RunningPath {
     }
 }
 
+/// Why a judged-artifact recovery is running. Only control-session loss
+/// recovery charges the bounded restart budget at the install boundary;
+/// boot/resume judged recovery is ordinary lifecycle work (a plain-profile
+/// run with no control session must never be budget-blocked from retrying
+/// its recorded artifact when a transient failure clears).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryOrigin {
+    ControlSession,
+    Ordinary,
+}
+
 /// What a judged-refresh recovery attempt did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JudgedRecovery {
@@ -1199,7 +1210,10 @@ impl Service {
     /// the recorded artifact — no subscription fetch, no snapshot rebuild;
     /// a saved revision past the record fails closed and drops the stale
     /// record instead of selecting the newest saved build.
-    pub(super) async fn recover_judged_refresh(&self) -> Result<JudgedRecovery, CommandError> {
+    pub(super) async fn recover_judged_refresh(
+        &self,
+        origin: RecoveryOrigin,
+    ) -> Result<JudgedRecovery, CommandError> {
         if self.user_stop_marker_present().await {
             return Ok(JudgedRecovery::Nothing);
         }
@@ -1282,7 +1296,8 @@ impl Service {
             &record,
         )
         .await?;
-        self.install_judged_artifact(&artifact, true).await?;
+        self.install_judged_artifact(&artifact, matches!(origin, RecoveryOrigin::ControlSession))
+            .await?;
         self.judged_recovery_error.lock().unwrap().take();
         Ok(JudgedRecovery::Installed)
     }

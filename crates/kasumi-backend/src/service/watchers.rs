@@ -129,7 +129,10 @@ impl Service {
             );
             return;
         }
-        match self.recover_judged_refresh().await {
+        match self
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+        {
             Ok(_) => {
                 self.maybe_auto_start().await;
             }
@@ -258,7 +261,10 @@ impl Service {
         // authorization. A failed recovery fails closed and reports handled,
         // so the caller does not fall through to the boot auto-start past it
         // either.
-        match self.recover_judged_refresh().await {
+        match self
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+        {
             Ok(JudgedRecovery::Installed) => return true,
             Ok(JudgedRecovery::Deferred) => {
                 if !authorize_deferred {

@@ -5320,7 +5320,10 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Installed);
     assert!(
@@ -5373,7 +5376,9 @@ async fn recovery_fails_closed_when_saved_revision_moved_past_the_record() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Stale);
     assert!(
@@ -5420,7 +5425,8 @@ async fn recovery_fails_closed_when_the_staged_config_was_tampered() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
     };
     assert!(outcome.is_err(), "tampered artifact must fail closed");
     assert!(
@@ -5459,7 +5465,9 @@ async fn recovery_of_an_already_running_artifact_only_clears_the_record() {
 
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::AlreadyRunning);
     assert!(
@@ -5619,7 +5627,10 @@ async fn user_stop_invalidates_the_judged_record_even_when_platform_stop_fails()
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
 }
@@ -6263,7 +6274,9 @@ async fn recovery_reconstructs_a_missing_stage_only_on_exact_match() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Installed);
     assert_eq!(
@@ -6301,7 +6314,8 @@ async fn recovery_reconstruction_fails_closed_on_hash_mismatch() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
     };
     assert!(
         outcome.is_err(),
@@ -6331,7 +6345,9 @@ async fn process_restart_recovery_of_a_deferred_record_starts_nothing() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
     {
@@ -6404,7 +6420,10 @@ async fn stop_suppresses_a_deferred_record_without_resurrection() {
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
 }
@@ -6478,7 +6497,9 @@ async fn a_deferred_record_survives_an_unrelated_revision_advance() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
     {
@@ -8027,7 +8048,9 @@ async fn judged_reinstall_budget_is_claimed_at_the_install_boundary() {
 
     for attempt in 1..=2 {
         let _g = svc.serialize.lock().await;
-        let result = svc.recover_judged_refresh().await;
+        let result = svc
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await;
         assert!(
             result.is_err(),
             "install attempt {attempt} reaches the OS-proxy failure"
@@ -8050,7 +8073,9 @@ async fn judged_reinstall_budget_is_claimed_at_the_install_boundary() {
     // start, no further spend.
     {
         let _g = svc.serialize.lock().await;
-        let result = svc.recover_judged_refresh().await;
+        let result = svc
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await;
         assert!(
             result.is_err(),
             "the budget refusal is an error, not a silent skip"
@@ -8075,7 +8100,9 @@ async fn judged_reinstall_budget_is_claimed_at_the_install_boundary() {
     set_settings(&svc, |s| s.fragment = true).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Stale);
     assert!(
@@ -8378,7 +8405,9 @@ async fn judged_install_budget_ignores_pre_start_failures() {
     for attempt in 1..=2 {
         let _g = svc.serialize.lock().await;
         assert!(
-            svc.recover_judged_refresh().await.is_err(),
+            svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+                .await
+                .is_err(),
             "actual install attempt {attempt} reaches the OS-proxy failure"
         );
         assert_eq!(platform.start_count(), attempt);
@@ -8393,7 +8422,11 @@ async fn judged_install_budget_ignores_pre_start_failures() {
     }
     {
         let _g = svc.serialize.lock().await;
-        assert!(svc.recover_judged_refresh().await.is_err());
+        assert!(
+            svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(
         platform.start_count(),

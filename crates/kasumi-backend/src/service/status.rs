@@ -728,7 +728,10 @@ impl Service {
             // reinstall (or a failed attempt at one) counts. The increment
             // lands here, under the serializer this function holds, so no
             // concurrent recovery can overrun the budget in between.
-            return match self.recover_judged_refresh().await {
+            return match self
+                .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+                .await
+            {
                 Ok(_) => true,
                 Err(e) => {
                     ks_warn!(
@@ -738,9 +741,6 @@ impl Service {
                     false
                 }
             };
-        }
-        if !self.claim_recovery_budget(generation) {
-            return false;
         }
         // Restart the exact running baseline (its own config and root) with
         // a fresh endpoint. The Manual projections carry the proven
@@ -826,6 +826,12 @@ impl Service {
                 return false;
             }
         };
+        // Claim only now that materialization succeeded: an attempt that
+        // reaches bring_up. A socket-allocation failure above spends
+        // nothing and starts no cooldown.
+        if !self.claim_recovery_budget(generation) {
+            return false;
+        }
         match self
             .bring_up(
                 running.config.clone(),
@@ -934,7 +940,10 @@ impl Service {
                 return false;
             }
         }
-        match self.recover_judged_refresh().await {
+        match self
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await
+        {
             Ok(_) => true,
             Err(e) => {
                 ks_warn!(
