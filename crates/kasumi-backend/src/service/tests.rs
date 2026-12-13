@@ -3143,6 +3143,52 @@ async fn an_unverifiable_switch_is_not_replayed_after_an_unrelated_commit() {
 }
 
 #[tokio::test]
+async fn a_return_to_a_failed_desire_after_interruption_switches_again() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // kb fails outright (published attempt): suppressed for background
+    // commits while the desire stays kb.
+    platform.set_control_mode(crate::group_control::fake::Mode::RejectSelect);
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert!(pg.effective_known && pg.error.is_some(), "{pg:?}");
+    platform.set_control_mode(crate::group_control::fake::Mode::Normal);
+
+    // Selecting ka again clears the error (verified match) — but must not
+    // leave kb permanently suppressed.
+    select_group_member(&svc, "pg1", "ka").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.effective_known && pg.error.is_none(), "{pg:?}");
+    let selects_before = xray_select_count(&platform);
+
+    // An upsert (no explicit group) changes the selection back to kb: a
+    // genuinely changed desire, so the switch runs.
+    let mut group = group_active_state().proxy_groups[0].clone();
+    group.selected_member_key = Some("kb".into());
+    svc.dispatch(Command::Mutate {
+        intent: Box::new(kasumi_core::mutate::MutationIntent::UpsertProxyGroup {
+            group: Box::new(group),
+        }),
+    })
+    .await
+    .unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        pg.effective_member_key.as_deref(),
+        Some("kb"),
+        "the interrupted failed desire is not suppressed forever"
+    );
+    assert!(pg.effective_known && pg.error.is_none(), "{pg:?}");
+    assert!(xray_select_count(&platform) > selects_before);
+}
+
+#[tokio::test]
 async fn manual_selection_on_an_auto_group_is_rejected_without_persisting() {
     use kasumi_core::proxy_group::ProxyGroupMode;
     let (platform, _d) = RecordingPlatform::new();
