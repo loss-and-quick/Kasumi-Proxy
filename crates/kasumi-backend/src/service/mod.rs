@@ -126,10 +126,26 @@ pub struct Service {
     /// takes it first and `state_write` second, matching the apply path's
     /// `os_proxy_blocked` -> `state_write` order underneath it.
     reconcile_lock: Mutex<()>,
+    /// Serializes live member-switch RPCs on the running core's control
+    /// plane. Taken only around the RPCs themselves and the brief
+    /// publication that follows them; never held together with
+    /// `reconcile_lock` on the apply path, and ordered before
+    /// `state_write` everywhere it meets it (writers drop `state_write`
+    /// before reconciling, so no cycle can form).
+    member_switch_lock: Mutex<()>,
+    /// Bumped every time a running baseline is published, so a member
+    /// switch decided against one run can never publish its outcome into
+    /// the replacement run that superseded it.
+    run_generation_counter: AtomicU64,
     /// Test seam armed on this service only, so a parallel service reaching
     /// the same revision can never consume another service's pause.
     #[cfg(test)]
     watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the watermark pause: holds a member-switch
+    /// application right after its RPCs, before the publication lock, so
+    /// a test can commit in exactly that gap.
+    #[cfg(test)]
+    member_publish_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Test seam armed on this service only (see the watermark pause): holds
     /// a judged install at its revision guard so a test can commit an edit
     /// in the verdict→execution gap.
@@ -229,6 +245,10 @@ impl Service {
             os_proxy_valid: AtomicBool::new(true),
             last_reconciled_revision: AtomicU64::new(0),
             reconcile_lock: Mutex::new(()),
+            member_switch_lock: Mutex::new(()),
+            run_generation_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            member_publish_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             watermark_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -311,6 +331,15 @@ impl Service {
             }
             Command::ReloadAppFilter => self.serialized(LifecycleCmd::ReloadAppFilter).await,
             Command::Mutate { intent } => {
+                // A member-selection mutation is the explicit retry signal
+                // for exactly its group: reconciliation may re-attempt a
+                // desire that already failed once, but only for this group.
+                let explicit_group = match &*intent {
+                    MutationIntent::SetProxyGroupMemberSelection { group_id, .. } => {
+                        Some(group_id.clone())
+                    }
+                    _ => None,
+                };
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
                 let write = self.state_write.lock().await;
@@ -324,7 +353,8 @@ impl Service {
                 drop(write);
                 // A mutation never restarts the data path; reconciliation compares
                 // what runs against the committed state, outside the write lock.
-                self.reconcile_committed(&committed).await;
+                self.reconcile_committed_inner(&committed, explicit_group)
+                    .await;
                 Ok(Response::State(Box::new(crate::commands::StateReply {
                     revision: committed.revision,
                     proxy_groups: self.proxy_group_statuses(),

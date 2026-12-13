@@ -1315,7 +1315,7 @@ async fn stale_live_proxy_action_is_skipped_after_newer_mutation() {
             .unwrap();
         let mut state = snapshot.state;
         state.settings.proxy_mode = ProxyMode::System;
-        svc.refresh_pending_restart(&state, snapshot.revision, false)
+        svc.refresh_pending_restart(&state, snapshot.revision, None)
             .await
             .live_proxy
             .expect("live mode switch produces an action")
@@ -2226,6 +2226,250 @@ async fn a_delayed_switch_cannot_publish_after_a_newer_selection_commits() {
 }
 
 #[tokio::test]
+async fn a_switch_outcome_from_a_replaced_run_never_publishes_into_the_new_run() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime_group(&svc, "pg1")
+            .await
+            .effective_member_key
+            .as_deref(),
+        Some("ka")
+    );
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let kb_tag = running_group_tag(&svc, "pg1", "kb");
+
+    // Hold run A's switch inside its RPC (the delay lives on A's fake
+    // endpoint; run B's fake spawns fresh without it), then replace the
+    // whole baseline with a restart whose startup proof applies the
+    // committed `kb` selection itself.
+    platform.set_select_delay(Duration::from_secs(3));
+    let first_svc = svc.clone();
+    let first = tokio::spawn(async move { select_group_member(&first_svc, "pg1", "kb").await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let in_flight = platform
+            .xray_state()
+            .is_some_and(|state| state.lock().unwrap().in_flight_selects > 0);
+        if in_flight {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "switch never reached run A core"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    let proven = runtime_group(&svc, "pg1").await;
+    assert_eq!(proven.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(
+        proven.effective_member_key.as_deref(),
+        Some("kb"),
+        "run B proof"
+    );
+    assert!(proven.effective_known && proven.error.is_none());
+
+    // Run A's late outcome now lands (its core connection is long gone, so
+    // at best ambiguous): it must not overwrite run B's proven state.
+    let first_reply = first.await.unwrap().unwrap();
+    platform.set_select_delay(Duration::ZERO);
+    if let Response::State(reply) = first_reply {
+        for group in &reply.proxy_groups {
+            assert_eq!(group.effective_member_key.as_deref(), Some("kb"));
+            assert!(group.effective_known && group.error.is_none());
+        }
+    }
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.effective_member_key.as_deref(), Some("kb"));
+    assert!(
+        pg.effective_known && pg.error.is_none(),
+        "run A published nothing into run B"
+    );
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(kb_tag.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_commit_in_the_gap_between_rpc_and_publish_supersedes_the_outcome() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let mut frames = svc.subscribe();
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let ka_tag = running_group_tag(&svc, "pg1", "ka");
+    let base_revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+
+    // Arm the publish-gap pause for the switch's own revision, then run
+    // the switch: its RPC completes (the fake core applies `kb`) and the
+    // application parks before taking the publication lock.
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *svc.member_publish_pause.lock().unwrap() = Some(super::lifecycle::WatermarkPause {
+        revision: base_revision + 1,
+        reached,
+        release: release_rx,
+    });
+    let first_svc = svc.clone();
+    let first = tokio::spawn(async move { select_group_member(&first_svc, "pg1", "kb").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("the switch reaches the publish gap")
+        .unwrap();
+
+    // Commit the newer selection while the outcome sits unpublished: its
+    // commit lands (the publication lock is not held yet), and its
+    // reconciliation queues behind the switch lock.
+    let second_svc = svc.clone();
+    let second = tokio::spawn(async move { select_group_member(&second_svc, "pg1", "ka").await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let saved = crate::state::try_read_state_snapshot(&*platform)
+            .await
+            .unwrap()
+            .unwrap();
+        if saved.revision > base_revision + 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "newer selection never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(release);
+    second.await.unwrap().unwrap();
+    let first_reply = first.await.unwrap().unwrap();
+
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("ka"));
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.effective_known && pg.error.is_none());
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(ka_tag.as_str())
+    );
+    if let Response::State(reply) = first_reply {
+        for group in &reply.proxy_groups {
+            assert_ne!(group.effective_member_key.as_deref(), Some("kb"));
+        }
+    }
+    while let Ok(kasumi_core::contract::PushFrame::Status { value }) = frames.try_recv() {
+        for group in &value.proxy_groups {
+            assert_ne!(
+                group.effective_member_key.as_deref(),
+                Some("kb"),
+                "no frame published the superseded outcome effective"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_commits_do_not_retry_a_failed_switch_but_explicit_selection_does() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &root_and_rule_group_state())
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // pg1's switch to `kb` fails outright (published attempt): effective
+    // stays the verified `ka` with the failure visible.
+    platform.set_control_mode(crate::group_control::fake::Mode::RejectSelect);
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg1 = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg1.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg1.effective_known && pg1.error.is_some());
+    let selects_after_failure = xray_select_count(&platform);
+    platform.set_control_mode(crate::group_control::fake::Mode::Normal);
+    platform.set_select_delay(Duration::from_millis(300));
+
+    // pg2's switch goes in flight; an unrelated settings commit (fragment
+    // on — a UiMutation, but not a selection) lands beneath it. That
+    // commit must not replay pg1's failed attempt.
+    let second_svc = svc.clone();
+    let second = tokio::spawn(async move { select_group_member(&second_svc, "pg2", "kb").await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let in_flight = platform
+            .xray_state()
+            .is_some_and(|state| state.lock().unwrap().in_flight_selects > 0);
+        if in_flight {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pg2 switch never in flight"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    set_settings(&svc, |s| s.fragment = true).await;
+    second.await.unwrap().unwrap();
+    platform.set_select_delay(Duration::ZERO);
+
+    // Exactly one new selection RPC happened in the window: pg2's own.
+    assert_eq!(xray_select_count(&platform), selects_after_failure + 1);
+    let pg1 = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg1.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(
+        pg1.effective_member_key.as_deref(),
+        Some("ka"),
+        "no background retry"
+    );
+    assert!(pg1.effective_known && pg1.error.is_some());
+    assert_eq!(
+        runtime_group(&svc, "pg2")
+            .await
+            .effective_member_key
+            .as_deref(),
+        Some("kb"),
+        "pg2 converged despite the unrelated commit beneath it"
+    );
+
+    // One more unrelated commit, this time returning the build to the
+    // running baseline (fragment off): still not a selection retry, even
+    // though pg1's desire is now live-applicable again.
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert_eq!(xray_select_count(&platform), selects_after_failure + 1);
+    let pg1 = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        pg1.effective_member_key.as_deref(),
+        Some("ka"),
+        "no background retry"
+    );
+    assert!(pg1.effective_known && pg1.error.is_some());
+
+    // A fresh explicit selection of the same member is the retry signal.
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg1 = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg1.effective_member_key.as_deref(), Some("kb"));
+    assert!(pg1.effective_known && pg1.error.is_none());
+    assert_eq!(xray_select_count(&platform), selects_after_failure + 2);
+}
+
+#[tokio::test]
 async fn a_stale_committed_selection_does_not_switch_the_running_group() {
     let (platform, _d) = RecordingPlatform::new();
     seed_group_active(&platform).await;
@@ -2421,16 +2665,15 @@ async fn manual_selection_on_an_auto_group_is_rejected_without_persisting() {
     );
 }
 
-#[tokio::test]
-async fn live_switches_serialize_across_materialized_groups() {
+/// A root Manual group (`pg1`) plus a second Manual group (`pg2`) reached
+/// only through a routing rule, both selected on `ka`.
+fn root_and_rule_group_state() -> kasumi_core::state::AppState {
     use kasumi_core::proxy_group::ProxyGroup;
-    let (platform, _d) = RecordingPlatform::new();
     let mut state = group_active_state();
-    let second = ProxyGroup {
+    state.proxy_groups.push(ProxyGroup {
         id: "pg2".into(),
         ..state.proxy_groups[0].clone()
-    };
-    state.proxy_groups.push(second);
+    });
     state.settings.routing_mode = kasumi_core::state::RoutingMode::Rules;
     let mut rule = kasumi_core::state::RoutingRule {
         id: "r1".into(),
@@ -2458,6 +2701,13 @@ async fn live_switches_serialize_across_materialized_groups() {
         block_id: "b1".into(),
         enabled: true,
     }];
+    state
+}
+
+#[tokio::test]
+async fn live_switches_serialize_across_materialized_groups() {
+    let (platform, _d) = RecordingPlatform::new();
+    let state = root_and_rule_group_state();
     crate::state::seed_app_state(&*platform, &state)
         .await
         .unwrap();
