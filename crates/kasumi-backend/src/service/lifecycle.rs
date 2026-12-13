@@ -1505,10 +1505,10 @@ impl Service {
         state: &AppState,
         revision: u64,
         explicit_group: Option<&str>,
-    ) -> Option<Vec<MemberSwitchPlan>> {
+    ) -> Option<(Vec<MemberSwitchPlan>, bool)> {
         let running = self.running_config.lock().unwrap().clone()?;
         if running.groups.is_empty() {
-            return Some(Vec::new());
+            return Some((Vec::new(), false));
         }
         let desired_root = desired_root(state)?;
         let next_cfg = commands::build_root_config(&*self.platform, state, &desired_root).ok()?;
@@ -1527,10 +1527,7 @@ impl Service {
         }) {
             return None;
         }
-        Some(
-            self.member_switch_plans(&plan, revision, explicit_group, true)
-                .0,
-        )
+        Some(self.member_switch_plans(&plan, revision, explicit_group, true))
     }
 
     /// Whether the baseline currently in `running_config` is the run the
@@ -1657,7 +1654,14 @@ impl Service {
                         .converge_member_plans(&attempt_state, revision, explicit_group.as_deref())
                         .await
                     {
-                        Some(new_plans) => plans = new_plans,
+                        Some((new_plans, converged_changed)) => {
+                            // Bookkeeping changes (a newer desire adopted,
+                            // a stale error cleared) must surface even when
+                            // no RPC is planned, or subscribers wait for the
+                            // periodic push to see them.
+                            changed |= converged_changed;
+                            plans = new_plans;
+                        }
                         None => return changed,
                     }
                     if plans.is_empty() {
@@ -1945,6 +1949,16 @@ impl Service {
 /// The root a saved state selects for its next start: the typed active
 /// target, with the legacy profile id as the fallback for a state whose
 /// typed field was never materialized.
+/// The member key a saved state desires for one group: the persisted
+/// selection, or the first member when unset (the compiled initial member).
+fn group_desired_key(state: &AppState, group_id: &str) -> Option<String> {
+    let group = state.proxy_groups.iter().find(|g| g.id == group_id)?;
+    group
+        .selected_member_key
+        .clone()
+        .or_else(|| group.members.first().map(|m| m.key.clone()))
+}
+
 pub(super) fn desired_root(state: &AppState) -> Option<ActiveTarget> {
     state
         .active_target
