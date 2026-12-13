@@ -1782,6 +1782,43 @@ export type ProxyGroupOrigin_Deserialize = ({ kind: "user" }) & { sourceTag?: ne
  */
 export type ProxyGroupOrigin_Serialize = ({ kind: "user" }) & { sourceTag?: never; subId?: never } | { kind: "subscription"; subId: string; sourceTag?: string | null };
 
+/**
+ *  One materialized Manual group's runtime selection state, as proven
+ *  against the running core. `desired_member_key` is the committed
+ *  (persisted) Manual selection resolved against the running build;
+ *  `effective_member_key` is the member the core was last verified to
+ *  apply. A failed live switch keeps the previous effective member and
+ *  carries the reason in `error`, leaving desired != effective visible
+ *  instead of pretending the switch landed.
+ */
+export type ProxyGroupRuntimeStatus = {
+	groupId: string,
+	mode: ProxyGroupMode,
+	/**
+	 *  The committed Manual selection (the group's first member when the
+	 *  persisted selection is unset), as a stable member key.
+	 */
+	desiredMemberKey: string | null,
+	/**
+	 *  The member last verified live in the running core, as a stable
+	 *  member key; `null` while no verified readback names one.
+	 */
+	effectiveMemberKey: string | null,
+	/**
+	 *  Whether `effective_member_key` is proven knowledge (startup proof
+	 *  or a verified live readback) rather than the absence of knowledge:
+	 *  after an ambiguous switch whose rollback could not be verified the
+	 *  core's member is unknown, and this is false with a null key.
+	 */
+	effectiveKnown: boolean,
+	/**
+	 *  Why the last live switch did not land (desired != effective), when
+	 *  it did not. Carried beside the preserved effective member so the
+	 *  divergence is never silent.
+	 */
+	error?: string | null,
+};
+
 /**  A native proxy group bound to one engine. */
 export type ProxyGroup_Deserialize = {
 	id: string,
@@ -2374,6 +2411,13 @@ export type ServiceStatus_Deserialize = {
 	 *  both as `activeId: null`.
 	 */
 	stateError?: StateReadError | null,
+	/**
+	 *  The Manual proxy groups the running core materialized (as its root or
+	 *  through a routing rule) and their desired/effective members. Empty
+	 *  while nothing runs or the run materialized no Manual group: an Auto
+	 *  group has no desired member and reports no effective member here.
+	 */
+	proxyGroups?: ProxyGroupRuntimeStatus[],
 } & ServiceState_Deserialize;
 
 /**  Full status frame pushed to clients: runtime facts + active profile + core label. */
@@ -2419,6 +2463,13 @@ export type ServiceStatus_Serialize = {
 	 *  both as `activeId: null`.
 	 */
 	stateError: StateReadError | null,
+	/**
+	 *  The Manual proxy groups the running core materialized (as its root or
+	 *  through a routing rule) and their desired/effective members. Empty
+	 *  while nothing runs or the run materialized no Manual group: an Auto
+	 *  group has no desired member and reports no effective member here.
+	 */
+	proxyGroups: ProxyGroupRuntimeStatus[],
 } & ServiceState_Serialize;
 
 export type Shadowsocks = {
@@ -2526,6 +2577,16 @@ export type StateReply = StateReply_Serialize | StateReply_Deserialize;
 export type StateReply_Deserialize = {
 	revision: number,
 	state: AppState_Deserialize,
+	/**
+	 *  The running core's materialized Manual groups, sampled from the
+	 *  tracked runtime state when this reply is built. Sampled
+	 *  independently of `state`: `revision` pairs with `state` only, so a
+	 *  selection committed after this reply's snapshot may already appear
+	 *  as desired here, and a selection inside `state` may not appear
+	 *  until its reconciliation publishes it. Desired is the tracked
+	 *  committed desire; effective is verified core knowledge.
+	 */
+	proxyGroups?: ProxyGroupRuntimeStatus[],
 };
 
 /**
@@ -2538,6 +2599,16 @@ export type StateReply_Deserialize = {
 export type StateReply_Serialize = {
 	revision: number,
 	state: AppState_Serialize,
+	/**
+	 *  The running core's materialized Manual groups, sampled from the
+	 *  tracked runtime state when this reply is built. Sampled
+	 *  independently of `state`: `revision` pairs with `state` only, so a
+	 *  selection committed after this reply's snapshot may already appear
+	 *  as desired here, and a selection inside `state` may not appear
+	 *  until its reconciliation publishes it. Desired is the tracked
+	 *  committed desire; effective is verified core knowledge.
+	 */
+	proxyGroups: ProxyGroupRuntimeStatus[],
 };
 
 /**  Live service status pushed to the UI (the 1 Hz + on-change stream). */

@@ -2,6 +2,7 @@
 //! running-config baseline behind `pending_restart`.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use kasumi_core::core_config::{CoreConfig, MutationEffect, mutation_effect};
 use kasumi_core::data_path_plan::DataPathPlan;
@@ -18,6 +19,12 @@ use kasumi_log::{ks_error, ks_info, ks_warn};
 use crate::targets::{LIFECYCLE as AREA, SERVICE as SERVICE_AREA};
 
 use super::Service;
+
+/// Outer bound for one group's live switch (selection, readback and any
+/// rollback-verification reads share it): past it the effective member is
+/// reported unknown rather than guessed, because a timed-out RPC may
+/// still land on the core afterwards.
+const LIVE_MEMBER_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The lifecycle operations, run directly (no locking) by [`Service`]. Callers that
 /// need serialization take the lock first.
@@ -40,8 +47,163 @@ pub(super) struct RunningPath {
     /// are this run's, and dropping the path (stop, replace, teardown)
     /// drops them with it. Read by live member switching, the next stage
     /// of the runtime control plane.
-    #[allow(dead_code)]
     pub control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
+    /// The Manual groups this run materialized (as root or through a
+    /// routing rule), with their desired/effective selection state.
+    /// Empty when the launch materialized no Manual endpoint.
+    pub groups: Vec<LiveGroupState>,
+    /// Identity of this baseline publication: bumped on every
+    /// `note_data_path_started`, so an outcome decided against a previous
+    /// run can be told apart from the replacement run's proven state.
+    pub generation: u64,
+}
+
+/// One materialized Manual group's live selection state for a run: the
+/// committed desire last reconciled, the member last verified effective
+/// in the running core, and the failure that keeps them apart. Keys are
+/// stable member keys; tags are the running config's own names. In-memory
+/// only — a restart re-proves the effective member at startup instead of
+/// trusting a previous process's word for it.
+#[derive(Debug, Clone)]
+pub(super) struct LiveGroupState {
+    pub group_id: String,
+    /// The group's name at launch.
+    pub name: String,
+    /// Launch-time key -> profile resolution, in launch member order.
+    pub launch_members: Vec<(String, String)>,
+    pub config_tag: String,
+    /// Member key beside its config tag, launch-time resolution.
+    pub members: Vec<(String, String)>,
+    /// Desired member key from the newest reconciliation that decided for
+    /// this group (the committed selection resolved against the build).
+    pub desired_member_key: Option<String>,
+    /// Member last verified effective by startup proof or a live
+    /// readback; `None` while no verified readback names one.
+    pub effective_member_key: Option<String>,
+    /// Whether `effective_member_key` is proven knowledge. False after an
+    /// ambiguous switch whose rollback could not be verified: the core's
+    /// member is then unknown, and claiming the previous one would be a
+    /// guess the user acts on.
+    pub effective_known: bool,
+    /// Why the last switch did not converge desired and effective.
+    pub error: Option<String>,
+    /// The newest committed revision whose decision this entry carries.
+    pub revision: u64,
+    /// The desire the last *published* switch attempt was for. A retry of
+    /// a failed attempt against the same desire is only taken when a later
+    /// explicit selection mutation asks for it, so background commits
+    /// never replay it. A superseded attempt whose outcome could not be
+    /// published does not advance this, leaving the desire unattempted.
+    pub last_attempted_member_key: Option<String>,
+    /// The last attempt was superseded by a newer commit before it could
+    /// publish a verified outcome, leaving the effective member unknown.
+    /// The next convergence may re-attempt the current desire once — that
+    /// completes the interrupted attempt, it does not replay a failure.
+    pub superseded: bool,
+}
+
+/// Whether a freshly compiled group diverged structurally from the launch
+/// projection: its name changed, or the key->profile mapping did (member
+/// keys re-attached to different profiles). Neither is visible in the
+/// semantic build — group names are not emitted and a selection-only edit
+/// leaves the build untouched — so without this check a rename+selection
+/// commit, or a key swap, would switch live and clear `pending_restart`.
+/// A selection-only edit keeps the name and mapping and stays live.
+fn group_structurally_diverged(
+    compiled: &kasumi_core::routing_plan::CompiledProxyGroup,
+    entry: &LiveGroupState,
+) -> bool {
+    compiled.name != entry.name
+        || compiled
+            .members
+            .iter()
+            .map(|member| (member.key.clone(), member.profile_id.clone()))
+            .collect::<Vec<_>>()
+            != entry.launch_members
+}
+
+impl LiveGroupState {
+    /// The entry a successful startup proof publishes: desired and
+    /// effective are the proven launch selection, known by construction.
+    fn from_launch(group: &crate::group_control::ManualGroupControl, revision: u64) -> Self {
+        let desired_member_key = group.desired_member_key.clone().or_else(|| {
+            group
+                .members
+                .iter()
+                .find(|member| member.tag == group.desired_member_tag)
+                .map(|member| member.key.clone())
+        });
+        Self {
+            group_id: group.group_id.clone(),
+            name: group.name.clone(),
+            launch_members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.profile_id.clone()))
+                .collect(),
+            config_tag: group.config_tag.clone(),
+            members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.tag.clone()))
+                .collect(),
+            effective_member_key: desired_member_key.clone(),
+            desired_member_key: desired_member_key.clone(),
+            effective_known: true,
+            error: None,
+            revision,
+            // The startup proof already attempted (and verified) exactly
+            // this desire, so it counts as the last published attempt.
+            last_attempted_member_key: desired_member_key,
+            superseded: false,
+        }
+    }
+
+    fn tag_for_key(&self, key: &str) -> Option<&str> {
+        self.members
+            .iter()
+            .find(|(member_key, _)| member_key == key)
+            .map(|(_, tag)| tag.as_str())
+    }
+
+    fn key_for_tag(&self, tag: &str) -> Option<&str> {
+        self.members
+            .iter()
+            .find(|(_, member_tag)| member_tag == tag)
+            .map(|(key, _)| key.as_str())
+    }
+}
+
+/// One live member switch reconciliation decided for: select `desired`
+/// in the running core, starting from the member last verified effective.
+#[derive(Debug, Clone)]
+pub(super) struct MemberSwitchPlan {
+    pub group_id: String,
+    pub config_tag: String,
+    pub desired_member_key: String,
+    pub desired_member_tag: String,
+    pub previous_member_tag: Option<String>,
+    /// The key last verified effective for this group, when known. Two keys
+    /// can resolve to one tag; a readback confirming the previous tag must
+    /// preserve this key, not whichever key the launch mapping lists first.
+    pub previous_member_key: Option<String>,
+    /// The running baseline this switch was decided against. An outcome
+    /// may only publish into that same run; a replacement run's startup
+    /// proof already established its own effective members.
+    pub run_generation: u64,
+}
+
+/// What one committed generation's reconciliation decided: a live
+/// OS-proxy re-point and/or live member switches, both applied after the
+/// decision, outside the state-write lock.
+#[derive(Debug, Default)]
+pub(super) struct PendingDecision {
+    pub live_proxy: Option<LiveProxyApply>,
+    pub member_switches: Vec<MemberSwitchPlan>,
+    /// Desired/effective bookkeeping changed without any RPC (a matched
+    /// group clearing a stale error, an unresolvable member), so status
+    /// owes its subscribers a frame.
+    pub member_state_changed: bool,
 }
 
 /// Owns the [`Service::startup_proof_pending`] gate for one bring-up.
@@ -111,6 +273,8 @@ impl std::fmt::Debug for RunningPath {
             .field("config", &self.config)
             .field("root", &self.root)
             .field("control", &self.control)
+            .field("groups", &self.groups)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -239,8 +403,14 @@ impl Service {
                     );
                 }
                 let os_proxy_applied = self.bring_up(built, root, verb, materialized).await?;
+                // Member convergence settles regardless of the OS-proxy
+                // outcome: a selection committed during the start (while
+                // no baseline existed to plan against) must still converge
+                // or flag pending here. The OS-proxy result stays its own
+                // fact — only a fully applied start supersedes a published
+                // refresh restart failure.
+                self.settle_pending_restart().await;
                 if os_proxy_applied {
-                    self.settle_pending_restart().await;
                     // The data path restarted successfully (judged record
                     // invalidation above already ran separately): a refresh
                     // restart failure published earlier is superseded.
@@ -553,7 +723,20 @@ impl Service {
             // `os_proxy_blocked`): the core can already accept probes, and a
             // probe starting during the wait must attribute to the group
             // actually running, not fall back to a saved profile.
-            self.note_data_path_started(built, root, control.map(|(c, _)| std::sync::Arc::new(c)));
+            let (control, groups) = match control {
+                Some((control, groups)) => {
+                    let revision = self.last_reconciled_revision.load(Ordering::SeqCst);
+                    (
+                        Some(std::sync::Arc::new(control)),
+                        groups
+                            .iter()
+                            .map(|group| LiveGroupState::from_launch(group, revision))
+                            .collect(),
+                    )
+                }
+                None => (None, Vec::new()),
+            };
+            self.note_data_path_started(built, root, control, groups);
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
@@ -869,11 +1052,15 @@ impl Service {
         config: CoreConfig,
         root: ActiveTarget,
         control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
+        groups: Vec<LiveGroupState>,
     ) {
+        let generation = self.run_generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
         *self.running_config.lock().unwrap() = Some(RunningPath {
             config,
             root,
             control,
+            groups,
+            generation,
         });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
@@ -928,21 +1115,37 @@ impl Service {
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
     async fn settle_pending_restart(&self) {
         // The reconcile lock is taken before `state_write`, matching the
-        // order the apply path below it uses, so deciding and applying one
-        // generation stays atomic without inverting lock order anywhere.
-        let _reconcile = self.reconcile_lock.lock().await;
-        let action = {
+        // order the apply path below it uses, so deciding one generation
+        // stays atomic without inverting lock order anywhere. Both locks
+        // are released before any live effect is applied.
+        let (decision, state, revision) = {
+            let _reconcile = self.reconcile_lock.lock().await;
             let _g = self.state_write.lock().await;
             let snapshot = match crate::state::try_read_state_snapshot(&*self.platform).await {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return,
                 Err(_) => return,
             };
-            self.refresh_pending_restart(&snapshot.state, snapshot.revision)
-                .await
+            let decision = self
+                .refresh_pending_restart(&snapshot.state, snapshot.revision, None)
+                .await;
+            (decision, snapshot.state, snapshot.revision)
         };
-        if let Some(action) = action {
+        // A member-only edit that landed during the start is applied live
+        // here, after both locks released, exactly as a mutation's
+        // reconciliation applies it. A settle carries no explicit
+        // selection, so it never retries a failed switch by itself.
+        let mut changed = decision.member_state_changed;
+        if !decision.member_switches.is_empty() || self.member_attention_needed() {
+            changed |= self
+                .apply_member_switches(decision.member_switches, revision, &state, None)
+                .await;
+        }
+        if let Some(action) = decision.live_proxy {
             self.apply_live_proxy_action(action).await;
+        }
+        if changed {
+            self.emit_status().await;
         }
     }
 
@@ -958,17 +1161,58 @@ impl Service {
     /// and call after releasing `state_write`; a delayed completion carrying an
     /// older revision never overwrites the decision a newer revision took.
     pub(super) async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
-        // Decision and application run as one serialized unit: holding the
-        // lock across both is what stops an older revision that loaded the
-        // watermark first from deciding (and flipping pending state) after
-        // a newer revision already did. Writers call this only after
-        // releasing `state_write`, so external effects stay outside that lock.
-        let _reconcile = self.reconcile_lock.lock().await;
-        let action = self
-            .refresh_pending_restart(&committed.state, committed.revision)
-            .await;
-        if let Some(action) = action {
-            self.apply_live_proxy_action(action).await;
+        self.reconcile_committed_inner(committed, None).await;
+    }
+
+    /// The post-commit coordination entry point with the explicit-selection
+    /// metadata a user mutation carries: `explicit_group` names the group
+    /// whose member selection this commit explicitly (re-)requested, and
+    /// is the only thing that may retry a previously failed switch
+    /// against an unchanged desire. Background writers (subscription and
+    /// asset refreshes, restores) pass `None`.
+    ///
+    /// Lock order, established by every writer: `reconcile_lock` decides
+    /// (and applies the live OS-proxy re-point) first, then
+    /// `member_switch_lock` serializes the member RPCs, then `state_write`
+    /// validates and publishes their outcomes. No path takes them in the
+    /// reverse order: writers drop `state_write` before reconciling, and
+    /// the member apply never waits on `reconcile_lock`.
+    pub(super) async fn reconcile_committed_inner(
+        &self,
+        committed: &crate::state::CommittedState,
+        explicit_group: Option<String>,
+    ) {
+        let (member_switches, mut changed) = {
+            let _reconcile = self.reconcile_lock.lock().await;
+            let decision = self
+                .refresh_pending_restart(
+                    &committed.state,
+                    committed.revision,
+                    explicit_group.clone(),
+                )
+                .await;
+            let PendingDecision {
+                live_proxy,
+                member_switches,
+                member_state_changed,
+            } = decision;
+            if let Some(action) = live_proxy {
+                self.apply_live_proxy_action(action).await;
+            }
+            (member_switches, member_state_changed)
+        };
+        if !member_switches.is_empty() || self.member_attention_needed() {
+            changed |= self
+                .apply_member_switches(
+                    member_switches,
+                    committed.revision,
+                    &committed.state,
+                    explicit_group,
+                )
+                .await;
+        }
+        if changed {
+            self.emit_status().await;
         }
     }
 
@@ -999,20 +1243,23 @@ impl Service {
         &self,
         state: &AppState,
         revision: u64,
-    ) -> Option<LiveProxyApply> {
+        explicit_group: Option<String>,
+    ) -> PendingDecision {
         // A generation older than the newest one already decided for is stale
         // news: its decision must not overwrite the newer revision's. The newest
         // revision itself re-decides freely, because a baseline change (a start
         // settling) can make the same generation mean something new.
         if revision < self.last_reconciled_revision.load(Ordering::SeqCst) {
-            return None;
+            return PendingDecision::default();
         }
         self.last_reconciled_revision
             .fetch_max(revision, Ordering::SeqCst);
         #[cfg(test)]
         self.pause_after_watermark_claim(revision).await;
         // Clone the baseline out so no std lock is held across the build below.
-        let running = self.running_config.lock().unwrap().clone()?;
+        let Some(running) = self.running_config.lock().unwrap().clone() else {
+            return PendingDecision::default();
+        };
         // Any decision we make here supersedes a previously produced live-proxy action.
         let generation = self.os_proxy_generation.fetch_add(1, Ordering::SeqCst) + 1;
         // The desired root is the state's typed active target — a proxy
@@ -1023,7 +1270,7 @@ impl Service {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
-            return None;
+            return PendingDecision::default();
         };
         // A state that can't build (e.g. the active profile was just removed,
         // switched to an unbuildable fallback, or its group no longer builds)
@@ -1037,28 +1284,666 @@ impl Service {
             if self.set_pending_restart(true) {
                 self.emit_status().await;
             }
-            return None;
+            return PendingDecision::default();
         };
         let effect = mutation_effect(&running.config, &next_cfg);
         if effect != MutationEffect::SetPending(true) && running.root != desired_root {
             self.adopt_root(&running.root, &desired_root);
         }
+        // A member-only selection change leaves the semantic build
+        // untouched, so the effect above is never a restart demand for it:
+        // the running core's materialized groups switch live instead. Any
+        // structural difference (the build changed) keeps the ordinary
+        // restart semantics — the next start's proof applies the new
+        // selection, and no live RPC pretends otherwise; the tracked
+        // desire still follows the committed selection so status never
+        // reports a desire the saved state no longer holds.
+        let live = effect != MutationEffect::SetPending(true);
+        let mut diverged = false;
+        let (member_switches, member_state_changed) = if !running.groups.is_empty() {
+            match kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root) {
+                Ok(Some(plan)) => {
+                    diverged = running.groups.iter().any(|entry| {
+                        plan.groups
+                            .by_id(&entry.group_id)
+                            .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+                    });
+                    self.member_switch_plans(
+                        &plan,
+                        revision,
+                        explicit_group.as_deref(),
+                        live && !diverged,
+                        running.generation,
+                    )
+                }
+                Ok(None) => (Vec::new(), false),
+                Err(e) => {
+                    // The build just succeeded through this same plan;
+                    // a disagreement here means no live switch may be
+                    // attempted on a guess.
+                    ks_warn!(AREA, "member-switch planning failed: {e}");
+                    (Vec::new(), false)
+                }
+            }
+        } else {
+            (Vec::new(), false)
+        };
+        // A structural group divergence (rename or key->profile remap)
+        // keeps full restart semantics even when the semantic build is
+        // unchanged: pending restart, no live mode switch on top of it.
+        let effect = if diverged {
+            MutationEffect::SetPending(true)
+        } else {
+            effect
+        };
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
                 let plan = next_cfg.plan.clone();
-                Some(LiveProxyApply {
-                    mode,
-                    plan,
-                    generation,
-                })
+                PendingDecision {
+                    live_proxy: Some(LiveProxyApply {
+                        mode,
+                        plan,
+                        generation,
+                    }),
+                    member_switches,
+                    member_state_changed,
+                }
             }
             MutationEffect::SetPending(pending) => {
                 let pending = pending || !self.os_proxy_valid.load(Ordering::SeqCst);
                 if self.set_pending_restart(pending) {
                     self.emit_status().await;
                 }
-                None
+                PendingDecision {
+                    live_proxy: None,
+                    member_switches,
+                    member_state_changed,
+                }
             }
+        }
+    }
+
+    /// Whether any tracked group is in a state a member-switch apply
+    /// should look at: superseded (its last attempt never published a
+    /// verified outcome), unknown, or desired != effective. Cheap lock-only
+    /// check so reconciles with nothing to converge skip the apply path.
+    pub(super) fn member_attention_needed(&self) -> bool {
+        let running = self.running_config.lock().unwrap();
+        let Some(running) = running.as_ref() else {
+            return false;
+        };
+        running.groups.iter().any(|entry| {
+            entry.superseded
+                || !entry.effective_known
+                || entry.effective_member_key != entry.desired_member_key
+        })
+    }
+
+    /// Decide the live member switches one committed state's compiled plan
+    /// demands of the running core's materialized Manual groups, and fold
+    /// the decision into their tracked state: the committed desire is
+    /// recorded now (it stands even when the switch fails), a verified
+    /// match clears a stale error, and a switch is planned when effective
+    /// is unknown or differs from desire and this desire was not already
+    /// attempted by a published switch. A retry of an already-attempted
+    /// desire happens only for the group an explicit selection mutation
+    /// named (`explicit_group`), never because an unrelated commit
+    /// advanced the revision; a superseded attempt (never published)
+    /// keeps its desire unattempted, so converging it once is not a
+    /// replay. Runs under the std baseline lock briefly; the RPCs happen
+    /// in [`Self::apply_member_switches`].
+    fn member_switch_plans(
+        &self,
+        plan: &kasumi_core::routing_plan::CompiledRoutingPlan,
+        revision: u64,
+        explicit_group: Option<&str>,
+        live: bool,
+        checked_generation: u64,
+    ) -> (Vec<MemberSwitchPlan>, bool) {
+        use kasumi_core::proxy_group::ProxyGroupMode;
+        let mut running = self.running_config.lock().unwrap();
+        let Some(running) = running.as_mut() else {
+            return (Vec::new(), false);
+        };
+        // The compatibility checks behind this plan ran against the caller's
+        // cloned baseline; if the run was replaced since, those checks say
+        // nothing about the current baseline — plan nothing here and let
+        // the replacement's own settle/reconcile decide.
+        if running.generation != checked_generation {
+            return (Vec::new(), false);
+        }
+        let run_generation = running.generation;
+        let mut changed = false;
+        let mut plans = Vec::new();
+        for entry in &mut running.groups {
+            let Some(compiled) = plan.groups.by_id(&entry.group_id) else {
+                continue;
+            };
+            if compiled.mode != ProxyGroupMode::Manual || compiled.tag != entry.config_tag {
+                // The running shape no longer matches this plan (a target
+                // move the unchanged-build check already vetted): leave
+                // the tracked state to the restart that will re-materialize
+                // rather than switching a group the core no longer has.
+                continue;
+            }
+            // Structural divergence is not live-switchable (see
+            // `group_structurally_diverged`): record the desire like the
+            // !live branch below, plan nothing.
+            let group_live = live && !group_structurally_diverged(compiled, entry);
+            let Some(desired) = compiled.initial_member() else {
+                continue;
+            };
+            let desired_key = desired.key.clone();
+            let desired_tag = entry.tag_for_key(&desired_key).map(str::to_string);
+            if entry.desired_member_key.as_deref() != Some(desired_key.as_str()) {
+                // The desire changed: any failed attempt at the PREVIOUS
+                // desire no longer suppresses a later return to it (via
+                // upsert/restore, which carry no explicit group). An
+                // uninterrupted failed desire stays suppressed below.
+                if entry.last_attempted_member_key == entry.desired_member_key {
+                    entry.last_attempted_member_key = None;
+                }
+                entry.desired_member_key = Some(desired_key.clone());
+                changed = true;
+            }
+            if !group_live {
+                // Structural divergence: the desire above is recorded, but
+                // no switch is planned — the restart this state demands
+                // re-materializes the group and its proof applies the new
+                // selection there. The entry revision deliberately does
+                // not advance: it tracks published switch outcomes, and a
+                // decision that publishes nothing must not make a newer
+                // in-flight attempt look stale to its own publish guard.
+                entry.superseded = false;
+                continue;
+            }
+            let Some(desired_tag) = desired_tag else {
+                // The launch-time key/tag mapping cannot name the desired
+                // member (a record predating the mapping): switching blind
+                // would guess, so surface the mismatch instead.
+                entry.error = Some(format!(
+                    "proxy group \"{}\" member \"{}\" has no control tag in the running build",
+                    entry.group_id, desired_key
+                ));
+                entry.revision = revision.max(entry.revision);
+                changed = true;
+                continue;
+            };
+            let matched = entry.effective_known
+                && entry.effective_member_key.as_deref() == Some(desired_key.as_str());
+            if matched {
+                if entry.error.is_some() || entry.superseded {
+                    entry.error = None;
+                    entry.superseded = false;
+                    changed = true;
+                }
+                // Deliberately not recording the desire as attempted: a
+                // match observed here can be based on the tracked
+                // effective member while another attempt is still in
+                // flight against the core, and marking it attempted would
+                // block the convergence that attempt's supersession needs.
+                // The entry revision likewise stays at the last published
+                // outcome: decisions that publish nothing must not make
+                // an in-flight attempt look stale to its publish guard.
+                continue;
+            }
+            let explicit = explicit_group == Some(entry.group_id.as_str());
+            let never_attempted =
+                entry.last_attempted_member_key.as_deref() != Some(desired_key.as_str());
+            if !explicit && !never_attempted && !entry.superseded {
+                // This exact desire already failed a published attempt;
+                // only a fresh explicit selection of this group retries it.
+                continue;
+            }
+            entry.superseded = false;
+            plans.push(MemberSwitchPlan {
+                group_id: entry.group_id.clone(),
+                config_tag: entry.config_tag.clone(),
+                desired_member_key: desired_key,
+                desired_member_tag: desired_tag,
+                previous_member_tag: entry
+                    .effective_member_key
+                    .as_deref()
+                    .filter(|_| entry.effective_known)
+                    .and_then(|key| entry.tag_for_key(key).map(str::to_string)),
+                previous_member_key: if entry.effective_known {
+                    entry.effective_member_key.clone()
+                } else {
+                    None
+                },
+                run_generation,
+            });
+        }
+        (plans, changed)
+    }
+
+    /// Recompute switch plans from one saved state against the *current*
+    /// running baseline. `None` means the state is structural against the
+    /// running build (or does not build, or names no root): a live switch
+    /// may not run for it and its own queued reconciliation owns the
+    /// restart decision. Used both to replan after a baseline replacement
+    /// and to adopt a newer snapshot that superseded an in-flight attempt;
+    /// `explicit_group` is the adopting attempt's own explicit selection,
+    /// never inherited from the superseded one.
+    async fn converge_member_plans(
+        &self,
+        state: &AppState,
+        revision: u64,
+        explicit_group: Option<&str>,
+    ) -> Option<(Vec<MemberSwitchPlan>, bool)> {
+        let running = self.running_config.lock().unwrap().clone()?;
+        if running.groups.is_empty() {
+            return Some((Vec::new(), false));
+        }
+        let desired_root = desired_root(state)?;
+        let next_cfg = commands::build_root_config(&*self.platform, state, &desired_root).ok()?;
+        if mutation_effect(&running.config, &next_cfg) == MutationEffect::SetPending(true) {
+            return None;
+        }
+        if desired_root != running.root {
+            self.adopt_root(&running.root, &desired_root);
+        }
+        let plan = kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root)
+            .ok()??;
+        if running.groups.iter().any(|entry| {
+            plan.groups
+                .by_id(&entry.group_id)
+                .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+        }) {
+            return None;
+        }
+        Some(self.member_switch_plans(&plan, revision, explicit_group, true, running.generation))
+    }
+
+    /// Whether the baseline currently in `running_config` is the run the
+    /// given plans were decided against, and its generation.
+    fn current_run_generation(&self) -> Option<u64> {
+        self.running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.generation)
+    }
+
+    /// Test seam: hold a member-switch decision right after its snapshot
+    /// read, inside the publication critical section, so a test can try to
+    /// commit a newer revision in exactly the gap the section must close.
+    #[cfg(test)]
+    async fn pause_after_decision_snapshot(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.member_decision_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
+    /// Test seam: hold a member-switch application right after its RPCs
+    /// returned, before the publication lock, so a test can commit a newer
+    /// revision in exactly the gap the publication must validate against.
+    #[cfg(test)]
+    async fn pause_before_member_publish(&self, revision: u64) {
+        let pause = {
+            let mut armed = self.member_publish_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some(p) if p.revision == revision => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
+
+    /// Apply live member switches on the running core. The RPCs run under
+    /// `member_switch_lock` alone — never under `state_write` or
+    /// `reconcile_lock` — so writers keep committing while a switch is in
+    /// flight. Two short `state_write` sections bracket them: the decision
+    /// (latest-snapshot adoption, convergence planning, empty-plan return)
+    /// and the publication (revision re-read, then outcome store). No
+    /// commit can land inside either section, so a newer commit either
+    /// lands before a section (the attempt replans from it, or is
+    /// superseded at publication and publishes no decision of its own)
+    /// or after it (its own reconciliation converges from the published
+    /// state). Every plan
+    /// also carries its run generation: an outcome decided against a
+    /// replaced run publishes nothing into the replacement, whose startup
+    /// proof already established its effective members. Returns whether
+    /// any tracked group state changed.
+    async fn apply_member_switches(
+        &self,
+        mut plans: Vec<MemberSwitchPlan>,
+        mut revision: u64,
+        state: &AppState,
+        mut explicit_group: Option<String>,
+    ) -> bool {
+        let _switch = self.member_switch_lock.lock().await;
+        let mut attempt_state = state.clone();
+        // The member key the explicit selection asked for: the retry stays
+        // tied to it across revision adoptions below and is consumed only
+        // when an attempt for that group actually executes.
+        let explicit_key = explicit_group
+            .as_ref()
+            .and_then(|g| group_desired_key(state, g));
+        let mut changed = false;
+        let mut iterations = 0usize;
+        let mut first_pass = true;
+        loop {
+            iterations += 1;
+            // Decision phase, atomic under `state_write`: latest-snapshot
+            // adoption, convergence planning and the empty-plan return all
+            // happen inside one critical section, so no newer commit can
+            // land between the snapshot read and the decision it feeds. A
+            // delayed attempt therefore never replans from its triggering
+            // snapshot (which could "converge" a desire the saved state no
+            // longer holds and clear a real failure behind a false match),
+            // and a new selection's own reconciliation — which must commit
+            // under the same lock — cannot wedge itself between the read
+            // and the empty-plan return either. The RPCs below run after
+            // the section releases; publication re-acquires it to validate
+            // and store, exactly as before.
+            let (generation, control) = {
+                let _write = self.state_write.lock().await;
+                match crate::state::try_read_state_snapshot(&*self.platform).await {
+                    Ok(Some(saved)) => {
+                        if saved.revision != revision {
+                            revision = saved.revision;
+                            attempt_state = saved.state;
+                            if explicit_group.as_deref().is_some_and(|g| {
+                                group_desired_key(&attempt_state, g) != explicit_key
+                            }) {
+                                explicit_group = None;
+                            }
+                            plans = Vec::new();
+                            first_pass = true;
+                        }
+                    }
+                    Ok(None) => return changed,
+                    Err(_) => return changed,
+                }
+                #[cfg(test)]
+                self.pause_after_decision_snapshot(revision).await;
+                // Decide against the entries as they are now, not as they
+                // were when the triggering reconciliation ran: while this
+                // attempt waited for the control lock, another
+                // reconciliation may have converged the same desire, failed
+                // it, or replaced the whole baseline. Replanning here (the
+                // gate inside `member_switch_plans` decides convergence vs
+                // replay) keeps exactly one RPC per unpublished desire.
+                // Structural against the current baseline means the new
+                // run's own settle/reconcile owns what follows. An empty
+                // plan set returns here, still inside the section.
+                let stale_plans = !plans.is_empty()
+                    && self.current_run_generation() != Some(plans[0].run_generation);
+                if first_pass || plans.is_empty() || stale_plans {
+                    first_pass = false;
+                    match self
+                        .converge_member_plans(&attempt_state, revision, explicit_group.as_deref())
+                        .await
+                    {
+                        Some((new_plans, converged_changed)) => {
+                            // Bookkeeping changes (a newer desire adopted,
+                            // a stale error cleared) must surface even when
+                            // no RPC is planned, or subscribers wait for the
+                            // periodic push to see them.
+                            changed |= converged_changed;
+                            plans = new_plans;
+                        }
+                        None => return changed,
+                    }
+                    if plans.is_empty() {
+                        return changed;
+                    }
+                }
+                // Capture the control client together with its run identity
+                // inside the same section: after a replacement the plans'
+                // generation no longer matches and the loop replans instead
+                // of RPCing the wrong core.
+                let running = self.running_config.lock().unwrap();
+                match running.as_ref() {
+                    Some(running) => (running.generation, running.control.clone()),
+                    None => return changed,
+                }
+            };
+            if generation != plans[0].run_generation {
+                if iterations >= 16 {
+                    return changed;
+                }
+                continue;
+            }
+            let Some(control) = control else {
+                return changed;
+            };
+            let mut outcomes: Vec<(MemberSwitchPlan, crate::group_control::MemberSwitchOutcome)> =
+                Vec::with_capacity(plans.len());
+            for plan in &plans {
+                // Revalidate before each RPC: a commit landing mid-batch may
+                // have superseded this plan (or replaced the run), and an
+                // obsolete selection the core cannot undo must not be sent.
+                // Completed outcomes still publish below; the loop replans
+                // from the newest state instead.
+                if self.current_run_generation() != Some(plan.run_generation)
+                    || !matches!(
+                        crate::state::try_read_state_snapshot(&*self.platform).await,
+                        Ok(Some(saved)) if saved.revision == revision
+                    )
+                {
+                    break;
+                }
+                let outcome = tokio::time::timeout(
+                    LIVE_MEMBER_SWITCH_TIMEOUT,
+                    crate::group_control::switch_member(
+                        &*control,
+                        &plan.config_tag,
+                        &plan.desired_member_tag,
+                        plan.previous_member_tag.as_deref(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| crate::group_control::MemberSwitchOutcome {
+                    effective_member_tag: None,
+                    effective_known: false,
+                    transient: false,
+                    error: Some(format!(
+                        "live member switch for proxy group \"{}\" timed out and could not be verified",
+                        plan.group_id
+                    )),
+                });
+                outcomes.push((plan.clone(), outcome));
+            }
+            if let Some(g) = &explicit_group
+                && outcomes.iter().any(|(plan, _)| &plan.group_id == g)
+            {
+                explicit_group = None;
+            }
+            #[cfg(test)]
+            self.pause_before_member_publish(revision).await;
+            // Atomic validation + publication under `state_write`: no
+            // commit can land between the revision read and the store, so
+            // the outcome either publishes at its own revision or is
+            // superseded by a strictly newer one — never a torn mix.
+            let mut root_path_changed = false;
+            let (published_current, superseding) = {
+                let _write = self.state_write.lock().await;
+                let snapshot = crate::state::try_read_state_snapshot(&*self.platform).await;
+                let current = matches!(&snapshot, Ok(Some(saved)) if saved.revision == revision);
+                let mut published_any = false;
+                {
+                    let mut running = self.running_config.lock().unwrap();
+                    let root_group_id = running
+                        .as_ref()
+                        .and_then(|r| r.root.group_id().map(str::to_string));
+                    if let Some(running) = running.as_mut() {
+                        for (plan, outcome) in &outcomes {
+                            if running.generation != plan.run_generation {
+                                continue;
+                            }
+                            let Some(entry) = running
+                                .groups
+                                .iter_mut()
+                                .find(|g| g.group_id == plan.group_id)
+                            else {
+                                continue;
+                            };
+                            if revision < entry.revision {
+                                continue;
+                            }
+                            let key = match outcome.effective_member_tag.as_deref() {
+                                Some(tag) if tag == plan.desired_member_tag => {
+                                    Some(plan.desired_member_key.clone())
+                                }
+                                // A refusal/rollback readback confirms the
+                                // previous tag: preserve the key that was
+                                // verified effective for it, even when another
+                                // key resolves to the same tag.
+                                Some(tag) if Some(tag) == plan.previous_member_tag.as_deref() => {
+                                    plan.previous_member_key
+                                        .clone()
+                                        .or_else(|| entry.key_for_tag(tag).map(str::to_string))
+                                }
+                                Some(tag) => entry.key_for_tag(tag).map(str::to_string),
+                                None => None,
+                            };
+                            let before_effective =
+                                (entry.effective_known, entry.effective_member_key.clone());
+                            let saved_desire = match &snapshot {
+                                Ok(Some(saved)) => {
+                                    group_desired_key(&saved.state, &plan.group_id).map(Some)
+                                }
+                                _ => None,
+                            };
+                            if current {
+                                entry.effective_known = outcome.effective_known && key.is_some();
+                                entry.effective_member_key =
+                                    if entry.effective_known { key } else { None };
+                                entry.error = outcome.error.clone();
+                                entry.last_attempted_member_key =
+                                    Some(plan.desired_member_key.clone());
+                                entry.superseded = false;
+                            } else if outcome.effective_known && key.is_some() {
+                                // Superseded, but the readback is verified
+                                // knowledge about the core: publish the
+                                // member. This attempt's *decision* never
+                                // publishes, but its failure diagnostic
+                                // does when the newest desire is still the
+                                // attempted member and the verified member
+                                // differs (e.g. a verified rollback): the
+                                // divergence must stay explained, not
+                                // collapse to desired != effective with no
+                                // error. When the desire has since changed,
+                                // the old error belongs to the old decision
+                                // and is dropped.
+                                let effective_key = key.clone();
+                                entry.effective_member_key = key;
+                                entry.effective_known = true;
+                                entry.last_attempted_member_key =
+                                    Some(plan.desired_member_key.clone());
+                                entry.superseded = false;
+                                match &saved_desire {
+                                    Some(Some(desired))
+                                        if *desired == plan.desired_member_key
+                                            && effective_key.as_deref()
+                                                != Some(plan.desired_member_key.as_str()) =>
+                                    {
+                                        entry.error = outcome.error.clone();
+                                    }
+                                    Some(Some(_)) => {
+                                        entry.error = None;
+                                    }
+                                    _ if effective_key.as_deref()
+                                        != Some(plan.desired_member_key.as_str()) =>
+                                    {
+                                        entry.error = outcome.error.clone();
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                // Superseded with no verified outcome: the
+                                // remote may already apply this attempt's
+                                // member, so claim nothing — effective stays
+                                // unknown. The attempt counts as published
+                                // for this desire (`last_attempted` advances):
+                                // an unchanged newer desire must not replay
+                                // the unverifiable switch in this same pass,
+                                // and an unreadable validation snapshot must
+                                // not masquerade as supersession. Only a
+                                // confirmed newer revision whose desire
+                                // actually changed marks the entry
+                                // superseded for the convergence below; the
+                                // failure reason is retained either way.
+                                let confirmed_newer = matches!(&snapshot, Ok(Some(saved)) if saved.revision > revision);
+                                let desire_changed = matches!(&saved_desire, Some(Some(d)) if *d != plan.desired_member_key);
+                                entry.effective_member_key = None;
+                                entry.effective_known = false;
+                                entry.last_attempted_member_key =
+                                    Some(plan.desired_member_key.clone());
+                                entry.error = outcome.error.clone();
+                                entry.superseded = confirmed_newer && desire_changed;
+                            }
+                            if root_group_id.as_deref() == Some(entry.group_id.as_str())
+                                && (before_effective
+                                    != (entry.effective_known, entry.effective_member_key.clone())
+                                    || outcome.transient)
+                            {
+                                root_path_changed = true;
+                            }
+                            entry.revision = revision;
+                            published_any = true;
+                        }
+                    }
+                }
+                changed |= published_any;
+                let superseding = match snapshot {
+                    Ok(Some(saved)) if saved.revision > revision => Some(saved),
+                    _ => None,
+                };
+                (current, superseding)
+            };
+            if root_path_changed && self.reset_connectivity() {
+                changed = true;
+            }
+            // A batch interrupted mid-way (per-RPC revalidation stopped it)
+            // is not complete, even at the same revision: fall through to
+            // the replan path for the remaining switches.
+            if published_current && outcomes.len() == plans.len() {
+                return changed;
+            }
+            // Superseded: converge to the newest desire in this same
+            // serialized pass (the queued reconciliation for that revision
+            // will find it already converged). An explicit retry survives
+            // only while the newest desire is still the requested member
+            // (checked below); supersession alone never retries a desire
+            // that already failed a published attempt.
+            if iterations >= 16 {
+                return changed;
+            }
+            match superseding {
+                Some(saved) => {
+                    attempt_state = saved.state;
+                    revision = saved.revision;
+                }
+                None => {
+                    // The validation read itself failed or the document
+                    // vanished: loop back and replan from the attempt
+                    // state; `last_attempted` just published keeps the
+                    // gate from replaying the unverifiable attempt.
+                }
+            }
+            if explicit_group
+                .as_deref()
+                .is_some_and(|g| group_desired_key(&attempt_state, g) != explicit_key)
+            {
+                explicit_group = None;
+            }
+            plans = Vec::new();
         }
     }
 
@@ -1155,6 +2040,16 @@ impl Service {
 /// The root a saved state selects for its next start: the typed active
 /// target, with the legacy profile id as the fallback for a state whose
 /// typed field was never materialized.
+/// The member key a saved state desires for one group: the persisted
+/// selection, or the first member when unset (the compiled initial member).
+fn group_desired_key(state: &AppState, group_id: &str) -> Option<String> {
+    let group = state.proxy_groups.iter().find(|g| g.id == group_id)?;
+    group
+        .selected_member_key
+        .clone()
+        .or_else(|| group.members.first().map(|m| m.key.clone()))
+}
+
 pub(super) fn desired_root(state: &AppState) -> Option<ActiveTarget> {
     state
         .active_target

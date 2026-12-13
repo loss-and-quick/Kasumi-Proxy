@@ -24,6 +24,7 @@ import type {
   Profile,
   ProfileFieldIssue,
   Protocol,
+  ProxyGroupRuntimeStatus,
   ReadinessReport,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
@@ -347,7 +348,30 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     pendingRestart: s.pendingRestart === true,
     latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
     tetherOffloadBypass: s.tetherOffloadBypass === true,
+    proxyGroups: parseProxyGroupRuntimeStatuses(s.proxyGroups),
   };
+}
+
+/** Parse the wire`s materialized Manual groups: desired beside proven-effective,
+ *  with the failure that keeps them apart. Malformed entries are dropped — a
+ *  status frame must never fail to parse over its group detail. */
+function parseProxyGroupRuntimeStatuses(value: unknown): ProxyGroupRuntimeStatus[] {
+  if (!Array.isArray(value)) return [];
+  const out: ProxyGroupRuntimeStatus[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const g = item as Record<string, unknown>;
+    if (typeof g.groupId !== "string") continue;
+    out.push({
+      groupId: g.groupId,
+      mode: g.mode === "autoLatency" ? "autoLatency" : "manual",
+      desiredMemberKey: typeof g.desiredMemberKey === "string" ? g.desiredMemberKey : null,
+      effectiveMemberKey: typeof g.effectiveMemberKey === "string" ? g.effectiveMemberKey : null,
+      effectiveKnown: g.effectiveKnown === true,
+      error: typeof g.error === "string" ? g.error : null,
+    });
+  }
+  return out;
 }
 
 /** A `{ code, message }` read failure from the wire, or `null` for a healthy frame. */

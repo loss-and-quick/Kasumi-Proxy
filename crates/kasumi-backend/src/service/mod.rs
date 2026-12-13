@@ -126,10 +126,31 @@ pub struct Service {
     /// takes it first and `state_write` second, matching the apply path's
     /// `os_proxy_blocked` -> `state_write` order underneath it.
     reconcile_lock: Mutex<()>,
+    /// Serializes live member-switch RPCs on the running core's control
+    /// plane. Taken only around the RPCs themselves and the brief
+    /// publication that follows them; never held together with
+    /// `reconcile_lock` on the apply path, and ordered before
+    /// `state_write` everywhere it meets it (writers drop `state_write`
+    /// before reconciling, so no cycle can form).
+    member_switch_lock: Mutex<()>,
+    /// Bumped every time a running baseline is published, so a member
+    /// switch decided against one run can never publish its outcome into
+    /// the replacement run that superseded it.
+    run_generation_counter: AtomicU64,
     /// Test seam armed on this service only, so a parallel service reaching
     /// the same revision can never consume another service's pause.
     #[cfg(test)]
     watermark_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the watermark pause: holds a member-switch
+    /// application right after its RPCs, before the publication lock, so
+    /// a test can commit in exactly that gap.
+    #[cfg(test)]
+    member_publish_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
+    /// Test seam armed like the other pauses: holds a member-switch
+    /// decision right after its snapshot read, inside the state-write
+    /// critical section, so a test can try to commit in that gap.
+    #[cfg(test)]
+    member_decision_pause: std::sync::Mutex<Option<lifecycle::WatermarkPause>>,
     /// Test seam armed on this service only (see the watermark pause): holds
     /// a judged install at its revision guard so a test can commit an edit
     /// in the verdict→execution gap.
@@ -229,6 +250,12 @@ impl Service {
             os_proxy_valid: AtomicBool::new(true),
             last_reconciled_revision: AtomicU64::new(0),
             reconcile_lock: Mutex::new(()),
+            member_switch_lock: Mutex::new(()),
+            run_generation_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            member_publish_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            member_decision_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             watermark_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -311,6 +338,15 @@ impl Service {
             }
             Command::ReloadAppFilter => self.serialized(LifecycleCmd::ReloadAppFilter).await,
             Command::Mutate { intent } => {
+                // A member-selection mutation is the explicit retry signal
+                // for exactly its group: reconciliation may re-attempt a
+                // desire that already failed once, but only for this group.
+                let explicit_group = match &*intent {
+                    MutationIntent::SetProxyGroupMemberSelection { group_id, .. } => {
+                        Some(group_id.clone())
+                    }
+                    _ => None,
+                };
                 // Hold the state-write lock across the whole read-modify-write so
                 // concurrent edits serialize into one consistent result.
                 let write = self.state_write.lock().await;
@@ -324,9 +360,11 @@ impl Service {
                 drop(write);
                 // A mutation never restarts the data path; reconciliation compares
                 // what runs against the committed state, outside the write lock.
-                self.reconcile_committed(&committed).await;
+                self.reconcile_committed_inner(&committed, explicit_group)
+                    .await;
                 Ok(Response::State(Box::new(crate::commands::StateReply {
                     revision: committed.revision,
+                    proxy_groups: self.proxy_group_statuses(self.core_live().await, None),
                     state: committed.state,
                 })))
             }
@@ -375,15 +413,21 @@ impl Service {
                 // An unchanged snapshot (nothing committed) replies with its
                 // current revision paired to its state, without claiming the
                 // commit this call never made.
+                let core_live = self.core_live().await;
                 let reply = match outcome {
                     sub_update::SubscriptionOutcome::Committed(committed) => {
                         crate::commands::StateReply {
                             revision: committed.revision,
+                            proxy_groups: self.proxy_group_statuses(core_live, None),
                             state: committed.state,
                         }
                     }
                     sub_update::SubscriptionOutcome::Current { revision, state } => {
-                        crate::commands::StateReply { revision, state }
+                        crate::commands::StateReply {
+                            revision,
+                            proxy_groups: self.proxy_group_statuses(core_live, None),
+                            state,
+                        }
                     }
                 };
                 Ok(Response::State(Box::new(reply)))
@@ -430,10 +474,41 @@ impl Service {
             | Command::ResolveCores { .. }
             | Command::ChainCandidates { .. }
             | Command::ChainConflicts { .. }) => {
-                let _g = self.state_write.lock().await;
-                commands::dispatch(&*self.platform, &self.state_write, cmd).await
+                let result = {
+                    let _g = self.state_write.lock().await;
+                    commands::dispatch(&*self.platform, &self.state_write, cmd).await
+                };
+                self.fill_state_projection(result).await
             }
-            other => commands::dispatch(&*self.platform, &self.state_write, other).await,
+            other => {
+                let result = commands::dispatch(&*self.platform, &self.state_write, other).await;
+                self.fill_state_projection(result).await
+            }
+        }
+    }
+
+    /// Whether a core process is currently alive, from the same process-truth
+    /// sample the status path uses to suppress `running_id` for a dead core.
+    async fn core_live(&self) -> bool {
+        self.platform
+            .service_state()
+            .await
+            .is_ok_and(|s| s.engine.is_some())
+    }
+
+    /// Attach the running core's materialized-group projection to a state
+    /// reply the stateless dispatch produced: the runtime facts live on
+    /// the service, never in the saved document the dispatch read.
+    async fn fill_state_projection(
+        &self,
+        result: Result<Response, CommandError>,
+    ) -> Result<Response, CommandError> {
+        match result {
+            Ok(Response::State(mut reply)) => {
+                reply.proxy_groups = self.proxy_group_statuses(self.core_live().await, None);
+                Ok(Response::State(reply))
+            }
+            other => other,
         }
     }
 

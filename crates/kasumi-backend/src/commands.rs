@@ -621,10 +621,12 @@ pub async fn dispatch(
             let reply = match snapshot {
                 Some(s) => StateReply {
                     revision: s.revision,
+                    proxy_groups: Vec::new(),
                     state: s.state,
                 },
                 None => StateReply {
                     revision: 0,
+                    proxy_groups: Vec::new(),
                     state: default_app_state(),
                 },
             };
@@ -812,6 +814,7 @@ pub async fn dispatch(
                 latency_ms: None,
                 latency_checked_at_ms: None,
                 state_error: state.1,
+                proxy_groups: Vec::new(),
             })))
         }
 

@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use kasumi_core::contract::{ConnectionProbe, FetchMode, PushFrame, RunState, ServiceStatus};
+use kasumi_core::contract::{
+    ConnectionProbe, FetchMode, ProxyGroupRuntimeStatus, PushFrame, RunState, ServiceStatus,
+};
+use kasumi_core::proxy_group::ProxyGroupMode;
 use kasumi_core::state::{DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
 
 use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
@@ -74,6 +77,14 @@ impl Service {
     /// `None` when the platform's state probe fails. Both shells use it for the
     /// initial frame a client gets on connect.
     pub async fn current_status(&self) -> Option<ServiceStatus> {
+        // Capture the run identity before sampling liveness: the frame must
+        // never pair one run's engine with another run's verified groups.
+        let run_generation = self
+            .running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.generation);
         let mut service = match self.platform.service_state().await {
             Ok(service) => service,
             // The caller gets no frame at all, so a probe that keeps failing looks
@@ -210,6 +221,7 @@ impl Service {
             None => None,
         }
         .unwrap_or_default();
+        let core_live = service.engine.is_some();
         Some(ServiceStatus {
             service,
             active_id,
@@ -220,7 +232,52 @@ impl Service {
             latency_ms,
             latency_checked_at_ms,
             state_error,
+            proxy_groups: self.proxy_group_statuses(core_live, run_generation),
         })
+    }
+
+    /// The running core's materialized Manual groups as the wire status
+    /// carries them: desired beside proven-effective, with the failure
+    /// that keeps them apart. Empty while nothing runs — a stopped group's
+    /// desire lives in saved state alone and nothing is effective.
+    pub(super) fn proxy_group_statuses(
+        &self,
+        core_live: bool,
+        expected_generation: Option<u64>,
+    ) -> Vec<ProxyGroupRuntimeStatus> {
+        // A dead core's cached effective members are not knowledge: with no
+        // process running, nothing is verified effective (the watchdog
+        // still cleans the baseline up afterwards).
+        if !core_live {
+            return Vec::new();
+        }
+        let running = self.running_config.lock().unwrap();
+        let Some(running) = running.as_ref() else {
+            return Vec::new();
+        };
+        // The caller sampled liveness for one run; if the baseline has since
+        // been replaced, this frame would mix runs — omit the groups.
+        if let Some(generation) = expected_generation
+            && running.generation != generation
+        {
+            return Vec::new();
+        }
+        running
+            .groups
+            .iter()
+            .map(|group| ProxyGroupRuntimeStatus {
+                group_id: group.group_id.clone(),
+                mode: ProxyGroupMode::Manual,
+                desired_member_key: group.desired_member_key.clone(),
+                effective_member_key: if group.effective_known {
+                    group.effective_member_key.clone()
+                } else {
+                    None
+                },
+                effective_known: group.effective_known,
+                error: group.error.clone(),
+            })
+            .collect()
     }
 
     pub(super) async fn emit_status(&self) {

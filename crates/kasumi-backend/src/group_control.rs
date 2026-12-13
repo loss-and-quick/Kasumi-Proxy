@@ -28,9 +28,39 @@ use crate::commands::{CommandError, err};
 #[serde(rename_all = "camelCase")]
 pub struct ManualGroupControl {
     pub group_id: String,
+    /// The group's display name at launch: part of the structural shape a
+    /// live switch may not cross (a rename keeps restart semantics).
+    #[serde(default)]
+    pub name: String,
     pub config_tag: String,
     pub desired_member_tag: String,
     pub member_tags: Vec<String>,
+    /// The persisted selection as a stable member key (the first member
+    /// when unset). Records written before the live-switch stage lack it;
+    /// the key is then derivable from `desired_member_tag` through
+    /// `members` once those are present, and absent entirely on the oldest
+    /// records, whose rebuild restores both.
+    #[serde(default)]
+    pub desired_member_key: Option<String>,
+    /// Every member as a stable key beside the config tag the built config
+    /// lists for it — the key/tag pair live switching and runtime status
+    /// translate through, since the core speaks tags and saved state
+    /// speaks keys.
+    #[serde(default)]
+    pub members: Vec<ManualGroupMemberControl>,
+}
+
+/// One member of a [`ManualGroupControl`]: its stable key and the tag the
+/// built config lists for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualGroupMemberControl {
+    pub key: String,
+    pub tag: String,
+    /// The profile this member resolved to at launch. The key->profile
+    /// mapping is structural: live switching may not cross a change to it.
+    #[serde(default)]
+    pub profile_id: String,
 }
 
 /// The control clients of one running core, by engine. A live selection is
@@ -146,44 +176,69 @@ pub fn manual_control_groups(
                 group.id
             ))
         })?;
-        let desired_member_tag = match engine {
-            // The selector lists members by profile in resolution order;
-            // walk that order so a root-profile member resolves to the
-            // shared `proxy` tag the config actually lists.
-            CoreEngine::SingBox => {
-                let profiles = group.member_profile_ids();
-                let index = profiles
-                    .iter()
-                    .position(|pid| *pid == initial.profile_id)
-                    .ok_or_else(|| {
-                        err(format!(
-                            "proxy group \"{}\" selected member is not among its members",
-                            group.id
-                        ))
-                    })?;
-                member_tags.get(index).cloned().ok_or_else(|| {
-                    err(format!(
-                        "proxy group \"{}\" selector in the built config does not list member {}",
-                        group.id,
-                        index + 1
-                    ))
-                })?
-            }
-            CoreEngine::Xray => {
-                if !member_tags.iter().any(|tag| tag == &initial.tag) {
-                    return Err(err(format!(
-                        "proxy group \"{}\" balancer in the built config does not list its selected member",
-                        group.id
-                    )));
-                }
-                initial.tag.clone()
-            }
-        };
+        // Resolve every member's config tag the same way the selection
+        // resolves: on sing-box the selector lists members by profile in
+        // resolution order, so a root-profile member maps to the shared
+        // `proxy` tag the config actually lists; on Xray the compiled
+        // member tag is the balancer's own name.
+        let members: Vec<ManualGroupMemberControl> = group
+            .members
+            .iter()
+            .map(|member| {
+                let tag = match engine {
+                    CoreEngine::SingBox => {
+                        let profiles = group.member_profile_ids();
+                        let index = profiles
+                            .iter()
+                            .position(|pid| *pid == member.profile_id)
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "proxy group \"{}\" member \"{}\" is not among its profiles",
+                                    group.id, member.key
+                                ))
+                            })?;
+                        member_tags.get(index).cloned().ok_or_else(|| {
+                            err(format!(
+                                "proxy group \"{}\" selector in the built config does not list member {}",
+                                group.id,
+                                index + 1
+                            ))
+                        })?
+                    }
+                    CoreEngine::Xray => {
+                        if !member_tags.iter().any(|tag| tag == &member.tag) {
+                            return Err(err(format!(
+                                "proxy group \"{}\" balancer in the built config does not list member \"{}\"",
+                                group.id, member.key
+                            )));
+                        }
+                        member.tag.clone()
+                    }
+                };
+                Ok(ManualGroupMemberControl {
+                    key: member.key.clone(),
+                    tag,
+                    profile_id: member.profile_id.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, CommandError>>()?;
+        let desired_member = members
+            .iter()
+            .find(|member| member.key == initial.key)
+            .ok_or_else(|| {
+                err(format!(
+                    "proxy group \"{}\" selected member is not among its members",
+                    group.id
+                ))
+            })?;
         groups.push(ManualGroupControl {
             group_id: group.id.clone(),
+            name: group.name.clone(),
             config_tag: group.tag.clone(),
-            desired_member_tag,
+            desired_member_tag: desired_member.tag.clone(),
             member_tags,
+            desired_member_key: Some(initial.key.clone()),
+            members,
         });
     }
     Ok(groups)
@@ -241,6 +296,10 @@ pub fn validate_control_groups(
                 .member_tags
                 .iter()
                 .all(|tag| listed.iter().any(|listed| listed == tag))
+            || !group
+                .members
+                .iter()
+                .all(|member| listed.iter().any(|listed| listed == &member.tag))
         {
             return Err(err(format!(
                 "recorded control group \"{}\" names members its built config does not list",
@@ -607,6 +666,173 @@ pub async fn apply_and_verify_startup(
         }
         tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
     }
+}
+
+/// The verified outcome of one live Manual member switch, in the core's
+/// own member tags. `effective_known` is false only when no successful
+/// readback could name the member the core now applies — an ambiguous
+/// result the caller must surface as unknown, never as the previous
+/// member it merely hopes survived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberSwitchOutcome {
+    pub effective_member_tag: Option<String>,
+    pub effective_known: bool,
+    pub error: Option<String>,
+    /// The core may have sat on a temporary member during this attempt
+    /// (a rollback was needed): probes from that window describe the
+    /// temporary path, not the final one.
+    pub transient: bool,
+}
+
+/// Switch one materialized Manual group to `desired_tag` on the live core
+/// and read the result back, without any restart. `previous_tag` is the
+/// member last verified effective, when one is known.
+///
+/// A refused selection whose readback still names the previous member is
+/// a clean failure: the previous member stays effective and the refusal
+/// is the error. The dangerous case is a selection (or its readback)
+/// failing ambiguously — the remote may already apply the new member —
+/// so the switch rolls back to the previous member and verifies that
+/// readback before claiming it. Only a verified rollback readback may
+/// report the previous member effective; anything less reports the
+/// effective member unknown with the original failure kept beside the
+/// rollback failure. A successful readback at any point is knowledge:
+/// whatever member it names is reported effective (known), with the
+/// switch failure as the error when it is not the desired one.
+pub async fn switch_member(
+    control: &dyn ProxyGroupControl,
+    config_tag: &str,
+    desired_tag: &str,
+    previous_tag: Option<&str>,
+) -> MemberSwitchOutcome {
+    let rollback = |failure: String| {
+        let previous = previous_tag.map(str::to_string);
+        async move {
+            let Some(previous_tag) = previous else {
+                return MemberSwitchOutcome {
+                    transient: true,
+                    effective_member_tag: None,
+                    effective_known: false,
+                    error: Some(failure),
+                };
+            };
+            if let Err(e) = control.select(config_tag, &previous_tag).await {
+                // Even a failed rollback selection may have landed before
+                // its error; only the readback below can say where the
+                // core stands now.
+                let failure = format!("{failure}; rollback selection failed: {e}");
+                return match control.selected(config_tag).await {
+                    Ok(Some(tag)) => MemberSwitchOutcome {
+                        transient: true,
+                        effective_member_tag: Some(tag),
+                        effective_known: true,
+                        error: Some(failure),
+                    },
+                    _ => MemberSwitchOutcome {
+                        transient: true,
+                        effective_member_tag: None,
+                        effective_known: false,
+                        error: Some(failure),
+                    },
+                };
+            }
+            match control.selected(config_tag).await {
+                Ok(Some(tag)) if tag == previous_tag => MemberSwitchOutcome {
+                    transient: true,
+                    effective_member_tag: Some(tag),
+                    effective_known: true,
+                    error: Some(format!("{failure}; rolled back to the previous member")),
+                },
+                Ok(Some(tag)) => MemberSwitchOutcome {
+                    transient: true,
+                    effective_member_tag: Some(tag),
+                    effective_known: true,
+                    error: Some(format!("{failure}; rollback readback names another member")),
+                },
+                _ => MemberSwitchOutcome {
+                    transient: true,
+                    effective_member_tag: None,
+                    effective_known: false,
+                    error: Some(format!(
+                        "{failure}; rollback to the previous member could not be verified"
+                    )),
+                },
+            }
+        }
+    };
+
+    let select_failure = match control.select(config_tag, desired_tag).await {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "selecting member \"{desired_tag}\" for \"{config_tag}\" failed: {e}"
+        )),
+    };
+    // One readback decides what the selection actually did, whether the
+    // select call itself reported success or not: a transport error after
+    // the remote applied is indistinguishable from a refusal without it.
+    let (readback, readback_failure) = match control.selected(config_tag).await {
+        Ok(Some(tag)) => (Some(tag), None),
+        Ok(None) => (
+            None,
+            Some(format!(
+                "readback for \"{config_tag}\" named no selected member"
+            )),
+        ),
+        Err(e) => (
+            None,
+            Some(format!("readback for \"{config_tag}\" failed: {e}")),
+        ),
+    };
+    if let Some(tag) = &readback {
+        if tag == desired_tag {
+            return MemberSwitchOutcome {
+                transient: false,
+                effective_member_tag: Some(tag.clone()),
+                effective_known: true,
+                error: None,
+            };
+        }
+        if Some(tag.as_str()) == previous_tag {
+            let failure = select_failure.unwrap_or_else(|| {
+                readback_failure.clone().unwrap_or_else(|| {
+                    format!(
+                        "readback for \"{config_tag}\" is \"{tag}\", expected \"{desired_tag}\""
+                    )
+                })
+            });
+            return MemberSwitchOutcome {
+                transient: false,
+                effective_member_tag: Some(tag.clone()),
+                effective_known: true,
+                error: Some(failure),
+            };
+        }
+        // The core verifiably applies some other member: that readback is
+        // knowledge, but the switch failed, so roll back to the previous
+        // member when one is known and let its verification decide.
+        let failure = select_failure.unwrap_or_else(|| {
+            format!("readback for \"{config_tag}\" is \"{tag}\", expected \"{desired_tag}\"")
+        });
+        return if previous_tag.is_some() {
+            rollback(failure).await
+        } else {
+            MemberSwitchOutcome {
+                transient: true,
+                effective_member_tag: Some(tag.clone()),
+                effective_known: true,
+                error: Some(failure),
+            }
+        };
+    }
+    // No readback named a member: the selection may or may not have
+    // landed, so the previous member may only be claimed through a
+    // verified rollback, never assumed.
+    let failure = select_failure.unwrap_or_else(|| {
+        readback_failure.unwrap_or_else(|| {
+            format!("switching \"{config_tag}\" to \"{desired_tag}\" could not be verified")
+        })
+    });
+    rollback(failure).await
 }
 
 /// Percent-encode one URL path segment (Clash API proxy names are tags,
@@ -1041,6 +1267,13 @@ pub(crate) mod fake {
         pub mode: Mode,
         /// `METHOD path authorization` per request, for assertions.
         pub seen: Vec<String>,
+        /// The next N readbacks fail with a server error even though
+        /// selections keep applying — the ambiguous live-switch case.
+        pub fail_next_readbacks: usize,
+        /// Delay before a selection applies, for race/serialization tests.
+        pub select_delay: std::time::Duration,
+        pub in_flight_selects: usize,
+        pub max_in_flight_selects: usize,
     }
 
     pub struct ClashFake {
@@ -1090,6 +1323,7 @@ pub(crate) mod fake {
             secret,
             mode,
             seen: Vec::new(),
+            ..Default::default()
         }));
         let serve_state = state.clone();
         let handle = tokio::spawn(async move {
@@ -1136,6 +1370,19 @@ pub(crate) mod fake {
                     let mut parts = request_line.split_whitespace();
                     let method = parts.next().unwrap_or_default().to_string();
                     let path = parts.next().unwrap_or_default().to_string();
+                    let is_put = method == "PUT";
+                    let delay = {
+                        let mut st = state.lock().unwrap();
+                        if is_put {
+                            st.in_flight_selects += 1;
+                            st.max_in_flight_selects =
+                                st.max_in_flight_selects.max(st.in_flight_selects);
+                        }
+                        st.select_delay
+                    };
+                    if is_put && !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     let (status, payload) = {
                         let mut st = state.lock().unwrap();
                         st.seen.push(format!("{method} {path} {authorization}"));
@@ -1146,6 +1393,9 @@ pub(crate) mod fake {
                             handle_clash(&mut st, &method, &path, &body)
                         }
                     };
+                    if is_put {
+                        state.lock().unwrap().in_flight_selects -= 1;
+                    }
                     let reason = match status {
                         200 => "OK",
                         204 => "No Content",
@@ -1196,6 +1446,10 @@ pub(crate) mod fake {
                 (204, String::new())
             }
             "GET" => {
+                if st.fail_next_readbacks > 0 {
+                    st.fail_next_readbacks -= 1;
+                    return (500, "{}".into());
+                }
                 let Some(members) = st.selectors.get(&tag) else {
                     return (404, "{}".into());
                 };
@@ -1227,9 +1481,16 @@ pub(crate) mod fake {
         pub mode: Mode,
         /// `METHOD path` per call, for assertions.
         pub seen: Vec<String>,
+        /// The next N readbacks fail even though selections keep applying.
+        pub fail_next_readbacks: usize,
+        /// Delay before a selection applies, for race/serialization tests.
+        pub select_delay: std::time::Duration,
+        pub in_flight_selects: usize,
+        pub max_in_flight_selects: usize,
     }
 
     pub struct XrayFake {
+        pub state: Arc<StdMutex<XrayState>>,
         pub handle: tokio::task::JoinHandle<()>,
         pub port: u16,
     }
@@ -1248,6 +1509,7 @@ pub(crate) mod fake {
             overrides: HashMap::new(),
             mode,
             seen: Vec::new(),
+            ..Default::default()
         }));
         let serve_state = state.clone();
         let handle = tokio::spawn(async move {
@@ -1266,7 +1528,23 @@ pub(crate) mod fake {
                             while let Some(Ok(chunk)) = body_stream.data().await {
                                 body.extend_from_slice(&chunk);
                             }
+                            let is_select = path.ends_with("OverrideBalancerTarget");
+                            let delay = {
+                                let mut st = state.lock().unwrap();
+                                if is_select {
+                                    st.in_flight_selects += 1;
+                                    st.max_in_flight_selects =
+                                        st.max_in_flight_selects.max(st.in_flight_selects);
+                                }
+                                st.select_delay
+                            };
+                            if is_select && !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             let (status, payload) = handle_xray(&state, &path, &body);
+                            if is_select {
+                                state.lock().unwrap().in_flight_selects -= 1;
+                            }
                             let head = http::Response::builder()
                                 .status(200)
                                 .header("content-type", "application/grpc")
@@ -1286,6 +1564,7 @@ pub(crate) mod fake {
             }
         });
         XrayFake {
+            state,
             handle,
             port: actual_port,
         }
@@ -1322,6 +1601,10 @@ pub(crate) mod fake {
                 (0, Vec::new())
             }
             "GetBalancerInfo" => {
+                if st.fail_next_readbacks > 0 {
+                    st.fail_next_readbacks -= 1;
+                    return (2, Vec::new());
+                }
                 let balancer = xray_wire::string_fields(payload, 1)
                     .into_iter()
                     .next()
@@ -1707,9 +1990,20 @@ mod tests {
     fn one_group(tag: &str, desired: &str, members: &[&str]) -> Vec<ManualGroupControl> {
         vec![ManualGroupControl {
             group_id: "pg1".into(),
+            name: "pg1".into(),
             config_tag: tag.into(),
             desired_member_tag: desired.into(),
             member_tags: members.iter().map(|m| m.to_string()).collect(),
+            desired_member_key: None,
+            members: members
+                .iter()
+                .enumerate()
+                .map(|(index, tag)| ManualGroupMemberControl {
+                    key: format!("k{index}"),
+                    tag: (*tag).to_string(),
+                    profile_id: (*tag).to_string(),
+                })
+                .collect(),
         }]
     }
 
@@ -1914,26 +2208,28 @@ mod tests {
         staged
     }
 
-    /// Run one real core on a materialized Manual-group launch config and
-    /// prove the persisted (non-first) selection lands and reads back.
-    async fn real_core_manual_startup(engine: CoreEngine) {
+    /// Launch one real core on a materialized Manual-group config built
+    /// from `state` for `root`, returning the child, its launch and the
+    /// control projection. The tempdir rides along so the config path
+    /// outlives the run.
+    async fn spawn_real_core(
+        engine: CoreEngine,
+        state: &AppState,
+        root: &ActiveTarget,
+    ) -> Option<(
+        tokio::process::Child,
+        MaterializedLaunch,
+        Vec<ManualGroupControl>,
+        tempfile::TempDir,
+    )> {
         let Some(bin) = find_staged_core(engine) else {
             eprintln!(
-                "no staged {} core: skipping real-core startup proof",
+                "no staged {} core: skipping real-core group proof",
                 engine_name(engine)
             );
-            return;
+            return None;
         };
-        let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        state.settings.proxy_mode = ProxyMode::ProxyOnly;
-        // The plan's own listen ports are settings-assigned; give the test
-        // core an OS-assigned one so it can run beside anything already
-        // bound to the defaults on a developer machine.
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        state.settings.local_socks_port = Some(probe.local_addr().unwrap().port());
-        drop(probe);
-        let root = ActiveTarget::proxy_group("pg1");
-        let (built, groups) = control_groups_for(&state, &root);
+        let (built, groups) = control_groups_for(state, root);
         let launch = materialize_launch(
             engine,
             &built.config,
@@ -1970,7 +2266,57 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let mut child = command.spawn().unwrap();
+        let child = command.spawn().unwrap();
+        Some((child, launch, groups, dir))
+    }
+
+    /// Give a state an OS-assigned local port so a test core can run beside
+    /// anything already bound to the defaults on a developer machine.
+    /// Assign ephemeral SOCKS/HTTP ports, probing the derived force/PAC
+    /// ports at the same time so a parallel launch cannot be mid-claim on
+    /// any of them. The listeners are released before returning: the child
+    /// must bind the ports itself, so holding them would refuse the child.
+    fn with_ephemeral_port(state: &mut AppState) {
+        state.settings.proxy_mode = ProxyMode::ProxyOnly;
+        loop {
+            let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            state.settings.local_socks_port = Some(socks.local_addr().unwrap().port());
+            state.settings.local_http_port = Some(http.local_addr().unwrap().port());
+            let socks_port = state.settings.local_socks_port.unwrap();
+            let http_port = state.settings.local_http_port.unwrap();
+            // Only listeners this ProxyOnly launch actually binds: the
+            // derived force port. (PAC binds only in Pac mode; probing its
+            // fixed default port here could retry forever on a busy port.)
+            let derived = [kasumi_core::state::force_socks_port(socks_port, http_port)];
+            let mut reserved = true;
+            for port in derived {
+                if port == socks_port || port == http_port {
+                    continue;
+                }
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+                    reserved = false;
+                    break;
+                }
+            }
+            if reserved {
+                return;
+            }
+        }
+    }
+
+    /// Run one real core on a materialized Manual-group launch config and
+    /// prove the persisted (non-first) selection lands and reads back —
+    /// then switch the live group to its other member on the same process
+    /// and read that back too.
+    async fn real_core_manual_startup(engine: CoreEngine) {
+        let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
+        with_ephemeral_port(&mut state);
+        let root = ActiveTarget::proxy_group("pg1");
+        let Some((mut child, launch, groups, _dir)) = spawn_real_core(engine, &state, &root).await
+        else {
+            return;
+        };
         let proof =
             apply_and_verify_startup(&launch.control, &launch.groups, Duration::from_secs(15))
                 .await;
@@ -1983,13 +2329,150 @@ mod tests {
                 .flatten(),
             Err(_) => None,
         };
-        let _ = child.kill().await;
-        let _ = child.wait().await;
         proof.unwrap();
         assert_eq!(
             readback.as_deref(),
             Some(groups[0].desired_member_tag.as_str()),
             "{}: the real core ends on the persisted member",
+            engine_name(engine)
+        );
+        // Live-switch the running group to its other member: same core
+        // process, no relaunch, verified by readback.
+        let group = &groups[0];
+        let other = group
+            .members
+            .iter()
+            .find(|member| member.key == "ka")
+            .expect("the other member");
+        let outcome = switch_member(
+            &launch.control,
+            &group.config_tag,
+            &other.tag,
+            Some(&group.desired_member_tag),
+        )
+        .await;
+        let switched = launch
+            .control
+            .selected(&group.config_tag)
+            .await
+            .ok()
+            .flatten();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert_eq!(
+            outcome.effective_member_tag.as_deref(),
+            Some(other.tag.as_str()),
+            "{}: the live switch reports the new member",
+            engine_name(engine)
+        );
+        assert!(
+            outcome.effective_known && outcome.error.is_none(),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            switched.as_deref(),
+            Some(other.tag.as_str()),
+            "{}: the real core now applies the switched member",
+            engine_name(engine)
+        );
+    }
+
+    /// The same live switch, but the Manual group reaches the launch only
+    /// through a routing rule (the root is a plain profile): startup
+    /// verifies its persisted member, then a live switch moves it.
+    async fn real_core_rule_group_live_switch(engine: CoreEngine) {
+        let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
+        with_ephemeral_port(&mut state);
+        if engine == CoreEngine::SingBox {
+            // The launch engine follows the root profile; the group must
+            // resolve to the same engine or the launch is cross-engine.
+            for profile in &mut state.profiles {
+                profile.meta_mut().core_type = Some(CoreEngine::SingBox);
+            }
+        }
+        state.active_target = Some(ActiveTarget::profile("a"));
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        let root = ActiveTarget::profile("a");
+        let Some((mut child, launch, groups, _dir)) = spawn_real_core(engine, &state, &root).await
+        else {
+            return;
+        };
+        assert_eq!(groups.len(), 1, "the rule group materialized alone");
+        let proof =
+            apply_and_verify_startup(&launch.control, &launch.groups, Duration::from_secs(15))
+                .await;
+        let readback = match &proof {
+            Ok(()) => launch
+                .control
+                .selected(&groups[0].config_tag)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        proof.unwrap();
+        assert_eq!(
+            readback.as_deref(),
+            Some(groups[0].desired_member_tag.as_str()),
+            "{}: the rule group starts on its persisted member",
+            engine_name(engine)
+        );
+        let group = &groups[0];
+        let other = group
+            .members
+            .iter()
+            .find(|member| member.key == "ka")
+            .expect("the other member");
+        let outcome = switch_member(
+            &launch.control,
+            &group.config_tag,
+            &other.tag,
+            Some(&group.desired_member_tag),
+        )
+        .await;
+        let switched = launch
+            .control
+            .selected(&group.config_tag)
+            .await
+            .ok()
+            .flatten();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert!(
+            outcome.effective_known && outcome.error.is_none(),
+            "{}: {outcome:?}",
+            engine_name(engine)
+        );
+        assert_eq!(
+            switched.as_deref(),
+            Some(other.tag.as_str()),
+            "{}: the rule group switched live",
             engine_name(engine)
         );
     }
@@ -2090,6 +2573,147 @@ mod tests {
         );
     }
 
+    /// A control playing back a fixed script of select/readback results
+    /// and recording every call, for switch-sequence unit tests.
+    struct ScriptedControl {
+        selects: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
+        readbacks: std::sync::Mutex<std::collections::VecDeque<Result<Option<String>, String>>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedControl {
+        fn new(
+            selects: Vec<Result<(), String>>,
+            readbacks: Vec<Result<Option<String>, String>>,
+        ) -> Self {
+            Self {
+                selects: std::sync::Mutex::new(selects.into()),
+                readbacks: std::sync::Mutex::new(readbacks.into()),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyGroupControl for ScriptedControl {
+        async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("select {group_tag} {member_tag}"));
+            self.selects.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+
+        async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("readback {group_tag}"));
+            self.readbacks
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(None))
+        }
+    }
+
+    fn scripted(
+        selects: Vec<Result<(), String>>,
+        readbacks: Vec<Result<Option<String>, String>>,
+    ) -> ScriptedControl {
+        ScriptedControl::new(selects, readbacks)
+    }
+
+    #[tokio::test]
+    async fn switch_member_verifies_the_desired_member() {
+        let control = scripted(vec![Ok(())], vec![Ok(Some("new".into()))]);
+        let outcome = switch_member(&control, "grp", "new", Some("old")).await;
+        assert_eq!(outcome.effective_member_tag.as_deref(), Some("new"));
+        assert!(outcome.effective_known && outcome.error.is_none());
+        assert_eq!(
+            control.calls.lock().unwrap().as_slice(),
+            ["select grp new", "readback grp"]
+        );
+
+        // A select whose error landed after the remote applied still
+        // converges: the readback is the truth.
+        let control = scripted(vec![Err("boom".into())], vec![Ok(Some("new".into()))]);
+        let outcome = switch_member(&control, "grp", "new", Some("old")).await;
+        assert_eq!(outcome.effective_member_tag.as_deref(), Some("new"));
+        assert!(outcome.effective_known && outcome.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_member_refusal_keeps_the_verified_previous_member() {
+        let control = scripted(vec![Err("refused".into())], vec![Ok(Some("old".into()))]);
+        let outcome = switch_member(&control, "grp", "new", Some("old")).await;
+        assert_eq!(outcome.effective_member_tag.as_deref(), Some("old"));
+        assert!(outcome.effective_known);
+        let error = outcome.error.expect("the refusal is the error");
+        assert!(error.contains("refused"), "{error}");
+        // No rollback was needed: the readback already proves `old`.
+        assert_eq!(control.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn switch_member_rolls_back_an_ambiguous_selection() {
+        // The readback fails after the select: the remote may already
+        // apply `new`, so only a verified rollback may claim `old`.
+        let control = scripted(
+            vec![Ok(()), Ok(())],
+            vec![Err("down".into()), Ok(Some("old".into()))],
+        );
+        let outcome = switch_member(&control, "grp", "new", Some("old")).await;
+        assert_eq!(outcome.effective_member_tag.as_deref(), Some("old"));
+        assert!(outcome.effective_known);
+        let error = outcome.error.expect("the failure stays visible");
+        assert!(
+            error.contains("down") && error.contains("rolled back"),
+            "{error}"
+        );
+        assert_eq!(
+            control.calls.lock().unwrap().as_slice(),
+            [
+                "select grp new",
+                "readback grp",
+                "select grp old",
+                "readback grp"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_member_reports_unknown_when_rollback_cannot_be_verified() {
+        let control = scripted(
+            vec![Ok(()), Ok(())],
+            vec![Err("down".into()), Err("still down".into())],
+        );
+        let outcome = switch_member(&control, "grp", "new", Some("old")).await;
+        assert_eq!(outcome.effective_member_tag, None);
+        assert!(!outcome.effective_known);
+        let error = outcome.error.expect("the ambiguity is explicit");
+        assert!(error.contains("down"), "{error}");
+        assert!(error.contains("rollback"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn switch_member_never_assumes_a_previous_member_it_cannot_roll_back_to() {
+        // No verified previous member: a failed readback is unknown, and
+        // no rollback select is attempted blind.
+        let control = scripted(vec![Ok(())], vec![Err("down".into())]);
+        let outcome = switch_member(&control, "grp", "new", None).await;
+        assert_eq!(outcome.effective_member_tag, None);
+        assert!(!outcome.effective_known);
+        assert_eq!(control.calls.lock().unwrap().len(), 2);
+
+        // But a readback naming some member is knowledge even with no
+        // previous member to roll back to.
+        let control = scripted(vec![Ok(())], vec![Ok(Some("other".into()))]);
+        let outcome = switch_member(&control, "grp", "new", None).await;
+        assert_eq!(outcome.effective_member_tag.as_deref(), Some("other"));
+        assert!(outcome.effective_known && outcome.error.is_some());
+    }
+
     #[tokio::test]
     async fn auto_only_pre_control_record_loads_without_a_projection() {
         use crate::lifecycle::{
@@ -2131,5 +2755,11 @@ mod tests {
     async fn real_core_manual_startup_selects_persisted_member() {
         real_core_manual_startup(CoreEngine::Xray).await;
         real_core_manual_startup(CoreEngine::SingBox).await;
+    }
+
+    #[tokio::test]
+    async fn real_core_rule_group_member_switches_live() {
+        real_core_rule_group_live_switch(CoreEngine::Xray).await;
+        real_core_rule_group_live_switch(CoreEngine::SingBox).await;
     }
 }

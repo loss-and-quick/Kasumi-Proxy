@@ -2355,6 +2355,17 @@ export const ProxyGroupOriginSchema = z.union([ProxyGroupOrigin_DeserializeSchem
 export type ProxyGroupOrigin = z.infer<typeof ProxyGroupOriginSchema>;
 
 
+export const ProxyGroupRuntimeStatusSchema = z.object({
+	groupId: z.string(),
+	mode: ProxyGroupModeSchema,
+	desiredMemberKey: z.string().nullable(),
+	effectiveMemberKey: z.string().nullable(),
+	effectiveKnown: z.boolean(),
+	error: z.string().nullable().optional(),
+});
+export type ProxyGroupRuntimeStatus = z.infer<typeof ProxyGroupRuntimeStatusSchema>;
+
+
 export const ReadinessIssueSchema = z.union([z.object({
 	kind: z.literal("configError"),
 	message: z.string(),
@@ -2512,6 +2523,7 @@ export type SubOwnershipInfo_Serialize = z.infer<typeof SubOwnershipInfo_Seriali
 export const StateReply_SerializeSchema = z.object({
 	revision: z.number(),
 	state: AppState_SerializeSchema,
+	proxyGroups: z.array(ProxyGroupRuntimeStatusSchema),
 });
 export type StateReply_Serialize = z.infer<typeof StateReply_SerializeSchema>;
 
@@ -2551,6 +2563,7 @@ export const ServiceStatus_SerializeSchema = z.object({
 	latencyMs: z.number().nullable(),
 	latencyCheckedAtMs: z.number().nullable(),
 	stateError: StateReadErrorSchema.nullable(),
+	proxyGroups: z.array(ProxyGroupRuntimeStatusSchema),
 }).and(ServiceState_SerializeSchema);
 export type ServiceStatus_Serialize = z.infer<typeof ServiceStatus_SerializeSchema>;
 
@@ -2689,6 +2702,7 @@ export type SubOwnershipInfo_Deserialize = z.infer<typeof SubOwnershipInfo_Deser
 export const StateReply_DeserializeSchema = z.object({
 	revision: z.number(),
 	state: AppState_DeserializeSchema,
+	proxyGroups: z.array(ProxyGroupRuntimeStatusSchema).optional(),
 });
 export type StateReply_Deserialize = z.infer<typeof StateReply_DeserializeSchema>;
 
@@ -2713,6 +2727,7 @@ export const ServiceStatus_DeserializeSchema = z.object({
 	latencyMs: z.number().nullable().optional(),
 	latencyCheckedAtMs: z.number().nullable().optional(),
 	stateError: StateReadErrorSchema.nullable().optional(),
+	proxyGroups: z.array(ProxyGroupRuntimeStatusSchema).optional(),
 }).and(ServiceState_DeserializeSchema);
 export type ServiceStatus_Deserialize = z.infer<typeof ServiceStatus_DeserializeSchema>;
 
