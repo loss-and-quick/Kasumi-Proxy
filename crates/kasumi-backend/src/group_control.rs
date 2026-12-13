@@ -2259,21 +2259,17 @@ mod tests {
 
     /// Give a state an OS-assigned local port so a test core can run beside
     /// anything already bound to the defaults on a developer machine.
-    /// Assign ephemeral SOCKS/HTTP ports and reserve every listener the
-    /// launch will bind (including the derived force/PAC ports), returning
-    /// the listeners to hold until the child is spawned. Reserving only
-    /// SOCKS+HTTP leaves a window where a parallel test claims this
-    /// launch's derived force port as its own SOCKS port.
-    fn with_ephemeral_port(state: &mut AppState) -> Vec<std::net::TcpListener> {
+    /// Assign ephemeral SOCKS/HTTP ports, probing the derived force/PAC
+    /// ports at the same time so a parallel launch cannot be mid-claim on
+    /// any of them. The listeners are released before returning: the child
+    /// must bind the ports itself, so holding them would refuse the child.
+    fn with_ephemeral_port(state: &mut AppState) {
         state.settings.proxy_mode = ProxyMode::ProxyOnly;
         loop {
             let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             state.settings.local_socks_port = Some(socks.local_addr().unwrap().port());
             state.settings.local_http_port = Some(http.local_addr().unwrap().port());
-            // Every other listener this launch binds (derived force, PAC):
-            // reserve each configured port too, retrying the whole draw on
-            // any contention with a parallel launch.
             let socks_port = state.settings.local_socks_port.unwrap();
             let http_port = state.settings.local_http_port.unwrap();
             let derived = [
@@ -2283,25 +2279,18 @@ mod tests {
                     .local_pac_port
                     .unwrap_or(kasumi_core::state::DEFAULT_LOCAL_PAC_PORT),
             ];
-            let mut guards = vec![socks, http];
             let mut reserved = true;
             for port in derived {
-                if guards
-                    .iter()
-                    .any(|l| l.local_addr().unwrap().port() == port)
-                {
+                if port == socks_port || port == http_port {
                     continue;
                 }
-                match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(listener) => guards.push(listener),
-                    Err(_) => {
-                        reserved = false;
-                        break;
-                    }
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+                    reserved = false;
+                    break;
                 }
             }
             if reserved {
-                return guards;
+                return;
             }
         }
     }
@@ -2312,7 +2301,7 @@ mod tests {
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        let _reserved_ports = with_ephemeral_port(&mut state);
+        with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let Some((mut child, launch, groups, _dir)) = spawn_real_core(engine, &state, &root).await
         else {
@@ -2383,7 +2372,7 @@ mod tests {
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        let _reserved_ports = with_ephemeral_port(&mut state);
+        with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
             // The launch engine follows the root profile; the group must
             // resolve to the same engine or the launch is cross-engine.
