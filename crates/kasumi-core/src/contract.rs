@@ -433,9 +433,13 @@ pub struct BackupRestored {
 pub struct StateReply {
     pub revision: u64,
     pub state: AppState,
-    /// The running core's materialized Manual groups at this revision,
-    /// after its reconciliation ran — the desired/effective pair for the
-    /// committed selection beside the state that carries the desire.
+    /// The running core's materialized Manual groups, sampled from the
+    /// tracked runtime state when this reply is built. Sampled
+    /// independently of `state`: `revision` pairs with `state` only, so a
+    /// selection committed after this reply's snapshot may already appear
+    /// as desired here, and a selection inside `state` may not appear
+    /// until its reconciliation publishes it. Desired is the tracked
+    /// committed desire; effective is verified core knowledge.
     #[serde(default)]
     pub proxy_groups: Vec<ProxyGroupRuntimeStatus>,
 }

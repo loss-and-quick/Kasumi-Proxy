@@ -364,7 +364,7 @@ impl Service {
                     .await;
                 Ok(Response::State(Box::new(crate::commands::StateReply {
                     revision: committed.revision,
-                    proxy_groups: self.proxy_group_statuses(),
+                    proxy_groups: self.proxy_group_statuses(self.core_live().await),
                     state: committed.state,
                 })))
             }
@@ -413,18 +413,19 @@ impl Service {
                 // An unchanged snapshot (nothing committed) replies with its
                 // current revision paired to its state, without claiming the
                 // commit this call never made.
+                let core_live = self.core_live().await;
                 let reply = match outcome {
                     sub_update::SubscriptionOutcome::Committed(committed) => {
                         crate::commands::StateReply {
                             revision: committed.revision,
-                            proxy_groups: self.proxy_group_statuses(),
+                            proxy_groups: self.proxy_group_statuses(core_live),
                             state: committed.state,
                         }
                     }
                     sub_update::SubscriptionOutcome::Current { revision, state } => {
                         crate::commands::StateReply {
                             revision,
-                            proxy_groups: self.proxy_group_statuses(),
+                            proxy_groups: self.proxy_group_statuses(core_live),
                             state,
                         }
                     }
@@ -477,25 +478,34 @@ impl Service {
                     let _g = self.state_write.lock().await;
                     commands::dispatch(&*self.platform, &self.state_write, cmd).await
                 };
-                self.fill_state_projection(result)
+                self.fill_state_projection(result).await
             }
             other => {
                 let result = commands::dispatch(&*self.platform, &self.state_write, other).await;
-                self.fill_state_projection(result)
+                self.fill_state_projection(result).await
             }
         }
+    }
+
+    /// Whether a core process is currently alive, from the same process-truth
+    /// sample the status path uses to suppress `running_id` for a dead core.
+    async fn core_live(&self) -> bool {
+        self.platform
+            .service_state()
+            .await
+            .is_ok_and(|s| s.engine.is_some())
     }
 
     /// Attach the running core's materialized-group projection to a state
     /// reply the stateless dispatch produced: the runtime facts live on
     /// the service, never in the saved document the dispatch read.
-    fn fill_state_projection(
+    async fn fill_state_projection(
         &self,
         result: Result<Response, CommandError>,
     ) -> Result<Response, CommandError> {
         match result {
             Ok(Response::State(mut reply)) => {
-                reply.proxy_groups = self.proxy_group_statuses();
+                reply.proxy_groups = self.proxy_group_statuses(self.core_live().await);
                 Ok(Response::State(reply))
             }
             other => other,

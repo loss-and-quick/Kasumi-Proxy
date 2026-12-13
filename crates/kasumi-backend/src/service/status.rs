@@ -213,6 +213,7 @@ impl Service {
             None => None,
         }
         .unwrap_or_default();
+        let core_live = service.engine.is_some();
         Some(ServiceStatus {
             service,
             active_id,
@@ -223,7 +224,7 @@ impl Service {
             latency_ms,
             latency_checked_at_ms,
             state_error,
-            proxy_groups: self.proxy_group_statuses(),
+            proxy_groups: self.proxy_group_statuses(core_live),
         })
     }
 
@@ -231,7 +232,13 @@ impl Service {
     /// carries them: desired beside proven-effective, with the failure
     /// that keeps them apart. Empty while nothing runs — a stopped group's
     /// desire lives in saved state alone and nothing is effective.
-    pub(super) fn proxy_group_statuses(&self) -> Vec<ProxyGroupRuntimeStatus> {
+    pub(super) fn proxy_group_statuses(&self, core_live: bool) -> Vec<ProxyGroupRuntimeStatus> {
+        // A dead core's cached effective members are not knowledge: with no
+        // process running, nothing is verified effective (the watchdog
+        // still cleans the baseline up afterwards).
+        if !core_live {
+            return Vec::new();
+        }
         let running = self.running_config.lock().unwrap();
         let Some(running) = running.as_ref() else {
             return Vec::new();
