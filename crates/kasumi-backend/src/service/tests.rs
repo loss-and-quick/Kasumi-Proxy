@@ -7224,11 +7224,8 @@ async fn failed_stop_suppresses_session_recovery_until_an_explicit_start() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn failed_stop_with_unrecordable_invalidation_stays_suppressed_and_reports_both() {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn stop_marker_write_failure_fails_closed_without_touching_anything() {
     let (platform, _d) = RecordingPlatform::new();
     seed_group_active(&platform).await;
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
@@ -7236,9 +7233,9 @@ async fn failed_stop_with_unrecordable_invalidation_stays_suppressed_and_reports
         .await
         .unwrap();
 
-    // A readable judged record whose removal will fail (its staged path
-    // is a directory), plus a data dir gone read-only so the flagged
-    // rewrite fails too.
+    // A valid judged record on file, and the marker path occupied by a
+    // directory so recording the stop intent must fail on any platform,
+    // privilege or not (path-specific, not permission-based).
     let snapshot = crate::state::try_read_state_snapshot(&*platform)
         .await
         .unwrap()
@@ -7258,32 +7255,37 @@ async fn failed_stop_with_unrecordable_invalidation_stays_suppressed_and_reports
         )
         .await
         .unwrap();
-    let staged = platform.paths.judged_refresh_staged();
-    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
-    std::fs::create_dir(&staged).unwrap();
-    platform.fail_stop.store(true, Ordering::SeqCst);
-    let data_dir = platform.paths.data_dir.clone();
-    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let stop_result = svc.dispatch(Command::Stop).await;
-    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = platform.paths.user_stop_marker();
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let calls_before = platform.calls.lock().unwrap().len();
 
+    let err = svc.dispatch(Command::Stop).await.unwrap_err();
     assert!(
-        stop_result.is_err(),
-        "the compound stop failure is reported"
+        err.message
+            .contains("recording the user stop intent failed"),
+        "{err:?}"
     );
-    let invalidation = svc
-        .judged_invalidation_error
-        .lock()
+    // Fail closed means fail before touching anything: the record was not
+    // invalidated or removed, the platform stop never ran, the in-memory
+    // suppression was never set, and the baseline is untouched.
+    let surviving = crate::lifecycle::read_judged_record(&*platform)
+        .await
         .unwrap()
-        .clone()
-        .expect("the invalidation failure is kept in status");
+        .expect("the record survives a markerless stop untouched");
+    assert!(!surviving.invalidated);
     assert!(
-        invalidation.contains("flagging the surviving record also failed"),
-        "the flagged-write failure is surfaced, not swallowed: {invalidation}"
+        platform.calls.lock().unwrap()[calls_before..]
+            .iter()
+            .all(|c| !c.starts_with("stop:")),
+        "no teardown ran behind the failed marker write"
     );
-    assert!(svc.user_stop_suppressed.load(Ordering::SeqCst));
-    // And recovery stays suppressed despite the record surviving on disk
-    // unflagged: the stop intent, not the durable flag, is the gate.
+    assert!(!svc.user_stop_suppressed.load(Ordering::SeqCst));
+    assert!(svc.running_config.lock().unwrap().is_some());
+
+    // Recovery remains in its previous authorized state: the lost
+    // endpoint still runs the recovery path (first the on-file judged
+    // record's AlreadyRunning cleanup, then the bare-baseline restart).
     kill_control_fakes(&platform);
     for _ in 0..3 {
         svc.poll_group_health().await;
@@ -7291,7 +7293,13 @@ async fn failed_stop_with_unrecordable_invalidation_stays_suppressed_and_reports
     assert_eq!(
         platform.start_count(),
         1,
-        "no recovery past a failed Stop whose record could not even be flagged"
+        "the judged cleanup alone restarts nothing"
+    );
+    svc.poll_group_health().await;
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "a stop that could not record its intent changed no recovery state"
     );
 }
 
@@ -7625,4 +7633,356 @@ async fn legacy_auto_judged_artifact_without_health_projection_still_installs() 
         loaded.control_groups.is_empty(),
         "an Auto artifact carries no Manual projection either way"
     );
+}
+
+#[tokio::test]
+async fn manual_to_auto_mode_flip_never_rewrites_the_running_manual_projection() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let starts = platform.start_count();
+
+    // The saved group flips Manual -> Auto with re-authored member keys:
+    // a structural edit. The running Manual projection (keys, desire,
+    // proven effective) must survive untouched until a restart, and no
+    // live switch may ride the flip.
+    let mut flipped = auto_group_state(CoreEngine::Xray);
+    flipped.proxy_groups[0].members[0].key = "ka2".into();
+    flipped.proxy_groups[0].members[1].key = "kb2".into();
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+
+    let status = svc.current_status().await.unwrap();
+    assert!(status.pending_restart, "a mode flip is a structural edit");
+    assert_eq!(platform.start_count(), starts, "nothing restarted");
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("the running group is still reported");
+    assert_eq!(group.mode, kasumi_core::proxy_group::ProxyGroupMode::Manual);
+    let keys: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.member_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["ka", "kb"], "the launch keys were not rewritten");
+    assert_eq!(group.desired_member_key.as_deref(), Some("ka"));
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(running_group_tag(&svc, "pg1", "ka").as_str()),
+        "no live switch rode the mode flip"
+    );
+
+    // Reverting the saved edit restores the exact running build: no
+    // pending restart, projection still the original Manual one.
+    crate::state::seed_app_state(&*platform, &group_active_state())
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    let status = svc.current_status().await.unwrap();
+    assert!(
+        !status.pending_restart,
+        "the revert matches the running build again"
+    );
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("still running");
+    assert_eq!(group.mode, kasumi_core::proxy_group::ProxyGroupMode::Manual);
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+}
+
+#[tokio::test]
+async fn auto_to_manual_mode_flip_never_rewrites_the_running_auto_projection() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().unwrap();
+        xray.lock()
+            .unwrap()
+            .set_observation(&tag_b, (true, 64, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    assert_eq!(
+        runtime_group(&svc, "pg1")
+            .await
+            .effective_member_key
+            .as_deref(),
+        Some("kb")
+    );
+    let starts = platform.start_count();
+
+    // Saved flips Auto -> Manual with re-authored keys and a selection:
+    // structural. The running Auto projection and its core-reported
+    // effective member stay exactly as they are; no Manual switch is
+    // planned against a urltest/leastPing core.
+    let mut flipped = group_active_state();
+    flipped.proxy_groups[0].members[0].key = "ka2".into();
+    flipped.proxy_groups[0].members[1].key = "kb2".into();
+    flipped.proxy_groups[0].selected_member_key = Some("kb2".into());
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+
+    let status = svc.current_status().await.unwrap();
+    assert!(status.pending_restart, "a mode flip is a structural edit");
+    assert_eq!(platform.start_count(), starts);
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("the running group is still reported");
+    assert_eq!(
+        group.mode,
+        kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+    );
+    assert_eq!(group.desired_member_key, None);
+    assert_eq!(group.effective_member_key.as_deref(), Some("kb"));
+    let keys: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.member_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["ka", "kb"], "the launch keys were not rewritten");
+
+    // Reverting restores the running build exactly.
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    let status = svc.current_status().await.unwrap();
+    assert!(!status.pending_restart);
+    assert_eq!(
+        status
+            .proxy_groups
+            .iter()
+            .find(|g| g.group_id == "pg1")
+            .expect("still running")
+            .effective_member_key
+            .as_deref(),
+        Some("kb")
+    );
+}
+
+#[tokio::test]
+async fn reattached_group_core_leaves_connecting_on_its_anonymous_verdict() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    // A previous process left a group core up; the saved selection names
+    // a plain profile, and this process has no baseline for the run.
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(svc.running_config.lock().unwrap().is_none());
+
+    // The connectivity probe through that core landed anonymous (a group
+    // names no profile) and reachable.
+    {
+        let mut verdict = svc.connectivity.lock().unwrap();
+        *verdict = super::status::ProbeVerdict {
+            profile_id: None,
+            connectivity: super::status::Connectivity::Reachable {
+                latency_ms: 42,
+                checked_at_ms: crate::updater::now_ms() as u64,
+            },
+        };
+    }
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.service.state,
+        RunState::Connected,
+        "the typed group root lets the anonymous verdict promote the reattached core"
+    );
+    assert_eq!(
+        status.latency_ms, None,
+        "the group verdict is never attributed to the saved profile"
+    );
+    assert_eq!(status.running_id, None);
+}
+
+#[tokio::test]
+async fn judged_cleanup_outcomes_spend_no_recovery_budget() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 1);
+
+    // A leftover judged record for exactly the running artifact: its
+    // recovery outcome is AlreadyRunning cleanup, not a restart.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        1,
+        "the AlreadyRunning cleanup restarts nothing"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "cleanup outcomes spend no recovery budget"
+    );
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "the leftover record was cleaned up"
+    );
+
+    // Two real losses after the cleanup both recover: had the cleanup
+    // spent budget, the second would already be refused.
+    svc.poll_group_health().await;
+    assert_eq!(platform.start_count(), 2, "first real recovery");
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "second real recovery still fits the budget"
+    );
+}
+
+#[tokio::test]
+async fn recorded_user_stop_suppresses_the_next_process_until_an_explicit_start() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // The stop is attempted and the platform teardown fails: the core may
+    // still be up, the durable marker is on disk, and this process's
+    // in-memory flag is set.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the durable stop marker was recorded"
+    );
+
+    // A fresh process over the same platform: no in-memory flag, no
+    // baseline, a judged record on file, core still recorded up dialing
+    // the group. Every automatic path must stand down.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    let starts = platform.start_count();
+    let svc2 = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(!svc2.user_stop_suppressed.load(Ordering::SeqCst));
+    assert!(svc2.running_config.lock().unwrap().is_none());
+    assert!(
+        !svc2.recover_orphaned_group_session().await,
+        "the recorded stop suppresses orphan recovery in the next process"
+    );
+    {
+        let _g = svc2.serialize.lock().await;
+        svc2.recover_then_auto_start().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "boot recovery and auto-start stand down behind the marker"
+    );
+    assert!(svc2.running_config.lock().unwrap().is_none());
+
+    // An explicit Start spends the marker and runs.
+    svc2.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc2.running_config.lock().unwrap().is_some());
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(None)),
+        "a successful start removes the marker"
+    );
+}
+
+#[tokio::test]
+async fn failed_start_leaves_the_stop_marker_and_suppression_in_place() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+    let marker = platform.paths.user_stop_marker();
+    assert!(matches!(platform.read_file(&marker).await, Ok(Some(_))));
+
+    // The next start cannot prove its selection (nothing serves the
+    // control endpoint): it fails, and the marker must survive it.
+    *platform.control_mode.lock().unwrap() = None;
+    assert!(
+        svc.dispatch(Command::Start { profile_id: None })
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "a failed start never spends the stop marker"
+    );
+    assert!(svc.user_stop_suppressed.load(Ordering::SeqCst));
 }

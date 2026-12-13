@@ -171,6 +171,15 @@ impl BackendPaths {
         self.data_dir.join("judged-refresh-config.json")
     }
 
+    /// The durable user-stop intent marker: written before any teardown of
+    /// an explicit Stop, removed only by a successful start. Its presence
+    /// suppresses every automatic start/recovery path across processes —
+    /// a failed Stop (record removal, flagging, or teardown all failing)
+    /// must not let the next process resurrect what the user stopped.
+    pub fn user_stop_marker(&self) -> PathBuf {
+        self.run_dir.join("user-stop")
+    }
+
     /// The random Happ HWID used when the device yields none; see [`crate::identity`].
     pub fn happ_device_id(&self) -> PathBuf {
         self.data_dir.join("happ-device-id")

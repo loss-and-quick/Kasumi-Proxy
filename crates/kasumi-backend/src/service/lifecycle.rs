@@ -487,12 +487,31 @@ impl Service {
                 Ok(())
             }
             LifecycleCmd::Stop => {
-                // The user's stop intent suppresses control-session recovery
-                // from this moment on, before anything is attempted: a stop
-                // that then fails (record removal or platform stop) must not
-                // be second-guessed by an automatic restart of the core that
-                // may still be running. Only a later successful start clears
-                // it (see `note_data_path_started`).
+                // The durable stop-intent marker lands before anything else:
+                // if it cannot be recorded, the stop fails closed here — no
+                // record invalidation, no teardown — leaving the previously
+                // authorized state exactly as it was and the failure visible.
+                // Once recorded, the intent suppresses every automatic
+                // start/recovery path (this process and the next) until a
+                // successful start removes it, however the rest of this stop
+                // then fares.
+                let marker_path = self.platform.paths().user_stop_marker();
+                if let Some(parent) = marker_path.parent() {
+                    let _ = self.platform.create_dir_all(parent).await;
+                }
+                if let Err(e) = self
+                    .platform
+                    .write_file_atomic(&marker_path, b"user-stop\n")
+                    .await
+                {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "recording the user stop intent failed; stop not performed: {e}"
+                    );
+                    return Err(err(format!(
+                        "recording the user stop intent failed; the stop was not performed: {e}"
+                    )));
+                }
                 self.user_stop_suppressed.store(true, Ordering::SeqCst);
                 // An explicit user stop invalidates any judged refresh
                 // artifact on record *first*: even if the platform stop then
@@ -823,6 +842,21 @@ impl Service {
                 None => (None, Vec::new()),
             };
             self.note_data_path_started(built, root, control, groups);
+            // The start landed: any recorded user-stop intent is spent. A
+            // removal failure is warned, not fatal — the in-memory flag is
+            // already clear, and a stale marker only ever over-suppresses
+            // automatic paths until the next successful start retries.
+            if let Err(e) = self
+                .platform
+                .remove_file(&self.platform.paths().user_stop_marker())
+                .await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "removing the user-stop marker after a successful start failed: {e}"
+                );
+            }
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
@@ -850,6 +884,34 @@ impl Service {
             os_proxy_applied
         };
         Ok(os_proxy_applied)
+    }
+
+    /// Whether the durable user-stop intent marker is present. An
+    /// unreadable marker file counts as present: suppressing automatic
+    /// starts on uncertain evidence is the fail-closed direction. A
+    /// missing path — or a directory squatting on it, which is not a
+    /// marker anyone wrote — counts as absent.
+    pub(super) async fn user_stop_marker_present(&self) -> bool {
+        let path = self.platform.paths().user_stop_marker();
+        match self.platform.read_file(&path).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::IsADirectory =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Whether automatic recovery/start paths are suppressed by user stop
+    /// intent right now: the in-memory flag (this process) or the durable
+    /// marker (a previous process whose stop intent was never spent by a
+    /// successful start).
+    pub(super) async fn user_stop_suppressed_now(&self) -> bool {
+        self.user_stop_suppressed.load(Ordering::SeqCst) || self.user_stop_marker_present().await
     }
 
     /// Invalidate any judged refresh artifact on record (a deliberate user
@@ -1059,6 +1121,9 @@ impl Service {
     /// a saved revision past the record fails closed and drops the stale
     /// record instead of selecting the newest saved build.
     pub(super) async fn recover_judged_refresh(&self) -> Result<JudgedRecovery, CommandError> {
+        if self.user_stop_marker_present().await {
+            return Ok(JudgedRecovery::Nothing);
+        }
         let Some(record) = crate::lifecycle::read_judged_record(&*self.platform).await? else {
             return Ok(JudgedRecovery::Nothing);
         };
@@ -1543,6 +1608,13 @@ impl Service {
             let Some(compiled) = plan.groups.by_id(&entry.group_id) else {
                 continue;
             };
+            // A mode flip (Manual saved as Auto or the reverse) is a
+            // structural edit: the running entry keeps its launch-mode
+            // projection untouched and the restart semantics own the
+            // change. Key remapping below is only ever within one mode.
+            if entry.mode != compiled.mode {
+                continue;
+            }
             if compiled.mode == ProxyGroupMode::AutoLatency {
                 // An Auto group has no selection to switch, but a key-only
                 // remap (same profiles in the same order, same tags — the

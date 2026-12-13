@@ -215,14 +215,27 @@ impl Service {
                 // probed generation (starting root during bring-up, else the
                 // running baseline), even after the saved selection switched —
                 // but its latency is never attributed to that profile.
+                let baseline_root = self
+                    .running_config
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|running| running.root.clone());
                 let generation_group = match self.starting_root.lock().await.clone() {
                     Some(root) => root.group_id().is_some(),
-                    None => self
-                        .running_config
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|r| r.root.group_id().is_some()),
+                    None => match baseline_root {
+                        Some(root) => root.group_id().is_some(),
+                        // No baseline in this process (the core outlived
+                        // it): the typed record names the running root.
+                        // Without it a reattached group core whose saved
+                        // selection names a profile would never leave
+                        // Connecting on its anonymous verdict.
+                        None => self
+                            .platform
+                            .running_root()
+                            .await
+                            .is_some_and(|root| root.group_id().is_some()),
+                    },
                 };
                 let verdict_applies = match &verdict.profile_id {
                     Some(id) => active_id.as_deref() == Some(id.as_str()),
@@ -633,9 +646,21 @@ impl Service {
         true
     }
 
+    /// Count a recovery restart that has actually been attempted through
+    /// the judged path, after the fact and under the serializer: cleanup
+    /// outcomes (AlreadyRunning/Stale/Nothing) never reach this.
+    fn record_recovery_attempt(&self, generation: u64) {
+        let mut runtime = self.group_health.lock().unwrap();
+        runtime.recovery_attempts_since_success =
+            runtime.recovery_attempts_since_success.saturating_add(1);
+        runtime.last_recovery_at = Some(Instant::now());
+        runtime.last_recovery_generation = generation;
+        runtime.consecutive_dead_polls = 0;
+    }
+
     pub(super) async fn recover_control_session(&self, generation: u64) -> bool {
         if self.startup_proof_pending.load(Ordering::SeqCst)
-            || self.user_stop_suppressed.load(Ordering::SeqCst)
+            || self.user_stop_suppressed_now().await
         {
             return false;
         }
@@ -644,7 +669,7 @@ impl Service {
         // suppressed or ineligible attempt must not spend the bounded
         // recovery budget a later, eligible loss may need.
         if self.startup_proof_pending.load(Ordering::SeqCst)
-            || self.user_stop_suppressed.load(Ordering::SeqCst)
+            || self.user_stop_suppressed_now().await
         {
             return false;
         }
@@ -709,13 +734,20 @@ impl Service {
                 }
             }
         }
-        if !self.claim_recovery_budget(generation) {
-            return false;
-        }
         if matches!(path, RecoveryPath::Judged) {
+            // Record-only outcomes (AlreadyRunning cleanup, Stale drop,
+            // Nothing) restart nothing and spend no budget; only an actual
+            // reinstall (or a failed attempt at one) counts. The increment
+            // lands here, under the serializer this function holds, so no
+            // concurrent recovery can overrun the budget in between.
             return match self.recover_judged_refresh().await {
+                Ok(super::lifecycle::JudgedRecovery::Installed) => {
+                    self.record_recovery_attempt(generation);
+                    true
+                }
                 Ok(_) => true,
                 Err(e) => {
+                    self.record_recovery_attempt(generation);
                     ks_warn!(
                         crate::targets::SERVICE,
                         "control-session recovery via the judged artifact failed: {e}"
@@ -723,6 +755,9 @@ impl Service {
                     false
                 }
             };
+        }
+        if !self.claim_recovery_budget(generation) {
+            return false;
         }
         // Restart the exact running baseline (its own config and root) with
         // a fresh endpoint. The Manual projections carry the proven
@@ -873,13 +908,13 @@ impl Service {
 
     pub(super) async fn recover_orphaned_group_session(&self) -> bool {
         if self.startup_proof_pending.load(Ordering::SeqCst)
-            || self.user_stop_suppressed.load(Ordering::SeqCst)
+            || self.user_stop_suppressed_now().await
         {
             return false;
         }
         let _serialize = self.serialize.lock().await;
         if self.startup_proof_pending.load(Ordering::SeqCst)
-            || self.user_stop_suppressed.load(Ordering::SeqCst)
+            || self.user_stop_suppressed_now().await
         {
             return false;
         }
@@ -916,12 +951,14 @@ impl Service {
                 return false;
             }
         }
-        if !self.claim_recovery_budget(0) {
-            return false;
-        }
         match self.recover_judged_refresh().await {
+            Ok(super::lifecycle::JudgedRecovery::Installed) => {
+                self.record_recovery_attempt(0);
+                true
+            }
             Ok(_) => true,
             Err(e) => {
+                self.record_recovery_attempt(0);
                 ks_warn!(
                     crate::targets::SERVICE,
                     "orphaned group recovery via the judged artifact failed: {e}"

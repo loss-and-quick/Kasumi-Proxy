@@ -661,20 +661,18 @@ pub async fn materialize_launch(
                 ));
             }
             // The observatory service exists only beside an observatory
-            // app. An Auto group's semantic config carries one by
-            // construction; a Manual-only launch has none, so the launch
+            // app. An Auto group's semantic config carries one probing its
+            // own members; a Manual-only launch has none, so the launch
             // copy gains one probing exactly the materialized groups'
-            // members — launch-only materialization like the endpoint
-            // itself, never part of the semantic config or its hash. The
-            // service is registered only when an observatory app is
-            // present (semantic or just injected) and health will be
-            // collected; asking for it without the app would make the
-            // core refuse the launch.
+            // members, and a mixed launch unions its Manual members into
+            // the existing selector — launch-only materialization like the
+            // endpoint itself, never part of the semantic config or its
+            // hash. The service is registered only when an observatory app
+            // is present (semantic or just injected/unioned) and health
+            // will be collected; asking for it without the app would make
+            // the core refuse the launch.
             let mut services = vec!["RoutingService"];
-            let has_observatory = ["observatory", "burstObservatory"]
-                .iter()
-                .any(|key| config.get(*key).is_some_and(|v| !v.is_null()));
-            if !has_observatory && !health_groups.is_empty() {
+            if !health_groups.is_empty() {
                 let mut subjects: Vec<String> = Vec::new();
                 for group in health_groups {
                     for member in &group.members {
@@ -686,18 +684,46 @@ pub async fn materialize_launch(
                 if !subjects.is_empty() {
                     // The bare tag also matches by prefix in Xray's
                     // subject matching, and a member tag is its own prefix.
-                    config
+                    let root = config
                         .as_object_mut()
-                        .ok_or_else(|| err("the xray config is not an object"))?
-                        .insert(
-                            "observatory".into(),
-                            serde_json::json!({
-                                "subjectSelector": subjects,
-                                "probeURL": kasumi_core::state::DEFAULT_DELAY_TEST_URL,
-                                "probeInterval": "60s",
-                                "enableConcurrency": true,
-                            }),
-                        );
+                        .ok_or_else(|| err("the xray config is not an object"))?;
+                    let observatory_key = ["observatory", "burstObservatory"]
+                        .into_iter()
+                        .find(|key| root.get(*key).is_some_and(|v| !v.is_null()));
+                    match observatory_key {
+                        // A semantic observatory already probes the Auto
+                        // members; a Manual group in the same launch must
+                        // join it, not be left unobserved beside it. Union
+                        // the health subjects into the existing selector
+                        // (distinct, existing order first), in the launch
+                        // copy only.
+                        Some(key) => {
+                            let block = root.get_mut(key).and_then(|v| v.as_object_mut());
+                            if let Some(block) = block {
+                                let selector = block
+                                    .entry("subjectSelector".to_string())
+                                    .or_insert_with(|| serde_json::json!([]));
+                                if let Some(list) = selector.as_array_mut() {
+                                    for tag in &subjects {
+                                        if !list.iter().any(|t| t.as_str() == Some(tag.as_str())) {
+                                            list.push(serde_json::Value::String(tag.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            root.insert(
+                                "observatory".into(),
+                                serde_json::json!({
+                                    "subjectSelector": subjects,
+                                    "probeURL": kasumi_core::state::DEFAULT_DELAY_TEST_URL,
+                                    "probeInterval": "60s",
+                                    "enableConcurrency": true,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
             let has_observatory = ["observatory", "burstObservatory"]
@@ -3525,16 +3551,25 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let _child = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
         // The core may need a moment to bring its listener up; retry the
-        // collection inside a bounded window.
+        // collection inside a bounded window. For Xray the first answered
+        // collection may still be probe-empty, so keep polling until the
+        // observatory reports verdicts for every member.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut health = None;
         while tokio::time::Instant::now() < deadline {
             match launch.control.health().await {
                 Ok(collected) => {
+                    let complete = engine == CoreEngine::SingBox
+                        || health_groups[0].members.iter().all(|member| {
+                            collected.members.iter().any(|(tag, _)| tag == &member.tag)
+                        });
                     health = Some(collected);
-                    break;
+                    if complete {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
             }
@@ -3561,26 +3596,243 @@ mod tests {
                 }
             }
             CoreEngine::Xray => {
-                // The observatory answers; members appear once its first
-                // probe round lands, dead verdicts included.
+                // Required, not conditional: the observatory must report
+                // verdicts for every Auto member by now.
+                assert!(
+                    !health.members.is_empty(),
+                    "xray observatory reported no members at all"
+                );
                 for member in &health_groups[0].members {
-                    if let Some((_, obs)) =
-                        health.members.iter().find(|(tag, _)| tag == &member.tag)
-                    {
-                        assert_eq!(
-                            obs.alive,
-                            Some(false),
-                            "an unreachable loopback member reads dead, never alive"
-                        );
-                    }
+                    let obs = health
+                        .members
+                        .iter()
+                        .find(|(tag, _)| tag == &member.tag)
+                        .map(|(_, obs)| obs)
+                        .unwrap_or_else(|| {
+                            panic!("xray observatory never reported member {}", member.key)
+                        });
+                    assert_eq!(
+                        obs.alive,
+                        Some(false),
+                        "an unreachable loopback member reads dead, never alive"
+                    );
                 }
             }
         }
+        // Reap the child explicitly (and await it) before the port guard
+        // drops at function end: a merely-dropped child could still hold
+        // its probed ports into the next serialized real-core test.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
+    /// An Auto root group over a/b plus a Manual rule group over the
+    /// distinct profiles c/d: the mixed launch whose semantic observatory
+    /// covers only the Auto members.
+    fn mixed_auto_manual_state() -> AppState {
+        let mut state = group_state(CoreEngine::Xray, ProxyGroupMode::AutoLatency, None);
+        let mut c = crate::testutil::vless_at(9443);
+        c.meta_mut().id = "c".into();
+        let mut d = crate::testutil::vless_at(8444);
+        d.meta_mut().id = "d".into();
+        state.profiles.push(c.clone());
+        state.profiles.push(d.clone());
+        state.proxy_groups.push(ProxyGroup {
+            id: "pg2".into(),
+            name: "RuleGroup".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("kc", &c), member("kd", &d)],
+            selected_member_key: Some("kc".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = RoutingRule {
+            id: "r1".into(),
+            remarks: "to pg2".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(RouteTarget::proxy_group("pg2"));
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        state
+    }
+
+    #[tokio::test]
+    async fn mixed_auto_manual_launch_unions_observatory_subjects() {
+        let state = mixed_auto_manual_state();
+        let root = ActiveTarget::proxy_group("pg1");
+        let (built, manual) = control_groups_for(&state, &root);
+        assert_eq!(manual.len(), 1, "only the rule Manual group needs a proof");
+        assert_eq!(manual[0].group_id, "pg2");
+        let plan = compiled_routing_plan_for_root(&state, &root).unwrap();
+        let health_groups =
+            health_control_groups(CoreEngine::Xray, &built.config, plan.as_ref()).unwrap();
+        assert_eq!(health_groups.len(), 2);
+        let semantic_subjects: Vec<String> = built.config["observatory"]["subjectSelector"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect();
+        let launch = materialize_launch(
+            CoreEngine::Xray,
+            &built.config,
+            &manual,
+            &health_groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .expect("the mixed launch materializes its endpoint");
+        let launch_subjects: Vec<String> = launch.config["observatory"]["subjectSelector"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect();
+        // The semantic subjects cover only the Auto root's members; the
+        // launch copy unions in the Manual rule group's distinct members,
+        // without duplicates, and the semantic config is untouched.
+        for group in &health_groups {
+            for member in &group.members {
+                assert!(
+                    launch_subjects.contains(&member.tag),
+                    "member {} of {} is observed in the launch copy",
+                    member.key,
+                    group.group_id
+                );
+            }
+        }
+        let mut deduped = launch_subjects.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(
+            deduped.len(),
+            launch_subjects.len(),
+            "no duplicate subjects"
+        );
+        assert!(
+            health_groups[1]
+                .members
+                .iter()
+                .any(|m| !semantic_subjects.contains(&m.tag)),
+            "the Manual members were not in the semantic selector to begin with"
+        );
+        assert_eq!(
+            built.config["observatory"]["subjectSelector"]
+                .as_array()
+                .unwrap()
+                .len(),
+            semantic_subjects.len(),
+            "the semantic config still lists only its own subjects"
+        );
+    }
     #[tokio::test]
     async fn real_core_auto_group_health_collection() {
         real_core_auto_health(CoreEngine::Xray).await;
         real_core_auto_health(CoreEngine::SingBox).await;
+    }
+
+    /// Mixed launch against the real Xray core: the semantic observatory
+    /// covers only the Auto root's members, so the Manual rule group's
+    /// members must arrive through the launch-copy union — and its
+    /// startup proof must still land on the same core.
+    #[tokio::test]
+    async fn real_core_mixed_auto_manual_health() {
+        let _ports = real_core_port_guard().await;
+        let engine = CoreEngine::Xray;
+        let Some(bin) = find_staged_core(engine) else {
+            return;
+        };
+        let mut state = mixed_auto_manual_state();
+        with_ephemeral_port(&mut state);
+        let root = ActiveTarget::proxy_group("pg1");
+        let (built, manual) = control_groups_for(&state, &root);
+        assert_eq!(manual.len(), 1);
+        let plan = compiled_routing_plan_for_root(&state, &root).unwrap();
+        let health_groups = health_control_groups(engine, &built.config, plan.as_ref()).unwrap();
+        assert_eq!(health_groups.len(), 2);
+        let launch = materialize_launch(
+            engine,
+            &built.config,
+            &manual,
+            &health_groups,
+            std::path::Path::new("runtime.json"),
+            &[built.plan.ports.socks, built.plan.ports.http],
+        )
+        .await
+        .unwrap()
+        .expect("the mixed launch materializes its endpoint");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&launch.config).unwrap(),
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new(&bin);
+        command.args(["run", "-c"]).arg(&cfg_path);
+        if let Some(parent) = bin.parent() {
+            command.current_dir(parent);
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        // The Manual rule group's persisted selection proves against the
+        // same core the Auto root runs on.
+        apply_and_verify_startup(&launch.control, &launch.groups, Duration::from_secs(15))
+            .await
+            .unwrap();
+        // Every member of both groups must be observed (all dial
+        // unreachable loopback endpoints, so all read dead).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut complete = false;
+        while tokio::time::Instant::now() < deadline && !complete {
+            let health = launch.control.health().await.unwrap();
+            complete = health_groups.iter().all(|group| {
+                group.members.iter().all(|member| {
+                    health
+                        .members
+                        .iter()
+                        .find(|(tag, _)| tag == &member.tag)
+                        .is_some_and(|(_, obs)| obs.alive == Some(false))
+                })
+            });
+            if !complete {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert!(
+            complete,
+            "both the Auto root's and the Manual rule group's members are observed dead"
+        );
     }
 }

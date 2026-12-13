@@ -106,6 +106,15 @@ impl Service {
     /// published in status, and the newest saved build is never started as a
     /// fallback under the record's name.
     pub(super) async fn recover_then_auto_start(&self) {
+        // A recorded user stop from a previous process suppresses every
+        // automatic start path until an explicit Start spends it.
+        if self.user_stop_marker_present().await {
+            ks_debug!(
+                SERVICE_AREA,
+                "boot recovery and auto-start suppressed by a recorded user stop"
+            );
+            return;
+        }
         // Boot recovery must not launch a core the user opted out of at boot:
         // with autoStart off, leave the retry record untouched for a later
         // explicit/resume recovery instead of treating the skipped launch as
@@ -155,6 +164,9 @@ impl Service {
                     Some(format!("judged refresh recovery failed: {e}"));
                 return;
             }
+        }
+        if self.user_stop_marker_present().await {
+            return;
         }
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
@@ -221,6 +233,11 @@ impl Service {
     /// safety restart from saved state); ordinary uplink changes pass false
     /// and never authorize a deferred candidate.
     pub(super) async fn restart_if_up_locked(&self, authorize_deferred: bool) -> bool {
+        // A recorded user stop is not overridden by network/resume events:
+        // report handled so no fallthrough auto-start sneaks past it.
+        if self.user_stop_marker_present().await {
+            return true;
+        }
         if !authorize_deferred
             && !self.data_path_up_or_coming().await
             && matches!(self.cached_state_shell().await, Ok(Some(state)) if !state.settings.auto_start)
