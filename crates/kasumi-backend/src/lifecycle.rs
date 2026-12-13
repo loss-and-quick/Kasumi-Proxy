@@ -673,7 +673,7 @@ pub async fn load_or_reconstruct_judged_artifact(
             // carries none even when its config materializes groups, and
             // installing it as loaded would leave an Auto group with no
             // endpoint to poll.
-            let needs_projection = (artifact.control_groups.is_empty()
+            let manual_needs = (artifact.control_groups.is_empty()
                 && crate::group_control::config_needs_manual_projection(
                     artifact.config.engine(),
                     &artifact.config.config,
@@ -681,13 +681,8 @@ pub async fn load_or_reconstruct_judged_artifact(
                 || artifact
                     .control_groups
                     .iter()
-                    .any(|group| group.members.is_empty())
-                || (artifact.health_groups.is_empty()
-                    && crate::group_control::config_has_groups(
-                        artifact.config.engine(),
-                        &artifact.config.config,
-                    ));
-            if needs_projection {
+                    .any(|group| group.members.is_empty());
+            if manual_needs {
                 let candidate = build_judged_candidate(
                     platform,
                     state,
@@ -699,7 +694,7 @@ pub async fn load_or_reconstruct_judged_artifact(
                         "judged artifact carries proxy groups but its pre-control-plane record has no selection projection and the saved state at the recorded revision cannot rebuild it ({e}); refusing to install it"
                     ))
                 })?;
-                if !candidate.control_groups.is_empty() || !candidate.health_groups.is_empty() {
+                if !candidate.control_groups.is_empty() {
                     let hash_matches = candidate
                         .config_hash()
                         .is_ok_and(|hash| hash == record.config_hash);
@@ -708,18 +703,53 @@ pub async fn load_or_reconstruct_judged_artifact(
                             "judged artifact carries proxy groups but the saved state at the recorded revision rebuilds to a different hash; refusing to install it without its selection projection",
                         ));
                     }
-                    if artifact.control_groups.is_empty()
-                        || artifact
-                            .control_groups
-                            .iter()
-                            .any(|group| group.members.is_empty())
-                    {
-                        artifact.control_groups = candidate.control_groups;
-                    }
-                    if artifact.health_groups.is_empty() {
+                    artifact.control_groups = candidate.control_groups;
+                    if artifact.health_groups.is_empty() && !candidate.health_groups.is_empty() {
                         artifact.health_groups = candidate.health_groups;
                     }
                     write_judged_record(platform, &artifact).await?;
+                }
+            }
+            // Health is optional where the Manual projection is not: a
+            // pre-health Auto-only record was installable with no endpoint
+            // at all, and a best-effort rebuild must never make it less
+            // installable. Adopt the rebuilt health projection only when
+            // the rebuild reproduces the recorded hash; otherwise leave
+            // the artifact exactly as loaded (health unknown, not fatal).
+            if artifact.health_groups.is_empty()
+                && crate::group_control::config_has_groups(
+                    artifact.config.engine(),
+                    &artifact.config.config,
+                )
+            {
+                match build_judged_candidate(platform, state, record.root.clone(), record.revision)
+                {
+                    Ok(candidate)
+                        if candidate
+                            .config_hash()
+                            .is_ok_and(|hash| hash == record.config_hash)
+                            && !candidate.health_groups.is_empty() =>
+                    {
+                        artifact.health_groups = candidate.health_groups;
+                        if let Err(e) = write_judged_record(platform, &artifact).await {
+                            ks_warn!(
+                                ASSET_AREA,
+                                "adopting the rebuilt health projection could not be persisted beside its record: {e}"
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        ks_debug!(
+                            ASSET_AREA,
+                            "judged artifact rebuild does not reproduce the recorded hash; installing without its health projection as a pre-health record would have"
+                        );
+                    }
+                    Err(e) => {
+                        ks_debug!(
+                            ASSET_AREA,
+                            "judged artifact health projection could not be rebuilt ({e}); installing without it as a pre-health record would have"
+                        );
+                    }
                 }
             }
             Ok(artifact)

@@ -33,6 +33,25 @@ const GROUP_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
 /// Recovery restarts allowed between successful health collections.
 const GROUP_RECOVERY_MAX_ATTEMPTS: u32 = 2;
 
+/// What a TCP probe of the run's own control endpoint actually proved.
+/// Only `Refused` confirms the listener is gone; everything else (a
+/// listening endpoint, a timeout, an unreachable host) is inconclusive
+/// evidence that must never grow a session-loss streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointProbe {
+    Listening,
+    Refused,
+    Inconclusive,
+}
+
+fn classify_connect_result(result: std::io::Result<tokio::net::TcpStream>) -> EndpointProbe {
+    match result {
+        Ok(_) => EndpointProbe::Listening,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => EndpointProbe::Refused,
+        Err(_) => EndpointProbe::Inconclusive,
+    }
+}
+
 const PLATFORM_AREA: Area = Area::new("kasumi::platform");
 const STATE_AREA: Area = Area::new("kasumi::state");
 const NET_AREA: Area = Area::new("kasumi::net");
@@ -144,9 +163,32 @@ impl Service {
         let running_id = if service.engine.is_none() {
             None
         } else {
-            match self.running_profile_id() {
-                Some(id) => Some(id),
-                None => self.platform.running_profile_id().await,
+            // A group root names no profile — wherever the root knowledge
+            // comes from (this process's baseline, or the typed record a
+            // previous process left), it suppresses profile attribution:
+            // falling back to a recorded/saved profile id would name a
+            // profile the group core never dialed as a profile.
+            let baseline_root = self
+                .running_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|running| running.root.clone());
+            let group_root = match &baseline_root {
+                Some(root) => root.is_group(),
+                None => self
+                    .platform
+                    .running_root()
+                    .await
+                    .is_some_and(|root| root.is_group()),
+            };
+            if group_root {
+                None
+            } else {
+                match self.running_profile_id() {
+                    Some(id) => Some(id),
+                    None => self.platform.running_profile_id().await,
+                }
             }
         };
         let mut latency_ms = None;
@@ -276,14 +318,16 @@ impl Service {
         {
             return Vec::new();
         }
-        let now_ms = crate::updater::now_ms() as u64;
         running
             .groups
             .iter()
             .map(|group| {
-                let stale = group
-                    .health_checked_at_ms
-                    .is_none_or(|checked| now_ms.saturating_sub(checked) > GROUP_HEALTH_STALE_MS);
+                // Freshness is monotonic: a wall-clock step in either
+                // direction cannot make old verdicts fresh or fresh ones
+                // stale (the epoch-ms stamp rides along for display only).
+                let stale = group.health_checked_at.is_none_or(|checked| {
+                    checked.elapsed() > Duration::from_millis(GROUP_HEALTH_STALE_MS)
+                });
                 let manual = group.mode == ProxyGroupMode::Manual;
                 ProxyGroupRuntimeStatus {
                     group_id: group.group_id.clone(),
@@ -382,17 +426,22 @@ impl Service {
         }
     }
 
-    /// Publish one successful collection into the run it was collected
-    /// from. A Manual group's effective member is switch-owned and never
-    /// touched here; an Auto group's effective member is the core's own
-    /// reported choice (its `now`, else the lowest-delay alive member in
-    /// the core's own verdicts).
-    fn publish_group_health(
+    pub(super) fn publish_group_health(
         &self,
         generation: u64,
         health: &crate::group_control::ControlHealth,
     ) -> Option<bool> {
         let now_ms = crate::updater::now_ms() as u64;
+        let now = Instant::now();
+        let stale_after = Duration::from_millis(GROUP_HEALTH_STALE_MS);
+        // Lookup by tag for per-member assignment; the Vec order itself is
+        // preserved for the Auto tie-break below.
+        let by_tag: std::collections::HashMap<&str, &crate::group_control::MemberHealthObs> =
+            health
+                .members
+                .iter()
+                .map(|(tag, obs)| (tag.as_str(), obs))
+                .collect();
         let mut running = self.running_config.lock().unwrap();
         let running = running.as_mut()?;
         if running.generation != generation {
@@ -400,10 +449,13 @@ impl Service {
         }
         let mut changed = false;
         for entry in &mut running.groups {
+            let was_stale = entry
+                .health_checked_at
+                .is_none_or(|checked| checked.elapsed() > stale_after);
             let new_health: Vec<super::lifecycle::LiveMemberHealth> = entry
                 .members
                 .iter()
-                .map(|(_, tag)| match health.members.get(tag) {
+                .map(|(_, tag)| match by_tag.get(tag.as_str()) {
                     Some(obs) => super::lifecycle::LiveMemberHealth {
                         alive: obs.alive,
                         delay_ms: obs.delay_ms,
@@ -416,8 +468,12 @@ impl Service {
                 entry.health = new_health;
                 changed = true;
             }
-            if entry.health_checked_at_ms != Some(now_ms) {
-                entry.health_checked_at_ms = Some(now_ms);
+            // Freshness always refreshes internally (monotonic), but only a
+            // stale→fresh transition is wire-visible: an identical repeat
+            // collection must not publish a new status frame.
+            entry.health_checked_at = Some(now);
+            entry.health_checked_at_ms = Some(now_ms);
+            if was_stale {
                 changed = true;
             }
             if entry.health_error.is_some() {
@@ -427,25 +483,26 @@ impl Service {
             if entry.mode == ProxyGroupMode::AutoLatency {
                 let effective = match health.current.get(&entry.config_tag) {
                     Some(tag) => entry.key_for_tag(tag).map(str::to_string),
-                    None => entry
+                    // No core-reported current member (Xray leastPing):
+                    // the lowest-delay alive member in the core's own
+                    // verdicts, enumerated in response order so an equal
+                    // delay tie keeps the member the core listed first —
+                    // the same order its own balancer picks in.
+                    None => health
                         .members
                         .iter()
-                        .enumerate()
-                        .filter(|(index, _)| {
-                            entry
-                                .health
-                                .get(*index)
-                                .and_then(|h| h.alive)
-                                .unwrap_or(false)
+                        .filter(|(tag, obs)| {
+                            obs.alive.unwrap_or(false)
+                                && entry.members.iter().any(|(_, t)| t == tag)
                         })
-                        .min_by_key(|(index, _)| {
-                            entry
-                                .health
-                                .get(*index)
-                                .and_then(|h| h.delay_ms)
-                                .unwrap_or(u64::MAX)
+                        .fold(None::<(&String, u64)>, |best, (tag, obs)| {
+                            let delay = obs.delay_ms.unwrap_or(u64::MAX);
+                            match best {
+                                Some((_, best_delay)) if delay >= best_delay => best,
+                                _ => Some((tag, delay)),
+                            }
                         })
-                        .map(|(_, (key, _))| key.clone()),
+                        .and_then(|(tag, _)| entry.key_for_tag(tag).map(str::to_string)),
                 };
                 let known = effective.is_some();
                 if entry.effective_member_key != effective || entry.effective_known != known {
@@ -458,11 +515,6 @@ impl Service {
         Some(changed)
     }
 
-    /// Record a failed collection: the failure becomes each group's
-    /// health error (member verdicts keep their last values and go stale
-    /// by age). Only an endpoint that is verifiably not listening while
-    /// the core itself is up counts toward session-loss recovery; a
-    /// timeout or a refusal from a still-listening endpoint never does.
     async fn note_poll_failure(
         &self,
         generation: u64,
@@ -487,21 +539,27 @@ impl Service {
             }
             changed
         };
-        if self.endpoint_listening(control).await {
-            self.group_health.lock().unwrap().consecutive_dead_polls = 0;
-            return changed;
+        match self.probe_endpoint(control).await {
+            // The endpoint answers TCP or the probe itself is inconclusive
+            // (timeout, unreachable host, DNS): neither confirms a lost
+            // session, and neither may grow the dead-poll streak. A
+            // confirmed-refusal streak must be consecutive to count.
+            EndpointProbe::Listening | EndpointProbe::Inconclusive => {
+                self.reset_dead_streak(generation);
+                changed
+            }
+            EndpointProbe::Refused => {
+                // Refused: session loss only if the core itself is still
+                // up. A dead core is the watchdog reap's business.
+                if !self.data_path_up().await {
+                    self.reset_dead_streak(generation);
+                    return changed;
+                }
+                self.note_dead_poll(generation).await || changed
+            }
         }
-        // Not listening: session loss only if the core itself is still up.
-        // A dead core is the watchdog reap's business, not recovery's.
-        if !self.data_path_up().await {
-            self.group_health.lock().unwrap().consecutive_dead_polls = 0;
-            return changed;
-        }
-        self.note_dead_poll(generation).await || changed
     }
 
-    /// Count one dead-endpoint poll for `generation` and, at the bound,
-    /// run the bounded recovery. Returns whether anything changed.
     async fn note_dead_poll(&self, generation: u64) -> bool {
         // A failure collected against a superseded run counts for nothing:
         // the replacement run's session may be perfectly healthy.
@@ -516,6 +574,10 @@ impl Service {
         }
         let dead = {
             let mut runtime = self.group_health.lock().unwrap();
+            if runtime.dead_streak_generation != generation {
+                runtime.dead_streak_generation = generation;
+                runtime.consecutive_dead_polls = 0;
+            }
             runtime.consecutive_dead_polls = runtime.consecutive_dead_polls.saturating_add(1);
             runtime.consecutive_dead_polls
         };
@@ -525,19 +587,29 @@ impl Service {
         false
     }
 
-    /// Whether the run's own control endpoint accepts a TCP connection.
-    /// Connects only to the endpoint this run materialized — a refused
-    /// connection proves the listener is gone, a timeout proves nothing.
-    async fn endpoint_listening(&self, control: &crate::group_control::RunningControl) -> bool {
+    /// Zero the dead-poll streak, bound to `generation` so a stale poll
+    /// cannot erase a newer run's streak by accident.
+    fn reset_dead_streak(&self, generation: u64) {
+        let mut runtime = self.group_health.lock().unwrap();
+        if runtime.dead_streak_generation == generation {
+            runtime.consecutive_dead_polls = 0;
+        }
+    }
+
+    async fn probe_endpoint(
+        &self,
+        control: &crate::group_control::RunningControl,
+    ) -> EndpointProbe {
         let addr = control.endpoint_addr();
-        matches!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await,
-            Ok(Ok(_))
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::TcpStream::connect(&addr),
         )
+        .await
+        {
+            Ok(result) => classify_connect_result(result),
+            Err(_) => EndpointProbe::Inconclusive,
+        }
     }
 
     /// Whether a recovery restart may be attempted for `generation`
@@ -561,27 +633,19 @@ impl Service {
         true
     }
 
-    /// Bounded recovery for a lost control session of run `generation`:
-    /// the endpoint is gone while the core is up. Recovery goes through
-    /// the lifecycle serializer (the one lifecycle owner) and restarts
-    /// the current running baseline with a freshly materialized endpoint
-    /// — never a connection to the unverified stale port, never a new
-    /// build from saved state. A judged record on file owns the next
-    /// start instead: deferred or user-invalidated records suppress
-    /// recovery outright, any other record recovers through the judged
-    /// path. A user Stop suppresses it by construction: the run this was
-    /// decided against no longer exists.
     pub(super) async fn recover_control_session(&self, generation: u64) -> bool {
-        if self.startup_proof_pending.load(Ordering::SeqCst) {
-            return false;
-        }
-        if !self.claim_recovery_budget(generation) {
+        if self.startup_proof_pending.load(Ordering::SeqCst)
+            || self.user_stop_suppressed.load(Ordering::SeqCst)
+        {
             return false;
         }
         let _serialize = self.serialize.lock().await;
-        // Re-verify under the serializer: the run, its liveness and the
-        // absence of a proof in flight must all still hold.
-        if self.startup_proof_pending.load(Ordering::SeqCst) {
+        // Every eligibility check runs before the budget is claimed: a
+        // suppressed or ineligible attempt must not spend the bounded
+        // recovery budget a later, eligible loss may need.
+        if self.startup_proof_pending.load(Ordering::SeqCst)
+            || self.user_stop_suppressed.load(Ordering::SeqCst)
+        {
             return false;
         }
         let running = self.running_config.lock().unwrap().clone();
@@ -594,7 +658,14 @@ impl Service {
         if !self.data_path_up().await {
             return false;
         }
-        match crate::lifecycle::read_judged_record(&*self.platform).await {
+        // A judged record on file owns the next start: deferred or
+        // user-invalidated records suppress recovery outright; any other
+        // record recovers through the judged path below.
+        enum RecoveryPath {
+            Judged,
+            BareBaseline,
+        }
+        let path = match crate::lifecycle::read_judged_record(&*self.platform).await {
             Ok(Some(record)) if record.invalidated || record.deferred_ports => {
                 ks_debug!(
                     crate::targets::LIFECYCLE,
@@ -602,19 +673,8 @@ impl Service {
                 );
                 return false;
             }
-            Ok(Some(_)) => {
-                return match self.recover_judged_refresh().await {
-                    Ok(_) => true,
-                    Err(e) => {
-                        ks_warn!(
-                            crate::targets::SERVICE,
-                            "control-session recovery via the judged artifact failed: {e}"
-                        );
-                        false
-                    }
-                };
-            }
-            Ok(None) => {}
+            Ok(Some(_)) => RecoveryPath::Judged,
+            Ok(None) => RecoveryPath::BareBaseline,
             Err(e) => {
                 ks_warn!(
                     crate::targets::SERVICE,
@@ -622,50 +682,92 @@ impl Service {
                 );
                 return false;
             }
+        };
+        // The bare-baseline restart must re-prove the member the core was
+        // last verified to apply — never the tracked desire, which may be
+        // a switch that already failed live (replaying it through a
+        // restart would resurrect the rejected member), and never a member
+        // no verified readback names. Without proven knowledge for every
+        // Manual group, recovery skips rather than guessing.
+        if matches!(path, RecoveryPath::BareBaseline) {
+            for entry in &running.groups {
+                if entry.mode != ProxyGroupMode::Manual {
+                    continue;
+                }
+                let proven = entry.effective_known
+                    && entry
+                        .effective_member_key
+                        .as_deref()
+                        .is_some_and(|key| entry.tag_for_key(key).is_some());
+                if !proven {
+                    ks_warn!(
+                        crate::targets::SERVICE,
+                        "control-session recovery skipped: proxy group {} has no verified effective member to re-prove",
+                        entry.group_id
+                    );
+                    return false;
+                }
+            }
         }
-        // No judged record: restart the exact running baseline (its own
-        // config and root) with a fresh endpoint. The projections are the
-        // running entries' own key/tag mapping — nothing is re-read from
-        // saved state, so a pending edit cannot ride this restart in.
+        if !self.claim_recovery_budget(generation) {
+            return false;
+        }
+        if matches!(path, RecoveryPath::Judged) {
+            return match self.recover_judged_refresh().await {
+                Ok(_) => true,
+                Err(e) => {
+                    ks_warn!(
+                        crate::targets::SERVICE,
+                        "control-session recovery via the judged artifact failed: {e}"
+                    );
+                    false
+                }
+            };
+        }
+        // Restart the exact running baseline (its own config and root) with
+        // a fresh endpoint. The Manual projections carry the proven
+        // effective member as their startup-proof desire; nothing is
+        // re-read from saved state, so a pending edit cannot ride this
+        // restart in.
         let engine = running.config.engine();
+        let member_projection = |entry: &super::lifecycle::LiveGroupState| {
+            entry
+                .members
+                .iter()
+                .map(
+                    |(key, tag)| crate::group_control::ManualGroupMemberControl {
+                        key: key.clone(),
+                        tag: tag.clone(),
+                        profile_id: entry
+                            .launch_members
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or_default(),
+                    },
+                )
+                .collect()
+        };
         let manual_groups: Vec<crate::group_control::ManualGroupControl> = running
             .groups
             .iter()
             .filter(|entry| entry.mode == ProxyGroupMode::Manual)
             .map(|entry| {
-                let desired_key = entry.desired_member_key.clone().unwrap_or_else(|| {
-                    entry
-                        .members
-                        .first()
-                        .map(|(k, _)| k.clone())
-                        .unwrap_or_default()
-                });
+                let effective_key = entry
+                    .effective_member_key
+                    .clone()
+                    .expect("proven effective checked above");
                 crate::group_control::ManualGroupControl {
                     group_id: entry.group_id.clone(),
                     name: entry.name.clone(),
                     config_tag: entry.config_tag.clone(),
                     desired_member_tag: entry
-                        .tag_for_key(&desired_key)
-                        .unwrap_or_default()
+                        .tag_for_key(&effective_key)
+                        .expect("proven effective checked above")
                         .to_string(),
                     member_tags: entry.members.iter().map(|(_, tag)| tag.clone()).collect(),
-                    desired_member_key: Some(desired_key),
-                    members: entry
-                        .members
-                        .iter()
-                        .map(
-                            |(key, tag)| crate::group_control::ManualGroupMemberControl {
-                                key: key.clone(),
-                                tag: tag.clone(),
-                                profile_id: entry
-                                    .launch_members
-                                    .iter()
-                                    .find(|(k, _)| k == key)
-                                    .map(|(_, p)| p.clone())
-                                    .unwrap_or_default(),
-                            },
-                        )
-                        .collect(),
+                    desired_member_key: Some(effective_key),
+                    members: member_projection(entry),
                 }
             })
             .collect();
@@ -677,22 +779,7 @@ impl Service {
                 name: entry.name.clone(),
                 config_tag: entry.config_tag.clone(),
                 mode: entry.mode,
-                members: entry
-                    .members
-                    .iter()
-                    .map(
-                        |(key, tag)| crate::group_control::ManualGroupMemberControl {
-                            key: key.clone(),
-                            tag: tag.clone(),
-                            profile_id: entry
-                                .launch_members
-                                .iter()
-                                .find(|(k, _)| k == key)
-                                .map(|(_, p)| p.clone())
-                                .unwrap_or_default(),
-                        },
-                    )
-                    .collect(),
+                members: member_projection(entry),
             })
             .collect();
         let runtime_path = self.platform.paths().runtime_config(engine);
@@ -731,6 +818,32 @@ impl Service {
             .await
         {
             Ok(_) => {
+                // The new baseline's startup proof established the proven
+                // member effective. Restore each Manual group's tracked
+                // desire and last-attempted marker from the lost run, so a
+                // failed switch stays failed-and-visible (desired !=
+                // effective, with its error) instead of being replayed by the
+                // settle reconciliation below or forgotten entirely.
+                {
+                    let mut spawned = self.running_config.lock().unwrap();
+                    if let Some(spawned) = spawned.as_mut() {
+                        for entry in &mut spawned.groups {
+                            if entry.mode != ProxyGroupMode::Manual {
+                                continue;
+                            }
+                            if let Some(old) = running
+                                .groups
+                                .iter()
+                                .find(|old| old.group_id == entry.group_id)
+                            {
+                                entry.desired_member_key = old.desired_member_key.clone();
+                                entry.last_attempted_member_key =
+                                    old.last_attempted_member_key.clone();
+                                entry.error = old.error.clone();
+                            }
+                        }
+                    }
+                }
                 self.settle_pending_restart().await;
                 true
             }
@@ -758,43 +871,43 @@ impl Service {
         root.is_group().then_some(root)
     }
 
-    /// Bounded recovery for a cross-process orphaned group core (see
-    /// [`Self::orphaned_group_root`]): judged policy first (a deferred or
-    /// invalidated record suppresses), otherwise install the judged
-    /// artifact for the recorded root built from the saved state at its
-    /// current revision — the recorded root, never the saved selection if
-    /// it has since moved. Budgeted like in-process recovery.
     pub(super) async fn recover_orphaned_group_session(&self) -> bool {
-        if self.startup_proof_pending.load(Ordering::SeqCst) {
-            return false;
-        }
-        if !self.claim_recovery_budget(0) {
+        if self.startup_proof_pending.load(Ordering::SeqCst)
+            || self.user_stop_suppressed.load(Ordering::SeqCst)
+        {
             return false;
         }
         let _serialize = self.serialize.lock().await;
-        let Some(root) = self.orphaned_group_root().await else {
+        if self.startup_proof_pending.load(Ordering::SeqCst)
+            || self.user_stop_suppressed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let Some(_root) = self.orphaned_group_root().await else {
             return false;
         };
         if !self.data_path_up().await {
             return false;
         }
+        // Without a judged record there is no verified artifact to install:
+        // this process never built the running core, so it holds neither
+        // its semantic hash nor an authorization to restart it. Building
+        // from the current saved state here would let pending edits (ports,
+        // routing, group changes made since) ride an automatic restart
+        // nobody judged — so the orphan is left exactly as found. The
+        // typed root still feeds status and suppression decisions.
         match crate::lifecycle::read_judged_record(&*self.platform).await {
             Ok(Some(record)) if record.invalidated || record.deferred_ports => {
                 return false;
             }
-            Ok(Some(_)) => {
-                return match self.recover_judged_refresh().await {
-                    Ok(_) => true,
-                    Err(e) => {
-                        ks_warn!(
-                            crate::targets::SERVICE,
-                            "orphaned group recovery via the judged artifact failed: {e}"
-                        );
-                        false
-                    }
-                };
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                ks_debug!(
+                    crate::targets::LIFECYCLE,
+                    "orphaned group core has no judged record; leaving its session unrecovered rather than building from saved state"
+                );
+                return false;
             }
-            Ok(None) => {}
             Err(e) => {
                 ks_warn!(
                     crate::targets::SERVICE,
@@ -803,36 +916,15 @@ impl Service {
                 return false;
             }
         }
-        let snapshot = {
-            let _write = self.state_write.lock().await;
-            match crate::state::try_read_state_snapshot(&*self.platform).await {
-                Ok(Some(snapshot)) => snapshot,
-                _ => return false,
-            }
-        };
-        let artifact = match crate::lifecycle::build_judged_artifact(
-            &*self.platform,
-            &snapshot.state,
-            root,
-            snapshot.revision,
-        )
-        .await
-        {
-            Ok(artifact) => artifact,
+        if !self.claim_recovery_budget(0) {
+            return false;
+        }
+        match self.recover_judged_refresh().await {
+            Ok(_) => true,
             Err(e) => {
                 ks_warn!(
                     crate::targets::SERVICE,
-                    "orphaned group recovery could not build the recorded root: {e}"
-                );
-                return false;
-            }
-        };
-        match self.install_judged_artifact(&artifact).await {
-            Ok(()) => true,
-            Err(e) => {
-                ks_warn!(
-                    crate::targets::SERVICE,
-                    "orphaned group recovery install failed: {e}"
+                    "orphaned group recovery via the judged artifact failed: {e}"
                 );
                 false
             }
@@ -965,6 +1057,17 @@ impl Service {
         if let Some(running) = self.running_config.lock().unwrap().clone() {
             return running.root.profile_id().map(str::to_owned);
         }
+        // No baseline here, but the typed record may still name a group
+        // root for the core that outlived its process: a group verdict is
+        // anonymous, never borrowed from the saved active profile.
+        if self
+            .platform
+            .running_root()
+            .await
+            .is_some_and(|root| root.is_group())
+        {
+            return None;
+        }
         match self.cached_state_shell().await {
             Ok(state) => state.and_then(|s| s.active_id),
             Err(e) => {
@@ -1003,5 +1106,46 @@ impl Service {
 
     pub(super) fn connectivity(&self) -> Connectivity {
         self.connectivity.lock().unwrap().connectivity.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_refused_connect_confirms_a_lost_endpoint() {
+        // Listening: a real accepted connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert_eq!(
+            classify_connect_result(Ok(stream)),
+            EndpointProbe::Listening
+        );
+
+        // Refused: nothing listens on the port any more.
+        drop(listener);
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(_) => panic!("connecting to a closed port must fail"),
+            Err(e) => assert_eq!(classify_connect_result(Err(e)), EndpointProbe::Refused),
+        }
+
+        // Everything else — timeout, unreachable host, DNS/address
+        // failures — is inconclusive evidence, never a confirmed loss.
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::AddrNotAvailable,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            assert_eq!(
+                classify_connect_result(Err(std::io::Error::new(kind, "probe failed"))),
+                EndpointProbe::Inconclusive,
+                "{kind:?} must stay inconclusive"
+            );
+        }
     }
 }

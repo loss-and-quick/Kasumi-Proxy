@@ -176,7 +176,11 @@ pub struct MemberHealthObs {
 /// caller from these same verdicts, never measured locally.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ControlHealth {
-    pub members: std::collections::HashMap<String, MemberHealthObs>,
+    /// Per-tag verdicts in the order the core reported them. Order is
+    /// load-bearing: Xray's leastPing tie-breaks equal delays by its own
+    /// internal ordering, which the response order mirrors — a HashMap
+    /// would silently re-pick winners.
+    pub members: Vec<(String, MemberHealthObs)>,
     pub current: std::collections::HashMap<String, String>,
 }
 
@@ -657,19 +661,49 @@ pub async fn materialize_launch(
                 ));
             }
             // The observatory service exists only beside an observatory
-            // app: an Auto group's config carries one by construction, and
-            // asking for the service without it would make the core refuse
-            // the launch. Without it, health collection fails visibly
-            // instead of the start failing for a surface nobody needs.
+            // app. An Auto group's semantic config carries one by
+            // construction; a Manual-only launch has none, so the launch
+            // copy gains one probing exactly the materialized groups'
+            // members — launch-only materialization like the endpoint
+            // itself, never part of the semantic config or its hash. The
+            // service is registered only when an observatory app is
+            // present (semantic or just injected) and health will be
+            // collected; asking for it without the app would make the
+            // core refuse the launch.
             let mut services = vec!["RoutingService"];
             let has_observatory = ["observatory", "burstObservatory"]
                 .iter()
                 .any(|key| config.get(*key).is_some_and(|v| !v.is_null()));
-            if has_observatory
-                && health_groups
-                    .iter()
-                    .any(|group| group.mode == ProxyGroupMode::AutoLatency)
-            {
+            if !has_observatory && !health_groups.is_empty() {
+                let mut subjects: Vec<String> = Vec::new();
+                for group in health_groups {
+                    for member in &group.members {
+                        if !subjects.contains(&member.tag) {
+                            subjects.push(member.tag.clone());
+                        }
+                    }
+                }
+                if !subjects.is_empty() {
+                    // The bare tag also matches by prefix in Xray's
+                    // subject matching, and a member tag is its own prefix.
+                    config
+                        .as_object_mut()
+                        .ok_or_else(|| err("the xray config is not an object"))?
+                        .insert(
+                            "observatory".into(),
+                            serde_json::json!({
+                                "subjectSelector": subjects,
+                                "probeURL": kasumi_core::state::DEFAULT_DELAY_TEST_URL,
+                                "probeInterval": "60s",
+                                "enableConcurrency": true,
+                            }),
+                        );
+                }
+            }
+            let has_observatory = ["observatory", "burstObservatory"]
+                .iter()
+                .any(|key| config.get(*key).is_some_and(|v| !v.is_null()));
+            if has_observatory && !health_groups.is_empty() {
                 services.push("ObservatoryService");
             }
             let root = config
@@ -1141,7 +1175,7 @@ impl ProxyGroupControl for SingBoxClashControl {
                     last_error: None,
                 },
             };
-            health.members.insert(tag.clone(), obs);
+            health.members.push((tag.clone(), obs));
             if let Some(now) = proxy.get("now").and_then(|n| n.as_str()) {
                 health.current.insert(tag.clone(), now.to_string());
             }
@@ -1526,14 +1560,14 @@ impl ProxyGroupControl for XrayRoutingControl {
             let last_error = xray_wire::message_field(status, 3)
                 .and_then(|reason| String::from_utf8(reason.to_vec()).ok())
                 .filter(|reason| !reason.is_empty());
-            health.members.insert(
+            health.members.push((
                 tag,
                 MemberHealthObs {
                     alive: Some(alive),
                     delay_ms: alive.then_some(delay),
                     last_error,
                 },
-            );
+            ));
         }
         Ok(health)
     }
@@ -1855,8 +1889,9 @@ pub(crate) mod fake {
         pub balancers: HashMap<String, Vec<String>>,
         pub overrides: HashMap<String, String>,
         /// Outbound tag -> (alive, delay ms, last error) the observatory
-        /// read reports.
-        pub observations: HashMap<String, (bool, u64, String)>,
+        /// read reports, in report order (order is observable behavior:
+        /// leastPing tie-breaks follow it).
+        pub observations: Vec<(String, (bool, u64, String))>,
         pub mode: Mode,
         /// `METHOD path` per call, for assertions.
         pub seen: Vec<String>,
@@ -1866,6 +1901,18 @@ pub(crate) mod fake {
         pub select_delay: std::time::Duration,
         pub in_flight_selects: usize,
         pub max_in_flight_selects: usize,
+    }
+
+    impl XrayState {
+        /// Set one tag's observatory verdict, preserving report order for
+        /// new tags and replacing in place for known ones.
+        pub fn set_observation(&mut self, tag: &str, obs: (bool, u64, String)) {
+            if let Some((_, existing)) = self.observations.iter_mut().find(|(t, _)| t == tag) {
+                *existing = obs;
+            } else {
+                self.observations.push((tag.to_string(), obs));
+            }
+        }
     }
 
     pub struct XrayFake {
@@ -2008,10 +2055,7 @@ pub(crate) mod fake {
             }
             "GetOutboundStatus" => {
                 let mut result = Vec::new();
-                let mut tags: Vec<&String> = st.observations.keys().collect();
-                tags.sort();
-                for tag in tags {
-                    let (alive, delay, last_error) = &st.observations[tag];
+                for (tag, (alive, delay, last_error)) in &st.observations {
                     let mut status = xray_wire::encode_varint_field(1, u64::from(*alive));
                     status.extend(xray_wire::encode_varint_field(2, *delay));
                     if !last_error.is_empty() {
@@ -2565,10 +2609,18 @@ mod tests {
         .unwrap();
         let health = control.health().await.unwrap();
         assert_eq!(health.current.get("proxy").map(String::as_str), Some("m2"));
-        let m1 = &health.members["m1"];
+        let obs = |tag: &str| {
+            health
+                .members
+                .iter()
+                .find(|(t, _)| t == tag)
+                .map(|(_, o)| o)
+                .expect("verdict present")
+        };
+        let m1 = obs("m1");
         assert_eq!(m1.alive, Some(false), "a zero delay is a failed probe");
         assert_eq!(m1.delay_ms, None);
-        let m2 = &health.members["m2"];
+        let m2 = obs("m2");
         assert_eq!(m2.alive, Some(true));
         assert_eq!(m2.delay_ms, Some(42));
         let impostor = SingBoxClashControl::new(
@@ -2593,10 +2645,8 @@ mod tests {
         let fake = spawn_xray(0, balancers, Mode::Normal).await;
         {
             let mut st = fake.state.lock().unwrap();
-            st.observations
-                .insert("t1".into(), (true, 33, String::new()));
-            st.observations
-                .insert("t2".into(), (false, 0, "dial failed".into()));
+            st.set_observation("t2", (false, 0, "dial failed".into()));
+            st.set_observation("t1", (true, 33, String::new()));
         }
         let control = XrayRoutingControl::new(
             format!("http://127.0.0.1:{}", fake.port),
@@ -2604,11 +2654,24 @@ mod tests {
         )
         .unwrap();
         let health = control.health().await.unwrap();
-        let t1 = &health.members["t1"];
+        let obs = |tag: &str| {
+            health
+                .members
+                .iter()
+                .find(|(t, _)| t == tag)
+                .map(|(_, o)| o)
+                .expect("verdict present")
+        };
+        let t1 = obs("t1");
+        assert_eq!(
+            health.members.first().map(|(tag, _)| tag.as_str()),
+            Some("t2"),
+            "verdicts keep the core's response order (leastPing ties follow it)"
+        );
         assert_eq!(t1.alive, Some(true));
         assert_eq!(t1.delay_ms, Some(33));
         assert_eq!(t1.last_error, None);
-        let t2 = &health.members["t2"];
+        let t2 = obs("t2");
         assert_eq!(t2.alive, Some(false));
         assert_eq!(t2.delay_ms, None);
         assert_eq!(t2.last_error.as_deref(), Some("dial failed"));
@@ -2688,8 +2751,9 @@ mod tests {
             .collect();
         assert_eq!(services, vec!["RoutingService", "ObservatoryService"]);
 
-        // Xray Manual without an observatory app: no observatory service
-        // is registered (the core would refuse it), routing only.
+        // Xray Manual without a semantic observatory app: the launch copy
+        // gains one probing the group's members, so Manual members report
+        // health too — while the semantic config stays observatory-free.
         let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("ka"));
         let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
         let health_groups = {
@@ -2714,7 +2778,22 @@ mod tests {
             .iter()
             .filter_map(|s| s.as_str())
             .collect();
-        assert_eq!(services, vec!["RoutingService"]);
+        assert_eq!(services, vec!["RoutingService", "ObservatoryService"]);
+        assert!(
+            built.config.get("observatory").is_none(),
+            "the semantic config stays observatory-free"
+        );
+        let subjects: Vec<&str> = launch.config["observatory"]["subjectSelector"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert_eq!(
+            subjects.len(),
+            2,
+            "both Manual members are observed: {subjects:?}"
+        );
     }
 
     /// The staged-core file suffix this platform's `fetch-binaries.sh`
@@ -2809,11 +2888,13 @@ mod tests {
             return None;
         };
         let (built, groups) = control_groups_for(state, root);
+        let plan = compiled_routing_plan_for_root(state, root).unwrap();
+        let health_groups = health_control_groups(engine, &built.config, plan.as_ref()).unwrap();
         let launch = materialize_launch(
             engine,
             &built.config,
             &groups,
-            &[],
+            &health_groups,
             std::path::Path::new("runtime.json"),
             &[built.plan.ports.socks, built.plan.ports.http],
         )
@@ -2848,6 +2929,15 @@ mod tests {
             .kill_on_drop(true);
         let child = command.spawn().unwrap();
         Some((child, launch, groups, dir))
+    }
+
+    /// Serializes the real-core tests: each launches a core on probed-and-
+    /// released ephemeral ports, so two running in parallel can be handed
+    /// the same port and the second core dies on bind.
+    static REAL_CORE_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn real_core_port_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        REAL_CORE_PORT_LOCK.lock().await
     }
 
     /// Give a state an OS-assigned local port so a test core can run beside
@@ -2890,6 +2980,7 @@ mod tests {
     /// then switch the live group to its other member on the same process
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
+        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
@@ -2937,6 +3028,41 @@ mod tests {
             .await
             .ok()
             .flatten();
+        // Health collection against the same real core: sing-box reports
+        // the selector's current member; Xray's launch-only observatory
+        // probes the members, which are unreachable loopback endpoints, so
+        // verdicts land as dead once its first round completes.
+        match engine {
+            CoreEngine::SingBox => {
+                let health = launch.control.health().await.unwrap();
+                assert_eq!(
+                    health.current.get(&group.config_tag).map(String::as_str),
+                    Some(other.tag.as_str()),
+                    "sing-box selector reports the switched member as current"
+                );
+            }
+            CoreEngine::Xray => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+                let mut seen_dead = false;
+                while tokio::time::Instant::now() < deadline && !seen_dead {
+                    let health = launch.control.health().await.unwrap();
+                    seen_dead = group.members.iter().all(|member| {
+                        health
+                            .members
+                            .iter()
+                            .find(|(tag, _)| tag == &member.tag)
+                            .is_some_and(|(_, obs)| obs.alive == Some(false))
+                    });
+                    if !seen_dead {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                assert!(
+                    seen_dead,
+                    "xray's launch-only observatory reports both unreachable members dead"
+                );
+            }
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
         assert_eq!(
@@ -2961,6 +3087,7 @@ mod tests {
     /// through a routing rule (the root is a plain profile): startup
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
+        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
@@ -3350,6 +3477,7 @@ mod tests {
     /// must hold is that the collection itself succeeds against the real
     /// core's API shape, for Xray through the observatory service.
     async fn real_core_auto_health(engine: CoreEngine) {
+        let _ports = real_core_port_guard().await;
         let bin = match find_staged_core(engine) {
             Some(bin) => bin,
             None => return,
@@ -3426,7 +3554,7 @@ mod tests {
                 );
                 for member in &health_groups[0].members {
                     assert!(
-                        health.members.contains_key(&member.tag),
+                        health.members.iter().any(|(tag, _)| tag == &member.tag),
                         "sing-box reports a verdict slot for member {}",
                         member.key
                     );
@@ -3436,7 +3564,9 @@ mod tests {
                 // The observatory answers; members appear once its first
                 // probe round lands, dead verdicts included.
                 for member in &health_groups[0].members {
-                    if let Some(obs) = health.members.get(&member.tag) {
+                    if let Some((_, obs)) =
+                        health.members.iter().find(|(tag, _)| tag == &member.tag)
+                    {
                         assert_eq!(
                             obs.alive,
                             Some(false),

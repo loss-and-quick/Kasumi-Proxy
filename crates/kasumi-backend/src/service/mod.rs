@@ -201,6 +201,14 @@ pub struct Service {
     /// endpoint never comes back is restarted a bounded number of times,
     /// never in a loop.
     group_health: StdMutex<GroupHealthRuntime>,
+    /// A user Stop was requested and no explicit Start has succeeded since.
+    /// Set before the stop is even attempted, so a failed stop (which may
+    /// leave the core running) still suppresses control-session recovery:
+    /// the user asked for this data path to be down, and no automatic
+    /// restart may second-guess that. Cleared by the next successful start
+    /// (any path that publishes a running baseline); a fresh process starts
+    /// clear, where the absence of a baseline itself blocks recovery.
+    user_stop_suppressed: AtomicBool,
 }
 
 /// The bounded-recovery ledger for proxy-group control sessions.
@@ -209,6 +217,9 @@ pub(super) struct GroupHealthRuntime {
     /// Consecutive health polls that found the endpoint not listening
     /// while the core itself is up.
     consecutive_dead_polls: u32,
+    /// The run generation the dead-poll streak belongs to. A streak
+    /// collected against a replaced run counts for nothing in the new one.
+    dead_streak_generation: u64,
     /// Recovery restarts attempted since the last successful collection.
     recovery_attempts_since_success: u32,
     /// When the last recovery restart was attempted.
@@ -292,6 +303,7 @@ impl Service {
             startup_proof_pending: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
             group_health: StdMutex::new(GroupHealthRuntime::default()),
+            user_stop_suppressed: AtomicBool::new(false),
         })
     }
 

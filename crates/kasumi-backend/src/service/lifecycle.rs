@@ -115,8 +115,11 @@ pub(super) struct LiveGroupState {
     /// Per-member health in launch member order, as last collected.
     /// Unknown (all `None`) until the first successful collection.
     pub health: Vec<LiveMemberHealth>,
-    /// When the last successful health collection landed (epoch ms).
+    /// When the last successful health collection landed (epoch ms,
+    /// display only — freshness itself is judged on the monotonic
+    /// `health_checked_at`, so a wall-clock step cannot extend it).
     pub health_checked_at_ms: Option<u64>,
+    pub health_checked_at: Option<std::time::Instant>,
     /// Why the latest health collection failed, when it did.
     pub health_error: Option<String>,
 }
@@ -180,6 +183,7 @@ impl LiveGroupState {
                 .map(|_| LiveMemberHealth::default())
                 .collect(),
             health_checked_at_ms: None,
+            health_checked_at: None,
             health_error: None,
         }
     }
@@ -216,6 +220,7 @@ impl LiveGroupState {
                 .map(|_| LiveMemberHealth::default())
                 .collect(),
             health_checked_at_ms: None,
+            health_checked_at: None,
             health_error: None,
         }
     }
@@ -482,6 +487,13 @@ impl Service {
                 Ok(())
             }
             LifecycleCmd::Stop => {
+                // The user's stop intent suppresses control-session recovery
+                // from this moment on, before anything is attempted: a stop
+                // that then fails (record removal or platform stop) must not
+                // be second-guessed by an automatic restart of the core that
+                // may still be running. Only a later successful start clears
+                // it (see `note_data_path_started`).
+                self.user_stop_suppressed.store(true, Ordering::SeqCst);
                 // An explicit user stop invalidates any judged refresh
                 // artifact on record *first*: even if the platform stop then
                 // fails, a later recovery must never resurrect a core the
@@ -852,22 +864,41 @@ impl Service {
                 Ok(())
             }
             Err(e) => {
-                *self.judged_invalidation_error.lock().unwrap() = Some(format!(
+                // Durably suppress automatic recovery of this record: rewrite
+                // it flagged invalidated so no later resume/boot path
+                // resurrects the stopped core from it. The rewrite is
+                // best-effort — the in-memory user-stop suppression is what
+                // actually gates this process's recovery — but its failure
+                // is reported beside the removal failure, never swallowed:
+                // a record that could neither be removed nor flagged is a
+                // resurrection risk a later process must be able to see.
+                let mut message = format!(
                     "judged record removal failed; recovery may resurrect a stopped core: {e}"
-                ));
-                // Durably suppress automatic recovery of this record (best
-                // effort): rewrite it flagged invalidated so no later
-                // resume/boot path resurrects the stopped core from it.
+                );
                 if let Ok(Some(mut record)) =
                     crate::lifecycle::read_judged_record(&*self.platform).await
                     && !record.invalidated
                 {
                     record.invalidated = true;
-                    if let Ok(bytes) = serde_json::to_vec(&record) {
-                        let path = self.platform.paths().judged_refresh_record();
-                        let _ = self.platform.write_file_atomic(&path, &bytes).await;
+                    match serde_json::to_vec(&record) {
+                        Ok(bytes) => {
+                            let path = self.platform.paths().judged_refresh_record();
+                            if let Err(write_err) =
+                                self.platform.write_file_atomic(&path, &bytes).await
+                            {
+                                message.push_str(&format!(
+                                    "; flagging the surviving record also failed: {write_err}"
+                                ));
+                            }
+                        }
+                        Err(ser_err) => {
+                            message.push_str(&format!(
+                                "; flagging the surviving record also failed: {ser_err}"
+                            ));
+                        }
                     }
                 }
+                *self.judged_invalidation_error.lock().unwrap() = Some(message);
                 Err(e)
             }
         }
@@ -1140,6 +1171,15 @@ impl Service {
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
         *self.judged_recovery_error.lock().unwrap() = None;
+        // A published baseline is an authorized start: any earlier user
+        // Stop intent is spent, and a dead-poll streak collected against a
+        // previous run counts for nothing in this one.
+        self.user_stop_suppressed.store(false, Ordering::SeqCst);
+        {
+            let mut health = self.group_health.lock().unwrap();
+            health.consecutive_dead_polls = 0;
+            health.dead_streak_generation = generation;
+        }
     }
 
     /// Remove both engines' per-run launch configs. The files may hold a
@@ -1183,6 +1223,12 @@ impl Service {
         // The old core's verdict (and its latency) says nothing about the next one.
         self.reset_connectivity();
         self.pending_restart.store(false, Ordering::SeqCst);
+        // A stopped run's dead polls are not evidence about the next one.
+        {
+            let mut health = self.group_health.lock().unwrap();
+            health.consecutive_dead_polls = 0;
+            health.dead_streak_generation = 0;
+        }
     }
 
     /// Re-diff the fresh baseline against the saved state. The start built its
@@ -1497,6 +1543,52 @@ impl Service {
             let Some(compiled) = plan.groups.by_id(&entry.group_id) else {
                 continue;
             };
+            if compiled.mode == ProxyGroupMode::AutoLatency {
+                // An Auto group has no selection to switch, but a key-only
+                // remap (same profiles in the same order, same tags — the
+                // semantic build carries neither keys nor names for Auto)
+                // must still follow: re-point the entry's key mapping at
+                // the new keys instead of reporting the stale authoring
+                // forever. Health verdicts stay index-aligned; the
+                // effective key follows its profile.
+                let same_shape = compiled.tag == entry.config_tag
+                    && compiled.members.len() == entry.launch_members.len()
+                    && entry.members.len() == entry.launch_members.len()
+                    && compiled
+                        .members
+                        .iter()
+                        .zip(entry.launch_members.iter())
+                        .all(|(member, (_, profile_id))| member.profile_id == *profile_id);
+                if same_shape {
+                    let keys_changed = compiled
+                        .members
+                        .iter()
+                        .zip(entry.launch_members.iter())
+                        .any(|(member, (old_key, _))| member.key != *old_key);
+                    if keys_changed {
+                        if entry.effective_known
+                            && let Some(old_key) = &entry.effective_member_key
+                            && let Some(index) = entry
+                                .launch_members
+                                .iter()
+                                .position(|(key, _)| key == old_key)
+                        {
+                            entry.effective_member_key = Some(compiled.members[index].key.clone());
+                        }
+                        for (member, slot) in compiled.members.iter().zip(entry.members.iter_mut())
+                        {
+                            slot.0 = member.key.clone();
+                        }
+                        entry.launch_members = compiled
+                            .members
+                            .iter()
+                            .map(|member| (member.key.clone(), member.profile_id.clone()))
+                            .collect();
+                        changed = true;
+                    }
+                }
+                continue;
+            }
             if compiled.mode != ProxyGroupMode::Manual || compiled.tag != entry.config_tag {
                 // The running shape no longer matches this plan (a target
                 // move the unchanged-build check already vetted): leave
