@@ -133,6 +133,19 @@ impl BackendPaths {
         self.run_dir.join("singbox-cache.db")
     }
 
+    /// The per-run launch config a materialized control plane starts the
+    /// core from. Beside the canonical semantic configs (which never carry
+    /// control ports or secrets), under `run_dir` with the same ownership
+    /// as the cache file; written owner-only and removed whenever the run
+    /// ends, fails, or is replaced.
+    pub fn runtime_config(&self, engine: CoreEngine) -> PathBuf {
+        let name = match engine {
+            CoreEngine::SingBox => "singbox.launch.json",
+            CoreEngine::Xray => "xray.launch.json",
+        };
+        self.run_dir.join(name)
+    }
+
     /// Provider meta per subscription; see [`crate::sub_meta`].
     pub fn sub_meta(&self) -> PathBuf {
         self.data_dir.join("sub-meta.json")
@@ -515,6 +528,31 @@ pub trait Platform: Send + Sync {
         crate::fsjson::os::write_bytes_atomic_stage(path, bytes).await?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.sync_dir(parent).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Platform::write_file_atomic`] for secret-bearing files: the temp
+    /// sibling is created owner-only before any byte lands in it, so the
+    /// rename never publishes a world-readable moment or file.
+    async fn write_file_atomic_owner_only(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::fsjson::os::write_bytes_atomic_stage_owner_only(path, bytes).await?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(sync_err) = self.sync_dir(parent).await
+        {
+            // The rename already published the file: a failed durability
+            // sync must not leave secret bytes on disk until some later
+            // event happens to clean them up. Unlink first, then report.
+            if let Err(remove_err) = self.remove_file(path).await
+                && remove_err.kind() != std::io::ErrorKind::NotFound
+            {
+                kasumi_log::ks_warn!(
+                    crate::targets::SERVICE,
+                    "removing the owner-only file {} after a failed sync_dir also failed: {remove_err}",
+                    path.display()
+                );
+            }
+            return Err(sync_err);
         }
         Ok(())
     }

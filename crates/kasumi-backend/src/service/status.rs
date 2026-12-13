@@ -37,8 +37,8 @@ pub(super) enum Connectivity {
 /// briefly differ from the one the verdict describes.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct ProbeVerdict {
-    profile_id: Option<String>,
-    connectivity: Connectivity,
+    pub(super) profile_id: Option<String>,
+    pub(super) connectivity: Connectivity,
 }
 
 /// Who asked for a connectivity probe. It decides what an unreadable document
@@ -128,7 +128,13 @@ impl Service {
         // NoInternet; before the first probe lands it stays Connecting. With the
         // check off there is no probe to wait for, so a running core counts as
         // Connected.
-        if service.state == RunState::Connecting && service.engine.is_some() {
+        // While a startup selection proof is in flight the core may still
+        // be serving its own default member, so it stays Connecting even
+        // when the connectivity check is off or a probe already landed.
+        if service.state == RunState::Connecting
+            && service.engine.is_some()
+            && !self.startup_proof_pending.load(Ordering::SeqCst)
+        {
             if !check {
                 service.state = RunState::Connected;
             } else {

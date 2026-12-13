@@ -167,6 +167,14 @@ pub struct DataPathPlan {
     /// `None` only on a plan deserialized from before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<LaunchPolicy>,
+    /// The launch-only config file a platform should start the core from,
+    /// when this run materialized one (a proxy-group control endpoint
+    /// lives there, never in the canonical semantic config). Set only on
+    /// the throwaway plan clone handed to a start: judged artifacts,
+    /// records and hashes are computed from plans that carry `None`, and
+    /// the canonical config file stays the semantic document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_config: Option<std::path::PathBuf>,
 }
 
 impl DataPathPlan {
@@ -205,6 +213,7 @@ impl DataPathPlan {
             profile_id: None,
             active_target: None,
             policy: Some(LaunchPolicy::from_settings(s)),
+            launch_config: None,
         }
     }
 

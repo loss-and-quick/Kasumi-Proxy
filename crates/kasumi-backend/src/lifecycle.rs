@@ -139,6 +139,25 @@ pub async fn build_config_snapshot(
     profile_id: Option<&str>,
     state_write: Option<&crate::state::StateWriteLock>,
 ) -> Result<(CoreConfig, kasumi_core::proxy_group::ActiveTarget), CommandError> {
+    let (built, root, _) = build_launch_snapshot(platform, profile_id, state_write).await?;
+    Ok((built, root))
+}
+
+/// [`build_config_snapshot`] plus the launch-only Manual control
+/// projection: the groups a start must select and verify against the live
+/// core, derived from the same compiled plan the config was built from.
+pub async fn build_launch_snapshot(
+    platform: &dyn Platform,
+    profile_id: Option<&str>,
+    state_write: Option<&crate::state::StateWriteLock>,
+) -> Result<
+    (
+        CoreConfig,
+        kasumi_core::proxy_group::ActiveTarget,
+        Vec<crate::group_control::ManualGroupControl>,
+    ),
+    CommandError,
+> {
     let state = match state_write {
         Some(lock) => crate::state::try_read_app_state_locked(platform, lock).await,
         None => crate::state::try_read_app_state(platform).await,
@@ -167,7 +186,11 @@ pub async fn build_config_snapshot(
     let built = crate::commands::build_root_config(platform, &state, &root)?;
     let cfg_text = serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
     validate_geo_assets(platform, built.engine(), &cfg_text).await?;
-    Ok((built, root))
+    let plan =
+        kasumi_core::core_config::compiled_routing_plan_for_root(&state, &root).map_err(err)?;
+    let control_groups =
+        crate::group_control::manual_control_groups(built.engine(), &built.config, plan.as_ref())?;
+    Ok((built, root, control_groups))
 }
 
 /// One exact build a restart verdict was judged against: the tuned
@@ -175,7 +198,7 @@ pub async fn build_config_snapshot(
 /// revision it was built from. Installing it never re-reads saved state and
 /// never re-selects a target — a later edit is a new verdict's business, so
 /// an edit landing between verdict and execution cannot be started unjudged.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JudgedArtifact {
     pub config: CoreConfig,
     pub root: kasumi_core::proxy_group::ActiveTarget,
@@ -186,6 +209,29 @@ pub struct JudgedArtifact {
     /// revision and hash.
     pub stable_identity: Option<kasumi_core::proxy_group::ProfileIdentity>,
     pub revision: u64,
+    /// The launch-only Manual control projection of this build (see
+    /// [`crate::group_control::ManualGroupControl`]): derived from the same
+    /// compiled plan as the config, persisted beside the judged record, and
+    /// never part of the semantic hash — a selection change alone must not
+    /// judge a different artifact. Ports and secrets are materialized from
+    /// it at install time and are never stored here.
+    pub control_groups: Vec<crate::group_control::ManualGroupControl>,
+}
+
+/// The artifact's config is a full core document (credentials included);
+/// show its identity fields, never the document. `CoreConfig`'s own Debug
+/// already redacts it; this keeps the artifact redacted even if a future
+/// field joins the struct.
+impl std::fmt::Debug for JudgedArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JudgedArtifact")
+            .field("config", &self.config)
+            .field("root", &self.root)
+            .field("stable_identity", &self.stable_identity)
+            .field("revision", &self.revision)
+            .field("control_groups", &self.control_groups)
+            .finish()
+    }
 }
 
 impl JudgedArtifact {
@@ -246,11 +292,16 @@ pub fn build_judged_candidate(
         }
     };
     let built = crate::commands::build_root_config(platform, state, &root)?;
+    let plan =
+        kasumi_core::core_config::compiled_routing_plan_for_root(state, &root).map_err(err)?;
+    let control_groups =
+        crate::group_control::manual_control_groups(built.engine(), &built.config, plan.as_ref())?;
     Ok(JudgedArtifact {
         config: built,
         root,
         stable_identity,
         revision,
+        control_groups,
     })
 }
 
@@ -310,6 +361,13 @@ pub struct JudgedRecord {
     /// suppresses recovery for the opposite reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred_ports: bool,
+    /// The artifact's launch-only Manual control projection (tags and the
+    /// persisted selection only — never ports or secrets). Records written
+    /// before the control plane existed carry none; recovery rebuilds the
+    /// projection from the state at the record's revision and binds it to
+    /// the recorded hash before installs may rely on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_groups: Vec<crate::group_control::ManualGroupControl>,
 }
 
 impl JudgedRecord {
@@ -323,6 +381,7 @@ impl JudgedRecord {
             tun: artifact.config.tun,
             invalidated: false,
             deferred_ports: false,
+            control_groups: artifact.control_groups.clone(),
         })
     }
 
@@ -531,12 +590,18 @@ pub async fn load_judged_artifact(
         root: record.root.clone(),
         stable_identity: record.stable_profile.clone(),
         revision: record.revision,
+        control_groups: record.control_groups.clone(),
     };
     if artifact.config_hash()? != record.config_hash {
         return Err(err(
             "staged judged config does not match its recorded hash; refusing to install it",
         ));
     }
+    crate::group_control::validate_control_groups(
+        artifact.config.engine(),
+        &artifact.config.config,
+        &artifact.control_groups,
+    )?;
     validate_geo_assets(platform, artifact.config.engine(), &artifact.config_text()?).await?;
     Ok(artifact)
 }
@@ -564,7 +629,50 @@ pub async fn load_or_reconstruct_judged_artifact(
         ));
     }
     match load_judged_artifact(platform, record).await {
-        Ok(artifact) => Ok(artifact),
+        Ok(mut artifact) => {
+            // A record written before the control plane existed names no
+            // Manual groups even when its config carries them. Rebuild the
+            // projection from the state at the record's revision — bound to
+            // the recorded hash, never to a newest-saved read — and persist
+            // it beside the record it was derived for. A rebuild that
+            // cannot reproduce the hash fails closed: installing without
+            // the selection proof would leave a core-chosen member live.
+            // The rebuild is owed only when the config carries a Manual
+            // shape: an Auto-only pre-control record legitimately has an
+            // empty projection, and its staged hash was already verified
+            // above, so it installs exactly as loaded.
+            if artifact.control_groups.is_empty()
+                && crate::group_control::config_needs_manual_projection(
+                    artifact.config.engine(),
+                    &artifact.config.config,
+                )
+            {
+                let candidate = build_judged_candidate(
+                    platform,
+                    state,
+                    record.root.clone(),
+                    record.revision,
+                )
+                .map_err(|e| {
+                    err(format!(
+                        "judged artifact carries proxy groups but its pre-control-plane record has no selection projection and the saved state at the recorded revision cannot rebuild it ({e}); refusing to install it"
+                    ))
+                })?;
+                if !candidate.control_groups.is_empty() {
+                    let hash_matches = candidate
+                        .config_hash()
+                        .is_ok_and(|hash| hash == record.config_hash);
+                    if !hash_matches {
+                        return Err(err(
+                            "judged artifact carries proxy groups but the saved state at the recorded revision rebuilds to a different hash; refusing to install it without its selection projection",
+                        ));
+                    }
+                    artifact.control_groups = candidate.control_groups;
+                    write_judged_record(platform, &artifact).await?;
+                }
+            }
+            Ok(artifact)
+        }
         Err(load_err) => {
             let candidate = build_judged_candidate(
                 platform,
@@ -591,6 +699,13 @@ pub async fn load_or_reconstruct_judged_artifact(
             if !hash_matches {
                 return Err(err(format!(
                     "judged artifact cannot be loaded ({load_err}) and the saved state at the recorded revision does not rebuild to the recorded hash; refusing to install it"
+                )));
+            }
+            if !record.control_groups.is_empty()
+                && candidate.control_groups != record.control_groups
+            {
+                return Err(err(format!(
+                    "judged artifact cannot be loaded ({load_err}) and the rebuilt candidate's selection projection conflicts with the recorded one; refusing to install it"
                 )));
             }
             write_judged_record(platform, &candidate).await?;

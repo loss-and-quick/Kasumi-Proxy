@@ -1,0 +1,2135 @@
+//! The native proxy-group control plane: materializing launch-only control
+//! endpoints into the config copy a core actually runs, and applying and
+//! verifying a Manual group's persisted selection against the live core.
+//!
+//! The semantic config is never touched here: materialization clones it,
+//! adds a loopback-only, OS-assigned control endpoint (a per-run bearer
+//! secret on sing-box, the documented loopback gRPC boundary on Xray), and
+//! the judged artifact, its revision and its hash keep describing the
+//! unmaterialized build. Ports and secrets exist only in the running
+//! process — never in saved state, records, logs or status.
+
+use std::time::Duration;
+
+use kasumi_core::enums::CoreEngine;
+use kasumi_core::proxy_group::ProxyGroupMode;
+use kasumi_core::routing_plan::CompiledRoutingPlan;
+
+use crate::commands::{CommandError, err};
+
+/// One Manual group's launch-time control obligation: the tag routing names
+/// in the built config (a sing-box selector or an Xray balancer), the member
+/// tags that config lists for it, and the persisted selection resolved to
+/// the tag the config actually lists. Resolution against the built config
+/// matters on sing-box, where the root profile rides as the shared `proxy`
+/// outbound instead of its namespaced member tag. This projection carries
+/// no ports or secrets and is safe to persist beside a judged record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualGroupControl {
+    pub group_id: String,
+    pub config_tag: String,
+    pub desired_member_tag: String,
+    pub member_tags: Vec<String>,
+}
+
+/// The control clients of one running core, by engine. A live selection is
+/// a plain HTTP call to a loopback endpoint the core itself serves; the
+/// secret (sing-box) never leaves this value.
+pub enum RunningControl {
+    SingBox(SingBoxClashControl),
+    Xray(XrayRoutingControl),
+}
+
+impl std::fmt::Debug for RunningControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunningControl::SingBox(c) => f
+                .debug_tuple("SingBoxClashControl")
+                .field(&c.base_url)
+                .finish(),
+            RunningControl::Xray(c) => f
+                .debug_tuple("XrayRoutingControl")
+                .field(&c.endpoint)
+                .finish(),
+        }
+    }
+}
+
+impl RunningControl {
+    /// The per-run launch config file this control plane was materialized
+    /// into. The file carries the endpoint (and, on sing-box, its secret),
+    /// so its lifecycle is the run's: written owner-only at launch and
+    /// removed on stop, failure and replacement.
+    pub fn runtime_path(&self) -> &std::path::Path {
+        match self {
+            RunningControl::SingBox(c) => &c.runtime_path,
+            RunningControl::Xray(c) => &c.runtime_path,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyGroupControl for RunningControl {
+    async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String> {
+        match self {
+            RunningControl::SingBox(c) => c.select(group_tag, member_tag).await,
+            RunningControl::Xray(c) => c.select(group_tag, member_tag).await,
+        }
+    }
+
+    async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+        match self {
+            RunningControl::SingBox(c) => c.selected(group_tag).await,
+            RunningControl::Xray(c) => c.selected(group_tag).await,
+        }
+    }
+}
+
+/// Set or read back the selected member of one materialized group. Tags are
+/// config tags (a selector/balancer tag and one of its member tags), never
+/// profile ids: the core is the authority on its own names.
+#[async_trait::async_trait]
+pub trait ProxyGroupControl: Send + Sync {
+    async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String>;
+    /// The member the core currently applies for `group_tag`, when it has
+    /// pinned one (Xray reports none until an override is set).
+    async fn selected(&self, group_tag: &str) -> Result<Option<String>, String>;
+}
+
+/// A launched config plus the control client its endpoints were built for.
+/// The config is the launch copy: the semantic artifact it was cloned from
+/// is unchanged, so its hash and recorded form never move.
+pub struct MaterializedLaunch {
+    pub config: serde_json::Value,
+    pub control: RunningControl,
+    /// The Manual obligations this launch must prove against the live core
+    /// before its start may be reported successful.
+    pub groups: Vec<ManualGroupControl>,
+}
+
+impl std::fmt::Debug for MaterializedLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaterializedLaunch")
+            .field("control", &self.control)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Derive the Manual control obligations of a compiled launch from its
+/// built config. Auto groups carry no selection and need no endpoint at
+/// startup. A Manual group whose selector/balancer the config does not list
+/// (or whose desired member it does not list) is a build contradiction and
+/// fails closed here, before anything is recorded or torn down.
+pub fn manual_control_groups(
+    engine: CoreEngine,
+    config: &serde_json::Value,
+    plan: Option<&CompiledRoutingPlan>,
+) -> Result<Vec<ManualGroupControl>, CommandError> {
+    let Some(plan) = plan else {
+        return Ok(Vec::new());
+    };
+    let mut groups = Vec::new();
+    for group in &plan.groups.groups {
+        if group.mode != ProxyGroupMode::Manual {
+            continue;
+        }
+        let member_tags = config_member_tags(engine, config, &group.tag).ok_or_else(|| {
+            err(format!(
+                "proxy group \"{}\" ({}) is compiled but absent from the built config; refusing to launch without its control surface",
+                group.id, group.tag
+            ))
+        })?;
+        let initial = group.initial_member().ok_or_else(|| {
+            err(format!(
+                "proxy group \"{}\" has no resolved initial member to select",
+                group.id
+            ))
+        })?;
+        let desired_member_tag = match engine {
+            // The selector lists members by profile in resolution order;
+            // walk that order so a root-profile member resolves to the
+            // shared `proxy` tag the config actually lists.
+            CoreEngine::SingBox => {
+                let profiles = group.member_profile_ids();
+                let index = profiles
+                    .iter()
+                    .position(|pid| *pid == initial.profile_id)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "proxy group \"{}\" selected member is not among its members",
+                            group.id
+                        ))
+                    })?;
+                member_tags.get(index).cloned().ok_or_else(|| {
+                    err(format!(
+                        "proxy group \"{}\" selector in the built config does not list member {}",
+                        group.id,
+                        index + 1
+                    ))
+                })?
+            }
+            CoreEngine::Xray => {
+                if !member_tags.iter().any(|tag| tag == &initial.tag) {
+                    return Err(err(format!(
+                        "proxy group \"{}\" balancer in the built config does not list its selected member",
+                        group.id
+                    )));
+                }
+                initial.tag.clone()
+            }
+        };
+        groups.push(ManualGroupControl {
+            group_id: group.id.clone(),
+            config_tag: group.tag.clone(),
+            desired_member_tag,
+            member_tags,
+        });
+    }
+    Ok(groups)
+}
+
+/// The member tags a built config lists for `config_tag`: a sing-box
+/// selector's `outbounds`, an Xray balancer's `selector`.
+fn config_member_tags(
+    engine: CoreEngine,
+    config: &serde_json::Value,
+    config_tag: &str,
+) -> Option<Vec<String>> {
+    let list = match engine {
+        CoreEngine::SingBox => config
+            .get("outbounds")?
+            .as_array()?
+            .iter()
+            .find(|ob| {
+                ob.get("type").and_then(|t| t.as_str()) == Some("selector")
+                    && ob.get("tag").and_then(|t| t.as_str()) == Some(config_tag)
+            })?
+            .get("outbounds")?,
+        CoreEngine::Xray => config
+            .get("routing")?
+            .get("balancers")?
+            .as_array()?
+            .iter()
+            .find(|b| b.get("tag").and_then(|t| t.as_str()) == Some(config_tag))?
+            .get("selector")?,
+    };
+    let mut tags = Vec::new();
+    for entry in list.as_array()? {
+        tags.push(entry.as_str()?.to_string());
+    }
+    Some(tags)
+}
+
+/// A persisted projection must still name members the config it rides
+/// beside actually lists — a record whose config was swapped under it must
+/// not steer a selection the running core cannot make.
+pub fn validate_control_groups(
+    engine: CoreEngine,
+    config: &serde_json::Value,
+    groups: &[ManualGroupControl],
+) -> Result<(), CommandError> {
+    for group in groups {
+        let listed = config_member_tags(engine, config, &group.config_tag).ok_or_else(|| {
+            err(format!(
+                "recorded control group \"{}\" ({}) is absent from the built config",
+                group.group_id, group.config_tag
+            ))
+        })?;
+        if !listed.iter().any(|tag| tag == &group.desired_member_tag)
+            || !group
+                .member_tags
+                .iter()
+                .all(|tag| listed.iter().any(|listed| listed == tag))
+        {
+            return Err(err(format!(
+                "recorded control group \"{}\" names members its built config does not list",
+                group.group_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a built config carries any materialized group shape at all —
+/// used to detect a pre-control-plane judged record that still needs its
+/// selection projection rebuilt from the state at its own revision.
+/// Whether a built config carries a shape only a Manual group produces —
+/// a sing-box `selector`, or an Xray balancer on the round-robin strategy
+/// (the strategy Xray itself defaults to when absent). Auto-only configs
+/// (`urltest` / `leastPing`) need no selection proof, so a pre-control-plane
+/// record carrying one must not be rejected for lacking a projection.
+pub fn config_needs_manual_projection(engine: CoreEngine, config: &serde_json::Value) -> bool {
+    match engine {
+        CoreEngine::SingBox => config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .is_some_and(|outbounds| {
+                outbounds
+                    .iter()
+                    .any(|ob| ob.get("type").and_then(|t| t.as_str()) == Some("selector"))
+            }),
+        CoreEngine::Xray => config
+            .get("routing")
+            .and_then(|r| r.get("balancers"))
+            .and_then(|b| b.as_array())
+            .is_some_and(|balancers| {
+                balancers.iter().any(|balancer| {
+                    balancer
+                        .get("strategy")
+                        .and_then(|s| s.get("type"))
+                        .and_then(|t| t.as_str())
+                        .is_none_or(|kind| kind == "roundRobin")
+                })
+            }),
+    }
+}
+
+pub fn config_has_groups(engine: CoreEngine, config: &serde_json::Value) -> bool {
+    match engine {
+        CoreEngine::SingBox => config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .is_some_and(|outbounds| {
+                outbounds.iter().any(|ob| {
+                    matches!(
+                        ob.get("type").and_then(|t| t.as_str()),
+                        Some("selector") | Some("urltest")
+                    )
+                })
+            }),
+        CoreEngine::Xray => config
+            .get("routing")
+            .and_then(|r| r.get("balancers"))
+            .and_then(|b| b.as_array())
+            .is_some_and(|balancers| !balancers.is_empty()),
+    }
+}
+
+/// An OS-assigned loopback port: probed by binding, then released for the
+/// core to take. The window between release and the core's own bind is the
+/// accepted race of every ephemeral-port handoff; a lost race surfaces as
+/// the core failing to start, never as a silently shared endpoint.
+async fn loopback_ephemeral_port(reserved: &[u16]) -> Result<u16, CommandError> {
+    // Excluding only currently-bound sockets is not enough: the semantic
+    // config's own listener ports (settings-assigned, free at probe time)
+    // are reserved by the launch that is about to bind them, and the
+    // control port must never collide with one.
+    for _ in 0..32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| err(format!("cannot read the reserved loopback port: {e}")))?
+            .port();
+        drop(listener);
+        if !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(err(
+        "cannot reserve a loopback control port outside the launch's reserved ports",
+    ))
+}
+
+/// The inbound listen ports a semantic config itself will bind: sing-box
+/// `listen_port`, Xray `port`. The control port must dodge these too —
+/// they are free at probe time and taken the moment the core starts.
+fn config_listener_ports(config: &serde_json::Value) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(inbounds) = config.get("inbounds").and_then(|i| i.as_array()) {
+        for inbound in inbounds {
+            for key in ["listen_port", "port"] {
+                if let Some(port) = inbound.get(key).and_then(|p| p.as_u64()) {
+                    ports.push(port as u16);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// A per-run bearer secret: 32 bytes of OS randomness, hex-encoded. The
+/// UUID v4 generator draws from the OS CSPRNG on every platform we build.
+fn random_secret() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn control_client() -> Result<reqwest::Client, CommandError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| err(format!("cannot build the proxy-group control client: {e}")))
+}
+
+/// Materialize the launch copy of a semantic config: when at least one
+/// Manual group needs its selection applied, add that engine's loopback
+/// control endpoint on an OS-assigned port and return the client for it.
+/// Without a Manual group the endpoint would be dead surface, so the launch
+/// stays byte-identical to the semantic config (`Ok(None)`). A config that
+/// already declares its own API surface fails closed — two owners of one
+/// endpoint would make the selection proof meaningless.
+pub async fn materialize_launch(
+    engine: CoreEngine,
+    semantic: &serde_json::Value,
+    groups: &[ManualGroupControl],
+    runtime_path: &std::path::Path,
+    reserved_ports: &[u16],
+) -> Result<Option<MaterializedLaunch>, CommandError> {
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    validate_control_groups(engine, semantic, groups)?;
+    let mut reserved: Vec<u16> = reserved_ports.to_vec();
+    reserved.extend(config_listener_ports(semantic));
+    let port = loopback_ephemeral_port(&reserved).await?;
+    let mut config = semantic.clone();
+    let control = match engine {
+        CoreEngine::SingBox => {
+            let clash_api = config
+                .get("experimental")
+                .and_then(|e| e.get("clash_api"))
+                .filter(|api| !api.as_object().is_some_and(|o| o.is_empty()));
+            if clash_api.is_some_and(|api| !api.is_null()) {
+                return Err(err(
+                    "the sing-box config already declares a clash_api surface; refusing to add a launch control endpoint beside it",
+                ));
+            }
+            let secret = random_secret();
+            let origin = format!("http://127.0.0.1:{port}");
+            let experimental = config
+                .as_object_mut()
+                .ok_or_else(|| err("the sing-box config is not an object"))?
+                .entry("experimental")
+                .or_insert_with(|| serde_json::json!({}));
+            let experimental = experimental
+                .as_object_mut()
+                .ok_or_else(|| err("the sing-box config experimental block is not an object"))?;
+            experimental.insert(
+                "clash_api".into(),
+                serde_json::json!({
+                    "external_controller": format!("127.0.0.1:{port}"),
+                    "secret": secret,
+                    "access_control_allow_origin": [origin],
+                    "access_control_allow_private_network": false,
+                }),
+            );
+            RunningControl::SingBox(SingBoxClashControl {
+                base_url: format!("http://127.0.0.1:{port}"),
+                secret,
+                client: control_client()?,
+                runtime_path: runtime_path.to_path_buf(),
+            })
+        }
+        CoreEngine::Xray => {
+            if config.get("api").is_some_and(|api| !api.is_null()) {
+                return Err(err(
+                    "the xray config already declares an api surface; refusing to add a launch control endpoint beside it",
+                ));
+            }
+            let tags_api = |list: &serde_json::Value| {
+                list.as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e.get("tag").and_then(|t| t.as_str()) == Some("api"))
+                })
+            };
+            let rules_claim_api = config
+                .get("routing")
+                .and_then(|r| r.get("rules"))
+                .and_then(|rules| rules.as_array())
+                .is_some_and(|rules| {
+                    rules.iter().any(|rule| {
+                        rule.get("inboundTag")
+                            .and_then(|tags| tags.as_array())
+                            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some("api")))
+                    })
+                });
+            if config.get("inbounds").is_some_and(tags_api)
+                || config.get("outbounds").is_some_and(tags_api)
+                || rules_claim_api
+            {
+                return Err(err(
+                    "the xray config already uses the `api` tag; refusing to add a launch control endpoint beside it",
+                ));
+            }
+            let root = config
+                .as_object_mut()
+                .ok_or_else(|| err("the xray config is not an object"))?;
+            root.insert(
+                "api".into(),
+                serde_json::json!({
+                    "tag": "api",
+                    "services": ["RoutingService"],
+                }),
+            );
+            let inbounds = root
+                .entry("inbounds")
+                .or_insert_with(|| serde_json::json!([]));
+            let inbounds = inbounds
+                .as_array_mut()
+                .ok_or_else(|| err("the xray config inbounds are not an array"))?;
+            inbounds.push(serde_json::json!({
+                "tag": "api",
+                "listen": "127.0.0.1",
+                "port": port,
+                "protocol": "dokodemo-door",
+                "settings": { "address": "127.0.0.1" },
+            }));
+            let routing = root
+                .entry("routing")
+                .or_insert_with(|| serde_json::json!({ "domainStrategy": "AsIs", "rules": [] }));
+            let routing = routing
+                .as_object_mut()
+                .ok_or_else(|| err("the xray config routing block is not an object"))?;
+            let rules = routing
+                .entry("rules")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .ok_or_else(|| err("the xray config routing rules are not an array"))?;
+            // The API rule must win over any catch-all the launch carries.
+            rules.insert(
+                0,
+                serde_json::json!({
+                    "type": "field",
+                    "inboundTag": ["api"],
+                    "outboundTag": "api",
+                }),
+            );
+            RunningControl::Xray(XrayRoutingControl {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                addr: format!("127.0.0.1:{port}"),
+                runtime_path: runtime_path.to_path_buf(),
+            })
+        }
+    };
+    Ok(Some(MaterializedLaunch {
+        config,
+        control,
+        groups: groups.to_vec(),
+    }))
+}
+
+/// Apply every Manual selection and read each one back, retrying until
+/// `timeout` passes: a just-started core may not be listening yet, and a
+/// readback that disagrees is the same kind of not-yet proof. Only a core
+/// that ends on the persisted member returns `Ok` — callers tear the start
+/// down on `Err`, so a failed verification never leaves an unintended
+/// core-chosen member effective.
+pub async fn apply_and_verify_startup(
+    control: &dyn ProxyGroupControl,
+    groups: &[ManualGroupControl],
+    timeout: Duration,
+) -> Result<(), String> {
+    // One absolute deadline for the whole proof: every RPC and every retry
+    // sleep draws from it, so a slow-but-eventually-successful call that
+    // lands after the deadline is a failure, not a pass. A just-started
+    // core may not be listening yet, hence the retries inside it.
+    let deadline = tokio::time::Instant::now() + timeout;
+    // The first failing attempt records why; later attempts may still
+    // legitimately succeed while the deadline allows them.
+    let mut last_error: Option<String> = None;
+    loop {
+        // `attempt` carries this round's outcome; time running out mid-round
+        // is a failure, never the `Ok` it was initialized with, and a round
+        // only passes when every group was actually verified in it.
+        let mut attempt: Result<(), String> = Ok(());
+        let mut completed = 0usize;
+        for group in groups {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                attempt = Err("startup selection timed out".into());
+                break;
+            }
+            let step = async {
+                control
+                    .select(&group.config_tag, &group.desired_member_tag)
+                    .await?;
+                let readback = control.selected(&group.config_tag).await?;
+                match readback.as_deref() {
+                    Some(tag) if tag == group.desired_member_tag.as_str() => Ok(()),
+                    other => Err(format!(
+                        "proxy group \"{}\" readback is {other:?}, expected {:?}",
+                        group.group_id, group.desired_member_tag
+                    )),
+                }
+            };
+            match tokio::time::timeout(remaining, step).await {
+                Ok(Ok(())) => completed += 1,
+                Ok(Err(e)) => {
+                    attempt = Err(e);
+                    break;
+                }
+                // In-flight call outlived the deadline; a recorded
+                // failure from this round says more than the bare timeout.
+                Err(_) => {
+                    attempt = Err("startup selection timed out".into());
+                    break;
+                }
+            }
+        }
+        if attempt.is_ok() && completed == groups.len() {
+            return Ok(());
+        }
+        if attempt.is_ok() {
+            attempt = Err("startup selection timed out".into());
+        }
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // A concrete RPC/readback failure is the reason; the bare
+                // timeout only replaces it when nothing better is known.
+                let keep_previous = e.contains("timed out")
+                    && last_error
+                        .as_deref()
+                        .is_some_and(|prev| !prev.contains("timed out"));
+                if !keep_previous {
+                    last_error = Some(e);
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let last_error = last_error
+                .as_deref()
+                .unwrap_or("the proof ran out of time before an attempt completed");
+            return Err(format!(
+                "startup selection could not be verified within {}s: {last_error}",
+                timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+    }
+}
+
+/// Percent-encode one URL path segment (Clash API proxy names are tags,
+/// which may carry `:`, `/` or other reserved characters).
+fn quote_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The sing-box Clash API client: bearer-authenticated selector control on
+/// the loopback endpoint materialization added to this run's config.
+pub struct SingBoxClashControl {
+    base_url: String,
+    secret: String,
+    client: reqwest::Client,
+    runtime_path: std::path::PathBuf,
+}
+
+impl std::fmt::Debug for SingBoxClashControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingBoxClashControl")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SingBoxClashControl {
+    pub fn new(
+        base_url: String,
+        secret: String,
+        runtime_path: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            base_url,
+            secret,
+            client: control_client().map_err(|e| e.message)?,
+            runtime_path,
+        })
+    }
+
+    fn proxy_url(&self, group_tag: &str) -> String {
+        format!("{}/proxies/{}", self.base_url, quote_segment(group_tag))
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyGroupControl for SingBoxClashControl {
+    async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String> {
+        let response = self
+            .client
+            .put(self.proxy_url(group_tag))
+            .bearer_auth(&self.secret)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({ "name": member_tag }).to_string())
+            .send()
+            .await
+            .map_err(|e| format!("sing-box clash api select request failed: {e}"))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "sing-box clash api rejected the selection for \"{group_tag}\" (HTTP {})",
+                response.status()
+            ))
+        }
+    }
+
+    async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+        let response = self
+            .client
+            .get(self.proxy_url(group_tag))
+            .bearer_auth(&self.secret)
+            .send()
+            .await
+            .map_err(|e| format!("sing-box clash api readback request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "sing-box clash api rejected the readback for \"{group_tag}\" (HTTP {})",
+                response.status()
+            ));
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("sing-box clash api readback failed: {e}"))?;
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("sing-box clash api readback is not JSON: {e}"))?;
+        Ok(body
+            .get("now")
+            .and_then(|now| now.as_str())
+            .map(str::to_string))
+    }
+}
+
+/// The minimal protobuf wire codec the Xray RoutingService calls need.
+/// Field numbers come from the vendored proto (see
+/// `protos/xray/app/router/command/command.proto`); encoding is
+/// length-delimited strings only, decoding walks fields generically.
+pub(crate) mod xray_wire {
+    pub fn encode_string_field(field: u32, value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_varint(&mut out, ((field << 3) | 2) as u64);
+        encode_varint(&mut out, value.len() as u64);
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+
+    #[cfg(test)]
+    #[cfg(test)]
+    pub fn encode_message_field(field: u32, message: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_varint(&mut out, ((field << 3) | 2) as u64);
+        encode_varint(&mut out, message.len() as u64);
+        out.extend_from_slice(message);
+        out
+    }
+
+    fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut value: u64 = 0;
+        let mut shift = 0;
+        loop {
+            let byte = *bytes.get(*pos)?;
+            *pos += 1;
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    /// The first length-delimited field `field` in a message, as raw bytes.
+    pub fn message_field(bytes: &[u8], field: u64) -> Option<&[u8]> {
+        walk(bytes, field).next().map(|(_, value)| value)
+    }
+
+    /// Every length-delimited occurrence of `field`, in order.
+    #[cfg(test)]
+    pub fn string_fields(bytes: &[u8], field: u64) -> Vec<String> {
+        walk(bytes, field)
+            .filter_map(|(_, value)| String::from_utf8(value.to_vec()).ok())
+            .collect()
+    }
+
+    fn walk<'a>(bytes: &'a [u8], wanted: u64) -> impl Iterator<Item = (u64, &'a [u8])> + 'a {
+        let mut pos = 0usize;
+        std::iter::from_fn(move || {
+            while pos < bytes.len() {
+                let tag = read_varint(bytes, &mut pos)?;
+                let number = tag >> 3;
+                match tag & 7 {
+                    2 => {
+                        let len = usize::try_from(read_varint(bytes, &mut pos)?).ok()?;
+                        let end = pos.checked_add(len)?;
+                        let value = bytes.get(pos..end)?;
+                        pos = end;
+                        if number == wanted {
+                            return Some((number, value));
+                        }
+                    }
+                    0 => {
+                        read_varint(bytes, &mut pos)?;
+                    }
+                    1 => pos = pos.checked_add(8)?,
+                    5 => pos = pos.checked_add(4)?,
+                    _ => return None,
+                }
+            }
+            None
+        })
+    }
+
+    /// One gRPC frame: compression flag 0 + big-endian length + payload.
+    pub fn grpc_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 5);
+        out.push(0);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// The payloads of every uncompressed frame in a gRPC response body.
+    pub fn grpc_unframe(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        let mut payloads = Vec::new();
+        let mut pos = 0usize;
+        while pos < body.len() {
+            // Frame byte 0 is the compression flag: only uncompressed
+            // frames are understood, and a compressed one must fail
+            // closed rather than be misparsed as payload.
+            if body[pos] != 0 {
+                return Err(format!(
+                    "unsupported gRPC frame compression flag {}",
+                    body[pos]
+                ));
+            }
+            let len = usize::try_from(u32::from_be_bytes(
+                body.get(pos + 1..pos + 5)
+                    .ok_or("truncated gRPC frame")?
+                    .try_into()
+                    .map_err(|_| "truncated gRPC frame")?,
+            ))
+            .map_err(|_| "oversized gRPC frame")?;
+            let end = pos
+                .checked_add(5)
+                .and_then(|start| start.checked_add(len))
+                .ok_or("oversized gRPC frame")?;
+            payloads.push(
+                body.get(pos + 5..end)
+                    .ok_or("truncated gRPC frame")?
+                    .to_vec(),
+            );
+            pos = end;
+        }
+        Ok(payloads)
+    }
+
+    /// The balancer override target of a GetBalancerInfo response payload:
+    /// `BalancerMsg` (field 1), its `override` (field 5), that message's
+    /// `target` (field 2). Empty means no override is pinned.
+    pub fn override_target(response_payload: &[u8]) -> Option<String> {
+        let balancer = message_field(response_payload, 1)?;
+        let over = message_field(balancer, 5)?;
+        let target = message_field(over, 2)?;
+        String::from_utf8(target.to_vec()).ok()
+    }
+}
+
+/// The Xray router control client: balancer override and readback over the
+/// loopback gRPC endpoint materialization added to this run's config. The
+/// endpoint has no credential — loopback bind is the whole boundary, as
+/// documented for the Xray API.
+pub struct XrayRoutingControl {
+    runtime_path: std::path::PathBuf,
+    endpoint: String,
+    /// The `host:port` authority behind `endpoint`, for the raw HTTP/2
+    /// connection: gRPC trailers carry the status, and the HTTP client we
+    /// already carry does not surface trailers.
+    addr: String,
+}
+
+impl std::fmt::Debug for XrayRoutingControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XrayRoutingControl")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl XrayRoutingControl {
+    pub fn new(endpoint: String, runtime_path: std::path::PathBuf) -> Result<Self, String> {
+        let addr = endpoint
+            .strip_prefix("http://")
+            .ok_or_else(|| {
+                format!("xray routing endpoint is not an http loopback url: {endpoint}")
+            })?
+            .to_string();
+        Ok(Self {
+            endpoint,
+            addr,
+            runtime_path,
+        })
+    }
+
+    async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        let exchange = self.exchange(method, payload);
+        let (http_status, body, trailers) = tokio::time::timeout(Duration::from_secs(5), exchange)
+            .await
+            .map_err(|_| format!("xray routing api {method} timed out"))??;
+        // Trailers carry the gRPC status; headers alone would miss it.
+        let grpc_status = trailers
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let grpc_message = trailers
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if grpc_status.as_deref() != Some("0") {
+            let shown = grpc_status.as_deref().unwrap_or("missing");
+            let detail = grpc_message.unwrap_or_default();
+            return Err(if detail.is_empty() {
+                format!("xray routing api {method} failed (gRPC status {shown})")
+            } else {
+                format!("xray routing api {method} failed (gRPC status {shown}): {detail}")
+            });
+        }
+        if !http_status.is_success() {
+            return Err(format!(
+                "xray routing api {method} failed (HTTP {http_status})"
+            ));
+        }
+        let payloads = xray_wire::grpc_unframe(&body)
+            .map_err(|e| format!("xray routing api {method} returned an unusable frame: {e}"))?;
+        Ok(payloads.into_iter().next().unwrap_or_default())
+    }
+
+    /// One request over a fresh HTTP/2 connection: control calls are rare
+    /// (startup proof today, a user switch later), so holding a session
+    /// open would buy nothing and would outlive the run it belongs to.
+    async fn exchange(
+        &self,
+        method: &str,
+        payload: Vec<u8>,
+    ) -> Result<(http::StatusCode, Vec<u8>, http::HeaderMap), String> {
+        let stream = tokio::net::TcpStream::connect(&self.addr)
+            .await
+            .map_err(|e| format!("xray routing api {method} request failed: {e}"))?;
+        let (mut client, connection) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| format!("xray routing api {method} handshake failed: {e}"))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!(
+                "{}/xray.app.router.command.RoutingService/{method}",
+                self.endpoint
+            ))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .map_err(|e| format!("xray routing api {method} request is invalid: {e}"))?;
+        let (response_future, mut send_stream) = client
+            .send_request(request, false)
+            .map_err(|e| format!("xray routing api {method} request failed: {e}"))?;
+        send_stream
+            .send_data(bytes::Bytes::from(xray_wire::grpc_frame(&payload)), true)
+            .map_err(|e| format!("xray routing api {method} request failed: {e}"))?;
+        let response = response_future
+            .await
+            .map_err(|e| format!("xray routing api {method} response failed: {e}"))?;
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        let mut recv_stream = response.into_body();
+        let mut body = Vec::new();
+        loop {
+            match recv_stream.data().await {
+                Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                None => break,
+                Some(Err(e)) => {
+                    return Err(format!("xray routing api {method} response failed: {e}"));
+                }
+            }
+        }
+        let trailers = recv_stream
+            .trailers()
+            .await
+            .map_err(|e| format!("xray routing api {method} response failed: {e}"))?
+            .unwrap_or_default();
+        // A trailers-only response carries the gRPC status in the initial
+        // headers instead; accept either home for it.
+        for (name, value) in trailers.iter() {
+            headers.insert(name.clone(), value.clone());
+        }
+        Ok((status, body, headers))
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyGroupControl for XrayRoutingControl {
+    async fn select(&self, group_tag: &str, member_tag: &str) -> Result<(), String> {
+        let mut payload = xray_wire::encode_string_field(1, group_tag);
+        payload.extend(xray_wire::encode_string_field(2, member_tag));
+        self.call("OverrideBalancerTarget", payload).await?;
+        Ok(())
+    }
+
+    async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+        let payload = xray_wire::encode_string_field(1, group_tag);
+        let response = self.call("GetBalancerInfo", payload).await?;
+        Ok(xray_wire::override_target(&response).filter(|target| !target.is_empty()))
+    }
+}
+
+/// Fake control endpoints for tests: a Clash API HTTP server and an Xray
+/// RoutingService gRPC server with the same observable contract as the
+/// cores (selector readback, balancer override), plus failure modes the
+/// startup proof must survive by refusing. Shared by the module tests and
+/// the recording platform in the service tests, whose fake core serves
+/// these on the materialized launch port.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::xray_wire;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        #[default]
+        Normal,
+        /// Selections are accepted but never take effect: readback keeps
+        /// reporting the pre-selection state.
+        WrongReadback,
+        /// Selections are refused outright.
+        RejectSelect,
+    }
+
+    #[derive(Debug, Default)]
+    pub struct ClashState {
+        /// Selector tag -> member tags it lists.
+        pub selectors: HashMap<String, Vec<String>>,
+        /// Selector tag -> currently selected member (starts at the first).
+        pub current: HashMap<String, String>,
+        pub secret: String,
+        pub mode: Mode,
+        /// `METHOD path authorization` per request, for assertions.
+        pub seen: Vec<String>,
+    }
+
+    pub struct ClashFake {
+        pub state: Arc<StdMutex<ClashState>>,
+        pub handle: tokio::task::JoinHandle<()>,
+        pub port: u16,
+    }
+
+    fn percent_decode(segment: &str) -> String {
+        let bytes = segment.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub async fn spawn_clash(
+        port: u16,
+        secret: String,
+        selectors: HashMap<String, Vec<String>>,
+        mode: Mode,
+    ) -> ClashFake {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let actual_port = listener.local_addr().unwrap().port();
+        let mut current = HashMap::new();
+        for (tag, members) in &selectors {
+            if let Some(first) = members.first() {
+                current.insert(tag.clone(), first.clone());
+            }
+        }
+        let state = Arc::new(StdMutex::new(ClashState {
+            selectors,
+            current,
+            secret,
+            mode,
+            seen: Vec::new(),
+        }));
+        let serve_state = state.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = serve_state.clone();
+                tokio::spawn(async move {
+                    // Read one request: headers, then Content-Length body.
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = head.lines();
+                    let request_line = lines.next().unwrap_or_default().to_string();
+                    let mut content_length = 0usize;
+                    let mut authorization = String::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            let value = value.trim();
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.parse().unwrap_or(0);
+                            } else if name.eq_ignore_ascii_case("authorization") {
+                                authorization = value.to_string();
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_length).min(buf.len())],
+                    )
+                    .into_owned();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let (status, payload) = {
+                        let mut st = state.lock().unwrap();
+                        st.seen.push(format!("{method} {path} {authorization}"));
+                        if !st.secret.is_empty() && authorization != format!("Bearer {}", st.secret)
+                        {
+                            (401, "{}".into())
+                        } else {
+                            handle_clash(&mut st, &method, &path, &body)
+                        }
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        204 => "No Content",
+                        401 => "Unauthorized",
+                        404 => "Not Found",
+                        _ => "Internal Server Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        ClashFake {
+            state,
+            handle,
+            port: actual_port,
+        }
+    }
+
+    fn handle_clash(st: &mut ClashState, method: &str, path: &str, body: &str) -> (u16, String) {
+        let Some(tag) = path.strip_prefix("/proxies/").map(percent_decode) else {
+            return (404, "{}".into());
+        };
+        match method {
+            "PUT" => {
+                if st.mode == Mode::RejectSelect {
+                    return (500, "{}".into());
+                }
+                let name = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string));
+                let Some(name) = name else {
+                    return (400, "{}".into());
+                };
+                let Some(members) = st.selectors.get(&tag) else {
+                    return (404, "{}".into());
+                };
+                if !members.iter().any(|m| m == &name) {
+                    return (400, "{}".into());
+                }
+                if st.mode == Mode::Normal {
+                    st.current.insert(tag, name);
+                }
+                (204, String::new())
+            }
+            "GET" => {
+                let Some(members) = st.selectors.get(&tag) else {
+                    return (404, "{}".into());
+                };
+                let now = if st.mode == Mode::WrongReadback {
+                    members.first().cloned().unwrap_or_default()
+                } else {
+                    st.current.get(&tag).cloned().unwrap_or_default()
+                };
+                (
+                    200,
+                    serde_json::json!({
+                        "name": tag,
+                        "type": "Selector",
+                        "now": now,
+                        "all": members,
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (405, "{}".into()),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct XrayState {
+        /// Balancer tag -> member tags it lists.
+        pub balancers: HashMap<String, Vec<String>>,
+        pub overrides: HashMap<String, String>,
+        pub mode: Mode,
+        /// `METHOD path` per call, for assertions.
+        pub seen: Vec<String>,
+    }
+
+    pub struct XrayFake {
+        pub handle: tokio::task::JoinHandle<()>,
+        pub port: u16,
+    }
+
+    pub async fn spawn_xray(
+        port: u16,
+        balancers: HashMap<String, Vec<String>>,
+        mode: Mode,
+    ) -> XrayFake {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let actual_port = listener.local_addr().unwrap().port();
+        let state = Arc::new(StdMutex::new(XrayState {
+            balancers,
+            overrides: HashMap::new(),
+            mode,
+            seen: Vec::new(),
+        }));
+        let serve_state = state.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = serve_state.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, mut respond))) = conn.accept().await {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let (parts, mut body_stream) = request.into_parts();
+                            let path = parts.uri.path().to_string();
+                            let mut body = Vec::new();
+                            while let Some(Ok(chunk)) = body_stream.data().await {
+                                body.extend_from_slice(&chunk);
+                            }
+                            let (status, payload) = handle_xray(&state, &path, &body);
+                            let head = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", status.to_string())
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(head, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(
+                                bytes::Bytes::from(xray_wire::grpc_frame(&payload)),
+                                true,
+                            );
+                        });
+                    }
+                });
+            }
+        });
+        XrayFake {
+            handle,
+            port: actual_port,
+        }
+    }
+
+    fn handle_xray(state: &Arc<StdMutex<XrayState>>, path: &str, body: &[u8]) -> (u8, Vec<u8>) {
+        let frames = match xray_wire::grpc_unframe(body) {
+            Ok(frames) => frames,
+            Err(_) => return (2, Vec::new()),
+        };
+        let payload: &[u8] = frames.first().map(|f| f.as_slice()).unwrap_or(&[]);
+        let mut st = state.lock().unwrap();
+        let method = path.rsplit('/').next().unwrap_or_default();
+        st.seen.push(format!("POST {path}"));
+        match method {
+            "OverrideBalancerTarget" => {
+                if st.mode == Mode::RejectSelect {
+                    return (2, Vec::new());
+                }
+                let balancer = xray_wire::string_fields(payload, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let target = xray_wire::string_fields(payload, 2)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                if !st.balancers.contains_key(&balancer) {
+                    return (5, Vec::new());
+                }
+                if st.mode == Mode::Normal {
+                    st.overrides.insert(balancer, target);
+                }
+                (0, Vec::new())
+            }
+            "GetBalancerInfo" => {
+                let balancer = xray_wire::string_fields(payload, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let Some(members) = st.balancers.get(&balancer).cloned() else {
+                    return (5, Vec::new());
+                };
+                let target = if st.mode == Mode::WrongReadback {
+                    String::new()
+                } else {
+                    st.overrides.get(&balancer).cloned().unwrap_or_default()
+                };
+                let override_msg = xray_wire::encode_string_field(2, &target);
+                let mut principle = Vec::new();
+                for member in &members {
+                    principle.extend(xray_wire::encode_string_field(1, member));
+                }
+                let mut balancer_msg = xray_wire::encode_message_field(5, &override_msg);
+                balancer_msg.extend(xray_wire::encode_message_field(6, &principle));
+                let response = xray_wire::encode_message_field(1, &balancer_msg);
+                (0, response)
+            }
+            _ => (12, Vec::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Mode, spawn_clash, spawn_xray};
+    use super::*;
+    use kasumi_core::core_config::{
+        build_core_config_for_group, build_core_config_for_state, compiled_routing_plan_for_root,
+    };
+    use kasumi_core::data_path_plan::{AppRouting, HostTraits};
+    use kasumi_core::proxy_group::{
+        ActiveTarget, ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership,
+        ProxyGroupMode, ProxyGroupOrigin, RouteTarget,
+    };
+    use kasumi_core::state::{AppState, ProxyMode, RoutingMode, RoutingRule, default_app_state};
+
+    const HOST: HostTraits = HostTraits {
+        proxy_modes: true,
+        app_routing: AppRouting::PerProcess,
+    };
+
+    fn member(key: &str, profile: &kasumi_core::profile::Profile) -> ProxyGroupMember {
+        ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(profile.meta().id.clone()),
+            identity: ProfileIdentity::from_profile(profile),
+            source_tag: None,
+        }
+    }
+
+    /// Two vless members `a`/`b` in group `pg1`; Manual selection as given,
+    /// or an Auto group with the usual probe options.
+    fn group_state(engine: CoreEngine, mode: ProxyGroupMode, selected: Option<&str>) -> AppState {
+        let mut a = crate::testutil::vless_at(443);
+        a.meta_mut().id = "a".into();
+        let mut b = crate::testutil::vless_at(8443);
+        b.meta_mut().id = "b".into();
+        let auto = mode == ProxyGroupMode::AutoLatency;
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone(), b.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine,
+            origin: ProxyGroupOrigin::User,
+            mode,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("ka", &a), member("kb", &b)],
+            selected_member_key: selected.map(str::to_string),
+            probe_url: auto.then(|| "https://www.gstatic.com/generate_204".into()),
+            probe_interval_secs: auto.then_some(120),
+        }];
+        state.active_target = Some(ActiveTarget::proxy_group("pg1"));
+        state
+    }
+
+    fn control_groups_for(
+        state: &AppState,
+        root: &ActiveTarget,
+    ) -> (
+        kasumi_core::core_config::CoreConfig,
+        Vec<ManualGroupControl>,
+    ) {
+        // The pure core builder, not the platform-tuned one: a fresh test
+        // platform would stamp a different cache-file path into each build
+        // and move the hash for reasons unrelated to selection.
+        let built = match root {
+            ActiveTarget::Profile { .. } => {
+                build_core_config_for_state(state, None, "", HOST).unwrap()
+            }
+            ActiveTarget::ProxyGroup { id } => {
+                build_core_config_for_group(state, id, "", HOST).unwrap()
+            }
+        };
+        let plan = compiled_routing_plan_for_root(state, root).unwrap();
+        let groups = manual_control_groups(built.engine(), &built.config, plan.as_ref()).unwrap();
+        (built, groups)
+    }
+
+    #[test]
+    fn derivation_resolves_the_singbox_root_group_and_second_member() {
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        // The sing-box root group rides the shared `proxy` tag.
+        assert_eq!(group.config_tag, "proxy");
+        assert_eq!(group.member_tags.len(), 2);
+        assert_eq!(group.desired_member_tag, group.member_tags[1]);
+        assert!(built.config.get("experimental").is_none());
+    }
+
+    #[test]
+    fn derivation_resolves_the_xray_balancer_and_second_member() {
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let (_, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].config_tag, "group:pg1");
+        assert_eq!(groups[0].desired_member_tag, groups[0].member_tags[1]);
+    }
+
+    #[test]
+    fn derivation_resolves_a_root_profile_member_to_the_shared_proxy_tag() {
+        // Profile `a` is the root and a member of the group its rule
+        // targets; sing-box lists that member as `proxy`, so selecting it
+        // must name `proxy`, not the namespaced member tag.
+        let mut state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("ka"));
+        // The root profile must resolve to sing-box or the group would be a
+        // cross-engine launch; a TUIC profile only runs there.
+        let mut tuic =
+            kasumi_core::share::parse_share_link("tuic://u:pw@t.example:443?sni=t.example#A", None)
+                .unwrap();
+        tuic.meta_mut().id = "a".into();
+        state.profiles[0] = tuic;
+        state.active_target = None;
+        state.active_id = Some("a".into());
+        state.settings.routing_mode = RoutingMode::Rules;
+        let mut rule = RoutingRule {
+            id: "r1".into(),
+            remarks: "to group".into(),
+            enabled: true,
+            outbound_tag: String::new(),
+            target: None,
+            domain: Some(vec!["x.example".into()]),
+            ip: None,
+            port: None,
+            network: None,
+            protocol: None,
+            process: None,
+            package_name: None,
+            source_ip: None,
+        };
+        rule.set_route_target(RouteTarget::proxy_group("pg1"));
+        state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+            id: "b1".into(),
+            name: "block1".into(),
+            rules: vec![rule],
+            source_sub_id: None,
+        }];
+        state.routes[0].blocks = vec![kasumi_core::route::RouteBlockRef {
+            block_id: "b1".into(),
+            enabled: true,
+        }];
+        let (_, groups) = control_groups_for(&state, &ActiveTarget::profile("a"));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].config_tag, "group:pg1");
+        assert_eq!(groups[0].desired_member_tag, "proxy");
+    }
+
+    #[test]
+    fn selection_alone_never_changes_the_semantic_hash() {
+        for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
+            let first = group_state(engine, ProxyGroupMode::Manual, Some("ka"));
+            let second = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
+            let root = ActiveTarget::proxy_group("pg1");
+            let (a, groups_a) = control_groups_for(&first, &root);
+            let (b, groups_b) = control_groups_for(&second, &root);
+            assert_eq!(
+                a.semantic_hash().unwrap(),
+                b.semantic_hash().unwrap(),
+                "{engine:?}: changing only the selection judged the same artifact"
+            );
+            assert_ne!(
+                groups_a[0].desired_member_tag, groups_b[0].desired_member_tag,
+                "{engine:?}: the selections themselves do differ"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn singbox_materialization_is_loopback_secret_and_launch_only() {
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let before = built.config.clone();
+        let launch = materialize_launch(
+            CoreEngine::SingBox,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(built.config, before, "the semantic config is untouched");
+        let clash_api = &launch.config["experimental"]["clash_api"];
+        let controller = clash_api["external_controller"].as_str().unwrap();
+        assert!(controller.starts_with("127.0.0.1:"), "{controller}");
+        assert_ne!(&controller["127.0.0.1:".len()..], "0");
+        let secret = clash_api["secret"].as_str().unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(clash_api["access_control_allow_private_network"], false);
+        let again = materialize_launch(
+            CoreEngine::SingBox,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let secret2 = again.config["experimental"]["clash_api"]["secret"]
+            .as_str()
+            .unwrap();
+        assert_ne!(secret, secret2, "each run draws its own secret");
+        // The secret appears in the launch config only — never in debug
+        // views of the runtime handles.
+        assert!(!format!("{:?}", launch.control).contains(secret));
+        assert!(!format!("{launch:?}").contains(secret));
+    }
+
+    #[tokio::test]
+    async fn xray_materialization_adds_a_loopback_api_inbound_first() {
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let before = built.config.clone();
+        let launch = materialize_launch(
+            CoreEngine::Xray,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(built.config, before);
+        assert_eq!(launch.config["api"]["services"][0], "RoutingService");
+        let inbound = launch.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ib| ib["tag"] == "api")
+            .unwrap();
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert!(inbound["port"].as_u64().unwrap() > 0);
+        assert_eq!(inbound["protocol"], "dokodemo-door");
+        let first_rule = &launch.config["routing"]["rules"][0];
+        assert_eq!(first_rule["inboundTag"][0], "api");
+        assert_eq!(first_rule["outboundTag"], "api");
+    }
+
+    #[tokio::test]
+    async fn no_manual_group_means_no_endpoint_and_no_launch_copy() {
+        for (engine, mode) in [
+            (CoreEngine::SingBox, ProxyGroupMode::AutoLatency),
+            (CoreEngine::Xray, ProxyGroupMode::AutoLatency),
+        ] {
+            let state = group_state(engine, mode, None);
+            let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+            assert!(groups.is_empty());
+            let launch = materialize_launch(
+                engine,
+                &built.config,
+                &groups,
+                std::path::Path::new("runtime.json"),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(launch.is_none(), "{engine:?} auto-only launch is untouched");
+        }
+        // No groups at all (the plain profile launch every diagnostic and
+        // no-group start shares).
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("ka"));
+        let profile = &state.profiles[0];
+        let built = build_core_config_for_state(&state, None, "", HOST).unwrap();
+        let _ = profile;
+        assert!(
+            materialize_launch(
+                CoreEngine::SingBox,
+                &built.config,
+                &[],
+                std::path::Path::new("runtime.json"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn materialization_refuses_a_config_that_already_owns_the_surface() {
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let mut owned = built.config.clone();
+        owned["experimental"]["clash_api"]["external_controller"] =
+            serde_json::json!("127.0.0.1:9999");
+        let err = materialize_launch(
+            CoreEngine::SingBox,
+            &owned,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("clash_api"), "{err:?}");
+
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let mut owned = built.config.clone();
+        owned["api"] = serde_json::json!({ "tag": "api", "services": ["HandlerService"] });
+        let err = materialize_launch(
+            CoreEngine::Xray,
+            &owned,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("api surface"), "{err:?}");
+    }
+
+    #[test]
+    fn xray_wire_codec_matches_the_vendored_field_numbers() {
+        // OverrideBalancerTargetRequest{balancerTag: "group:pg1",
+        // target: "ksg:00000001"} — field 1 string, field 2 string.
+        let mut payload = xray_wire::encode_string_field(1, "group:pg1");
+        payload.extend(xray_wire::encode_string_field(2, "ksg:00000001"));
+        let mut expected = vec![0x0a, 0x09];
+        expected.extend_from_slice(b"group:pg1");
+        expected.extend_from_slice(&[0x12, 0x0c]);
+        expected.extend_from_slice(b"ksg:00000001");
+        assert_eq!(payload, expected);
+
+        // GetBalancerInfoResponse{balancer{override{target}}} by hand:
+        // outer field 1 (0x0a), balancer field 5 (0x2a), target field 2 (0x12).
+        let target = b"ksg:00000001";
+        let mut override_msg = vec![0x12, target.len() as u8];
+        override_msg.extend_from_slice(target);
+        let mut balancer_msg = vec![0x2a, override_msg.len() as u8];
+        balancer_msg.extend_from_slice(&override_msg);
+        let mut response = vec![0x0a, balancer_msg.len() as u8];
+        response.extend_from_slice(&balancer_msg);
+        assert_eq!(
+            xray_wire::override_target(&response).as_deref(),
+            Some("ksg:00000001")
+        );
+
+        // A compressed frame (flag byte 1) is rejected by name, never
+        // misparsed as payload.
+        let compressed = [1u8, 0, 0, 0, 0];
+        let err = xray_wire::grpc_unframe(&compressed).unwrap_err();
+        assert!(err.contains("compression"), "{err}");
+        // And an uncompressed frame round-trips.
+        let framed = xray_wire::grpc_frame(b"hello");
+        assert_eq!(
+            xray_wire::grpc_unframe(&framed).unwrap(),
+            vec![b"hello".to_vec()]
+        );
+    }
+
+    fn one_group(tag: &str, desired: &str, members: &[&str]) -> Vec<ManualGroupControl> {
+        vec![ManualGroupControl {
+            group_id: "pg1".into(),
+            config_tag: tag.into(),
+            desired_member_tag: desired.into(),
+            member_tags: members.iter().map(|m| m.to_string()).collect(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn fake_clash_selects_reads_back_and_demands_the_secret() {
+        let selectors = std::collections::HashMap::from([(
+            "proxy".to_string(),
+            vec!["ksg:00000000".to_string(), "ksg:00000001".to_string()],
+        )]);
+        let fake = spawn_clash(0, "s3cret".into(), selectors, Mode::Normal).await;
+        let port = fake.port;
+        let control = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{port}"),
+            "s3cret".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let groups = one_group("proxy", "ksg:00000001", &["ksg:00000000", "ksg:00000001"]);
+        apply_and_verify_startup(&control, &groups, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            control.selected("proxy").await.unwrap().as_deref(),
+            Some("ksg:00000001")
+        );
+        assert!(
+            fake.state
+                .lock()
+                .unwrap()
+                .seen
+                .iter()
+                .any(|line| line.contains("Bearer s3cret")),
+            "the bearer secret rode every request: {:?}",
+            fake.state.lock().unwrap().seen
+        );
+        let impostor = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{port}"),
+            "wrong".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        assert!(impostor.select("proxy", "ksg:00000000").await.is_err());
+        fake.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fake_clash_wrong_readback_and_rejected_select_fail_the_proof() {
+        let selectors = std::collections::HashMap::from([(
+            "proxy".to_string(),
+            vec!["ksg:00000000".to_string(), "ksg:00000001".to_string()],
+        )]);
+        let groups = one_group("proxy", "ksg:00000001", &["ksg:00000000", "ksg:00000001"]);
+
+        let fake = spawn_clash(0, "s3cret".into(), selectors.clone(), Mode::WrongReadback).await;
+        let control = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{}/", fake.port)
+                .trim_end_matches('/')
+                .to_string(),
+            "s3cret".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
+            .await
+            .unwrap_err();
+        assert!(err.contains("readback"), "{err}");
+        fake.handle.abort();
+
+        let fake = spawn_clash(0, "s3cret".into(), selectors, Mode::RejectSelect).await;
+        let control = SingBoxClashControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            "s3cret".into(),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        fake.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fake_xray_override_reads_back_and_failures_fail_the_proof() {
+        let balancers = std::collections::HashMap::from([(
+            "group:pg1".to_string(),
+            vec!["ksg:00000000".to_string(), "ksg:00000001".to_string()],
+        )]);
+        let groups = one_group(
+            "group:pg1",
+            "ksg:00000001",
+            &["ksg:00000000", "ksg:00000001"],
+        );
+
+        let fake = spawn_xray(0, balancers.clone(), Mode::Normal).await;
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        apply_and_verify_startup(&control, &groups, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            control.selected("group:pg1").await.unwrap().as_deref(),
+            Some("ksg:00000001")
+        );
+        fake.handle.abort();
+
+        let fake = spawn_xray(0, balancers.clone(), Mode::WrongReadback).await;
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
+            .await
+            .unwrap_err();
+        assert!(err.contains("readback"), "{err}");
+        fake.handle.abort();
+
+        let fake = spawn_xray(0, balancers, Mode::RejectSelect).await;
+        let control = XrayRoutingControl::new(
+            format!("http://127.0.0.1:{}", fake.port),
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+        let err = apply_and_verify_startup(&control, &groups, Duration::from_millis(1200))
+            .await
+            .unwrap_err();
+        assert!(err.contains("gRPC status 2"), "{err}");
+        fake.handle.abort();
+    }
+
+    /// The staged-core file suffix this platform's `fetch-binaries.sh`
+    /// stages: exactly one name per core, so a directory holding another
+    /// platform's binary (or a stray prefix match) is never selected.
+    fn staged_core_suffix() -> String {
+        let triple = match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+            ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+            ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+            ("aarch64", "windows") => "aarch64-pc-windows-msvc",
+            ("x86_64", "macos") => "x86_64-apple-darwin",
+            ("aarch64", "macos") => "aarch64-apple-darwin",
+            (arch, os) => return format!("{arch}-{os}"),
+        };
+        let exe = if std::env::consts::OS == "windows" {
+            ".exe"
+        } else {
+            ""
+        };
+        format!("{triple}{exe}")
+    }
+
+    fn find_staged_core(engine: CoreEngine) -> Option<std::path::PathBuf> {
+        let (env_key, prefix) = match engine {
+            CoreEngine::Xray => ("KASUMI_XRAY_BIN", "xray-"),
+            CoreEngine::SingBox => ("KASUMI_SINGBOX_BIN", "sing-box-"),
+        };
+        if let Ok(p) = std::env::var(env_key)
+            && !p.is_empty()
+        {
+            // Canonicalize before any use as a working directory: the
+            // returned path's parent anchors the core's geo-data lookup,
+            // and a relative or symlinked spelling must resolve once.
+            let path = std::path::PathBuf::from(&p);
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|e| {
+                panic!("{env_key} is set to '{p}', but it cannot be resolved: {e}")
+            });
+            assert!(
+                canonical.is_file(),
+                "{env_key} is set to '{p}', but it is not a file"
+            );
+            return Some(canonical);
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/binaries");
+        let candidate = dir.join(format!("{prefix}{}", staged_core_suffix()));
+        let staged = std::fs::metadata(&candidate).ok().and_then(|meta| {
+            let executable = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            (meta.is_file() && meta.len() > 0 && executable)
+                .then(|| std::fs::canonicalize(&candidate).ok())
+                .flatten()
+        });
+        if staged.is_none() && std::env::var("KASUMI_REQUIRE_REAL_CORES").is_ok_and(|v| v == "1") {
+            panic!(
+                "KASUMI_REQUIRE_REAL_CORES=1 but no staged {} core at {}",
+                engine_name(engine),
+                candidate.display()
+            );
+        }
+        staged
+    }
+
+    /// Run one real core on a materialized Manual-group launch config and
+    /// prove the persisted (non-first) selection lands and reads back.
+    async fn real_core_manual_startup(engine: CoreEngine) {
+        let Some(bin) = find_staged_core(engine) else {
+            eprintln!(
+                "no staged {} core: skipping real-core startup proof",
+                engine_name(engine)
+            );
+            return;
+        };
+        let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
+        state.settings.proxy_mode = ProxyMode::ProxyOnly;
+        // The plan's own listen ports are settings-assigned; give the test
+        // core an OS-assigned one so it can run beside anything already
+        // bound to the defaults on a developer machine.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        state.settings.local_socks_port = Some(probe.local_addr().unwrap().port());
+        drop(probe);
+        let root = ActiveTarget::proxy_group("pg1");
+        let (built, groups) = control_groups_for(&state, &root);
+        let launch = materialize_launch(
+            engine,
+            &built.config,
+            &groups,
+            std::path::Path::new("runtime.json"),
+            &[built.plan.ports.socks, built.plan.ports.http],
+        )
+        .await
+        .unwrap()
+        .expect("a Manual group materializes a control endpoint");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&launch.config).unwrap(),
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new(&bin);
+        match engine {
+            CoreEngine::SingBox => {
+                command.args(["run", "-c"]).arg(&cfg_path);
+            }
+            CoreEngine::Xray => {
+                command.args(["run", "-c"]).arg(&cfg_path);
+                // Geo data (if the launch references it) lives beside the
+                // staged cores in the compatibility harness.
+                if let Some(parent) = bin.parent() {
+                    command.current_dir(parent);
+                }
+            }
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let proof =
+            apply_and_verify_startup(&launch.control, &launch.groups, Duration::from_secs(15))
+                .await;
+        let readback = match &proof {
+            Ok(()) => launch
+                .control
+                .selected(&groups[0].config_tag)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        proof.unwrap();
+        assert_eq!(
+            readback.as_deref(),
+            Some(groups[0].desired_member_tag.as_str()),
+            "{}: the real core ends on the persisted member",
+            engine_name(engine)
+        );
+    }
+
+    fn engine_name(engine: CoreEngine) -> &'static str {
+        match engine {
+            CoreEngine::Xray => "xray",
+            CoreEngine::SingBox => "sing-box",
+        }
+    }
+
+    #[tokio::test]
+    async fn judged_record_carries_the_projection_and_recovers_it() {
+        use crate::lifecycle::{
+            JudgedRecord, build_judged_candidate, load_judged_artifact,
+            load_or_reconstruct_judged_artifact, write_judged_record,
+        };
+        use crate::platform::Platform;
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let artifact =
+            build_judged_candidate(&platform, &state, ActiveTarget::proxy_group("pg1"), 7).unwrap();
+        assert_eq!(artifact.control_groups.len(), 1);
+        let record = JudgedRecord::of(&artifact).unwrap();
+        assert_eq!(record.control_groups, artifact.control_groups);
+        write_judged_record(&platform, &artifact).await.unwrap();
+
+        let loaded = load_judged_artifact(&platform, &record).await.unwrap();
+        assert_eq!(loaded.control_groups, artifact.control_groups);
+        assert_eq!(loaded.config_hash().unwrap(), record.config_hash);
+
+        // A record written before the projection existed: recovery rebuilds
+        // it from the state at the record's revision and binds the hash.
+        let record_path = platform.paths().judged_refresh_record();
+        let text = crate::fs::read_text(&platform, &record_path).await.unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        doc.as_object_mut().unwrap().remove("controlGroups");
+        let old_record: JudgedRecord = serde_json::from_value(doc).unwrap();
+        assert!(old_record.control_groups.is_empty());
+        let adopted = load_or_reconstruct_judged_artifact(&platform, &state, &old_record)
+            .await
+            .unwrap();
+        assert_eq!(adopted.control_groups, artifact.control_groups);
+        assert_eq!(adopted.config_hash().unwrap(), record.config_hash);
+    }
+
+    #[test]
+    fn listener_port_scan_and_ephemeral_exclusion() {
+        let config = serde_json::json!({
+            "inbounds": [
+                { "tag": "socks-in", "listen_port": 10808 },
+                { "tag": "api", "port": 10085 },
+                { "tag": "tun-in", "type": "tun" },
+            ]
+        });
+        assert_eq!(config_listener_ports(&config), vec![10808, 10085]);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_port_never_lands_on_a_reserved_one() {
+        let first = loopback_ephemeral_port(&[]).await.unwrap();
+        for _ in 0..20 {
+            assert_ne!(
+                loopback_ephemeral_port(&[first]).await.unwrap(),
+                first,
+                "the reserved port is excluded on every draw"
+            );
+        }
+    }
+
+    /// A control whose select always lands just past any deadline: the
+    /// proof must fail on time, not eventually succeed.
+    struct SlowControl;
+
+    #[async_trait::async_trait]
+    impl ProxyGroupControl for SlowControl {
+        async fn select(&self, _group_tag: &str, _member_tag: &str) -> Result<(), String> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        }
+
+        async fn selected(&self, _group_tag: &str) -> Result<Option<String>, String> {
+            Ok(Some("ksg:00000001".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_success_past_the_deadline_is_a_failure() {
+        let groups = one_group("proxy", "ksg:00000001", &["ksg:00000000", "ksg:00000001"]);
+        let started = std::time::Instant::now();
+        let err = apply_and_verify_startup(&SlowControl, &groups, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the proof gave up at the deadline, not when the slow call returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_only_pre_control_record_loads_without_a_projection() {
+        use crate::lifecycle::{
+            JudgedRecord, build_judged_candidate, load_or_reconstruct_judged_artifact,
+            write_judged_record,
+        };
+        use crate::platform::Platform;
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let state = group_state(CoreEngine::SingBox, ProxyGroupMode::AutoLatency, None);
+        let artifact =
+            build_judged_candidate(&platform, &state, ActiveTarget::proxy_group("pg1"), 5).unwrap();
+        assert!(artifact.control_groups.is_empty());
+        write_judged_record(&platform, &artifact).await.unwrap();
+        let record_path = platform.paths().judged_refresh_record();
+        let text = crate::fs::read_text(&platform, &record_path).await.unwrap();
+        let record: JudgedRecord = serde_json::from_str(&text).unwrap();
+        assert!(record.control_groups.is_empty());
+
+        // The saved state no longer rebuilds the artifact at all (its
+        // members are gone): an Auto-only record needs no projection
+        // rebuild, so the staged-hash-verified artifact still loads.
+        let mut broken = state.clone();
+        broken.profiles.clear();
+        let loaded = load_or_reconstruct_judged_artifact(&platform, &broken, &record)
+            .await
+            .unwrap();
+        assert!(loaded.control_groups.is_empty());
+        assert_eq!(loaded.config_hash().unwrap(), record.config_hash);
+        assert!(
+            !crate::group_control::config_needs_manual_projection(
+                CoreEngine::SingBox,
+                &loaded.config.config
+            ),
+            "the urltest shape is Auto, not Manual"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_core_manual_startup_selects_persisted_member() {
+        real_core_manual_startup(CoreEngine::Xray).await;
+        real_core_manual_startup(CoreEngine::SingBox).await;
+    }
+}

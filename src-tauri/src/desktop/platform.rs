@@ -270,10 +270,17 @@ impl DesktopPlatform {
         let engine = plan.engine;
         let is_singbox = engine == CoreEngine::SingBox;
         let core_bin = self.core_bin(engine).to_owned();
-        let cfg = if is_singbox {
-            self.p.backend.singbox_config.to_string_lossy().into_owned()
-        } else {
-            self.p.backend.xray_config.to_string_lossy().into_owned()
+        // A materialized launch starts (and is tuned in place) from its own
+        // runtime file; the canonical path stays the semantic document.
+        let cfg = match &plan.launch_config {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => {
+                if is_singbox {
+                    self.p.backend.singbox_config.to_string_lossy().into_owned()
+                } else {
+                    self.p.backend.xray_config.to_string_lossy().into_owned()
+                }
+            }
         };
         let log = self.p.backend.log(if is_singbox {
             LogTarget::Singbox

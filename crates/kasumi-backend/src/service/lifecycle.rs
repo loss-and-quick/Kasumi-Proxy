@@ -9,7 +9,7 @@ use kasumi_core::proxy_group::ActiveTarget;
 use kasumi_core::state::{AppState, ProxyMode, StateReadError};
 
 use crate::commands::{self, CommandError, Response, err};
-use crate::lifecycle::build_config_snapshot;
+use crate::lifecycle::build_launch_snapshot;
 use crate::platform::StopDataPath;
 use crate::updater::LifecycleControl;
 
@@ -31,10 +31,88 @@ pub(super) enum LifecycleCmd {
 
 /// What a running data path was started from: the exact build and the typed
 /// root it dials (a profile, or a proxy group).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct RunningPath {
     pub config: CoreConfig,
     pub root: ActiveTarget,
+    /// The live control client of this run, when its launch materialized a
+    /// Manual group endpoint. In-memory only: the port and secret it holds
+    /// are this run's, and dropping the path (stop, replace, teardown)
+    /// drops them with it. Read by live member switching, the next stage
+    /// of the runtime control plane.
+    #[allow(dead_code)]
+    pub control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
+}
+
+/// Owns the [`Service::startup_proof_pending`] gate for one bring-up.
+/// Raised synchronously before `start_data_path` is even called (a desktop
+/// platform already records Connecting inside it) and cleared on drop —
+/// except in hold-closed mode: when the proof failed AND tearing the core
+/// down failed too, the core may still be up serving its default member,
+/// so the gate stays shut until a confirmed shutdown
+/// (`release_startup_proof_gate`) or a later successful start releases it.
+struct StartupProofGuard<'a> {
+    service: &'a Service,
+    hold_closed: bool,
+}
+
+impl<'a> StartupProofGuard<'a> {
+    fn new(service: &'a Service) -> Self {
+        service.startup_proof_pending.store(true, Ordering::SeqCst);
+        Self {
+            service,
+            hold_closed: false,
+        }
+    }
+
+    fn hold_closed(&mut self) {
+        self.hold_closed = true;
+    }
+}
+
+impl Drop for StartupProofGuard<'_> {
+    fn drop(&mut self) {
+        if !self.hold_closed {
+            self.service
+                .startup_proof_pending
+                .store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Re-restrict a runtime launch config after a platform start: platform
+/// tuning may have rewritten the file in place, resetting its creation
+/// permissions. It carries the control endpoint and, on sing-box, the
+/// per-run secret. Unix modes only; Windows creation-time DACLs are set
+/// by the owner-only write itself.
+async fn restrict_runtime_config(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
+        {
+            ks_warn!(
+                SERVICE_AREA,
+                "restricting the runtime launch config {} failed: {e}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The running baseline's config is a full core document; show identity
+/// fields only (the control handle's own Debug carries no secret).
+impl std::fmt::Debug for RunningPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningPath")
+            .field("config", &self.config)
+            .field("root", &self.root)
+            .field("control", &self.control)
+            .finish()
+    }
 }
 
 impl RunningPath {
@@ -119,8 +197,8 @@ impl Service {
                 // install happens inside bring_up only after the old core
                 // stopped, so a failed stop never leaves a new config beside
                 // the still-running old core.
-                let (built, root) =
-                    build_config_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
+                let (built, root, control_groups) =
+                    build_launch_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
                         .await?;
                 ks_info!(
                     AREA,
@@ -128,6 +206,28 @@ impl Service {
                     built.plan.mode,
                     built.plan.engine,
                 );
+                // Launch-only materialization (control endpoint, port,
+                // secret) is part of preflight: it runs on the semantic
+                // config's clone before any teardown, so a config that
+                // refuses it leaves the working core untouched. Only once
+                // it has succeeded may the judged record be superseded: a
+                // materialization failure must preserve the retry record
+                // exactly as a build failure does.
+                let runtime_path = self.platform.paths().runtime_config(built.engine());
+                let reserved_ports = [
+                    built.plan.ports.socks,
+                    built.plan.ports.http,
+                    built.plan.ports.force,
+                    built.plan.ports.pac,
+                ];
+                let materialized = crate::group_control::materialize_launch(
+                    built.engine(),
+                    &built.config,
+                    &control_groups,
+                    &runtime_path,
+                    &reserved_ports,
+                )
+                .await?;
                 // An explicit user start supersedes any judged refresh
                 // artifact still on record: it builds from saved state now,
                 // and the recorded artifact must not be resurrected later. A
@@ -138,9 +238,7 @@ impl Service {
                         "judged record removal failed before start: {e}"
                     );
                 }
-                let cfg_text =
-                    serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
-                let os_proxy_applied = self.bring_up(built, root, verb, Some(cfg_text)).await?;
+                let os_proxy_applied = self.bring_up(built, root, verb, materialized).await?;
                 if os_proxy_applied {
                     self.settle_pending_restart().await;
                     // The data path restarted successfully (judged record
@@ -175,16 +273,23 @@ impl Service {
                     .stop_data_path(StopDataPath::default())
                     .await
                     .map_err(|e| err(e.to_string()));
+                // The stop was attempted: no runtime launch config (which
+                // may hold a control secret) outlives it, success or not.
+                // A still-running core already loaded its config, so
+                // unlinking the path cannot disturb it.
+                self.remove_runtime_configs().await;
                 match (clear_result, stop_result) {
                     (Ok(()), Ok(())) => {
                         // Only once the data path is down: drop the running-config
                         // baseline and clear the stale-assets flag.
                         self.note_data_path_stopped();
+                        self.release_startup_proof_gate();
                         self.assets_stale.store(false, Ordering::SeqCst);
                         Ok(())
                     }
                     (Err(clear_err), Ok(())) => {
                         self.note_data_path_stopped();
+                        self.release_startup_proof_gate();
                         self.assets_stale.store(false, Ordering::SeqCst);
                         Err(clear_err)
                     }
@@ -207,17 +312,32 @@ impl Service {
     }
 
     /// Tear down whatever runs and bring `built` up: clear the OS proxy,
-    /// stop, write the exact config text to the canonical path, start from
-    /// the built plan and re-align the OS proxy. Returns whether the OS
-    /// proxy apply landed; publishing the baseline happens under the
-    /// OS-proxy lock either way, as before.
+    /// stop, write the exact semantic text to the canonical path, start
+    /// from the built plan and re-align the OS proxy. A materialized
+    /// control plane never touches the canonical file: its launch copy
+    /// goes to the per-run runtime config (owner-only, removed when the
+    /// run ends) and the start's plan names that path, so the core really
+    /// runs it while the canonical document, records and diffs keep
+    /// describing the semantic artifact. A materialized Manual selection
+    /// is applied and read back against the live core before the start
+    /// counts as successful; a failed proof tears the just-started core
+    /// down instead of leaving its own chosen member effective. Returns
+    /// whether the OS proxy apply landed; publishing the baseline happens
+    /// under the OS-proxy lock either way, as before.
     async fn bring_up(
         &self,
         built: CoreConfig,
         root: ActiveTarget,
         verb: &str,
-        canonical_text: Option<String>,
+        launch: Option<crate::group_control::MaterializedLaunch>,
     ) -> Result<bool, CommandError> {
+        let (launch_config, control) = match launch {
+            Some(materialized) => (
+                Some(materialized.config),
+                Some((materialized.control, materialized.groups)),
+            ),
+            None => (None, None),
+        };
         {
             let mut blocked = self.os_proxy_blocked.lock().await;
             *blocked = true;
@@ -241,8 +361,15 @@ impl Service {
         // an edit made just before (a profile switch) or during this start
         // must not raise "restart to apply" over the restart itself.
         self.note_data_path_stopped();
+        self.release_startup_proof_gate();
         *self.starting_root.lock().await = Some(root.clone());
-        if let Some(text) = canonical_text {
+        // The replaced run's runtime config (either engine's) ends here:
+        // a stale launch file must never be mistaken for this run's.
+        self.remove_runtime_configs().await;
+        {
+            // The canonical file is always the exact semantic document.
+            let text =
+                serde_json::to_string_pretty(&built.config).map_err(|e| err(e.to_string()))?;
             let cfg_path = match built.engine() {
                 kasumi_core::enums::CoreEngine::SingBox => &self.platform.paths().singbox_config,
                 kasumi_core::enums::CoreEngine::Xray => &self.platform.paths().xray_config,
@@ -271,7 +398,52 @@ impl Service {
                 return Err(err(format!("writing the core config failed: {e}")));
             }
         }
-        if let Err(e) = self.platform.start_data_path(&built.plan).await {
+        // The materialized launch copy is a separate per-run file: the
+        // core starts from it via the plan, and it is removed when this
+        // run ends, fails, or is replaced.
+        let mut launch_plan = built.plan.clone();
+        if let (Some(config), Some((running_control, _))) = (&launch_config, &control) {
+            let text = serde_json::to_string_pretty(config).map_err(|e| err(e.to_string()))?;
+            let runtime_path = running_control.runtime_path().to_path_buf();
+            // `run_dir` exists on every real shell (boot init creates it);
+            // keep the guarantee here too instead of failing a start on
+            // an environment that never came up.
+            if let Some(parent) = runtime_path.parent() {
+                let _ = self.platform.create_dir_all(parent).await;
+            }
+            // Owner-only from creation: the temp sibling is born 0600 on
+            // Unix, so the secret is never in a umask-default file.
+            if let Err(e) = self
+                .platform
+                .write_file_atomic_owner_only(&runtime_path, text.as_bytes())
+                .await
+            {
+                if let Err(stop_err) = self.platform.stop_data_path(StopDataPath::default()).await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "finalizing stop after runtime write failure failed: {stop_err}"
+                    );
+                } else {
+                    self.assets_stale.store(false, Ordering::SeqCst);
+                }
+                *self.starting_root.lock().await = None;
+                return Err(err(format!(
+                    "writing the runtime launch config failed: {e}"
+                )));
+            }
+            launch_plan.launch_config = Some(runtime_path);
+        }
+        // Raise the proof gate before the platform start is awaited: a
+        // desktop platform records Connecting from inside its start, and
+        // the gate must already be shut by then. Pre-core failures (the
+        // writes above, a failed platform start) drop the guard and clear
+        // it normally.
+        let mut proof_guard = if control.is_some() {
+            Some(StartupProofGuard::new(self))
+        } else {
+            None
+        };
+        if let Err(e) = self.platform.start_data_path(&launch_plan).await {
             *self.starting_root.lock().await = None;
             ks_error!(AREA, "{verb} failed: {e}");
             // A failed bring-up must not leave a previously-set OS proxy
@@ -288,6 +460,7 @@ impl Service {
                 self.os_proxy_valid.store(true, Ordering::SeqCst);
             }
             drop(blocked);
+            self.remove_runtime_configs().await;
             self.note_data_path_stopped();
             // A typed cause survives the platform boundary: the code is what
             // tells a retrying caller this was the document, not the start.
@@ -295,6 +468,77 @@ impl Service {
                 Ok(state_err) => crate::commands::state_error(state_err),
                 Err(other) => err(other.to_string()),
             });
+        }
+        // The core is up but the start is not reported successful yet: a
+        // materialized Manual selection must be applied and read back
+        // before anything publishes this run. Failure tears the
+        // just-started core down — leaving it running would keep serving
+        // whatever member the core chose for itself. No state-write lock
+        // is held here; the serializer is the only guard, as everywhere
+        // else in bring_up. The proof gate was raised before the platform
+        // start; it releases only after proof + verdict reset on success,
+        // or after a confirmed teardown on failure.
+        if let Some((running_control, groups)) = &control {
+            // Platforms may rewrite the runtime file in place while
+            // tuning it for this host; re-restrict it before the proof
+            // window, so the secret's permissions are owner-only for the
+            // whole run.
+            restrict_runtime_config(running_control.runtime_path()).await;
+            let proof = crate::group_control::apply_and_verify_startup(
+                running_control,
+                groups,
+                self.startup_selection_timeout,
+            )
+            .await;
+            if let Err(e) = proof {
+                ks_error!(
+                    AREA,
+                    "{verb} failed: proxy-group startup selection verification failed: {e}"
+                );
+                let stop_result = self.platform.stop_data_path(StopDataPath::default()).await;
+                self.remove_runtime_configs().await;
+                let mut blocked = self.os_proxy_blocked.lock().await;
+                *blocked = true;
+                if let Err(clear_err) = self.platform.clear_os_proxy().await {
+                    ks_warn!(
+                        SERVICE_AREA,
+                        "OS proxy clear after failed startup selection verification failed: {clear_err}"
+                    );
+                    self.os_proxy_valid.store(false, Ordering::SeqCst);
+                } else {
+                    self.os_proxy_valid.store(true, Ordering::SeqCst);
+                }
+                drop(blocked);
+                *self.starting_root.lock().await = None;
+                return Err(match stop_result {
+                    Ok(()) => {
+                        // Teardown confirmed the core down: the gate
+                        // releases (here and in `note_data_path_stopped`).
+                        drop(proof_guard);
+                        self.note_data_path_stopped();
+                        err(format!(
+                            "proxy-group startup selection verification failed: {e}"
+                        ))
+                    }
+                    // The core may still be running: report both failures,
+                    // do not claim a stopped baseline over it, and leave
+                    // the gate shut — its later confirmed stop releases it.
+                    Err(stop_err) => {
+                        if let Some(guard) = &mut proof_guard {
+                            guard.hold_closed();
+                        }
+                        err(format!(
+                            "proxy-group startup selection verification failed: {e}; tearing the core down also failed: {stop_err}"
+                        ))
+                    }
+                });
+            }
+            // A probe that landed while the core still served its default
+            // member measured that member, not the persisted one: discard
+            // the verdict and stale in-flight probes before this run is
+            // published or promoted. Only then does the gate release.
+            self.reset_connectivity();
+            drop(proof_guard);
         }
         // With the data-path up, align the OS proxy with the mode (set for
         // system/pac, cleared otherwise — covers mode switches).
@@ -309,7 +553,7 @@ impl Service {
             // `os_proxy_blocked`): the core can already accept probes, and a
             // probe starting during the wait must attribute to the group
             // actually running, not fall back to a saved profile.
-            self.note_data_path_started(built, root);
+            self.note_data_path_started(built, root, control.map(|(c, _)| std::sync::Arc::new(c)));
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
@@ -393,7 +637,6 @@ impl Service {
         #[cfg(test)]
         self.pause_before_judged_install(artifact.revision).await;
         let hash = artifact.config_hash()?;
-        let cfg_text = artifact.config_text()?;
         {
             let _write = self.state_write.lock().await;
             self.check_judged_revision(artifact).await?;
@@ -412,12 +655,34 @@ impl Service {
             artifact.revision,
             &hash[..8]
         );
+        // Materialize from the artifact's own semantic config and recorded
+        // selection projection — installing never re-reads saved state to
+        // build or select anything (#546); the projection rides the
+        // artifact precisely so this stays true.
+        let runtime_path = self
+            .platform
+            .paths()
+            .runtime_config(artifact.config.engine());
+        let reserved_ports = [
+            artifact.config.plan.ports.socks,
+            artifact.config.plan.ports.http,
+            artifact.config.plan.ports.force,
+            artifact.config.plan.ports.pac,
+        ];
+        let materialized = crate::group_control::materialize_launch(
+            artifact.config.engine(),
+            &artifact.config.config,
+            &artifact.control_groups,
+            &runtime_path,
+            &reserved_ports,
+        )
+        .await?;
         let os_proxy_applied = self
             .bring_up(
                 artifact.config.clone(),
                 artifact.root.clone(),
                 "restart",
-                Some(cfg_text),
+                materialized,
             )
             .await?;
         if !os_proxy_applied {
@@ -599,15 +864,58 @@ impl Service {
     /// Record a successful data-path start: the given build and profile
     /// become the baseline mutations are diffed against, and nothing is pending
     /// anymore.
-    fn note_data_path_started(&self, config: CoreConfig, root: ActiveTarget) {
-        *self.running_config.lock().unwrap() = Some(RunningPath { config, root });
+    fn note_data_path_started(
+        &self,
+        config: CoreConfig,
+        root: ActiveTarget,
+        control: Option<std::sync::Arc<crate::group_control::RunningControl>>,
+    ) {
+        *self.running_config.lock().unwrap() = Some(RunningPath {
+            config,
+            root,
+            control,
+        });
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
         *self.judged_recovery_error.lock().unwrap() = None;
     }
 
+    /// Remove both engines' per-run launch configs. The files may hold a
+    /// control secret, so no run's file outlives its run: removal happens
+    /// at replacement (after the old stop), on failed starts, on teardown
+    /// after a failed proof, on an explicit stop, and at boot. A still-live
+    /// core whose path is unlinked already loaded its config and is
+    /// unaffected.
+    async fn remove_runtime_configs(&self) {
+        for engine in [
+            kasumi_core::enums::CoreEngine::SingBox,
+            kasumi_core::enums::CoreEngine::Xray,
+        ] {
+            let path = self.platform.paths().runtime_config(engine);
+            if let Err(e) = self.platform.remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                ks_warn!(
+                    SERVICE_AREA,
+                    "removing the runtime launch config {} failed: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Release a startup-proof gate held closed by a failed teardown.
+    /// Called only where a stop is confirmed — never from
+    /// `note_data_path_stopped`, which also runs after failed teardowns
+    /// (the watchdog's reap): the gate tracks whether an unverified core
+    /// may still be serving, not whether the baseline was dropped.
+    pub(super) fn release_startup_proof_gate(&self) {
+        self.startup_proof_pending.store(false, Ordering::SeqCst);
+    }
+
     /// Drop the running-config baseline: with nothing running there is nothing
-    /// that could be stale, so the pending flag clears too.
+    /// that could be stale, so the pending flag clears too. The proof gate
+    /// is not part of this record — see `release_startup_proof_gate`.
     pub(super) fn note_data_path_stopped(&self) {
         *self.running_config.lock().unwrap() = None;
         // The old core's verdict (and its latency) says nothing about the next one.

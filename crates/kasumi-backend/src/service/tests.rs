@@ -44,6 +44,9 @@ struct RecordingPlatform {
     uplink_restarts: AtomicBool,
     /// When set, `stop_data_path` fails and leaves the data path running.
     fail_stop: AtomicBool,
+    /// When set, only a finalizing stop (`keep_service_state == false`, as
+    /// the proof-failure teardown issues) fails.
+    fail_finalize_stop: AtomicBool,
     /// The recorded data path still claims to run but its core process is gone, as
     /// after a crash or an OOM kill.
     core_dead: AtomicBool,
@@ -56,13 +59,125 @@ struct RecordingPlatform {
     /// When set, the post-rename directory sync fails, so a commit lands as
     /// committed-with-durability-warning.
     fail_sync_dir: AtomicBool,
+    /// When set, `sync_dir` fails only for `run_dir` — the parent the
+    /// runtime launch config is published into.
+    fail_run_sync_dir: AtomicBool,
     /// An error the platform state probe reports, when set.
     state_error: StdMutex<Option<String>>,
+    /// Fake control servers spawned for a materialized launch; aborted on stop.
+    control_handles: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// How the fake control endpoint answers; `None` serves nothing there.
+    control_mode: StdMutex<Option<crate::group_control::fake::Mode>>,
+    /// When set, `tune_config` stamps a pre-existing clash_api surface into
+    /// every sing-box build, so launch materialization must refuse it.
+    inject_clash_api: AtomicBool,
     /// Protocols `unavailable_protocols` reports; none unless a test sets them.
     unavailable: StdMutex<&'static [kasumi_core::profile::Protocol]>,
 }
 
 impl RecordingPlatform {
+    /// Serve the fake control endpoint the just-written launch config
+    /// declares — the same contract the real core's listener would meet —
+    /// so a group start runs its selection proof end to end.
+    async fn spawn_control_fake(&self, plan: &DataPathPlan) {
+        let engine = plan.engine;
+        let Some(mode) = *self.control_mode.lock().unwrap() else {
+            return;
+        };
+        // Like a real core, the fake starts from the config the plan names:
+        // the runtime launch file for a materialized start, the canonical
+        // semantic file otherwise.
+        let canonical = match engine {
+            CoreEngine::SingBox => &self.paths.singbox_config,
+            CoreEngine::Xray => &self.paths.xray_config,
+        };
+        let cfg_path = plan.launch_config.as_deref().unwrap_or(canonical);
+        let Some(text) = read_text(self, cfg_path).await else {
+            return;
+        };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        match engine {
+            CoreEngine::SingBox => {
+                let Some(clash_api) = config.get("experimental").and_then(|e| e.get("clash_api"))
+                else {
+                    return;
+                };
+                let port = clash_api
+                    .get("external_controller")
+                    .and_then(|c| c.as_str())
+                    .and_then(|c| c.rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok());
+                let secret = clash_api
+                    .get("secret")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (Some(port), Some(outbounds)) =
+                    (port, config.get("outbounds").and_then(|o| o.as_array()))
+                else {
+                    return;
+                };
+                let mut selectors = std::collections::HashMap::new();
+                for outbound in outbounds {
+                    if outbound.get("type").and_then(|t| t.as_str()) == Some("selector")
+                        && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
+                        && let Some(members) = outbound.get("outbounds").and_then(|m| m.as_array())
+                    {
+                        selectors.insert(
+                            tag.to_string(),
+                            members
+                                .iter()
+                                .filter_map(|m| m.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                    }
+                }
+                let fake =
+                    crate::group_control::fake::spawn_clash(port, secret, selectors, mode).await;
+                self.control_handles.lock().unwrap().push(fake.handle);
+            }
+            CoreEngine::Xray => {
+                let port = config
+                    .get("inbounds")
+                    .and_then(|i| i.as_array())
+                    .and_then(|inbounds| {
+                        inbounds
+                            .iter()
+                            .find(|ib| ib.get("tag").and_then(|t| t.as_str()) == Some("api"))
+                    })
+                    .and_then(|ib| ib.get("port"))
+                    .and_then(|p| p.as_u64())
+                    .map(|p| p as u16);
+                let balancers = config
+                    .get("routing")
+                    .and_then(|r| r.get("balancers"))
+                    .and_then(|b| b.as_array());
+                let (Some(port), Some(balancers)) = (port, balancers) else {
+                    return;
+                };
+                let mut map = std::collections::HashMap::new();
+                for balancer in balancers {
+                    if let (Some(tag), Some(selector)) = (
+                        balancer.get("tag").and_then(|t| t.as_str()),
+                        balancer.get("selector").and_then(|s| s.as_array()),
+                    ) {
+                        map.insert(
+                            tag.to_string(),
+                            selector
+                                .iter()
+                                .filter_map(|m| m.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                    }
+                }
+                let fake = crate::group_control::fake::spawn_xray(port, map, mode).await;
+                self.control_handles.lock().unwrap().push(fake.handle);
+            }
+        }
+    }
+
     fn new() -> (Arc<Self>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_path_buf();
@@ -97,13 +212,18 @@ impl RecordingPlatform {
                 network: StdMutex::new(None),
                 uplink_restarts: AtomicBool::new(true),
                 fail_stop: AtomicBool::new(false),
+                fail_finalize_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
                 start_state_error: StdMutex::new(None),
                 fail_os_proxy: AtomicBool::new(false),
                 fail_sync_dir: AtomicBool::new(false),
+                fail_run_sync_dir: AtomicBool::new(false),
                 state_error: StdMutex::new(None),
                 unavailable: StdMutex::new(&[]),
+                control_handles: StdMutex::new(Vec::new()),
+                control_mode: StdMutex::new(Some(crate::group_control::fake::Mode::Normal)),
+                inject_clash_api: AtomicBool::new(false),
             }),
             dir,
         )
@@ -117,6 +237,14 @@ impl RecordingPlatform {
 impl Platform for RecordingPlatform {
     fn paths(&self) -> &BackendPaths {
         &self.paths
+    }
+    fn tune_config(&self, engine: CoreEngine, config: &mut serde_json::Value) {
+        if self.inject_clash_api.load(Ordering::SeqCst) && engine == CoreEngine::SingBox {
+            config["experimental"]["clash_api"] = serde_json::json!({
+                "external_controller": "127.0.0.1:9999",
+                "secret": "injected-bytes",
+            });
+        }
     }
     fn host_traits(&self) -> HostTraits {
         HostTraits {
@@ -139,6 +267,12 @@ impl Platform for RecordingPlatform {
         Ok(())
     }
     async fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.fail_run_sync_dir.load(Ordering::SeqCst) && dir == self.paths.run_dir {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "runtime directory sync failed",
+            ));
+        }
         if self.fail_sync_dir.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -161,16 +295,32 @@ impl Platform for RecordingPlatform {
             self.entered.notify_one();
             self.release.notified().await;
         }
+        // A real core refuses to start without its config file; the fake
+        // holds the same line for the path the plan named.
+        let canonical = match plan.engine {
+            CoreEngine::SingBox => &self.paths.singbox_config,
+            CoreEngine::Xray => &self.paths.xray_config,
+        };
+        let cfg_path = plan.launch_config.as_deref().unwrap_or(canonical);
+        if !crate::fs::exists(self, cfg_path).await {
+            return Err(anyhow::anyhow!("config missing: {}", cfg_path.display()));
+        }
         self.running.store(true, Ordering::SeqCst);
+        self.spawn_control_fake(plan).await;
         Ok(())
     }
     async fn stop_data_path(&self, opts: StopDataPath) -> anyhow::Result<()> {
+        for handle in self.control_handles.lock().unwrap().drain(..) {
+            handle.abort();
+        }
         self.log(&format!("stop:keep={}", opts.keep_service_state));
         if self.hold_stop.load(Ordering::SeqCst) {
             self.stop_entered.notify_one();
             self.stop_release.notified().await;
         }
-        if self.fail_stop.load(Ordering::SeqCst) {
+        if self.fail_stop.load(Ordering::SeqCst)
+            || (self.fail_finalize_stop.load(Ordering::SeqCst) && !opts.keep_service_state)
+        {
             anyhow::bail!("stop failed");
         }
         self.running.store(false, Ordering::SeqCst);
@@ -1462,6 +1612,497 @@ async fn start_with_a_group_active_target_records_the_typed_root() {
         cfg.contains("group:pg1"),
         "the group config was written: {cfg}"
     );
+}
+
+#[tokio::test]
+async fn group_start_verifies_the_nonfirst_persisted_selection_live() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(running.control.is_some(), "the live control handle is kept");
+    // The canonical file stays the exact semantic document: no api surface,
+    // no control port, ever.
+    let canonical = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
+    let canonical: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+    assert!(canonical.get("api").is_none());
+    assert!(
+        canonical["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|ib| ib["tag"] != "api"),
+        "the canonical semantic config has no control inbound"
+    );
+    // The core really started from the runtime launch file: the plan the
+    // platform was handed names it, and that file (not the canonical one)
+    // carries the api inbound.
+    let started = platform.started.lock().unwrap().clone().unwrap();
+    let runtime = started
+        .launch_config
+        .clone()
+        .expect("the start plan names the runtime launch config");
+    let runtime_cfg = read_text(&*platform, &runtime).await.unwrap();
+    assert!(
+        runtime_cfg.contains("\"tag\": \"api\"") || runtime_cfg.contains("\"tag\":\"api\""),
+        "the runtime launch file carries the api inbound: {runtime_cfg}"
+    );
+}
+
+#[tokio::test]
+async fn group_start_readback_failure_tears_the_core_down() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+
+    let result = svc.dispatch(Command::Start { profile_id: None }).await;
+    assert!(
+        result.is_err(),
+        "an unverified selection must fail the start"
+    );
+    assert!(
+        !platform.running.load(Ordering::SeqCst),
+        "the just-started core was torn down"
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
+    let calls = platform.calls.lock().unwrap();
+    assert!(
+        calls.iter().any(|c| c == "stop:keep=false"),
+        "teardown stopped the platform data path: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn group_start_without_a_control_endpoint_tears_the_core_down() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = None;
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+
+    let result = svc.dispatch(Command::Start { profile_id: None }).await;
+    assert!(result.is_err());
+    assert!(!platform.running.load(Ordering::SeqCst));
+    assert!(svc.running_config.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn changing_only_the_group_selection_never_sets_pending_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!pending_restart(&svc).await);
+    let running_before = svc.running_config.lock().unwrap().clone().unwrap();
+
+    // The persisted Manual selection flips to the other member; a no-op
+    // settings edit then forces the standard reconciliation pass. The
+    // semantic build is selection-independent, so nothing is owed.
+    let mut flipped = group_active_state();
+    flipped.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    assert!(
+        !pending_restart(&svc).await,
+        "a selection-only change must not restart"
+    );
+    let running_after = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(
+            running_before.control.as_ref().unwrap(),
+            running_after.control.as_ref().unwrap()
+        ),
+        "the running core and its control session were never replaced"
+    );
+}
+
+#[tokio::test]
+async fn singbox_group_start_materializes_a_secret_loopback_clash_api() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].engine = CoreEngine::SingBox;
+    state.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert!(running.control.is_some());
+    assert!(
+        running
+            .config
+            .config
+            .get("experimental")
+            .is_none_or(|e| { e.get("clash_api").is_none() }),
+        "the semantic baseline carries no clash api"
+    );
+    // The canonical file stays semantic; the runtime launch file carries
+    // the materialized surface and the start was served from it.
+    let canonical = read_text(&*platform, &platform.paths.singbox_config)
+        .await
+        .unwrap();
+    let canonical: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+    assert!(
+        canonical
+            .get("experimental")
+            .and_then(|e| e.get("clash_api"))
+            .is_none(),
+        "the canonical semantic config has no clash api"
+    );
+    let started = platform.started.lock().unwrap().clone().unwrap();
+    let runtime = started
+        .launch_config
+        .clone()
+        .expect("the start plan names the runtime launch config");
+    let cfg = read_text(&*platform, &runtime).await.unwrap();
+    let launched: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+    let clash_api = &launched["experimental"]["clash_api"];
+    let controller = clash_api["external_controller"].as_str().unwrap();
+    assert!(controller.starts_with("127.0.0.1:"), "{controller}");
+    let secret = clash_api["secret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+    // The runtime file is owner-only: the secret never sits in a
+    // world-readable config.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "runtime launch config is 0600");
+    }
+    assert!(
+        !format!("{:?}", running.control.as_ref().unwrap()).contains(secret),
+        "the control handle never prints its secret"
+    );
+    // The control port dodges the semantic listeners too.
+    let control_port: u16 = controller
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap();
+    assert_ne!(control_port, started.ports.socks);
+    assert_ne!(control_port, started.ports.http);
+    assert_ne!(control_port, started.ports.force);
+}
+
+#[tokio::test]
+async fn a_failed_proof_leaves_the_canonical_config_semantic_and_runtime_removed() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+
+    let result = svc.dispatch(Command::Start { profile_id: None }).await;
+    assert!(result.is_err());
+    // The canonical document never carried the control surface, during the
+    // failed start or after it, and the runtime file is gone.
+    let canonical = read_text(&*platform, &platform.paths.xray_config)
+        .await
+        .unwrap();
+    let canonical: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+    assert!(canonical.get("api").is_none());
+    assert!(
+        !canonical.to_string().contains("dokodemo-door"),
+        "the canonical semantic config never carries the api inbound"
+    );
+    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
+        assert!(
+            !crate::fs::exists(&*platform, platform.paths.runtime_config(engine)).await,
+            "the runtime launch config was removed"
+        );
+    }
+    assert!(!platform.running.load(Ordering::SeqCst));
+    assert!(svc.running_config.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn status_stays_connecting_from_inside_the_platform_start() {
+    let (platform, _d) = RecordingPlatform::new();
+    // Connectivity check off: absent the gate, a running core would be
+    // promoted straight to Connected.
+    let mut state = group_active_state();
+    state.settings.connectivity_check = false;
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    platform.hold_start.store(true, Ordering::SeqCst);
+
+    let handle = tokio::spawn({
+        let svc = svc.clone();
+        async move {
+            let _ = svc.dispatch(Command::Start { profile_id: None }).await;
+        }
+    });
+    // Parked inside the platform start — the desktop platform already
+    // records Connecting from in there. The gate must already be shut.
+    platform.entered.notified().await;
+    assert!(
+        svc.startup_proof_pending.load(Ordering::SeqCst),
+        "the gate is raised before the platform start is awaited"
+    );
+    platform.running.store(true, Ordering::SeqCst);
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.service.state,
+        kasumi_core::contract::RunState::Connecting,
+        "no Connected promotion from inside the platform start"
+    );
+
+    platform.release.notify_one();
+    handle.await.unwrap();
+    assert!(
+        !svc.startup_proof_pending.load(Ordering::SeqCst),
+        "the gate released after the successful proof"
+    );
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.service.state,
+        kasumi_core::contract::RunState::Connected,
+        "once the proof ends, the normal rules apply"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_runtime_sync_unlinks_the_published_launch_config() {
+    let (platform, _d) = RecordingPlatform::new();
+    platform.fail_run_sync_dir.store(true, Ordering::SeqCst);
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let err = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("writing the runtime launch config failed"),
+        "{err:?}"
+    );
+    // The rename already published the file when its directory sync
+    // failed; it is unlinked before the error surfaces, so no secret
+    // waits on disk for a later cleanup event.
+    assert!(
+        !crate::fs::exists(&*platform, platform.paths.runtime_config(CoreEngine::Xray)).await,
+        "the published runtime config was unlinked on the sync failure"
+    );
+}
+#[tokio::test]
+async fn runtime_launch_config_is_removed_on_stop_and_on_replacement() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let runtime = platform.paths.runtime_config(CoreEngine::Xray);
+    assert!(
+        crate::fs::exists(&*platform, &runtime).await,
+        "the runtime launch file exists while the group run lives"
+    );
+
+    // Replacement by a group-less start: the previous run's runtime file
+    // is gone and the new run never writes one.
+    svc.dispatch(Command::Start {
+        profile_id: Some("a".into()),
+    })
+    .await
+    .unwrap();
+    assert!(
+        !crate::fs::exists(&*platform, &runtime).await,
+        "replacement removed the previous runtime launch config"
+    );
+
+    // A fresh group start writes it again (owner-only from creation,
+    // also across the replace); an explicit stop removes it.
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(crate::fs::exists(&*platform, &runtime).await);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the replaced runtime launch config is still owner-only"
+        );
+    }
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(
+        !crate::fs::exists(&*platform, &runtime).await,
+        "stop removed the runtime launch config"
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_measured_before_the_proof_is_discarded() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // A verdict that landed while the core served its default member.
+    *svc.connectivity.lock().unwrap() = crate::service::status::ProbeVerdict {
+        profile_id: None,
+        connectivity: crate::service::status::Connectivity::Reachable {
+            latency_ms: 12,
+            checked_at_ms: 1,
+        },
+    };
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let verdict = svc.connectivity.lock().unwrap().clone();
+    assert!(
+        matches!(
+            verdict.connectivity,
+            crate::service::status::Connectivity::Unknown
+        ),
+        "the pre-proof verdict must not be attributed to the persisted member"
+    );
+}
+
+#[tokio::test]
+async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
+    platform.fail_finalize_stop.store(true, Ordering::SeqCst);
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+
+    let err = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("verification failed"),
+        "the proof failure is reported: {err:?}"
+    );
+    assert!(
+        err.message.contains("tearing the core down also failed"),
+        "the teardown failure is reported alongside, not swallowed: {err:?}"
+    );
+    assert!(
+        platform.running.load(Ordering::SeqCst),
+        "the core whose teardown failed is still running and is not claimed stopped"
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
+    assert!(
+        svc.startup_proof_pending.load(Ordering::SeqCst),
+        "hold_closed: the proof gate stays shut after the failed teardown"
+    );
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.service.state,
+        kasumi_core::contract::RunState::Connecting,
+        "status does not promote the still-running unverified core"
+    );
+
+    // The watchdog reaps the still-running unverified core; its teardown
+    // failing must not release the gate: `note_data_path_stopped` drops
+    // the baseline record, but a failed stop is not a confirmed shutdown.
+    platform.core_dead.store(true, Ordering::SeqCst);
+    let sample = watchdog_sample(&svc).await;
+    assert!(svc.reap_dead_data_path(&sample).await);
+    assert!(
+        svc.startup_proof_pending.load(Ordering::SeqCst),
+        "a failed watchdog teardown leaves the gate shut"
+    );
+
+    // A later confirmed stop is the cleanup that releases the gate.
+    platform.fail_finalize_stop.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Stop).await.unwrap();
+    assert!(
+        !svc.startup_proof_pending.load(Ordering::SeqCst),
+        "the confirmed stop released the held-closed gate"
+    );
+}
+
+#[tokio::test]
+async fn materialization_failure_preserves_the_judged_retry_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    platform.inject_clash_api.store(true, Ordering::SeqCst);
+    let mut state = group_active_state();
+    state.proxy_groups[0].engine = CoreEngine::SingBox;
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // A judged record on file, as a subscription refresh would leave it.
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        3,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    let record_path = platform.paths.judged_refresh_record();
+
+    let err = svc
+        .dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("clash_api"), "{err:?}");
+    assert!(
+        crate::fs::exists(&*platform, &record_path).await,
+        "materialization ran before invalidation, so the retry record survives"
+    );
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start:")),
+        "no core was started over the preserved record"
+    );
+}
+
+#[tokio::test]
+async fn boot_removes_stale_runtime_launch_configs() {
+    let (platform, _d) = RecordingPlatform::new();
+    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
+        let path = platform.paths.runtime_config(engine);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await.unwrap();
+        }
+        tokio::fs::write(&path, b"{}").await.unwrap();
+        assert!(crate::fs::exists(&*platform, &path).await);
+    }
+    let _svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    for engine in [CoreEngine::SingBox, CoreEngine::Xray] {
+        assert!(
+            !crate::fs::exists(&*platform, platform.paths.runtime_config(engine)).await,
+            "a stale runtime launch config does not survive boot"
+        );
+    }
 }
 
 #[tokio::test]

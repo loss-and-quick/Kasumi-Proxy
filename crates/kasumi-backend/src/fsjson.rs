@@ -60,6 +60,210 @@ pub mod os {
     where
         F: FnOnce() -> std::io::Result<()>,
     {
+        stage_bytes_atomic_mode(path, data, inject_write_err, false).await
+    }
+
+    /// [`stage_bytes_atomic_with`] with the temp file created owner-only
+    /// (mode 0600 where the platform supports it): the bytes are secret
+    /// from the first write, not just after a later chmod.
+    pub(crate) async fn stage_bytes_atomic_with_owner_only<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<PathBuf>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        stage_bytes_atomic_mode(path, data, inject_write_err, true).await
+    }
+
+    /// The current process token's user SID as a string (`S-1-5-...`).
+    /// Fails closed: an owner-only file whose owner cannot be named is
+    /// not created at all, rather than created under a group alias.
+    #[cfg(windows)]
+    pub(crate) fn current_user_sid_string() -> std::io::Result<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{TOKEN_QUERY, TOKEN_USER, TokenUser};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows_sys::core::PWSTR;
+
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut needed: u32 = 0;
+            // Sizing call: fails with ERROR_INSUFFICIENT_BUFFER by design.
+            let _ = windows_sys::Win32::Security::GetTokenInformation(
+                token,
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if needed == 0 {
+                CloseHandle(token);
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            let ok = windows_sys::Win32::Security::GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            let mut sid_string: PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_string) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *sid_string.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_string, len);
+            let text = String::from_utf16_lossy(slice);
+            windows_sys::Win32::Foundation::LocalFree(sid_string as *mut std::ffi::c_void);
+            Ok(text)
+        }
+    }
+
+    /// A protected-DACL security descriptor for owner-only file creation:
+    /// SYSTEM and Administrators full, the creating user (by SID) full,
+    /// and nothing inherited from a shared or portable parent directory.
+    /// Holds the `LocalAlloc`'d descriptor for its lifetime.
+    #[cfg(windows)]
+    struct FileSecurity {
+        descriptor: *mut std::ffi::c_void,
+        attrs: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+    }
+
+    #[cfg(windows)]
+    impl FileSecurity {
+        fn new() -> std::io::Result<Self> {
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+            // The creating user's own SID, never a well-known group alias:
+            // `IU` would admit every interactive logon on the machine, and
+            // SY/BA alone would shut the standard-user GUI out of its own
+            // launch config. SYSTEM (the privileged helper's identity)
+            // keeps full access either way.
+            let sid = current_user_sid_string()?;
+            let sddl_text = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+            let mut sddl: Vec<u16> = sddl_text.encode_utf16().collect();
+            sddl.push(0);
+            let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self {
+                descriptor,
+                attrs: SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: descriptor,
+                    bInheritHandle: 0,
+                },
+            })
+        }
+
+        fn attrs_ptr(&self) -> *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            &self.attrs
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for FileSecurity {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
+        }
+    }
+
+    /// Create the staging temp file. Owner-only creation is enforced at
+    /// open time on every platform: Unix mode 0600, a protected Windows
+    /// DACL in the create call itself — never a post-hoc chmod.
+    async fn create_staged_file(tmp: &Path, owner_only: bool) -> std::io::Result<tokio::fs::File> {
+        #[cfg(windows)]
+        {
+            // std's OpenOptions cannot carry security attributes, so the
+            // create goes through CreateFileW directly (the same shape the
+            // desktop privhelper's file opens use): the protected DACL is
+            // on the file from the first byte.
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+            };
+            let security = if owner_only {
+                Some(FileSecurity::new()?)
+            } else {
+                None
+            };
+            let wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    security
+                        .as_ref()
+                        .map_or(std::ptr::null(), |security| security.attrs_ptr()),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: a valid, owned handle from a successful create.
+            let std_file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+            Ok(tokio::fs::File::from_std(std_file))
+        }
+        #[cfg(unix)]
+        {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            if owner_only {
+                options.mode(0o600);
+            }
+            return options.open(tmp).await;
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = owner_only;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            return options.open(tmp).await;
+        }
+    }
+
+    async fn stage_bytes_atomic_mode<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+        owner_only: bool,
+    ) -> std::io::Result<PathBuf>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
         if path.file_name().is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -68,12 +272,7 @@ pub mod os {
         }
         let tmp = temp_sibling(path);
         let write_res: std::io::Result<()> = async {
-            let mut file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .await
-            {
+            let mut file = match create_staged_file(&tmp, owner_only).await {
                 Ok(f) => f,
                 Err(e) => {
                     inject_write_err()?;
@@ -120,6 +319,27 @@ pub mod os {
 
     pub(crate) async fn write_bytes_atomic_stage(path: &Path, data: &[u8]) -> std::io::Result<()> {
         write_bytes_atomic_stage_with(path, data, || Ok(())).await
+    }
+
+    /// [`write_bytes_atomic_stage`] with the temp file created owner-only:
+    /// secret bytes never sit in a umask-default temp file.
+    pub(crate) async fn write_bytes_atomic_stage_owner_only(
+        path: &Path,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        write_bytes_atomic_stage_with_owner_only(path, data, || Ok(())).await
+    }
+
+    pub(crate) async fn write_bytes_atomic_stage_with_owner_only<F>(
+        path: &Path,
+        data: &[u8],
+        inject_write_err: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        let tmp = stage_bytes_atomic_with_owner_only(path, data, inject_write_err).await?;
+        commit_staged_file(&tmp, path).await
     }
 
     /// Atomic write of raw bytes (temp sibling, flush + `sync_all`, rename, `sync_dir`).
@@ -523,6 +743,105 @@ mod tests {
 
     use super::*;
     use crate::testutil::TestPlatform;
+
+    /// On Windows the owner-only temp file is created under a protected
+    /// DACL (SYSTEM + Administrators + interactive user, nothing inherited
+    /// from a shared parent): the creating process can read it back, and
+    /// the published descriptor string admits no Everyone/Authenticated
+    /// Users ACE that a shared or portable directory could widen it with.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn owner_only_file_has_a_protected_windows_dacl() {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::core::PWSTR;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.json");
+        os::write_bytes_atomic_stage_owner_only(&path, b"secret-bytes")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"secret-bytes",
+            "the creating identity can read its owner-only file back"
+        );
+
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(rc, 0, "GetNamedSecurityInfoW failed: {rc}");
+        let mut sddl: PWSTR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok, 0,
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed"
+        );
+        let mut len = 0;
+        while unsafe { *sddl.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(sddl, len) };
+        let text = String::from_utf16_lossy(slice);
+        unsafe { LocalFree(descriptor) };
+        unsafe { LocalFree(sddl as *mut std::ffi::c_void) };
+
+        assert!(text.contains(";;;SY"), "SYSTEM admitted: {text}");
+        assert!(text.contains(";;;BA"), "Administrators admitted: {text}");
+        // The creating user's ACE is built from its numeric SID. SDDL
+        // renders the built-in local Administrator account (RID 500) by
+        // its `LA` alias instead of the number, so the alias is accepted
+        // only for that account — never as a substitute for a missing
+        // creator ACE. The read-back above already proved the creator
+        // can open the file.
+        let sid = os::current_user_sid_string().unwrap();
+        let creator_by_number = text.contains(&sid);
+        let creator_by_alias = sid.ends_with("-500") && text.contains(";;;LA");
+        assert!(
+            creator_by_number || creator_by_alias,
+            "the creating user's own SID ({sid}) has an ACE: {text}"
+        );
+        assert!(
+            !text.contains(";;;IU"),
+            "no interactive-user group ACE (that is every logon): {text}"
+        );
+        assert!(
+            !text.contains(";;;WD"),
+            "no Everyone ACE on a shared/portable dir: {text}"
+        );
+        assert!(
+            !text.contains(";;;AU"),
+            "no Authenticated Users ACE: {text}"
+        );
+        assert!(
+            text.contains("P") || !text.contains("AI"),
+            "the DACL is protected (no inherited ACEs): {text}"
+        );
+    }
 
     #[test]
     fn a_serde_value_is_redacted_and_a_field_name_is_not() {

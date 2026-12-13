@@ -1,0 +1,46 @@
+// Vendored excerpt of the Xray-core routing command API, pinned to the core
+// version in scripts/binary-versions.sh (v26.11.9 at the time of vendoring).
+// Source: app/router/command/command.proto in XTLS/Xray-core. Only the
+// balancer messages and RPCs the startup selection proof uses are kept;
+// field numbers are normative — the hand-written wire codec in
+// group_control.rs encodes and decodes against exactly these numbers, and
+// protoc is not part of the build toolchain (Android cross-builds included),
+// so no code is generated from this file at build time.
+
+syntax = "proto3";
+
+package xray.app.router.command;
+
+message PrincipleTargetInfo {
+  repeated string tag = 1;
+}
+
+message OverrideInfo {
+  string target = 2;
+}
+
+message BalancerMsg {
+  OverrideInfo override = 5;
+  PrincipleTargetInfo principle_target = 6;
+}
+
+message GetBalancerInfoRequest {
+  string tag = 1;
+}
+
+message GetBalancerInfoResponse {
+  BalancerMsg balancer = 1;
+}
+
+message OverrideBalancerTargetRequest {
+  string balancerTag = 1;
+  string target = 2;
+}
+
+message OverrideBalancerTargetResponse {}
+
+service RoutingService {
+  rpc GetBalancerInfo(GetBalancerInfoRequest) returns (GetBalancerInfoResponse) {}
+  rpc OverrideBalancerTarget(OverrideBalancerTargetRequest)
+      returns (OverrideBalancerTargetResponse) {}
+}
