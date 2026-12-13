@@ -807,20 +807,69 @@ mod tests {
         }
         let slice = unsafe { std::slice::from_raw_parts(sddl, len) };
         let text = String::from_utf16_lossy(slice);
+
+        // The creator ACE is verified on the parsed ACE trustee SIDs, in
+        // numeric form — never on the SDDL rendering, whose aliases do not
+        // mean what they look like (`LA` is the built-in local
+        // Administrator, not this logon user, so a text fallback to it
+        // would accept a descriptor with no creator ACE at all).
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, GetAce, GetSecurityDescriptorDacl,
+        };
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut present: i32 = 0;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, std::ptr::null_mut())
+        };
+        assert_ne!(ok, 0, "GetSecurityDescriptorDacl failed");
+        assert_ne!(present, 0, "the descriptor carries a DACL");
+        assert!(!dacl.is_null(), "the DACL pointer is present");
+        let ace_count = unsafe { (*dacl).AceCount };
+        let mut ace_sids: Vec<String> = Vec::new();
+        for index in 0..u32::from(ace_count) {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            assert_ne!(
+                unsafe { GetAce(dacl, index, &mut ace) },
+                0,
+                "GetAce {index} failed"
+            );
+            // Only ACCESS_ALLOWED ACEs (type 0) carry a trustee SID at the
+            // ACCESS_ALLOWED_ACE offset; anything else is not an admission.
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            if header.AceType != 0 {
+                continue;
+            }
+            let sid_ptr = unsafe {
+                (ace as *const u8).add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                    as *const std::ffi::c_void
+            };
+            let mut sid_string: windows_sys::core::PWSTR = std::ptr::null_mut();
+            assert_ne!(
+                unsafe { ConvertSidToStringSidW(sid_ptr, &mut sid_string) },
+                0,
+                "ConvertSidToStringSidW failed"
+            );
+            let mut len = 0usize;
+            while unsafe { *sid_string.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(sid_string, len) };
+            ace_sids.push(String::from_utf16_lossy(slice));
+            unsafe { LocalFree(sid_string as *mut std::ffi::c_void) };
+        }
+        // The descriptor stays alive until the ACE walk above is done.
         unsafe { LocalFree(descriptor) };
         unsafe { LocalFree(sddl as *mut std::ffi::c_void) };
 
         assert!(text.contains(";;;SY"), "SYSTEM admitted: {text}");
         assert!(text.contains(";;;BA"), "Administrators admitted: {text}");
-        // The creating user's ACE is built from its numeric SID; Windows
-        // may render that same ACE by the `LA` (logon user) alias instead
-        // of the number. Either rendering names only the creator/logon,
-        // never every interactive user — and the read-back above already
-        // proved the creator can open the file.
+        // The read-back above already proved the creator can open the file;
+        // here the parsed trustee SIDs must name it exactly.
         let sid = os::current_user_sid_string().unwrap();
         assert!(
-            text.contains(&sid) || text.contains(";;;LA"),
-            "the creating user's own SID ({sid}) has an ACE: {text}"
+            ace_sids.iter().any(|ace_sid| ace_sid == &sid),
+            "the creating user's own SID ({sid}) has an ACE: {ace_sids:?} (rendered: {text})"
         );
         assert!(
             !text.contains(";;;IU"),
