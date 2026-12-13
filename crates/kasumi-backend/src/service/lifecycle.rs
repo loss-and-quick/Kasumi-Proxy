@@ -1602,6 +1602,12 @@ impl Service {
     ) -> bool {
         let _switch = self.member_switch_lock.lock().await;
         let mut attempt_state = state.clone();
+        // The member key the explicit selection asked for: the retry stays
+        // tied to it across revision adoptions below and is consumed only
+        // when an attempt for that group actually executes.
+        let explicit_key = explicit_group
+            .as_ref()
+            .and_then(|g| group_desired_key(state, g));
         let mut changed = false;
         let mut iterations = 0usize;
         let mut first_pass = true;
@@ -1626,7 +1632,11 @@ impl Service {
                         if saved.revision != revision {
                             revision = saved.revision;
                             attempt_state = saved.state;
-                            explicit_group = None;
+                            if explicit_group.as_deref().is_some_and(|g| {
+                                group_desired_key(&attempt_state, g) != explicit_key
+                            }) {
+                                explicit_group = None;
+                            }
                             plans = Vec::new();
                             first_pass = true;
                         }
@@ -1710,6 +1720,11 @@ impl Service {
                 });
                 outcomes.push((plan.clone(), outcome));
             }
+            if let Some(g) = &explicit_group
+                && outcomes.iter().any(|(plan, _)| &plan.group_id == g)
+            {
+                explicit_group = None;
+            }
             #[cfg(test)]
             self.pause_before_member_publish(revision).await;
             // Atomic validation + publication under `state_write`: no
@@ -1745,6 +1760,12 @@ impl Service {
                                 Some(tag) => entry.key_for_tag(tag).map(str::to_string),
                                 None => None,
                             };
+                            let saved_desire = match &snapshot {
+                                Ok(Some(saved)) => {
+                                    group_desired_key(&saved.state, &plan.group_id).map(Some)
+                                }
+                                _ => None,
+                            };
                             if current {
                                 entry.effective_known = outcome.effective_known && key.is_some();
                                 entry.effective_member_key =
@@ -1766,19 +1787,6 @@ impl Service {
                                 // error. When the desire has since changed,
                                 // the old error belongs to the old decision
                                 // and is dropped.
-                                let saved_desire = match &snapshot {
-                                    Ok(Some(saved)) => saved
-                                        .state
-                                        .proxy_groups
-                                        .iter()
-                                        .find(|g| g.id == plan.group_id)
-                                        .map(|g| {
-                                            g.selected_member_key.clone().or_else(|| {
-                                                g.members.first().map(|m| m.key.clone())
-                                            })
-                                        }),
-                                    _ => None,
-                                };
                                 let effective_key = key.clone();
                                 entry.effective_member_key = key;
                                 entry.effective_known = true;
@@ -1806,15 +1814,25 @@ impl Service {
                             } else {
                                 // Superseded with no verified outcome: the
                                 // remote may already apply this attempt's
-                                // member, so claim nothing — unknown until
-                                // the newest desire is converged.
+                                // member, so claim nothing — effective stays
+                                // unknown. The attempt counts as published
+                                // for this desire (`last_attempted` advances):
+                                // an unchanged newer desire must not replay
+                                // the unverifiable switch in this same pass,
+                                // and an unreadable validation snapshot must
+                                // not masquerade as supersession. Only a
+                                // confirmed newer revision whose desire
+                                // actually changed marks the entry
+                                // superseded for the convergence below; the
+                                // failure reason is retained either way.
+                                let confirmed_newer = matches!(&snapshot, Ok(Some(saved)) if saved.revision > revision);
+                                let desire_changed = matches!(&saved_desire, Some(Some(d)) if *d != plan.desired_member_key);
                                 entry.effective_member_key = None;
                                 entry.effective_known = false;
-                                entry.error = Some(
-                                    "live member switch superseded by a newer committed selection"
-                                        .into(),
-                                );
-                                entry.superseded = true;
+                                entry.last_attempted_member_key =
+                                    Some(plan.desired_member_key.clone());
+                                entry.error = outcome.error.clone();
+                                entry.superseded = confirmed_newer && desire_changed;
                             }
                             entry.revision = revision;
                             published_any = true;
@@ -1833,9 +1851,10 @@ impl Service {
             }
             // Superseded: converge to the newest desire in this same
             // serialized pass (the queued reconciliation for that revision
-            // will find it already converged). The adopted attempt carries
-            // no explicit group — supersession alone never retries a
-            // desire that already failed a published attempt.
+            // will find it already converged). An explicit retry survives
+            // only while the newest desire is still the requested member
+            // (checked below); supersession alone never retries a desire
+            // that already failed a published attempt.
             if iterations >= 16 {
                 return changed;
             }
@@ -1847,11 +1866,16 @@ impl Service {
                 None => {
                     // The validation read itself failed or the document
                     // vanished: loop back and replan from the attempt
-                    // state; the superseded flag just published lets the
-                    // gate converge it exactly once.
+                    // state; `last_attempted` just published keeps the
+                    // gate from replaying the unverifiable attempt.
                 }
             }
-            explicit_group = None;
+            if explicit_group
+                .as_deref()
+                .is_some_and(|g| group_desired_key(&attempt_state, g) != explicit_key)
+            {
+                explicit_group = None;
+            }
             plans = Vec::new();
         }
     }
