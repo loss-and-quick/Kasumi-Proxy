@@ -152,6 +152,9 @@ impl Server {
                     message: e.to_string(),
                 },
             },
+            PrivRequest::RunningRoot => PrivReply::RunningRoot {
+                root: self.platform.running_root().await,
+            },
             PrivRequest::ProxyStatus => match self.platform.proxy_status().await {
                 Ok(p) => PrivReply::Proxy {
                     running: p.running,

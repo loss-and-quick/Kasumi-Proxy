@@ -27,7 +27,7 @@ use kasumi_core::enums::CoreEngine;
 /// request or reply changes in a way the other side can't read, so a helper left
 /// over from another build is refused at the handshake instead of failing later on
 /// a request it doesn't know.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Wire envelope for a request sent from the GUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +75,10 @@ pub enum PrivRequest {
     StopDataPath { keep_service_state: bool },
     /// Current data-path status (liveness + byte counters).
     ServiceState,
+    /// The typed root the recorded data path was started with (a profile,
+    /// or a proxy group — which names no profile). The record lives on the
+    /// helper side; a GUI that did not start the core reads its root here.
+    RunningRoot,
     /// Whether a core is live and the SOCKS port to reach it on.
     ProxyStatus,
     /// Whether every data-path process is still alive (drives the watchdog).
@@ -139,6 +143,11 @@ pub enum PrivReply {
     },
     Healthy {
         healthy: Option<bool>,
+    },
+    /// The recorded data path's typed root; absent when the record predates
+    /// the projection or names nothing.
+    RunningRoot {
+        root: Option<kasumi_core::proxy_group::ActiveTarget>,
     },
     /// The handle of a freshly spawned test core (to pass back to `KillTestCore`).
     TestCoreSpawned {
@@ -312,6 +321,7 @@ mod tests {
                 keep_service_state: true,
             },
             PrivRequest::ServiceState,
+            PrivRequest::RunningRoot,
             PrivRequest::ProxyStatus,
             PrivRequest::DataPathHealthy,
             PrivRequest::SpawnTestCore {
@@ -367,6 +377,10 @@ mod tests {
             PrivReply::Healthy {
                 healthy: Some(false),
             },
+            PrivReply::RunningRoot {
+                root: Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")),
+            },
+            PrivReply::RunningRoot { root: None },
             PrivReply::TestCoreSpawned { handle: 7 },
             PrivReply::Latency { ms: Some(12) },
             PrivReply::Latency { ms: None },

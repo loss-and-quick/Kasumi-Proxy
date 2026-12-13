@@ -241,6 +241,20 @@ impl Platform for RemotePlatform {
         }
     }
 
+    // The recorded root lives on the helper side with the rest of the
+    // data-path state: a GUI that did not start the core learns what it
+    // dials (a proxy group included) from the helper, never from a local
+    // record it cannot read. Any helper failure reads as unknown.
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        match self
+            .call_with_policy(PrivRequest::RunningRoot, ReconnectPolicy::WithoutElevation)
+            .await
+        {
+            Ok(PrivReply::RunningRoot { root }) => root,
+            _ => None,
+        }
+    }
+
     async fn capabilities(&self) -> anyhow::Result<PlatformCapabilities> {
         // Unprivileged: running `<core> version` and checking /dev/net/tun need no
         // root, so answer locally and skip a socket round-trip on this hot path.
@@ -570,6 +584,47 @@ mod tests {
         );
         assert!(!remote.device_facts().await.os.is_empty());
         assert_eq!(remote.machine_id().await, remote.local.machine_id().await);
+    }
+
+    /// The typed running root is the helper's to answer: a GUI that did not
+    /// start the core reads it over the wire (a proxy-group root included),
+    /// never from a local default that would read as "no group running".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_root_comes_from_the_helper() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        use super::super::proto::{WireReply, WireRequest};
+
+        let (_dir, listener, remote) = remote().await;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let wire: WireRequest = serde_json::from_str(&line).unwrap();
+                let reply = match wire.req {
+                    PrivRequest::RunningRoot => PrivReply::RunningRoot {
+                        root: Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")),
+                    },
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let mut buf = serde_json::to_vec(&WireReply {
+                    id: Some(wire.id),
+                    reply,
+                })
+                .unwrap();
+                buf.push(b'\n');
+                if write.write_all(&buf).await.is_err() {
+                    break;
+                }
+                let _ = write.flush().await;
+            }
+        });
+        assert_eq!(
+            remote.running_root().await,
+            Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"))
+        );
     }
 
     /// The probe fails closed on Unix when the helper connection fails, rather
