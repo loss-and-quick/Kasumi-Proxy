@@ -176,6 +176,11 @@ pub struct Service {
     /// files were deleted: the surviving run's coordinates, used to verify
     /// endpoint loss before any orphan reinstall.
     orphan_control_addrs: std::sync::Mutex<Vec<(kasumi_core::enums::CoreEngine, String)>>,
+    /// Consecutive refused probes of the orphaned core's control endpoint:
+    /// orphan reinstalls wait for the same dead-poll streak the owned
+    /// session path requires, so one transient refusal never restarts a
+    /// surviving core. Reset on any listening/inconclusive probe.
+    orphan_dead_streak: std::sync::Mutex<u32>,
     /// Why clearing the durable user-stop marker failed at the last start,
     /// when it did. Tracked apart from the judged-record invalidation
     /// error: a surviving marker suppresses automatic recovery, so its
@@ -323,6 +328,7 @@ impl Service {
             judged_recovery_error: StdMutex::new(None),
             judged_invalidation_error: StdMutex::new(None),
             orphan_control_addrs: std::sync::Mutex::new(orphan_control_addrs),
+            orphan_dead_streak: std::sync::Mutex::new(0),
             user_stop_marker_error: StdMutex::new(None),
             refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),

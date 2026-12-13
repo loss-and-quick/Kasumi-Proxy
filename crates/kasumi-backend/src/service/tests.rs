@@ -7129,8 +7129,17 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
     )
     .unwrap();
     // A fresh process captures the coordinates at construction (before
-    // its lifetime cleanup deletes the runtime file), then recovers.
+    // its lifetime cleanup deletes the runtime file). Recovery still
+    // requires the full dead-poll streak: one or two refusals restart
+    // nothing.
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} of 3 restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
     assert!(
         svc.recover_orphaned_group_session().await,
         "the orphaned group session is recovered once via its judged record"

@@ -107,6 +107,18 @@ impl From<ProbeVerdict> for ConnectionProbe {
 /// The control endpoint address ("host:port") a materialized runtime launch
 /// config declares for `engine`, without its secret: sing-box's clash_api
 /// controller or xray's `api` inbound. `None` when the config declares none.
+/// One probe outcome for an orphaned core's control endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrphanEndpointProbe {
+    /// The recorded endpoint refused the connection.
+    Refused,
+    /// Something is listening at the recorded endpoint.
+    Alive,
+    /// Coordinates unavailable or the probe timed out/errored otherwise:
+    /// loss is unverified either way.
+    Inconclusive,
+}
+
 pub(super) fn runtime_endpoint_addr(
     engine: kasumi_core::enums::CoreEngine,
     cfg: &serde_json::Value,
@@ -922,12 +934,11 @@ impl Service {
         root.is_group().then_some(root)
     }
 
-    /// Whether the orphaned core's recorded control endpoint verifiably
-    /// refuses connections. The coordinates come from the runtime launch
-    /// config the previous process materialized; without them (or on any
-    /// probe outcome other than a refused connect) loss is unverified and
-    /// the caller must leave the core alone.
-    async fn orphan_endpoint_verified_dead(&self, record: &crate::lifecycle::JudgedRecord) -> bool {
+    /// One probe of the orphaned core's recorded control endpoint.
+    async fn orphan_endpoint_probe(
+        &self,
+        record: &crate::lifecycle::JudgedRecord,
+    ) -> OrphanEndpointProbe {
         let engine = record.plan.engine;
         // Coordinates captured at construction (before the stale runtime
         // launch files were deleted) bind to this process's boot: they are
@@ -953,16 +964,20 @@ impl Service {
             }
         };
         let Some(addr) = addr else {
-            return false;
+            return OrphanEndpointProbe::Inconclusive;
         };
-        matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpStream::connect(&addr),
         )
+        .await
+        {
+            Ok(Ok(_stream)) => OrphanEndpointProbe::Alive,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                OrphanEndpointProbe::Refused
+            }
+            _ => OrphanEndpointProbe::Inconclusive,
+        }
     }
 
     pub(super) async fn recover_orphaned_group_session(&self) -> bool {
@@ -1011,16 +1026,34 @@ impl Service {
             }
         };
         // This process merely lacks a local control handle for the surviving
-        // core; that is not endpoint loss. Only a verified refusal against
-        // the recorded runtime endpoint may spend a reinstall on it —
-        // anything else (listener alive, coordinates gone, probe timeout)
-        // leaves the healthy core exactly as found.
-        if !self.orphan_endpoint_verified_dead(&record).await {
-            ks_debug!(
-                crate::targets::LIFECYCLE,
-                "orphaned group core endpoint could not be verified dead; leaving it running"
-            );
-            return false;
+        // core; that is not endpoint loss. Only a streak of refused probes
+        // against the recorded runtime endpoint (the same dead-poll bar the
+        // owned session path uses) may spend a reinstall on it — a live
+        // listener, missing coordinates, or an inconclusive probe leaves
+        // the healthy core exactly as found and resets the streak.
+        match self.orphan_endpoint_probe(&record).await {
+            OrphanEndpointProbe::Refused => {
+                let streak = {
+                    let mut streak = self.orphan_dead_streak.lock().unwrap();
+                    *streak = streak.saturating_add(1);
+                    *streak
+                };
+                if streak < GROUP_HEALTH_DEAD_POLLS {
+                    ks_debug!(
+                        crate::targets::LIFECYCLE,
+                        "orphaned group endpoint refused {streak} poll(s); awaiting confirmed loss before any reinstall"
+                    );
+                    return false;
+                }
+            }
+            OrphanEndpointProbe::Alive | OrphanEndpointProbe::Inconclusive => {
+                *self.orphan_dead_streak.lock().unwrap() = 0;
+                ks_debug!(
+                    crate::targets::LIFECYCLE,
+                    "orphaned group core endpoint could not be verified dead; leaving it running"
+                );
+                return false;
+            }
         }
         match self
             .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
