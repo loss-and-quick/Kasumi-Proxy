@@ -67,6 +67,10 @@ pub(super) struct RunningPath {
 #[derive(Debug, Clone)]
 pub(super) struct LiveGroupState {
     pub group_id: String,
+    /// The group's name at launch.
+    pub name: String,
+    /// Launch-time key -> profile resolution, in launch member order.
+    pub launch_members: Vec<(String, String)>,
     pub config_tag: String,
     /// Member key beside its config tag, launch-time resolution.
     pub members: Vec<(String, String)>,
@@ -98,6 +102,26 @@ pub(super) struct LiveGroupState {
     pub superseded: bool,
 }
 
+/// Whether a freshly compiled group diverged structurally from the launch
+/// projection: its name changed, or the key->profile mapping did (member
+/// keys re-attached to different profiles). Neither is visible in the
+/// semantic build — group names are not emitted and a selection-only edit
+/// leaves the build untouched — so without this check a rename+selection
+/// commit, or a key swap, would switch live and clear `pending_restart`.
+/// A selection-only edit keeps the name and mapping and stays live.
+fn group_structurally_diverged(
+    compiled: &kasumi_core::routing_plan::CompiledProxyGroup,
+    entry: &LiveGroupState,
+) -> bool {
+    compiled.name != entry.name
+        || compiled
+            .members
+            .iter()
+            .map(|member| (member.key.clone(), member.profile_id.clone()))
+            .collect::<Vec<_>>()
+            != entry.launch_members
+}
+
 impl LiveGroupState {
     /// The entry a successful startup proof publishes: desired and
     /// effective are the proven launch selection, known by construction.
@@ -111,6 +135,12 @@ impl LiveGroupState {
         });
         Self {
             group_id: group.group_id.clone(),
+            name: group.name.clone(),
+            launch_members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.profile_id.clone()))
+                .collect(),
             config_tag: group.config_tag.clone(),
             members: group
                 .members
@@ -1265,10 +1295,21 @@ impl Service {
         // desire still follows the committed selection so status never
         // reports a desire the saved state no longer holds.
         let live = effect != MutationEffect::SetPending(true);
+        let mut diverged = false;
         let (member_switches, member_state_changed) = if !running.groups.is_empty() {
             match kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root) {
                 Ok(Some(plan)) => {
-                    self.member_switch_plans(&plan, revision, explicit_group.as_deref(), live)
+                    diverged = running.groups.iter().any(|entry| {
+                        plan.groups
+                            .by_id(&entry.group_id)
+                            .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+                    });
+                    self.member_switch_plans(
+                        &plan,
+                        revision,
+                        explicit_group.as_deref(),
+                        live && !diverged,
+                    )
                 }
                 Ok(None) => (Vec::new(), false),
                 Err(e) => {
@@ -1281,6 +1322,14 @@ impl Service {
             }
         } else {
             (Vec::new(), false)
+        };
+        // A structural group divergence (rename or key->profile remap)
+        // keeps full restart semantics even when the semantic build is
+        // unchanged: pending restart, no live mode switch on top of it.
+        let effect = if diverged {
+            MutationEffect::SetPending(true)
+        } else {
+            effect
         };
         match effect {
             MutationEffect::LiveModeSwitch(mode) => {
@@ -1364,6 +1413,10 @@ impl Service {
                 // rather than switching a group the core no longer has.
                 continue;
             }
+            // Structural divergence is not live-switchable (see
+            // `group_structurally_diverged`): record the desire like the
+            // !live branch below, plan nothing.
+            let group_live = live && !group_structurally_diverged(compiled, entry);
             let Some(desired) = compiled.initial_member() else {
                 continue;
             };
@@ -1373,7 +1426,7 @@ impl Service {
                 entry.desired_member_key = Some(desired_key.clone());
                 changed = true;
             }
-            if !live {
+            if !group_live {
                 // Structural divergence: the desire above is recorded, but
                 // no switch is planned — the restart this state demands
                 // re-materializes the group and its proof applies the new
@@ -1467,6 +1520,13 @@ impl Service {
         }
         let plan = kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root)
             .ok()??;
+        if running.groups.iter().any(|entry| {
+            plan.groups
+                .by_id(&entry.group_id)
+                .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+        }) {
+            return None;
+        }
         Some(
             self.member_switch_plans(&plan, revision, explicit_group, true)
                 .0,

@@ -28,6 +28,10 @@ use crate::commands::{CommandError, err};
 #[serde(rename_all = "camelCase")]
 pub struct ManualGroupControl {
     pub group_id: String,
+    /// The group's display name at launch: part of the structural shape a
+    /// live switch may not cross (a rename keeps restart semantics).
+    #[serde(default)]
+    pub name: String,
     pub config_tag: String,
     pub desired_member_tag: String,
     pub member_tags: Vec<String>,
@@ -53,6 +57,10 @@ pub struct ManualGroupControl {
 pub struct ManualGroupMemberControl {
     pub key: String,
     pub tag: String,
+    /// The profile this member resolved to at launch. The key->profile
+    /// mapping is structural: live switching may not cross a change to it.
+    #[serde(default)]
+    pub profile_id: String,
 }
 
 /// The control clients of one running core, by engine. A live selection is
@@ -210,6 +218,7 @@ pub fn manual_control_groups(
                 Ok(ManualGroupMemberControl {
                     key: member.key.clone(),
                     tag,
+                    profile_id: member.profile_id.clone(),
                 })
             })
             .collect::<Result<Vec<_>, CommandError>>()?;
@@ -224,6 +233,7 @@ pub fn manual_control_groups(
             })?;
         groups.push(ManualGroupControl {
             group_id: group.id.clone(),
+            name: group.name.clone(),
             config_tag: group.tag.clone(),
             desired_member_tag: desired_member.tag.clone(),
             member_tags,
@@ -1967,6 +1977,7 @@ mod tests {
     fn one_group(tag: &str, desired: &str, members: &[&str]) -> Vec<ManualGroupControl> {
         vec![ManualGroupControl {
             group_id: "pg1".into(),
+            name: "pg1".into(),
             config_tag: tag.into(),
             desired_member_tag: desired.into(),
             member_tags: members.iter().map(|m| m.to_string()).collect(),
@@ -1977,6 +1988,7 @@ mod tests {
                 .map(|(index, tag)| ManualGroupMemberControl {
                     key: format!("k{index}"),
                     tag: (*tag).to_string(),
+                    profile_id: (*tag).to_string(),
                 })
                 .collect(),
         }]
