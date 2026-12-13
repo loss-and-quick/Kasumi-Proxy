@@ -190,6 +190,7 @@ fn status_with(state: RunState) -> ServiceStatus {
         latency_ms: None,
         latency_checked_at_ms: None,
         state_error: None,
+        proxy_groups: Vec::new(),
     }
 }
 

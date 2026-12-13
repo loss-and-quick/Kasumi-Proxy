@@ -76,6 +76,7 @@ let serviceState: ServiceStatus = {
   pendingRestart: false,
   latencyMs: null,
   tetherOffloadBypass: false,
+  proxyGroups: [],
 };
 
 /** Tail of the queue of state transitions waiting to run. */

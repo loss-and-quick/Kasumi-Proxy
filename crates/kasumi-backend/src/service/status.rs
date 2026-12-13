@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use kasumi_core::contract::{ConnectionProbe, FetchMode, PushFrame, RunState, ServiceStatus};
+use kasumi_core::contract::{
+    ConnectionProbe, FetchMode, ProxyGroupRuntimeStatus, PushFrame, RunState, ServiceStatus,
+};
+use kasumi_core::proxy_group::ProxyGroupMode;
 use kasumi_core::state::{DEFAULT_CONNECTIVITY_CHECK_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
 
 use crate::net::{BodyMode, FetchUrlOptions, PROBE_BODY_CAP, fetch_url};
@@ -220,7 +223,35 @@ impl Service {
             latency_ms,
             latency_checked_at_ms,
             state_error,
+            proxy_groups: self.proxy_group_statuses(),
         })
+    }
+
+    /// The running core's materialized Manual groups as the wire status
+    /// carries them: desired beside proven-effective, with the failure
+    /// that keeps them apart. Empty while nothing runs — a stopped group's
+    /// desire lives in saved state alone and nothing is effective.
+    pub(super) fn proxy_group_statuses(&self) -> Vec<ProxyGroupRuntimeStatus> {
+        let running = self.running_config.lock().unwrap();
+        let Some(running) = running.as_ref() else {
+            return Vec::new();
+        };
+        running
+            .groups
+            .iter()
+            .map(|group| ProxyGroupRuntimeStatus {
+                group_id: group.group_id.clone(),
+                mode: ProxyGroupMode::Manual,
+                desired_member_key: group.desired_member_key.clone(),
+                effective_member_key: if group.effective_known {
+                    group.effective_member_key.clone()
+                } else {
+                    None
+                },
+                effective_known: group.effective_known,
+                error: group.error.clone(),
+            })
+            .collect()
     }
 
     pub(super) async fn emit_status(&self) {

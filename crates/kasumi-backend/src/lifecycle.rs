@@ -641,11 +641,19 @@ pub async fn load_or_reconstruct_judged_artifact(
             // shape: an Auto-only pre-control record legitimately has an
             // empty projection, and its staged hash was already verified
             // above, so it installs exactly as loaded.
-            if artifact.control_groups.is_empty()
+            // A record from before the live-switch stage carries the
+            // selection projection without its member key/tag mapping;
+            // live switching cannot translate keys through it, so it is
+            // rebuilt the same hash-bound way.
+            if (artifact.control_groups.is_empty()
                 && crate::group_control::config_needs_manual_projection(
                     artifact.config.engine(),
                     &artifact.config.config,
-                )
+                ))
+                || artifact
+                    .control_groups
+                    .iter()
+                    .any(|group| group.members.is_empty())
             {
                 let candidate = build_judged_candidate(
                     platform,

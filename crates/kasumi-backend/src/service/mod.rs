@@ -327,6 +327,7 @@ impl Service {
                 self.reconcile_committed(&committed).await;
                 Ok(Response::State(Box::new(crate::commands::StateReply {
                     revision: committed.revision,
+                    proxy_groups: self.proxy_group_statuses(),
                     state: committed.state,
                 })))
             }
@@ -379,11 +380,16 @@ impl Service {
                     sub_update::SubscriptionOutcome::Committed(committed) => {
                         crate::commands::StateReply {
                             revision: committed.revision,
+                            proxy_groups: self.proxy_group_statuses(),
                             state: committed.state,
                         }
                     }
                     sub_update::SubscriptionOutcome::Current { revision, state } => {
-                        crate::commands::StateReply { revision, state }
+                        crate::commands::StateReply {
+                            revision,
+                            proxy_groups: self.proxy_group_statuses(),
+                            state,
+                        }
                     }
                 };
                 Ok(Response::State(Box::new(reply)))
@@ -430,10 +436,32 @@ impl Service {
             | Command::ResolveCores { .. }
             | Command::ChainCandidates { .. }
             | Command::ChainConflicts { .. }) => {
-                let _g = self.state_write.lock().await;
-                commands::dispatch(&*self.platform, &self.state_write, cmd).await
+                let result = {
+                    let _g = self.state_write.lock().await;
+                    commands::dispatch(&*self.platform, &self.state_write, cmd).await
+                };
+                self.fill_state_projection(result)
             }
-            other => commands::dispatch(&*self.platform, &self.state_write, other).await,
+            other => {
+                let result = commands::dispatch(&*self.platform, &self.state_write, other).await;
+                self.fill_state_projection(result)
+            }
+        }
+    }
+
+    /// Attach the running core's materialized-group projection to a state
+    /// reply the stateless dispatch produced: the runtime facts live on
+    /// the service, never in the saved document the dispatch read.
+    fn fill_state_projection(
+        &self,
+        result: Result<Response, CommandError>,
+    ) -> Result<Response, CommandError> {
+        match result {
+            Ok(Response::State(mut reply)) => {
+                reply.proxy_groups = self.proxy_group_statuses();
+                Ok(Response::State(reply))
+            }
+            other => other,
         }
     }
 
