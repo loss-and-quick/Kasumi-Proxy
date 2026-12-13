@@ -2249,8 +2249,13 @@ mod tests {
     /// anything already bound to the defaults on a developer machine.
     fn with_ephemeral_port(state: &mut AppState) {
         state.settings.proxy_mode = ProxyMode::ProxyOnly;
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        state.settings.local_socks_port = Some(probe.local_addr().unwrap().port());
+        // Distinct SOCKS and HTTP ports per launch (force/PAC derive from
+        // them): parallel real-core tests must never contend for the
+        // default HTTP port, or one core exits before its startup proof.
+        let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        state.settings.local_socks_port = Some(socks.local_addr().unwrap().port());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        state.settings.local_http_port = Some(http.local_addr().unwrap().port());
     }
 
     /// Run one real core on a materialized Manual-group launch config and
