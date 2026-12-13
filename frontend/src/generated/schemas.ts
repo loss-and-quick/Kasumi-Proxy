@@ -1646,6 +1646,7 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("buildRouteShare"),
 	route: Route_SerializeSchema,
 	blocks: z.array(RuleBlock_SerializeSchema),
+	profileIds: z.array(z.string()),
 }), z.object({
 	cmd: z.literal("buildShareLink"),
 	profile: ProfileSchema,
@@ -1994,6 +1995,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 	cmd: z.literal("buildRouteShare"),
 	route: Route_DeserializeSchema,
 	blocks: z.array(RuleBlock_DeserializeSchema),
+	profileIds: z.array(z.string()),
 }), z.object({
 	cmd: z.literal("buildShareLink"),
 	profile: ProfileSchema,

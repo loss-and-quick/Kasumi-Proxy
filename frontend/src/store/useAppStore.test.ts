@@ -263,8 +263,8 @@ function createBridgeMock(): BridgeMock {
     })),
     validateProfile: vi.fn<Bridge["validateProfile"]>(async () => []),
     switchProfileProtocol: vi.fn<Bridge["switchProfileProtocol"]>(async (profile) => profile),
-    buildRouteShare: vi.fn<Bridge["buildRouteShare"]>(async (route, blocks) => ({
-      exportJson: JSON.stringify({ route, blocks }),
+    buildRouteShare: vi.fn<Bridge["buildRouteShare"]>(async (route, blocks, profileIds) => ({
+      exportJson: JSON.stringify({ route, blocks, profileIds }),
       flatJson: "[]",
       namesProfiles: false,
     })),
@@ -1582,6 +1582,7 @@ describe("useAppStore", () => {
     const share = await buildRouteShare(
       { ...newRoute("x", "Shared"), blocks: [{ blockId: "b1", enabled: true }] },
       useAppStore.getState().ruleBlocks,
+      [],
     );
     const pkg = await parseRoutePackage(share.exportJson);
     expect(pkg).not.toBeNull();

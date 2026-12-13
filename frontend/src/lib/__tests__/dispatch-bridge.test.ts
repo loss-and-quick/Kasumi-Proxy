@@ -415,8 +415,13 @@ describe("dispatch-bridge route sharing and parsing", () => {
     );
     const bridge = createBridge(dispatch, noPush);
     const route = { id: "r1", name: "Default" } as Parameters<typeof bridge.buildRouteShare>[0];
-    expect(await bridge.buildRouteShare(route, [])).toEqual(payload);
-    expect(dispatch).toHaveBeenCalledWith({ cmd: "buildRouteShare", route, blocks: [] });
+    expect(await bridge.buildRouteShare(route, [], ["active"])).toEqual(payload);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "buildRouteShare",
+      route,
+      blocks: [],
+      profileIds: ["active"],
+    });
   });
 
   it("dispatches parseRoutePackage and returns parsed package or null", async () => {

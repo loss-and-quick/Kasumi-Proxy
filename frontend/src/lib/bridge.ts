@@ -282,7 +282,11 @@ export interface Bridge {
   switchProfileProtocol(profile: Profile, protocol: Protocol): Promise<Profile>;
 
   // Route sharing and package parsing
-  buildRouteShare(route: Route, blocks: RuleBlock[]): Promise<RouteSharePayload>;
+  buildRouteShare(
+    route: Route,
+    blocks: RuleBlock[],
+    profileIds: string[],
+  ): Promise<RouteSharePayload>;
   parseRoutePackage(text: string): Promise<RoutePackage | null>;
 
   // Asset draft validation

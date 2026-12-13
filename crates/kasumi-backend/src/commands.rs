@@ -262,6 +262,12 @@ pub enum Command {
     BuildRouteShare {
         route: Box<Route>,
         blocks: Vec<RuleBlock>,
+        /// Stored profile ids of the exporting state: export destinations
+        /// resolve with the same stored-profile precedence as runtime
+        /// routing, so a legacy-only destination naming one of these
+        /// profiles exports as that profile, not as the special/group it
+        /// resembles.
+        profile_ids: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
     ParseRoutePackage {
@@ -864,8 +870,13 @@ pub async fn dispatch(
             Ok(Response::Profile(Box::new(next)))
         }
 
-        Command::BuildRouteShare { route, blocks } => {
-            let share = build_route_share(&route, &blocks);
+        Command::BuildRouteShare {
+            route,
+            blocks,
+            profile_ids,
+        } => {
+            let profile_ids: std::collections::HashSet<String> = profile_ids.into_iter().collect();
+            let share = build_route_share(&route, &blocks, &profile_ids);
             Ok(Response::RouteShare(Box::new(share)))
         }
 
@@ -2995,6 +3006,7 @@ mod tests {
             Command::BuildRouteShare {
                 route: Box::new(r),
                 blocks: Vec::new(),
+                profile_ids: Vec::new(),
             },
         )
         .await
@@ -3019,6 +3031,27 @@ mod tests {
         };
         let pkg = pkg.expect("valid parsed package");
         assert_eq!(pkg.name, "Default");
+
+        // A legacy-only final naming a stored profile (`active`) resolves
+        // with that context: sharing warns a profile reference is lost
+        // instead of reading the final as the active proxy.
+        let mut legacy = default_route();
+        legacy.final_outbound = "active".into();
+        let res = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::BuildRouteShare {
+                route: Box::new(legacy),
+                blocks: Vec::new(),
+                profile_ids: vec!["active".into()],
+            },
+        )
+        .await
+        .unwrap();
+        let Response::RouteShare(payload) = res else {
+            panic!("expected RouteShare response");
+        };
+        assert!(payload.names_profiles);
     }
 
     #[tokio::test]
