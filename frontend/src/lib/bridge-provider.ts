@@ -188,8 +188,8 @@ export const bridge: Bridge = {
   async switchProfileProtocol(profile, protocol) {
     return (await loadBridge()).switchProfileProtocol(profile, protocol);
   },
-  async buildRouteShare(route, blocks) {
-    return (await loadBridge()).buildRouteShare(route, blocks);
+  async buildRouteShare(route, blocks, profileIds) {
+    return (await loadBridge()).buildRouteShare(route, blocks, profileIds);
   },
   async parseRoutePackage(text) {
     return (await loadBridge()).parseRoutePackage(text);

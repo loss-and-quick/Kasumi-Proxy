@@ -550,8 +550,12 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
     return wasm.switchProfileProtocol(cur, proto);
   },
 
-  buildRouteShare(route: Route, blocks: RuleBlock[]): Promise<RouteSharePayload> {
-    return wasm.buildRouteShare(route, blocks);
+  buildRouteShare(
+    route: Route,
+    blocks: RuleBlock[],
+    profileIds: string[],
+  ): Promise<RouteSharePayload> {
+    return wasm.buildRouteShare(route, blocks, profileIds);
   },
 
   parseRoutePackage(text: string): Promise<RoutePackage | null> {

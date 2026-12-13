@@ -487,9 +487,9 @@ impl RoutingRule {
     /// stored-profile context (`profile_ids`): a legacy-only tag naming a
     /// stored profile (`active`, `group:<id>`) keeps its profile
     /// meaning instead of decoding context-free into a special/group target.
-    /// Builder paths without a compiled plan resolve through this so they
-    /// agree with the plan; [`Self::route_target`] remains for context-free
-    /// callers (export/analysis) that have no profile set.
+    /// Builder and export paths without a compiled plan resolve through
+    /// this so they agree with the plan; [`Self::route_target`] remains for
+    /// context-free callers (analysis) that have no profile set.
     pub fn route_target_in(
         &self,
         profile_ids: &std::collections::HashSet<String>,

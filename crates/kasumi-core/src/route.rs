@@ -272,11 +272,29 @@ pub fn default_route() -> Route {
 
 impl Route {
     /// The typed final destination: the stored typed target when present,
-    /// otherwise decoded from the legacy `final_outbound` projection.
+    /// otherwise decoded from the legacy `final_outbound` projection. This
+    /// decoding is context-free; callers that know the stored profiles
+    /// (export, builders) resolve through [`Self::final_target_in`] so a
+    /// legacy-only destination naming a stored profile (`active`,
+    /// `group:<id>`) keeps its profile meaning.
     pub fn final_target_value(&self) -> crate::proxy_group::RouteTarget {
         self.final_target.clone().unwrap_or_else(|| {
             crate::proxy_group::RouteTarget::from_legacy_tag(&self.final_outbound)
         })
+    }
+
+    /// The final destination under the shared typed-vs-legacy precedence
+    /// with stored-profile context (`resolve_route_target`): the same
+    /// reading the compiled routing plan gives this route.
+    pub fn final_target_in(
+        &self,
+        profile_ids: &HashSet<String>,
+    ) -> crate::proxy_group::RouteTarget {
+        crate::proxy_group::resolve_route_target(
+            self.final_target.as_ref(),
+            &self.final_outbound,
+            profile_ids,
+        )
     }
 
     /// Set the typed final destination and its legacy projection together.
@@ -617,17 +635,30 @@ pub fn portable_outbound(tag: &str) -> String {
 }
 
 /// Whether sharing the route turns some profile outbound into the proxy.
-pub fn route_names_profiles(route: &Route, blocks: &[RuleBlock]) -> bool {
+/// Destinations resolve with stored-profile context (`profile_ids`, the
+/// ids of the profiles the route is shared from): a legacy-only tag
+/// naming a stored profile (`active`, `group:<id>`) counts as that
+/// profile, exactly as the compiled routing plan reads it, while a
+/// legacy `direct`/`block` stays the special outbound there too.
+pub fn route_names_profiles(
+    route: &Route,
+    blocks: &[RuleBlock],
+    profile_ids: &HashSet<String>,
+) -> bool {
     // By destination variant, not legacy tag: a typed Profile named `direct`
     // still exports to the proxy, while genuine Direct/Block stay exempt.
-    if !route.final_target_value().is_special() {
+    if !route.final_target_in(profile_ids).is_special() {
         return true;
     }
     route.blocks.iter().any(|r_ref| {
         blocks
             .iter()
             .find(|b| b.id == r_ref.block_id)
-            .map(|b| b.rules.iter().any(|r| !r.route_target().is_special()))
+            .map(|b| {
+                b.rules
+                    .iter()
+                    .any(|r| !r.route_target_in(profile_ids).is_special())
+            })
             .unwrap_or(false)
     })
 }
@@ -647,14 +678,21 @@ struct SerializedRoutePackage {
 /// string (a profile or group target names nothing on another device, so it
 /// becomes the proxy) and the typed target is cleared, so the exported JSON
 /// never carries a typed group target next to a `proxy` string for a later
-/// legacy-wins sync to flip.
-fn portable_rule(r: &mut RoutingRule) {
-    r.outbound_tag = portable_target(&r.route_target());
+/// legacy-wins sync to flip. The destination resolves with stored-profile
+/// context (`profile_ids` of the exporting state), so a legacy-only tag
+/// naming a stored profile flattens as that profile instead of leaking
+/// through as the special/group it resembles.
+fn portable_rule(r: &mut RoutingRule, profile_ids: &HashSet<String>) {
+    r.outbound_tag = portable_target(&r.route_target_in(profile_ids));
     r.target = None;
 }
 
 /// Export a route and its referenced blocks into a portable JSON package string.
-pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
+pub fn export_route_package(
+    route: &Route,
+    blocks: &[RuleBlock],
+    profile_ids: &HashSet<String>,
+) -> String {
     let package_blocks: Vec<PackageBlock> = route
         .blocks
         .iter()
@@ -665,7 +703,7 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
                 .iter()
                 .cloned()
                 .map(|mut r| {
-                    portable_rule(&mut r);
+                    portable_rule(&mut r, profile_ids);
                     r
                 })
                 .collect();
@@ -680,8 +718,9 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
     let export = SerializedRoutePackage {
         version: PACKAGE_VERSION,
         name: route.name.clone(),
-        // The effective (typed) destination, not the legacy projection.
-        final_outbound: portable_target(&route.final_target_value()),
+        // The destination resolved with stored-profile context, not the
+        // raw legacy projection or the stored typed target alone.
+        final_outbound: portable_target(&route.final_target_in(profile_ids)),
         blocks: package_blocks,
     };
 
@@ -689,7 +728,7 @@ pub fn export_route_package(route: &Route, blocks: &[RuleBlock]) -> String {
 }
 
 /// The route's rules as one flat list for clients taking a plain rule array.
-pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
+pub fn flatten_route(route: &Route, blocks: &[RuleBlock], profile_ids: &HashSet<String>) -> String {
     let mut rules: Vec<RoutingRule> = route
         .blocks
         .iter()
@@ -697,15 +736,16 @@ pub fn flatten_route(route: &Route, blocks: &[RuleBlock]) -> String {
         .filter_map(|r_ref| blocks.iter().find(|b| b.id == r_ref.block_id))
         .flat_map(|b| b.rules.iter().cloned())
         .map(|mut r| {
-            portable_rule(&mut r);
+            portable_rule(&mut r, profile_ids);
             r
         })
         .collect();
 
-    // The effective (typed) final destination: profile/group destinations
-    // flatten to the proxy catch-all the portable form already ends with;
-    // only Direct/Block need an explicit final rule.
-    let target = route.final_target_value();
+    // The final destination resolved with stored-profile context:
+    // profile/group destinations flatten to the proxy catch-all the
+    // portable form already ends with; only Direct/Block need an explicit
+    // final rule.
+    let target = route.final_target_in(profile_ids);
     if portable_target(&target) != PROXY_OUTBOUND {
         rules.push(catch_all_rule(&target));
     }
@@ -719,12 +759,17 @@ pub fn parse_route_package(text: &str) -> Option<RoutePackage> {
     if raw.version != PACKAGE_VERSION {
         return None;
     }
+    // A portable package names no profiles of the importing device, so its
+    // destinations normalize context-free: conforming exports carry only
+    // special outbounds, and a hand-crafted typed group/profile leftover
+    // flattens to the proxy instead of surviving as a typed target.
+    let no_profiles: HashSet<String> = HashSet::new();
     let blocks: Vec<PackageBlock> = raw
         .blocks
         .into_iter()
         .map(|mut b| {
             for rule in &mut b.rules {
-                portable_rule(rule);
+                portable_rule(rule, &no_profiles);
             }
             b
         })
@@ -742,23 +787,37 @@ pub fn parse_route_package(text: &str) -> Option<RoutePackage> {
 }
 
 /// Build both the exported package JSON and flat JSON, with profile outbound detection.
-pub fn build_route_share(route: &Route, blocks: &[RuleBlock]) -> RouteSharePayload {
+pub fn build_route_share(
+    route: &Route,
+    blocks: &[RuleBlock],
+    profile_ids: &HashSet<String>,
+) -> RouteSharePayload {
     RouteSharePayload {
-        export_json: export_route_package(route, blocks),
-        flat_json: flatten_route(route, blocks),
-        names_profiles: route_names_profiles(route, blocks),
+        export_json: export_route_package(route, blocks, profile_ids),
+        flat_json: flatten_route(route, blocks, profile_ids),
+        names_profiles: route_names_profiles(route, blocks, profile_ids),
     }
 }
 
 /// Check if an existing block has the same name and rule contents (ids aside).
-pub fn same_block(a: &RuleBlock, b_name: &str, b_rules: &[RoutingRule]) -> bool {
+/// Destinations compare as resolved with stored-profile context
+/// (`profile_ids`): the legacy strings alone cannot tell a typed profile
+/// named `direct` from the direct special, or a legacy-only `active`
+/// profile from the active proxy, so raw-tag equality could dedup an
+/// imported portable block onto a local block with a different destination.
+pub fn same_block(
+    a: &RuleBlock,
+    b_name: &str,
+    b_rules: &[RoutingRule],
+    profile_ids: &HashSet<String>,
+) -> bool {
     if a.name != b_name || a.rules.len() != b_rules.len() {
         return false;
     }
     a.rules.iter().zip(b_rules.iter()).all(|(r1, r2)| {
         r1.remarks == r2.remarks
             && r1.enabled == r2.enabled
-            && r1.outbound_tag == r2.outbound_tag
+            && r1.route_target_in(profile_ids) == r2.route_target_in(profile_ids)
             && r1.domain == r2.domain
             && r1.ip == r2.ip
             && r1.port == r2.port
@@ -1255,9 +1314,10 @@ mod tests {
         // One rule points to a profile id
         blocks[0].rules[0].outbound_tag = "profile-123".into();
 
-        assert!(route_names_profiles(&r, &blocks));
+        let profiles: HashSet<String> = ["profile-123".to_string()].into_iter().collect();
+        assert!(route_names_profiles(&r, &blocks, &profiles));
 
-        let payload = build_route_share(&r, &blocks);
+        let payload = build_route_share(&r, &blocks, &profiles);
         assert!(payload.names_profiles);
 
         let parsed = parse_route_package(&payload.export_json).expect("valid route package");
@@ -1296,7 +1356,8 @@ mod tests {
         blocks[0].rules[0].outbound_tag = "group:pg1".into();
         blocks[0].rules[0].target = Some(crate::proxy_group::RouteTarget::proxy_group("pg1"));
 
-        let payload = build_route_share(&r, &blocks);
+        // No stored profile is named `group:pg1`, so these stay group targets.
+        let payload = build_route_share(&r, &blocks, &HashSet::new());
         assert!(
             !payload.export_json.contains("proxyGroup"),
             "{}",
@@ -1345,14 +1406,14 @@ mod tests {
         b2_rules[0].id = "different-id-1".into();
         b2_rules[1].id = "different-id-2".into();
 
-        assert!(same_block(&b1, "b1", &b2_rules));
+        assert!(same_block(&b1, "b1", &b2_rules, &HashSet::new()));
 
         // Different remarks
         b2_rules[0].remarks = "Changed".into();
-        assert!(!same_block(&b1, "b1", &b2_rules));
+        assert!(!same_block(&b1, "b1", &b2_rules, &HashSet::new()));
 
         // Different name
-        assert!(!same_block(&b1, "b2", &b1.rules));
+        assert!(!same_block(&b1, "b2", &b1.rules, &HashSet::new()));
     }
 
     #[test]
@@ -1541,5 +1602,238 @@ mod tests {
                 reason: RouteReason::Profile,
             })
         );
+    }
+
+    fn profile_set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    /// One route whose only rule and final destination both carry `tag`
+    /// (optionally with a typed target beside the legacy projection).
+    fn tagged_route(
+        tag: &str,
+        typed: Option<crate::proxy_group::RouteTarget>,
+    ) -> (Route, Vec<RuleBlock>) {
+        let mut r = route("r1", &["ads"]);
+        r.final_outbound = tag.into();
+        r.final_target = typed.clone();
+        let mut rules = block("ads", &["ad"]);
+        rules.rules[0].outbound_tag = tag.into();
+        rules.rules[0].target = typed;
+        (r, vec![rules])
+    }
+
+    fn flat_tags(payload: &RouteSharePayload) -> Vec<String> {
+        serde_json::from_str::<Vec<RoutingRule>>(&payload.flat_json)
+            .expect("valid flat rules JSON")
+            .iter()
+            .map(|r| r.outbound_tag.clone())
+            .collect()
+    }
+
+    #[test]
+    fn ambiguous_ids_round_trip_as_typed_profiles_and_as_legacy_profiles() {
+        use crate::proxy_group::RouteTarget;
+        // A typed Profile destination flattens to the proxy however its id
+        // is spelled; a legacy-only tag resolves through the stored-profile
+        // precedence the compiled plan uses (`active`/`group:<id>` naming a
+        // stored profile are profiles, `direct`/`block` stay special).
+        for (id, legacy_portable, legacy_names_profiles) in [
+            ("direct", "direct", false),
+            ("block", "block", false),
+            ("active", "proxy", true),
+            ("group:pg1", "proxy", true),
+        ] {
+            let profiles = profile_set(&[id]);
+
+            let (r, blocks) = tagged_route(id, Some(RouteTarget::profile(id)));
+            let payload = build_route_share(&r, &blocks, &profiles);
+            assert!(payload.names_profiles, "typed profile {id}");
+            assert!(
+                !payload.flat_json.contains(&format!("\"{id}\"")),
+                "typed {id}"
+            );
+            let parsed = parse_route_package(&payload.export_json).expect("valid package");
+            assert_eq!(parsed.final_outbound, "proxy", "typed profile {id}");
+            assert_eq!(
+                parsed.blocks[0].rules[0].outbound_tag, "proxy",
+                "typed profile {id}"
+            );
+            assert_eq!(flat_tags(&payload), ["proxy"], "typed profile {id}");
+
+            let (r, blocks) = tagged_route(id, None);
+            let payload = build_route_share(&r, &blocks, &profiles);
+            assert_eq!(
+                payload.names_profiles, legacy_names_profiles,
+                "legacy-only {id}"
+            );
+            let parsed = parse_route_package(&payload.export_json).expect("valid package");
+            assert_eq!(parsed.final_outbound, legacy_portable, "legacy-only {id}");
+            assert_eq!(
+                parsed.blocks[0].rules[0].outbound_tag, legacy_portable,
+                "legacy-only {id}"
+            );
+            if legacy_portable == "proxy" {
+                assert_eq!(flat_tags(&payload), ["proxy"], "legacy-only {id}");
+            } else {
+                assert_eq!(
+                    flat_tags(&payload),
+                    [legacy_portable, legacy_portable],
+                    "legacy-only {id}: rule plus final catch-all"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_legacy_mismatch_exports_the_resolved_destination() {
+        use crate::proxy_group::RouteTarget;
+        // A disagreeing non-empty legacy projection is the later edit and
+        // wins, decoded with stored-profile precedence over both the typed
+        // target and context-free decoding.
+        let cases = vec![
+            // Stored profile `active` behind a typed Direct.
+            (
+                Some(RouteTarget::Direct),
+                "active",
+                &["active"][..],
+                "proxy",
+                true,
+            ),
+            // Stored profile `group:pg1` behind a typed Block.
+            (
+                Some(RouteTarget::Block),
+                "group:pg1",
+                &["group:pg1"][..],
+                "proxy",
+                true,
+            ),
+            // A legacy `block` edit over a typed profile.
+            (
+                Some(RouteTarget::profile("active")),
+                "block",
+                &["active"][..],
+                "block",
+                false,
+            ),
+            // A legacy `direct` edit over a typed profile.
+            (
+                Some(RouteTarget::profile("p1")),
+                "direct",
+                &["p1"][..],
+                "direct",
+                false,
+            ),
+            // An empty legacy projection leaves the typed target in charge.
+            (Some(RouteTarget::Direct), "", &[][..], "direct", false),
+            // A missing profile behind a typed Direct still flattens.
+            (Some(RouteTarget::Direct), "ghost", &[][..], "proxy", true),
+        ];
+        for (typed, legacy, stored, portable, names) in cases {
+            let (mut r, mut blocks) = tagged_route("direct", None);
+            r.final_target = typed.clone();
+            blocks[0].rules[0].target = typed.clone();
+            r.final_outbound = legacy.into();
+            blocks[0].rules[0].outbound_tag = legacy.into();
+            let profiles = profile_set(stored);
+            let payload = build_route_share(&r, &blocks, &profiles);
+            assert_eq!(
+                payload.names_profiles, names,
+                "typed {typed:?} legacy {legacy}"
+            );
+            let parsed = parse_route_package(&payload.export_json).expect("valid package");
+            assert_eq!(
+                parsed.final_outbound, portable,
+                "typed {typed:?} legacy {legacy}"
+            );
+            assert_eq!(
+                parsed.blocks[0].rules[0].outbound_tag, portable,
+                "typed {typed:?} legacy {legacy}"
+            );
+            // The same destination reached context-free from its typed form
+            // must not survive beside the resolved legacy edit.
+            assert!(
+                !payload.export_json.contains("proxyGroup"),
+                "{}",
+                payload.export_json
+            );
+        }
+    }
+
+    #[test]
+    fn export_without_the_named_profiles_keeps_special_and_group_semantics() {
+        use crate::proxy_group::RouteTarget;
+        // `active` with no such stored profile is the active proxy.
+        let (r, blocks) = tagged_route("active", None);
+        let payload = build_route_share(&r, &blocks, &HashSet::new());
+        assert!(!payload.names_profiles);
+        let parsed = parse_route_package(&payload.export_json).expect("valid package");
+        assert_eq!(parsed.final_outbound, "proxy");
+        assert_eq!(flat_tags(&payload), ["proxy"]);
+
+        // `group:pg1` with no such stored profile is a group target: it
+        // flattens to the proxy on export and must not re-import as a typed
+        // group (or silently as anything but the proxy).
+        let (r, blocks) = tagged_route("group:pg1", None);
+        let payload = build_route_share(&r, &blocks, &HashSet::new());
+        assert!(payload.names_profiles);
+        assert!(
+            !payload.export_json.contains("group:pg1"),
+            "{}",
+            payload.export_json
+        );
+        let parsed = parse_route_package(&payload.export_json).expect("valid package");
+        assert_eq!(parsed.final_outbound, "proxy");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            RouteTarget::Active
+        );
+        assert_eq!(flat_tags(&payload), ["proxy"]);
+
+        // A hand-crafted package naming a group final flattens the same way.
+        let crafted = r#"{
+            "kasumiRoute": 1, "name": "X", "finalOutbound": "group:pg1",
+            "blocks": [{ "name": "B", "enabled": true, "rules": [{
+                "id": "rx", "remarks": "", "enabled": true,
+                "outboundTag": "group:pg1",
+                "target": { "kind": "proxyGroup", "id": "pg1" }
+            }] }]
+        }"#;
+        let parsed = parse_route_package(crafted).expect("valid crafted package");
+        assert_eq!(parsed.final_outbound, "proxy");
+        assert_eq!(
+            parsed.blocks[0].rules[0].route_target(),
+            RouteTarget::Active
+        );
+    }
+
+    #[test]
+    fn same_block_compares_resolved_destinations_not_raw_tags() {
+        use crate::proxy_group::RouteTarget;
+        let profiles = profile_set(&["direct", "active"]);
+
+        // A typed profile named `direct` is not the direct special, though
+        // both carry the legacy tag `direct`.
+        let mut local = block("b1", &["r1"]);
+        local.rules[0].target = Some(RouteTarget::profile("direct"));
+        let incoming = vec![rule("r1", "direct")];
+        assert!(!same_block(&local, "b1", &incoming, &profiles));
+
+        // A legacy-only `active` naming a stored profile is not the active
+        // proxy a portable `proxy` rule imports as.
+        let mut local = block("b1", &["r1"]);
+        local.rules[0].outbound_tag = "active".into();
+        let incoming = vec![rule("r1", "proxy")];
+        assert!(!same_block(&local, "b1", &incoming, &profiles));
+
+        // The same legacy-only destination spelled typed is the same block.
+        let mut incoming = vec![rule("r1", "active")];
+        incoming[0].target = Some(RouteTarget::profile("active"));
+        assert!(same_block(&local, "b1", &incoming, &profiles));
+
+        // Genuine special destinations still dedup.
+        let local = block("b1", &["r1"]);
+        let incoming = vec![rule("r1", "direct")];
+        assert!(same_block(&local, "b1", &incoming, &profiles));
     }
 }

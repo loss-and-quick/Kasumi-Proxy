@@ -41,6 +41,7 @@ export function RouteShareSheet({
   const t = useT();
   const { formatList } = useFormatters();
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
+  const profiles = useAppStore((s) => s.profiles);
   const notify = useAppStore((s) => s.notify);
   const importRoutePackage = useAppStore((s) => s.importRoutePackage);
   const [format, setFormat] = useState<"route" | "flat">("route");
@@ -57,7 +58,11 @@ export function RouteShareSheet({
     setSharePayload({ exportJson: "", flatJson: "", namesProfiles: false });
     let active = true;
     bridge
-      .buildRouteShare(route, ruleBlocks)
+      .buildRouteShare(
+        route,
+        ruleBlocks,
+        profiles.map((p) => p.meta.id),
+      )
       .then((payload) => {
         if (active) setSharePayload(payload);
       })
@@ -67,7 +72,7 @@ export function RouteShareSheet({
     return () => {
       active = false;
     };
-  }, [route, ruleBlocks, notify, t]);
+  }, [route, ruleBlocks, profiles, notify, t]);
 
   const [pkg, setPkg] = useState<RoutePackage | null>(null);
   useEffect(() => {
