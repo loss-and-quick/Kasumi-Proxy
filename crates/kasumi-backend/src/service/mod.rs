@@ -171,6 +171,11 @@ pub struct Service {
     /// could still resurrect that artifact. Cleared only by a successful
     /// invalidation.
     judged_invalidation_error: StdMutex<Option<String>>,
+    /// Non-secret control endpoint addresses captured from a previous
+    /// process's runtime launch configs at construction, before those
+    /// files were deleted: the surviving run's coordinates, used to verify
+    /// endpoint loss before any orphan reinstall.
+    orphan_control_addrs: std::sync::Mutex<Vec<(kasumi_core::enums::CoreEngine, String)>>,
     /// Why clearing the durable user-stop marker failed at the last start,
     /// when it did. Tracked apart from the judged-record invalidation
     /// error: a surviving marker suppresses automatic recovery, so its
@@ -242,6 +247,22 @@ impl Service {
             .await
             .map(|c| c.cores)
             .unwrap_or_default();
+        // Capture the surviving run's non-secret control endpoint
+        // coordinates before deleting the stale runtime launch files
+        // below: orphan recovery needs them to verify endpoint loss.
+        let mut orphan_control_addrs: Vec<(kasumi_core::enums::CoreEngine, String)> = Vec::new();
+        for engine in [
+            kasumi_core::enums::CoreEngine::SingBox,
+            kasumi_core::enums::CoreEngine::Xray,
+        ] {
+            let path = platform.paths().runtime_config(engine);
+            if let Ok(Some(bytes)) = platform.read_file(&path).await
+                && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(addr) = status::runtime_endpoint_addr(engine, &cfg)
+            {
+                orphan_control_addrs.push((engine, addr));
+            }
+        }
         // A runtime launch config is per-run material (control port and,
         // on sing-box, its secret): a previous process's file must not
         // survive into this boot, whatever state that process left.
@@ -301,6 +322,7 @@ impl Service {
             judged_pause_after_check: std::sync::Mutex::new(None),
             judged_recovery_error: StdMutex::new(None),
             judged_invalidation_error: StdMutex::new(None),
+            orphan_control_addrs: std::sync::Mutex::new(orphan_control_addrs),
             user_stop_marker_error: StdMutex::new(None),
             refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),

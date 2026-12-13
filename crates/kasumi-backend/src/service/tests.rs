@@ -7128,6 +7128,9 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
         .to_string(),
     )
     .unwrap();
+    // A fresh process captures the coordinates at construction (before
+    // its lifetime cleanup deletes the runtime file), then recovers.
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     assert!(
         svc.recover_orphaned_group_session().await,
         "the orphaned group session is recovered once via its judged record"

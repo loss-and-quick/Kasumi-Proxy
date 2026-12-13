@@ -104,6 +104,32 @@ impl From<ProbeVerdict> for ConnectionProbe {
     }
 }
 
+/// The control endpoint address ("host:port") a materialized runtime launch
+/// config declares for `engine`, without its secret: sing-box's clash_api
+/// controller or xray's `api` inbound. `None` when the config declares none.
+pub(super) fn runtime_endpoint_addr(
+    engine: kasumi_core::enums::CoreEngine,
+    cfg: &serde_json::Value,
+) -> Option<String> {
+    match engine {
+        kasumi_core::enums::CoreEngine::SingBox => cfg
+            .pointer("/experimental/clash_api/external_controller")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        kasumi_core::enums::CoreEngine::Xray => cfg["inbounds"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|ib| ib["tag"] == "api").map(|ib| {
+                    (
+                        ib["listen"].as_str().unwrap_or("127.0.0.1").to_string(),
+                        ib["port"].as_u64(),
+                    )
+                })
+            })
+            .and_then(|(listen, port)| port.map(|p| format!("{listen}:{p}"))),
+    }
+}
+
 impl Service {
     /// Subscribe to the status / `subApplied` event stream.
     pub fn subscribe(&self) -> broadcast::Receiver<PushFrame> {
@@ -903,29 +929,28 @@ impl Service {
     /// the caller must leave the core alone.
     async fn orphan_endpoint_verified_dead(&self, record: &crate::lifecycle::JudgedRecord) -> bool {
         let engine = record.plan.engine;
-        let path = self.platform.paths().runtime_config(engine);
-        let Ok(Some(bytes)) = self.platform.read_file(&path).await else {
-            return false;
-        };
-        let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return false;
-        };
-        let addr = match engine {
-            kasumi_core::enums::CoreEngine::SingBox => cfg
-                .pointer("/experimental/clash_api/external_controller")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            kasumi_core::enums::CoreEngine::Xray => cfg["inbounds"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter().find(|ib| ib["tag"] == "api").map(|ib| {
-                        (
-                            ib["listen"].as_str().unwrap_or("127.0.0.1").to_string(),
-                            ib["port"].as_u64(),
-                        )
-                    })
-                })
-                .and_then(|(listen, port)| port.map(|p| format!("{listen}:{p}"))),
+        // Coordinates captured at construction (before the stale runtime
+        // launch files were deleted) bind to this process's boot: they are
+        // the surviving run's, not a later run's. Fall back to the file
+        // only when nothing was captured.
+        let captured = self
+            .orphan_control_addrs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(e, _)| *e == engine)
+            .map(|(_, addr)| addr.clone());
+        let addr = match captured {
+            Some(addr) => Some(addr),
+            None => {
+                let path = self.platform.paths().runtime_config(engine);
+                match self.platform.read_file(&path).await {
+                    Ok(Some(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|cfg| runtime_endpoint_addr(engine, &cfg)),
+                    _ => None,
+                }
+            }
         };
         let Some(addr) = addr else {
             return false;
