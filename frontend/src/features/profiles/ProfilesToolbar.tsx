@@ -16,6 +16,7 @@ export function ProfilesToolbar({
   onToggleBulk,
   onOpenAdd,
   onManageGroups,
+  onManageProxyGroups,
   groupFilter,
   setGroupFilter,
   groups,
@@ -44,6 +45,7 @@ export function ProfilesToolbar({
   onToggleBulk: () => void;
   onOpenAdd: () => void;
   onManageGroups: () => void;
+  onManageProxyGroups: () => void;
   groupFilter: string;
   setGroupFilter: (value: string) => void;
   groups: Group[];
@@ -84,6 +86,7 @@ export function ProfilesToolbar({
               title={t("profiles.manageGroups")}
               onClick={onManageGroups}
             />
+            <IconBtn name="hub" title={t("proxyGroups.title")} onClick={onManageProxyGroups} />
             <IconBtn
               name={bulkMode ? "close" : "select_all"}
               title={bulkMode ? t("profiles.closeBulk") : t("profiles.bulk")}

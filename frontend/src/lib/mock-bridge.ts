@@ -27,6 +27,9 @@ import type {
   Bridge,
   ConnectionProbe,
   ProbeTlsCertRequest,
+  ProxyGroup,
+  ProxyGroupMember,
+  ProxyGroupRuntimeStatus,
   ReadinessReport,
   ResourceUpdateMode,
   Route,
@@ -108,6 +111,10 @@ function snapshot(): AppState {
     ruleBlocks: [...state.ruleBlocks],
     routes: [...state.routes],
     assetFiles: [...state.assetFiles],
+    proxyGroups: (state.proxyGroups ?? []).map((g) => ({
+      ...g,
+      members: [...g.members],
+    })),
   };
 }
 
@@ -116,7 +123,101 @@ function snapshotReply(): StateSnapshot {
 }
 
 function cloneServiceStatus(): ServiceStatus {
-  return { ...serviceState };
+  return {
+    ...serviceState,
+    proxyGroups: (serviceState.proxyGroups ?? []).map((g) => ({
+      ...g,
+      members: g.members?.map((m) => ({ ...m })),
+    })),
+  };
+}
+
+/** The groups a simulated core materializes: the active group root plus every
+ *  group a route or rule targets, in state order. */
+function materializedGroupIds(s: AppState): string[] {
+  const ids = new Set<string>();
+  if (s.activeTarget?.kind === "proxyGroup") ids.add(s.activeTarget.id);
+  const addTarget = (target: { kind: string; id?: string } | null | undefined) => {
+    if (target?.kind === "proxyGroup" && target.id) ids.add(target.id);
+  };
+  for (const route of s.routes) addTarget(route.finalTarget);
+  for (const block of s.ruleBlocks) for (const rule of block.rules) addTarget(rule.target);
+  return (s.proxyGroups ?? []).filter((g) => ids.has(g.id)).map((g) => g.id);
+}
+
+/** One simulated core-reported health verdict per resolved member. */
+function simMemberHealth(members: ProxyGroupMember[]): ProxyGroupRuntimeStatus["members"] {
+  return members.map((m) => {
+    const available = m.profileId != null && !m.withdrawn;
+    const alive = available && Math.random() >= 0.1;
+    return {
+      memberKey: m.key,
+      alive: available ? alive : false,
+      delayMs: alive ? simPing() : null,
+      lastError: available ? null : "member unavailable",
+      stale: false,
+    };
+  });
+}
+
+/**
+ * Runtime statuses for the mock core. Membership comes from Rust/WASM
+ * resolution; only the health verdicts and the live-switch outcome are
+ * simulated. A switch to a member with no resolved profile fails the way the
+ * real control plane would: the previous effective member stays, the desired
+ * one is shown beside the error.
+ */
+async function buildGroupRuntimeStatuses(
+  s: AppState,
+  previous: ProxyGroupRuntimeStatus[],
+  liveSwitchGroupId?: string,
+): Promise<ProxyGroupRuntimeStatus[]> {
+  const out: ProxyGroupRuntimeStatus[] = [];
+  for (const groupId of materializedGroupIds(s)) {
+    const group = (s.proxyGroups ?? []).find((g) => g.id === groupId) as ProxyGroup;
+    const resolved = await wasm.resolveProxyGroupMembers(s, groupId).catch(() => null);
+    const members = (resolved?.members ?? group.members) as ProxyGroupMember[];
+    const prev = previous.find((g) => g.groupId === groupId);
+    const firstKey = members[0]?.key ?? null;
+    const desired =
+      group.mode === "manual"
+        ? (group.selectedMemberKey ?? firstKey)
+        : (prev?.effectiveMemberKey ?? firstKey);
+    let effective = prev?.effectiveMemberKey ?? null;
+    let effectiveKnown = prev?.effectiveKnown ?? false;
+    let error: string | null = prev?.error ?? null;
+    if (group.mode === "autoLatency") {
+      effective = members.find((m) => m.profileId != null)?.key ?? firstKey;
+      effectiveKnown = effective != null;
+      error = null;
+    } else if (!prev) {
+      const wanted = members.find((m) => m.key === desired);
+      effective = wanted?.profileId != null ? desired : null;
+      effectiveKnown = effective != null;
+      error = effective == null && desired != null ? "selected member unavailable" : null;
+    } else if (liveSwitchGroupId === groupId) {
+      const wanted = members.find((m) => m.key === desired);
+      if (wanted?.profileId != null && !wanted.withdrawn) {
+        effective = desired;
+        effectiveKnown = true;
+        error = null;
+      } else {
+        error = "member unavailable";
+      }
+    }
+    out.push({
+      groupId,
+      mode: group.mode,
+      desiredMemberKey: desired,
+      effectiveMemberKey: effective,
+      effectiveKnown,
+      error,
+      members: simMemberHealth(members),
+      healthError: null,
+      stale: false,
+    });
+  }
+  return out;
 }
 
 /** Simulated ping latencies by profile ID (randomized each call) */
@@ -124,11 +225,60 @@ function simPing(): number {
   return Math.floor(Math.random() * 200) + 10 + Math.floor(Math.random() * 150);
 }
 
-/** Start the simulated service for `profileId`. Runs inside the transition queue. */
+/** Start the simulated service with a proxy group as the active root. */
+async function simStartGroup(groupId: string): Promise<ServiceStatus> {
+  const group = (state.proxyGroups ?? []).find((g) => g.id === groupId);
+  if (!group) throw new Error(`proxy group not found: ${groupId}`);
+  if (uptimeTimer) {
+    clearInterval(uptimeTimer);
+    uptimeTimer = null;
+  }
+  serviceState = {
+    ...serviceState,
+    state: "connecting",
+    activeId: null,
+    runningId: null,
+    engine: group.engine,
+    proxyGroups: [],
+  };
+  await new Promise((r) => setTimeout(r, 600));
+  const statuses = await buildGroupRuntimeStatuses(state, []);
+  const mine = statuses.find((g) => g.groupId === groupId);
+  if (group.mode === "manual" && mine && !mine.effectiveKnown) {
+    serviceState = { ...serviceState, state: "stopped", proxyGroups: [] };
+    throw new Error("selected proxy group member unavailable");
+  }
+  serviceState = {
+    ...serviceState,
+    state: "connected",
+    pendingRestart: false,
+    uploadBytes: Math.floor(Math.random() * 500000),
+    downloadBytes: Math.floor(Math.random() * 2000000),
+    uptimeSec: 0,
+    latencyMs: simPing(),
+    core: group.engine === "sing-box" ? "sing-box (mock)" : "Xray (mock)",
+    proxyGroups: statuses,
+  };
+  uptimeTimer = setInterval(() => {
+    serviceState.uptimeSec++;
+    serviceState.uploadBytes += Math.floor(Math.random() * 100);
+    serviceState.downloadBytes += Math.floor(Math.random() * 500);
+  }, 1000);
+  return cloneServiceStatus();
+}
+
+/** Start the simulated service for `profileId` (or the saved active target
+ *  when no id is given). Runs inside the transition queue. */
 async function simStart(
-  profileId: string,
+  profileId: string | undefined,
   { persistSelection = true }: { persistSelection?: boolean } = {},
 ): Promise<ServiceStatus> {
+  if (!profileId) {
+    const target = state.activeTarget;
+    if (target?.kind === "proxyGroup") return simStartGroup(target.id);
+    profileId = target?.kind === "profile" ? target.id : (state.activeId ?? undefined);
+    if (!profileId) throw new Error("no active profile selected");
+  }
   if (!state.profiles.some((p) => p.meta.id === profileId)) {
     throw new Error(`profile not found: ${profileId}`);
   }
@@ -158,6 +308,7 @@ async function simStart(
     downloadBytes: Math.floor(Math.random() * 2000000),
     uptimeSec: 0,
     latencyMs: simPing(),
+    proxyGroups: await buildGroupRuntimeStatuses(state, []),
   };
   uptimeTimer = setInterval(() => {
     serviceState.uptimeSec++;
@@ -183,6 +334,7 @@ async function simStop(): Promise<ServiceStatus> {
     downloadBytes: 0,
     uptimeSec: 0,
     latencyMs: null,
+    proxyGroups: [],
   };
   return cloneServiceStatus();
 }
@@ -237,7 +389,7 @@ function simFetchSub(url: string): Profile[] {
 }
 
 export const mockBridge: Bridge = {
-  start(profileId: string) {
+  start(profileId?: string) {
     return serialized(() => simStart(profileId));
   },
 
@@ -247,11 +399,9 @@ export const mockBridge: Bridge = {
 
   restart() {
     return serialized(async () => {
-      // A selected proxy group can't be built yet: reject like the backend
-      // instead of falling back to the running profile and overwriting the
-      // saved group selection.
       if (state.activeTarget?.kind === "proxyGroup") {
-        throw new Error(`proxy group "${state.activeTarget.id}" can't be built yet`);
+        await simStop();
+        return simStartGroup(state.activeTarget.id);
       }
       // Restart runs the saved profile selection without persisting it.
       const runningId = state.activeId ?? serviceState.runningId;
@@ -395,6 +545,35 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       revision += 1;
       if (requested.kind === "setSettings" && serviceState.state === "connected") {
         serviceState = { ...serviceState, pendingRestart: true };
+      }
+      // Proxy-group structure edits follow the ordinary restart policy; a
+      // member selection is the live operation and never waits for one — it
+      // lands in the simulated core now, or fails beside the old member.
+      const up = serviceState.state !== "stopped" && serviceState.state !== "failed";
+      const structural = [
+        "upsertProxyGroup",
+        "removeProxyGroup",
+        "cloneProxyGroup",
+        "reorderProxyGroups",
+        "setActiveTarget",
+        "setRoutingRuleTarget",
+        "setRouteFinalTarget",
+      ].includes(requested.kind);
+      if (up && requested.kind === "setProxyGroupMemberSelection") {
+        serviceState = {
+          ...serviceState,
+          proxyGroups: await buildGroupRuntimeStatuses(
+            state,
+            serviceState.proxyGroups ?? [],
+            requested.groupId,
+          ),
+        };
+      } else if (up && structural) {
+        serviceState = {
+          ...serviceState,
+          pendingRestart: true,
+          proxyGroups: await buildGroupRuntimeStatuses(state, serviceState.proxyGroups ?? []),
+        };
       }
       return snapshotReply();
     });
@@ -541,6 +720,15 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
 
   subOwnership(subId: string) {
     return wasm.subOwnership(state.groups, state.profiles, state.subscriptions, subId);
+  },
+
+  async resolveProxyGroupMembers(s: AppState, groupId: string) {
+    const resolved = await wasm.resolveProxyGroupMembers(s, groupId);
+    return { ...resolved, members: resolved.members as ProxyGroupMember[] };
+  },
+
+  validateProxyGroups(s: AppState): Promise<string[]> {
+    return wasm.validateProxyGroups(s);
   },
 
   validateProfile(profile: Profile): Promise<ProfileFieldIssue[]> {

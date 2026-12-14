@@ -33,8 +33,19 @@ export function RuleList({
   const reorderRoutingRules = useAppStore((s) => s.reorderRoutingRules);
   const rules = block.rules;
   const labels = useProfileLabels();
-  const profileName = (tag: string) => outboundLabel(tag, t, labels);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  const profileName = (tag: string) => outboundLabel(tag, t, labels, proxyGroups);
   const fallbackText = useTargetFallbackText();
+  const activeId = useAppStore((s) => s.activeId);
+  const resolutions = useAppStore((s) => s.coreResolutions);
+  const activeEngine = activeId ? (resolutions[activeId]?.resolved ?? null) : null;
+  const groupEngineMismatchText = (rule: RoutingRule): string | null => {
+    if (rule.target?.kind !== "proxyGroup") return null;
+    const groupId = rule.target.id;
+    const group = proxyGroups.find((g) => g.id === groupId);
+    if (!group || !activeEngine || group.engine === activeEngine) return null;
+    return t("proxyGroups.picker.engineMismatch");
+  };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
     const from = rules.findIndex((r) => r.id === active.id);
@@ -70,6 +81,11 @@ export function RuleList({
                           {fallbackText(rule.outboundTag) && (
                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
                               {fallbackText(rule.outboundTag)}
+                            </div>
+                          )}
+                          {groupEngineMismatchText(rule) && (
+                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
+                              {groupEngineMismatchText(rule)}
                             </div>
                           )}
                           {index === catchAllIndex && (

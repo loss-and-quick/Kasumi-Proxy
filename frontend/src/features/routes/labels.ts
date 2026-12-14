@@ -33,19 +33,39 @@ export function outboundParts(
   tag: string,
   t: T,
   labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
 ): { title: string; sub?: string } {
   if (tag === "direct") return { title: t("routes.out.direct") };
   if (tag === "block") return { title: t("routes.out.block") };
   if (tag === "proxy" || !tag) return { title: t("routes.out.proxy") };
+  // A proxy-group target rides the reserved legacy `group:<id>` projection
+  // in this string field; naming it is display-only (picks write typed).
+  const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
+  if (groupId) {
+    const group = proxyGroups?.find((g) => g.id === groupId);
+    return group
+      ? { title: group.name, sub: t("routes.out.proxyGroup") }
+      : { title: t("routes.out.proxyGroup"), sub: t("profiles.label.deleted") };
+  }
   const label = labels.get(tag);
   if (!label) return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
   return { title: label.name, sub: label.detail.join(" · ") || undefined };
 }
 
-export function outboundLabel(tag: string, t: T, labels: ProfileLabels): string {
+export function outboundLabel(
+  tag: string,
+  t: T,
+  labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
+): string {
   const label = labels.get(tag);
   if (label) return profileLabelText(label);
-  const { title, sub } = outboundParts(tag, t, labels);
+  const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
+  if (groupId) {
+    const group = proxyGroups?.find((g) => g.id === groupId);
+    return group ? group.name : t("routes.out.deleted");
+  }
+  const { title, sub } = outboundParts(tag, t, labels, proxyGroups);
   return sub ? t("routes.out.deleted") : title;
 }
 

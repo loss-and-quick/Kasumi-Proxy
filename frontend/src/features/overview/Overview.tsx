@@ -93,10 +93,27 @@ export default function Overview({
   const resolvedCore = useAppStore((s) =>
     activeId ? (s.coreResolutions[activeId]?.resolved ?? null) : null,
   );
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  const activeGroup =
+    activeTarget?.kind === "proxyGroup"
+      ? proxyGroups.find((g) => g.id === activeTarget.id)
+      : undefined;
+  const activeGroupRuntime = useAppStore((s) =>
+    activeTarget?.kind === "proxyGroup"
+      ? s.service.proxyGroups?.find((g) => g.groupId === activeTarget.id)
+      : undefined,
+  );
+  const activeGroupMemberName = (() => {
+    if (!activeGroup || !activeGroupRuntime) return null;
+    const key = activeGroupRuntime.effectiveMemberKey;
+    return key ? (activeGroup.members.find((m) => m.key === key)?.identity.remarks ?? null) : null;
+  })();
   const ready = Boolean(
-    activeId &&
-      readinessReport?.ok &&
-      (readinessReport.profileId == null || readinessReport.profileId === activeId),
+    readinessReport?.ok &&
+      (activeId
+        ? readinessReport.profileId == null || readinessReport.profileId === activeId
+        : activeGroup != null && readinessReport.profileId == null),
   );
   const missingAssets =
     readinessReport?.issues.find((i) => i.kind === "missingGeoAssets")?.assets ?? [];
@@ -236,6 +253,28 @@ export default function Overview({
                 </div>
               </button>
             ) : null}
+            {!active && activeGroup && (
+              <button type="button" className="btn-reset" onClick={() => onNavigate("profiles")}>
+                <div style={{ fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>
+                  {activeGroup.name}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
+                  <EngineTag engine={activeGroup.engine} />
+                  <span
+                    className="mono truncate"
+                    style={{ fontSize: 12.5, color: "var(--on-surface-variant)" }}
+                  >
+                    {t(
+                      activeGroup.mode === "manual"
+                        ? "proxyGroups.mode.manual"
+                        : "proxyGroups.mode.auto",
+                    )}
+                    {activeGroupMemberName &&
+                      ` · ${t("proxyGroups.member.effective")}: ${activeGroupMemberName}`}
+                  </span>
+                </div>
+              </button>
+            )}
             {active && activeRoute && (
               <button
                 type="button"
@@ -248,8 +287,8 @@ export default function Overview({
                 <Icon name="chevron_right" />
               </button>
             )}
-            {active ? null : (
-              // Start stays disabled without a profile, so this is the way forward.
+            {active || activeGroup ? null : (
+              // Start stays disabled without a target, so this is the way forward.
               <button
                 type="button"
                 className="btn-reset"
@@ -313,6 +352,14 @@ export default function Overview({
                 <Icon name="restart_alt" style={{ fontSize: 18, color: "var(--warn)" }} />
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--warn)" }}>
                   {t("overview.pendingRestart")}
+                </span>
+              </div>
+            )}
+            {up && activeGroupRuntime?.error && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
+                <Icon name="warning" style={{ fontSize: 18, color: "var(--error)" }} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
+                  {t("proxyGroups.member.switchFailed", { error: activeGroupRuntime.error })}
                 </span>
               </div>
             )}

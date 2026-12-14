@@ -24,6 +24,7 @@ import type {
   Profile,
   ProfileFieldIssue,
   Protocol,
+  ProxyGroupMember_Serialize as ProxyGroupMember,
   ProxyGroupRuntimeStatus,
   ReadinessReport,
   ResolvedIdentity,
@@ -46,6 +47,7 @@ import type {
 // source of truth shared with the daemon). The `_Serialize` variants are the
 // concrete all-fields-present shapes the UI holds in memory.
 export type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetFile,
   AssetsUpdatedEvent,
@@ -66,6 +68,9 @@ export type {
   ProfileFieldIssue,
   ProfileValidationIssue,
   Protocol,
+  ProxyGroup_Serialize as ProxyGroup,
+  ProxyGroupMember_Serialize as ProxyGroupMember,
+  ProxyGroupRuntimeStatus,
   ReadinessIssue,
   ReadinessReport,
   RequestClient,
@@ -78,6 +83,7 @@ export type {
   RoutePackage_Serialize as RoutePackage,
   RouteReason,
   RouteSharePayload,
+  RouteTarget,
   RoutingImport_Serialize as RoutingImport,
   RoutingRule,
   RuleBlock_Serialize as RuleBlock,
@@ -89,6 +95,15 @@ export type {
   TlsCertInfo,
   TunnelSetting,
 } from "../generated/bindings";
+
+/** Membership resolution as the Rust/WASM domain resolved it: the members a
+ *  group actually has, the profiles it had to leave out (with the domain's
+ *  reason), and whether the deterministic member cap cut the list short. */
+export interface ResolvedProxyGroupMembers {
+  members: ProxyGroupMember[];
+  excluded: { profileId: string; reason: string }[];
+  truncated: boolean;
+}
 
 import type {
   AppState_Serialize,
@@ -168,8 +183,9 @@ export type ProbeTlsCertRequest = {
 export type BatchProgress = (profileId: string, value: number) => void;
 
 export interface Bridge {
-  // service control
-  start(profileId: string): Promise<ServiceStatus>;
+  // service control. Without a profile id the backend starts the saved active
+  // target — a profile, or a proxy group when one is selected.
+  start(profileId?: string): Promise<ServiceStatus>;
   stop(): Promise<ServiceStatus>;
   restart(): Promise<ServiceStatus>;
   status(): Promise<ServiceStatus>;
@@ -276,6 +292,15 @@ export interface Bridge {
 
   // Subscription ownership details (empty owned group and provider config count).
   subOwnership(subId: string): Promise<SubOwnershipInfo>;
+
+  // A proxy group's membership as Rust resolves it against `state` (explicit
+  // members re-resolved by identity, dynamic sources filtered and capped):
+  // the UI renders the answer instead of re-implementing resolution.
+  resolveProxyGroupMembers(state: AppState, groupId: string): Promise<ResolvedProxyGroupMembers>;
+
+  // Every unresolved/invalid proxy-group reference in the state, as the
+  // domain words it (missing groups, missing sources, cross-engine members).
+  validateProxyGroups(state: AppState): Promise<string[]>;
 
   // Profile validation and protocol switching
   validateProfile(profile: Profile): Promise<ProfileFieldIssue[]>;

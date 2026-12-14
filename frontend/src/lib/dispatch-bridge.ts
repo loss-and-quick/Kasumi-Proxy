@@ -68,7 +68,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
 
   const bridge: Bridge = {
     async start(profileId) {
-      await dispatch({ cmd: "start", profileId });
+      await dispatch({ cmd: "start", profileId: profileId ?? null });
       return this.status();
     },
     async stop() {
@@ -324,6 +324,17 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async subOwnership(subId) {
       const r = await dispatch({ cmd: "subOwnership", subId });
       return r.kind === "subOwnership" ? r.value : wrongKind(r, "subOwnership");
+    },
+    // Membership resolution runs in the backend (the same pure domain code
+    // the WASM/mock path uses) against the state the caller supplies, which
+    // may carry an unsaved draft group.
+    async resolveProxyGroupMembers(state, groupId) {
+      const r = await dispatch({ cmd: "resolveProxyGroupMembers", state, groupId });
+      return r.kind === "proxyGroupMembers" ? r.value : wrongKind(r, "proxyGroupMembers");
+    },
+    async validateProxyGroups(state) {
+      const r = await dispatch({ cmd: "validateProxyGroups", state });
+      return r.kind === "proxyGroupErrors" ? r.value : wrongKind(r, "proxyGroupErrors");
     },
 
     async validateProfile(profile) {

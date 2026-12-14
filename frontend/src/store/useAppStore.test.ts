@@ -3,6 +3,7 @@ import type {
   AppState_Serialize,
   AssetFile,
   Profile,
+  ProxyGroup_Serialize,
   Response_Serialize,
   RoutingRule,
 } from "../generated/bindings";
@@ -175,10 +176,10 @@ const snap = (state: AppState, revision: number = mockRevision): StateSnapshot =
 
 function createBridgeMock(): BridgeMock {
   return {
-    start: vi.fn(async (profileId: string) => ({
+    start: vi.fn(async (profileId?: string) => ({
       ...DEFAULT_STATUS,
       state: "connected",
-      activeId: profileId,
+      activeId: profileId ?? DEFAULT_STATUS.activeId,
     })),
     stop: vi.fn(async () => DEFAULT_STATUS),
     restart: vi.fn(async () => ({ ...DEFAULT_STATUS, state: "connected" })),
@@ -246,6 +247,12 @@ function createBridgeMock(): BridgeMock {
       emptyOwnedGroup: null,
       providerConfigCount: 0,
     })),
+    resolveProxyGroupMembers: vi.fn<Bridge["resolveProxyGroupMembers"]>(async () => ({
+      members: [],
+      excluded: [],
+      truncated: false,
+    })),
+    validateProxyGroups: vi.fn<Bridge["validateProxyGroups"]>(async () => []),
     validateAssetDraft: vi.fn<Bridge["validateAssetDraft"]>(async () => []),
     analyzeRuleBlocks: vi.fn<Bridge["analyzeRuleBlocks"]>(async (blocks) =>
       blocks.map((b) => ({
@@ -333,6 +340,8 @@ beforeEach(async () => {
       assetFiles: s.assetFiles,
       settings: s.settings,
       activeId: s.activeId,
+      activeTarget: s.activeTarget ?? null,
+      proxyGroups: s.proxyGroups ?? [],
       version: s.version,
     };
     return snap(await applyMutation(prev, intent), ++mockRevision);
@@ -2619,7 +2628,12 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // When no profile is active, unknown routes do not touch a running path.
-    useAppStore.setState({ activeId: null, routeAssignments: {}, toasts: [] });
+    useAppStore.setState({
+      activeId: null,
+      activeTarget: null,
+      routeAssignments: {},
+      toasts: [],
+    });
     await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Idle");
     expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
       "The running profile's route is untouched — no restart needed",
@@ -3924,5 +3938,184 @@ describe("useAppStore", () => {
       expect(Object.keys(afterFresh?.results ?? {}).sort()).toEqual(["n", "q"]);
       expect(useAppStore.getState().testResults.q?.ping).toBe(10);
     });
+  });
+});
+
+describe("proxy groups", () => {
+  const makeGroup = (patch: Partial<ProxyGroup_Serialize> = {}): ProxyGroup_Serialize => ({
+    id: "pg1",
+    name: "Group",
+    engine: "xray",
+    origin: { kind: "user" },
+    mode: "manual",
+    membership: { kind: "explicit" },
+    members: [
+      {
+        key: "k-a",
+        profileId: "p1",
+        identity: { protocol: "vless", address: "a.example", port: 443, remarks: "One" },
+        sourceTag: null,
+      },
+      {
+        key: "k-b",
+        profileId: "p2",
+        identity: { protocol: "vless", address: "b.example", port: 443, remarks: "Two" },
+        sourceTag: null,
+      },
+    ],
+    selectedMemberKey: "k-a",
+    probeUrl: null,
+    probeIntervalSecs: null,
+    ...patch,
+  });
+
+  const seedGroup = () => {
+    const p1 = makeVless({ meta: { id: "p1", remarks: "One", groupId: "g-main" } });
+    const p2 = makeVless({
+      meta: { id: "p2", remarks: "Two", groupId: "g-main" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [p1, p2],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [],
+      ruleBlocks: [
+        {
+          id: "b1",
+          name: "Block",
+          sourceSubId: null,
+          rules: [{ id: "r1", remarks: "", enabled: true, outboundTag: "proxy" }],
+        },
+      ],
+      routes: [newRoute("route-1", "Route")],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      activeTarget: { kind: "profile", id: "p1" },
+      proxyGroups: [makeGroup()],
+      toasts: [],
+    });
+    return { p1, p2 };
+  };
+
+  it("setActiveTarget on a group restarts a running core with no profile id", async () => {
+    seedGroup();
+    useAppStore.setState({
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+    });
+
+    await useAppStore.getState().setActiveTarget({ kind: "proxyGroup", id: "pg1" });
+
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "setActiveTarget",
+      target: { kind: "proxyGroup", id: "pg1" },
+    });
+    expect(bridge.start).toHaveBeenCalledWith(undefined);
+    expect(useAppStore.getState().recentGroupIds).toEqual(["pg1"]);
+    expect(useAppStore.getState().activeId).toBeNull();
+  });
+
+  it("dispatches group CRUD and typed target intents", async () => {
+    seedGroup();
+    const store = useAppStore.getState();
+
+    await store.upsertProxyGroup(makeGroup({ name: "Renamed" }));
+    expect((useAppStore.getState().proxyGroups ?? [])[0]?.name).toBe("Renamed");
+
+    await store.cloneProxyGroup("pg1", "Copy");
+    expect((useAppStore.getState().proxyGroups ?? []).map((g) => g.name)).toContain("Copy");
+
+    await store.reorderProxyGroups(1, 0);
+    expect(bridge.mutate).toHaveBeenCalledWith({ kind: "reorderProxyGroups", from: 1, to: 0 });
+
+    await store.setRouteFinalTarget("route-1", { kind: "proxyGroup", id: "pg1" });
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "setRouteFinalTarget",
+      routeId: "route-1",
+      target: { kind: "proxyGroup", id: "pg1" },
+    });
+
+    await store.setRoutingRuleTarget("b1", "r1", { kind: "direct" });
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "setRoutingRuleTarget",
+      blockId: "b1",
+      ruleId: "r1",
+      target: { kind: "direct" },
+    });
+
+    await store.removeProxyGroup("pg1");
+    expect((useAppStore.getState().proxyGroups ?? []).map((g) => g.id)).not.toContain("pg1");
+  });
+
+  it("switchProxyGroupMember confirms only the verified effective member", async () => {
+    seedGroup();
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      proxyGroups: [
+        {
+          groupId: "pg1",
+          mode: "manual",
+          desiredMemberKey: "k-b",
+          effectiveMemberKey: "k-b",
+          effectiveKnown: true,
+          error: null,
+          members: [],
+          healthError: null,
+          stale: false,
+        },
+      ],
+    });
+
+    const landed = await useAppStore.getState().switchProxyGroupMember("pg1", "k-b");
+
+    expect(landed).toBe(true);
+    expect(bridge.mutate).toHaveBeenCalledWith({
+      kind: "setProxyGroupMemberSelection",
+      groupId: "pg1",
+      memberKey: "k-b",
+    });
+    const msgs = useAppStore.getState().toasts.map((x) => x.msg);
+    expect(msgs.some((m) => m.includes("Switched member in Group"))).toBe(true);
+    expect(useAppStore.getState().service.pendingRestart).toBe(false);
+  });
+
+  it("switchProxyGroupMember reports a desired/effective mismatch, never success", async () => {
+    seedGroup();
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      proxyGroups: [
+        {
+          groupId: "pg1",
+          mode: "manual",
+          desiredMemberKey: "k-b",
+          effectiveMemberKey: "k-a",
+          effectiveKnown: true,
+          error: "member unavailable",
+          members: [],
+          healthError: null,
+          stale: false,
+        },
+      ],
+    });
+
+    const landed = await useAppStore.getState().switchProxyGroupMember("pg1", "k-b");
+
+    expect(landed).toBe(false);
+    const msgs = useAppStore.getState().toasts.map((x) => x.msg);
+    expect(msgs.some((m) => m.includes("Member switch failed: member unavailable"))).toBe(true);
+    expect(msgs.some((m) => m.includes("Switched member"))).toBe(false);
+    expect(useAppStore.getState().service.pendingRestart).toBe(false);
+  });
+
+  it("switchProxyGroupMember resolves false when the group is not materialized", async () => {
+    seedGroup();
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", proxyGroups: [] });
+
+    const landed = await useAppStore.getState().switchProxyGroupMember("pg1", "k-b");
+
+    expect(landed).toBe(false);
+    const msgs = useAppStore.getState().toasts.map((x) => x.msg);
+    expect(msgs.some((m) => m.includes("Switched member"))).toBe(false);
   });
 });

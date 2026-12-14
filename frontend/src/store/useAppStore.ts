@@ -16,6 +16,7 @@ import type {
 import { SCHEMA_VERSION } from "../generated/defaults";
 import { translateCurrent } from "../i18n";
 import type {
+  ActiveTarget,
   AdvancedSettings,
   AppState,
   AssetFile,
@@ -24,9 +25,11 @@ import type {
   Capabilities,
   CoreResolution,
   MutationIntent,
+  ProxyGroup,
   ReadinessReport,
   ResourceUpdateMode,
   RouteAssignment,
+  RouteTarget,
   RoutingImport,
   RoutingRule,
   ServiceStatus,
@@ -313,6 +316,7 @@ interface Store extends AppState {
   toasts: ToastItem[];
   recentActivity: ActivityEvent[];
   recentProfileIds: string[]; // most-recently-activated first, for the tray quick-switch
+  recentGroupIds: string[]; // proxy groups most recently made the active target, for the tray
 
   hydrate: () => Promise<void>;
   refreshReadiness: () => void;
@@ -352,6 +356,24 @@ interface Store extends AppState {
   renameGroup: (id: string, name: string) => Promise<void>;
   removeGroup: (id: string) => Promise<void>;
   reorderGroups: (from: number, to: number) => Promise<void>;
+
+  // proxy groups (native core groups, distinct from the folders above)
+  /** Make a profile or a proxy group the active target, restarting a running core onto it. */
+  setActiveTarget: (target: ActiveTarget) => Promise<void>;
+  upsertProxyGroup: (group: ProxyGroup) => Promise<void>;
+  removeProxyGroup: (id: string) => Promise<void>;
+  /** Copy a group into a fresh user-owned, editable one. */
+  cloneProxyGroup: (id: string, name: string) => Promise<void>;
+  reorderProxyGroups: (from: number, to: number) => Promise<void>;
+  /**
+   * Switch a Manual group's member live. Resolves true only once the running
+   * core's verified effective member matches the new desire; a group the core
+   * did not materialize (or a switch that did not land) resolves false and
+   * leaves desired-vs-effective divergence to the status frame.
+   */
+  switchProxyGroupMember: (groupId: string, memberKey: string) => Promise<boolean>;
+  setRouteFinalTarget: (routeId: string, target: RouteTarget) => Promise<void>;
+  setRoutingRuleTarget: (blockId: string, ruleId: string, target: RouteTarget) => Promise<void>;
 
   // subscriptions
   /** With `original`, the copy the edit started from, only what differs from it is saved. */
@@ -629,6 +651,8 @@ export const useAppStore = create<Store>((set, get) => {
       assetFiles: s.assetFiles,
       settings: s.settings,
       activeId: s.activeId,
+      activeTarget: s.activeTarget,
+      proxyGroups: s.proxyGroups,
       version: s.version,
     };
   };
@@ -896,6 +920,7 @@ export const useAppStore = create<Store>((set, get) => {
     toasts: [],
     recentActivity: [],
     recentProfileIds: [],
+    recentGroupIds: [],
     caps: null,
     uploadRate: 0,
     downloadRate: 0,
@@ -984,6 +1009,7 @@ export const useAppStore = create<Store>((set, get) => {
           version: __MODULE_VERSION__,
           hydrated: true,
           recentProfileIds: state.activeId ? [state.activeId] : [],
+          recentGroupIds: state.activeTarget?.kind === "proxyGroup" ? [state.activeTarget.id] : [],
           testResults: restoredTestResults,
         });
         refreshCoreResolutions(state.profiles);
@@ -1142,6 +1168,22 @@ export const useAppStore = create<Store>((set, get) => {
           syncService(await bridge.start(activeId));
           const remarks =
             get().profiles.find((p) => p.meta.id === activeId)?.meta.remarks ?? activeId;
+          pushActivity(
+            "play_circle",
+            translateCurrent("activity.serviceStarted", { remarks }),
+            "var(--running)",
+          );
+          get().notify(translateCurrent("store.service.started"));
+        } else if (get().activeTarget) {
+          // A proxy group is the saved root: no profile id to name, the
+          // backend starts the target the saved state selects.
+          await showStartingState(null);
+          syncService(await bridge.start(undefined));
+          const at = get().activeTarget;
+          const groupId = at?.kind === "proxyGroup" ? at.id : null;
+          const remarks = groupId
+            ? ((get().proxyGroups ?? []).find((g) => g.id === groupId)?.name ?? groupId)
+            : "";
           pushActivity(
             "play_circle",
             translateCurrent("activity.serviceStarted", { remarks }),
@@ -1428,6 +1470,92 @@ export const useAppStore = create<Store>((set, get) => {
         return;
       }
       await mutate({ kind: "removeGroup", id });
+    },
+
+    async setActiveTarget(target) {
+      if (target.kind === "proxyGroup") {
+        set((s) => ({
+          recentGroupIds: [target.id, ...s.recentGroupIds.filter((x) => x !== target.id)].slice(
+            0,
+            5,
+          ),
+        }));
+      }
+      await mutate({ kind: "setActiveTarget", target });
+      if (isServiceUp(get().service.state)) {
+        try {
+          await showStartingState(target.kind === "profile" ? target.id : null);
+          syncService(await bridge.start(target.kind === "profile" ? target.id : undefined));
+          const name =
+            target.kind === "proxyGroup"
+              ? ((get().proxyGroups ?? []).find((g) => g.id === target.id)?.name ?? target.id)
+              : (get().profiles.find((p) => p.meta.id === target.id)?.meta.remarks ?? target.id);
+          pushActivity(
+            "swap_horiz",
+            translateCurrent("activity.profileSwitched", { remarks: name }),
+            "var(--primary)",
+          );
+          get().notify(translateCurrent("store.service.switched"));
+        } catch (e: unknown) {
+          get().notify(translateCurrent("store.service.restartFailed", { error: errorMessage(e) }));
+        } finally {
+          set({ busy: false });
+          await get().refreshStatus();
+        }
+      }
+    },
+    upsertProxyGroup(group) {
+      return mutate({ kind: "upsertProxyGroup", group });
+    },
+    removeProxyGroup(id) {
+      return mutate({ kind: "removeProxyGroup", id });
+    },
+    cloneProxyGroup(id, name) {
+      return mutate({ kind: "cloneProxyGroup", id, newId: uid(), name });
+    },
+    reorderProxyGroups(from, to) {
+      return mutate({ kind: "reorderProxyGroups", from, to });
+    },
+    async switchProxyGroupMember(groupId, memberKey) {
+      try {
+        await mutate({ kind: "setProxyGroupMemberSelection", groupId, memberKey });
+      } catch {
+        // The failed write already re-read canonical state and told the user;
+        // the status refresh below only settles what the core now proves.
+        await get().refreshStatus();
+        return false;
+      }
+      // No success until the running core's verified member reads back as the
+      // new desire — a persisted selection alone is not a live switch.
+      await get().refreshStatus();
+      const status = get().service.proxyGroups?.find((g) => g.groupId === groupId);
+      if (!status) return false;
+      if (
+        status.mode === "manual" &&
+        status.effectiveKnown &&
+        status.desiredMemberKey === memberKey &&
+        status.effectiveMemberKey === memberKey
+      ) {
+        const group = (get().proxyGroups ?? []).find((g) => g.id === groupId);
+        get().notify(
+          translateCurrent("store.proxyGroupMember.switched", {
+            name: group?.name ?? groupId,
+          }),
+        );
+        return true;
+      }
+      get().notify(
+        status.error
+          ? translateCurrent("store.proxyGroupMember.failed", { error: status.error })
+          : translateCurrent("store.proxyGroupMember.mismatch"),
+      );
+      return false;
+    },
+    setRouteFinalTarget(routeId, target) {
+      return mutate({ kind: "setRouteFinalTarget", routeId, target });
+    },
+    setRoutingRuleTarget(blockId, ruleId, target) {
+      return mutate({ kind: "setRoutingRuleTarget", blockId, ruleId, target });
     },
 
     async upsertSub(sub, original) {

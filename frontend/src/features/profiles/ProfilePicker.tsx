@@ -97,7 +97,7 @@ export function ProfilePickerList({
   );
 }
 
-function PickerRow({
+export function PickerRow({
   selected,
   disabled,
   onClick,

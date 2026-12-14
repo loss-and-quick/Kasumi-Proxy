@@ -42,6 +42,9 @@ export function useTraySync(): void {
   const labels = useProfileLabels();
   const activeId = useAppStore((s) => s.activeId);
   const recentIds = useAppStore((s) => s.recentProfileIds);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  const recentGroupIds = useAppStore((s) => s.recentGroupIds);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const service = useAppStore((s) => s.service);
   const uploadRate = useAppStore((s) => s.uploadRate);
   const downloadRate = useAppStore((s) => s.downloadRate);
@@ -56,10 +59,12 @@ export function useTraySync(): void {
   const connected = service.state === "connected";
 
   // Rebuild the menu whenever the quick-switch list, active profile, per-profile
-  // ping, routing mode, service state, or language changes.
+  // ping, routing mode, service state, or language changes. Recent proxy groups
+  // ride the same flat list as recent profiles (the native menu has no group
+  // submenu): an item's id resolves to a group target at click time.
   useEffect(() => {
     if (!isTauri()) return;
-    const items = recentIds
+    const profileItems = recentIds
       .map((id) => profiles.find((p) => p.meta.id === id))
       .filter((p): p is NonNullable<typeof p> => !!p)
       .map((p) => {
@@ -71,6 +76,15 @@ export function useTraySync(): void {
           active: p.meta.id === activeId,
         };
       });
+    const groupItems = recentGroupIds
+      .map((id) => proxyGroups.find((g) => g.id === id))
+      .filter((g): g is NonNullable<typeof g> => !!g)
+      .map((g) => ({
+        id: g.id,
+        name: g.name,
+        active: activeTarget?.kind === "proxyGroup" && activeTarget.id === g.id,
+      }));
+    const items = [...profileItems, ...groupItems];
     void commands.updateTray(
       items,
       {
@@ -89,13 +103,30 @@ export function useTraySync(): void {
       connected,
       routingMode,
     );
-  }, [profiles, labels, activeId, recentIds, testResults, routingMode, running, connected, t]);
+  }, [
+    profiles,
+    labels,
+    activeId,
+    recentIds,
+    proxyGroups,
+    recentGroupIds,
+    activeTarget,
+    testResults,
+    routingMode,
+    running,
+    connected,
+    t,
+  ]);
 
   // Push a live tooltip + state icon on every status tick (cheap — no menu rebuild).
   useEffect(() => {
     if (!isTauri()) return;
     const active = profiles.find((p) => p.meta.id === activeId);
-    const activeName = active ? active.meta.remarks || active.meta.id : null;
+    const activeGroup =
+      activeTarget?.kind === "proxyGroup"
+        ? proxyGroups.find((g) => g.id === activeTarget.id)
+        : undefined;
+    const activeName = active ? active.meta.remarks || active.meta.id : (activeGroup?.name ?? null);
     const stateLabel = t(stateLabelKey(service.state));
     let tooltip = `Kasumi Proxy — ${stateLabel}`;
     if (activeName) tooltip += ` · ${activeName}`;
@@ -104,7 +135,17 @@ export function useTraySync(): void {
     // so the tooltip carries the same restart cue the Overview banner shows.
     if (running && service.pendingRestart) tooltip += `\n${t("overview.pendingRestart")}`;
     void commands.setTrayStatus(tooltip, service.state);
-  }, [service, uploadRate, downloadRate, activeId, profiles, running, t]);
+  }, [
+    service,
+    uploadRate,
+    downloadRate,
+    activeId,
+    activeTarget,
+    proxyGroups,
+    profiles,
+    running,
+    t,
+  ]);
 
   // Route native menu clicks back to the store.
   useEffect(() => {
@@ -113,8 +154,13 @@ export function useTraySync(): void {
       const action = e.payload;
       if (action === "start" || action === "stop") void toggleService();
       else if (action === "restart") void restart();
-      else if (action.startsWith("activate:")) void setActive(action.slice("activate:".length));
-      else if (action.startsWith("routing:")) {
+      else if (action.startsWith("activate:")) {
+        const id = action.slice("activate:".length);
+        const state = useAppStore.getState();
+        if ((state.proxyGroups ?? []).some((g) => g.id === id))
+          void state.setActiveTarget({ kind: "proxyGroup", id });
+        else void setActive(id);
+      } else if (action.startsWith("routing:")) {
         const mode = ROUTING_MODE_OPTS.find((m) => m === action.slice("routing:".length));
         if (mode) void setSetting("routingMode", mode);
       }

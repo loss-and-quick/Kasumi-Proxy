@@ -101,6 +101,7 @@ export function RouteGraphSheet({
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
   const catchAllRules = useAppStore((s) => s.catchAllRules);
   const labels = useProfileLabels();
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
@@ -174,8 +175,15 @@ export function RouteGraphSheet({
         data: {
           kind: n.kind,
           vertical,
-          icon: n.tag === "block" ? "block" : n.tag === "direct" ? "near_me" : "shield_moon",
-          ...outboundParts(n.tag, t, labels),
+          icon:
+            n.tag === "block"
+              ? "block"
+              : n.tag === "direct"
+                ? "near_me"
+                : n.tag.startsWith("group:")
+                  ? "hub"
+                  : "shield_moon",
+          ...outboundParts(n.tag, t, labels, proxyGroups),
           dim,
           hasSource: resolveEdge != null && n.id === resolveEdge.source,
         },
@@ -231,6 +239,7 @@ export function RouteGraphSheet({
     formatters,
     activeId,
     refs,
+    proxyGroups,
   ]);
 
   // The flow keeps its own copy (measured sizes, the selected link to delete);

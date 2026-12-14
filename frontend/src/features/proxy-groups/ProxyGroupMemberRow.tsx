@@ -1,0 +1,169 @@
+// ============================================================
+// ProxyGroupMemberRow.tsx
+// One proxy-group member as the UI renders it everywhere: the profile it
+// resolves to (or the identity snapshot while unavailable), the desired /
+// verified-effective markers, core-reported health, and — in the editor —
+// the draft selection radio; in the detail view — the live switch button.
+// ============================================================
+
+import { Btn, Icon, IconBtn, Ping } from "../../components";
+import type { ProxyGroupRuntimeStatus } from "../../generated/bindings";
+import { useT } from "../../i18n";
+import type { ProxyGroupMember } from "../../lib/bridge";
+import { useProfileLabels } from "../profiles/labels";
+import { memberUnavailableReason, runtimeMismatch } from "./labels";
+
+export function ProxyGroupMemberRow({
+  member,
+  runtime,
+  draftSelected,
+  onSelectDraft,
+  onSwitch,
+  onRemove,
+  onMoveUp,
+  onMoveDown,
+  switching = false,
+  excludedReason,
+}: {
+  member: ProxyGroupMember;
+  runtime?: ProxyGroupRuntimeStatus;
+  /** Editor: this member is the draft's Manual selection. */
+  draftSelected?: boolean;
+  onSelectDraft?: () => void;
+  /** Detail view: switch the running group to this member live. */
+  onSwitch?: () => void;
+  /** Editor (explicit lists): drop the member from the draft. */
+  onRemove?: () => void;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  switching?: boolean;
+  excludedReason?: string;
+}) {
+  const t = useT();
+  const labels = useProfileLabels();
+  const profileLabel = member.profileId ? labels.get(member.profileId) : undefined;
+  const unavailable = memberUnavailableReason(member);
+  const health = runtime?.members?.find((m) => m.memberKey === member.key);
+  const isEffective = runtime?.mode === "manual" && runtime.effectiveMemberKey === member.key;
+  const isDesired = runtime?.mode === "manual" && runtime.desiredMemberKey === member.key;
+  const mismatch = runtime ? runtimeMismatch(runtime) : false;
+
+  const title = profileLabel?.name ?? member.identity.remarks ?? t("profiles.label.deleted");
+  const endpoint = [
+    member.identity.protocol,
+    member.identity.address
+      ? member.identity.port != null
+        ? `${member.identity.address}:${member.identity.port}`
+        : member.identity.address
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const marker = (
+    <>
+      {isDesired && (
+        <span className="member-marker desired">{t("proxyGroups.member.desired")}</span>
+      )}
+      {isEffective && (
+        <span className="member-marker effective">{t("proxyGroups.member.effective")}</span>
+      )}
+      {unavailable === "withdrawn" && (
+        <span className="member-marker withdrawn">{t("proxyGroups.member.withdrawn")}</span>
+      )}
+      {unavailable === "unavailable" && (
+        <span className="member-marker unavailable">{t("proxyGroups.member.unavailable")}</span>
+      )}
+    </>
+  );
+
+  return (
+    <div className="list-row" style={{ cursor: "default" }}>
+      {onSelectDraft ? (
+        <button
+          type="button"
+          aria-pressed={!!draftSelected}
+          aria-label={t("proxyGroups.member.select", { name: title })}
+          className="btn-reset member-radio"
+          onClick={onSelectDraft}
+        >
+          <Icon name={draftSelected ? "check_circle" : "check_box_outline_blank"} />
+        </button>
+      ) : (
+        <div className="lr-icon">
+          <Icon name={unavailable ? "error" : "dns"} />
+        </div>
+      )}
+      <div className="lr-main">
+        <div className="lr-title" dir="auto">
+          {title}
+          {marker}
+        </div>
+        <div className="lr-sub">
+          {endpoint}
+          {health && health.alive === true && health.delayMs != null && (
+            <>
+              {" · "}
+              <Ping value={health.delayMs} />
+            </>
+          )}
+          {health?.stale === true && <> · {t("proxyGroups.member.stale")}</>}
+        </div>
+        {health && health.alive === false && (
+          <div className="lr-sub" style={{ color: "var(--error)" }}>
+            {health.lastError ?? t("proxyGroups.member.dead")}
+          </div>
+        )}
+        {excludedReason && (
+          <div className="lr-sub" style={{ color: "var(--warn)" }}>
+            {excludedReason}
+          </div>
+        )}
+        {mismatch && isDesired && runtime?.error && (
+          <div className="lr-sub" style={{ color: "var(--error)" }}>
+            {t("proxyGroups.member.switchFailed", { error: runtime.error })}
+          </div>
+        )}
+      </div>
+      {onMoveUp && (
+        <IconBtn
+          name="arrow_upward"
+          sm
+          title={t("proxyGroups.member.moveUp")}
+          aria-label={t("proxyGroups.member.moveUp")}
+          onClick={onMoveUp}
+        />
+      )}
+      {onMoveDown && (
+        <IconBtn
+          name="arrow_downward"
+          sm
+          title={t("proxyGroups.member.moveDown")}
+          aria-label={t("proxyGroups.member.moveDown")}
+          onClick={onMoveDown}
+        />
+      )}
+      {onRemove && (
+        <IconBtn
+          name="delete"
+          sm
+          title={t("proxyGroups.member.remove")}
+          aria-label={t("proxyGroups.member.remove")}
+          onClick={onRemove}
+        />
+      )}
+      {onSwitch && (
+        <Btn
+          variant="tonal"
+          sm
+          icon="swap_horiz"
+          disabled={switching || unavailable != null || isEffective}
+          onClick={onSwitch}
+          aria-label={t("proxyGroups.member.switchTo", { name: title })}
+        >
+          {t("proxyGroups.member.switch")}
+        </Btn>
+      )}
+    </div>
+  );
+}

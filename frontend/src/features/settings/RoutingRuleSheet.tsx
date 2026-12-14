@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Btn, confirm, Field, RowToggle, Segmented, Sheet } from "../../components";
+import { Btn, confirm, Field, Icon, RowToggle, Segmented, Sheet } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { getRuntimeBridgeMode } from "../../lib/ksu-webui";
@@ -7,12 +7,17 @@ import { normalizeList, toText, uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import { ProfilePickerSheet, ProfilePickerTrigger } from "../profiles/ProfilePicker";
+import { proxyGroupIdFromTag } from "../proxy-groups/labels";
+import { TargetPickerSheet } from "../proxy-groups/TargetPickerSheet";
 import { useTargetFallbackText } from "../routes/labels";
 
 type Draft = {
   remarks: string;
   enabled: boolean;
   outboundTag: string;
+  /** Typed proxy-group destination; its legacy tag is the backend's to
+   *  project, so a group-bound rule saves an empty outboundTag. */
+  targetGroupId: string | null;
   domainText: string;
   ipText: string;
   port: string;
@@ -28,6 +33,12 @@ function makeDraft(rule?: RoutingRule | null): Draft {
     remarks: rule?.remarks ?? "",
     enabled: rule?.enabled ?? true,
     outboundTag: rule?.outboundTag ?? "proxy",
+    targetGroupId:
+      rule?.target?.kind === "proxyGroup"
+        ? rule.target.id
+        : rule
+          ? proxyGroupIdFromTag(rule.outboundTag)
+          : null,
     domainText: toText(rule?.domain ?? undefined),
     ipText: toText(rule?.ip ?? undefined),
     port: rule?.port ?? "",
@@ -56,13 +67,24 @@ export function RoutingRuleSheet({
 }) {
   const [draft, setDraft] = useState<Draft>(makeDraft(rule));
   const [picking, setPicking] = useState(false);
+  const [pickingGroup, setPickingGroup] = useState(false);
   const hasProfiles = useAppStore((s) => s.profiles.length > 0);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  const activeId = useAppStore((s) => s.activeId);
+  const resolutions = useAppStore((s) => s.coreResolutions);
   const labels = useProfileLabels();
   const targetFallback = useTargetFallbackText()(draft.outboundTag);
   // Built-in outbounds are one tap; a specific profile is picked from its own list.
-  const outboundKind = BUILTIN_OUTBOUNDS.has(draft.outboundTag)
-    ? (draft.outboundTag as "proxy" | "direct" | "block")
-    : "profile";
+  const outboundKind = draft.targetGroupId
+    ? "proxyGroup"
+    : BUILTIN_OUTBOUNDS.has(draft.outboundTag)
+      ? (draft.outboundTag as "proxy" | "direct" | "block")
+      : "profile";
+  const targetGroup = draft.targetGroupId
+    ? proxyGroups.find((g) => g.id === draft.targetGroupId)
+    : undefined;
+  const activeEngine = activeId ? resolutions[activeId]?.resolved : undefined;
+  const groupEngineMismatch = targetGroup && activeEngine && targetGroup.engine !== activeEngine;
   const t = useT();
   const isDesktop = getRuntimeBridgeMode() === "tauri";
 
@@ -95,7 +117,12 @@ export function RoutingRuleSheet({
       id: rule?.id ?? uid(),
       remarks: draft.remarks.trim() || t("routingSheet.defaultName"),
       enabled: draft.enabled,
-      outboundTag: draft.outboundTag.trim() || "proxy",
+      // A typed group target carries no legacy tag of the UI's making: the
+      // empty string leaves the projection to the backend's target sync.
+      outboundTag: draft.targetGroupId ? "" : draft.outboundTag.trim() || "proxy",
+      ...(draft.targetGroupId
+        ? { target: { kind: "proxyGroup", id: draft.targetGroupId } as const }
+        : {}),
       ...(domain ? { domain } : {}),
       ...(ip ? { ip } : {}),
       ...(draft.port.trim() ? { port: draft.port.trim() } : {}),
@@ -136,11 +163,13 @@ export function RoutingRuleSheet({
         ariaLabel={t("routingSheet.outbound")}
         value={outboundKind}
         onChange={(kind) => {
-          // The segment stays where it was until a profile is actually picked.
+          // The segment stays where it was until a profile/group is picked.
           if (kind === "profile") {
             setPicking(true);
+          } else if (kind === "proxyGroup") {
+            setPickingGroup(true);
           } else {
-            setDraft((current) => ({ ...current, outboundTag: kind }));
+            setDraft((current) => ({ ...current, outboundTag: kind, targetGroupId: null }));
           }
         }}
         options={[
@@ -151,6 +180,11 @@ export function RoutingRuleSheet({
             value: "profile",
             label: t("routingSheet.outbound.profiles"),
             disabled: !hasProfiles && outboundKind !== "profile",
+          },
+          {
+            value: "proxyGroup",
+            label: t("proxyGroups.title"),
+            disabled: proxyGroups.length === 0 && outboundKind !== "proxyGroup",
           },
         ]}
       />
@@ -175,6 +209,47 @@ export function RoutingRuleSheet({
               {t("routingSheet.outboundProfileHint")}
             </div>
           )}
+        </div>
+      )}
+      {outboundKind === "proxyGroup" && (
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="select-trigger"
+            aria-haspopup="dialog"
+            aria-expanded={pickingGroup}
+            onClick={() => setPickingGroup(true)}
+          >
+            <span className="select-value picker-trigger-value">
+              <span
+                className="picker-trigger-name"
+                dir="auto"
+                style={!targetGroup ? { color: "var(--warn)" } : undefined}
+              >
+                {targetGroup?.name ?? t("routes.out.deleted")}
+              </span>
+              {targetGroup && (
+                <span className="picker-trigger-detail">
+                  {targetGroup.engine} ·{" "}
+                  {t(
+                    targetGroup.mode === "manual"
+                      ? "proxyGroups.mode.manual"
+                      : "proxyGroups.mode.auto",
+                  )}
+                </span>
+              )}
+            </span>
+            <Icon name="expand_more" className="select-arrow" />
+          </button>
+          {!targetGroup ? (
+            <div className="hint warn" style={{ marginTop: 6 }}>
+              {t("routingSheet.outboundDeletedHint")}
+            </div>
+          ) : groupEngineMismatch ? (
+            <div className="hint warn" style={{ marginTop: 6 }}>
+              {t("proxyGroups.picker.engineMismatch")}
+            </div>
+          ) : null}
         </div>
       )}
       <div style={{ height: 12 }} />
@@ -260,8 +335,27 @@ export function RoutingRuleSheet({
       {picking && (
         <ProfilePickerSheet
           value={draft.outboundTag}
-          onPick={(id) => setDraft((current) => ({ ...current, outboundTag: id }))}
+          onPick={(id) =>
+            setDraft((current) => ({ ...current, outboundTag: id, targetGroupId: null }))
+          }
           onClose={() => setPicking(false)}
+        />
+      )}
+      {pickingGroup && (
+        <TargetPickerSheet
+          title={t("proxyGroups.title")}
+          value={
+            draft.targetGroupId
+              ? { kind: "proxyGroup", id: draft.targetGroupId }
+              : { kind: "active" }
+          }
+          includeBuiltins={false}
+          includeProfiles={false}
+          onPick={(target) => {
+            if (target.kind === "proxyGroup")
+              setDraft((current) => ({ ...current, targetGroupId: target.id }));
+          }}
+          onClose={() => setPickingGroup(false)}
         />
       )}
       {rule && (

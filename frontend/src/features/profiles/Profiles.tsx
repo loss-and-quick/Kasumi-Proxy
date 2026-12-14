@@ -39,6 +39,11 @@ const QrCodeSheet = lazy(() =>
 const ManageGroupsSheet = lazy(() =>
   import("./ManageGroupsSheet").then((module) => ({ default: module.ManageGroupsSheet })),
 );
+const ProxyGroupsSheet = lazy(() =>
+  import("../proxy-groups/ProxyGroupsSheet").then((module) => ({
+    default: module.ProxyGroupsSheet,
+  })),
+);
 
 export default function Profiles({
   onOpenEditor,
@@ -176,6 +181,7 @@ export default function Profiles({
     null,
   );
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
+  const [proxyGroupsOpen, setProxyGroupsOpen] = useState(false);
 
   const toggleSelected = (id: string) =>
     setSelected((current) => ({ ...current, [id]: !current[id] }));
@@ -322,6 +328,7 @@ export default function Profiles({
         onToggleBulk={toggleBulkMode}
         onOpenAdd={() => setAddOpen(true)}
         onManageGroups={() => setManageGroupsOpen(true)}
+        onManageProxyGroups={() => setProxyGroupsOpen(true)}
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}
@@ -485,6 +492,12 @@ export default function Profiles({
       {manageGroupsOpen && (
         <Suspense fallback={null}>
           <ManageGroupsSheet open onClose={() => setManageGroupsOpen(false)} />
+        </Suspense>
+      )}
+
+      {proxyGroupsOpen && (
+        <Suspense fallback={null}>
+          <ProxyGroupsSheet open onClose={() => setProxyGroupsOpen(false)} />
         </Suspense>
       )}
 

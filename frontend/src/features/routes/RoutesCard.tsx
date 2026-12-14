@@ -19,7 +19,7 @@ import {
   Switch,
   useSortableSensors,
 } from "../../components";
-import type { Route } from "../../generated/bindings";
+import type { Route, RouteTarget } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import {
   catchAllBlockIndex,
@@ -32,11 +32,8 @@ import {
 } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { profileRefText, useProfileLabels } from "../profiles/labels";
-import {
-  type PickerChoice,
-  ProfilePickerSheet,
-  ProfilePickerTrigger,
-} from "../profiles/ProfilePicker";
+import { proxyGroupIdFromTag } from "../proxy-groups/labels";
+import { TargetPickerSheet } from "../proxy-groups/TargetPickerSheet";
 import { routeName, scopeSummary, useTargetFallbackText } from "./labels";
 import { useRoutesView } from "./viewState";
 
@@ -56,6 +53,26 @@ const RouteGraphSheet = lazy(() =>
   import("./RouteGraphSheet").then((module) => ({ default: module.RouteGraphSheet })),
 );
 
+/** Read a pre-typed final outbound the way the backend's legacy decoding
+ *  does, for display/picker seeding only; writes go through the typed
+ *  intent. */
+function routeTargetFromLegacy(tag: string): RouteTarget {
+  const groupId = proxyGroupIdFromTag(tag);
+  if (groupId) return { kind: "proxyGroup", id: groupId };
+  switch (tag.trim()) {
+    case "direct":
+      return { kind: "direct" };
+    case "block":
+      return { kind: "block" };
+    case "proxy":
+    case "active":
+    case "":
+      return { kind: "active" };
+    default:
+      return { kind: "profile", id: tag.trim() };
+  }
+}
+
 export function RoutesCard() {
   const t = useT();
   const formatters = useFormatters();
@@ -67,6 +84,8 @@ export function RoutesCard() {
   const labels = useProfileLabels();
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
+  const setRouteFinalTarget = useAppStore((s) => s.setRouteFinalTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
   const activeRouteId = useAppStore((s) =>
     activeId ? s.routeAssignments[activeId]?.routeId : undefined,
@@ -104,11 +123,27 @@ export function RoutesCard() {
     update({ blocks: next });
   };
 
-  const finalChoices: PickerChoice[] = [
-    { value: "proxy", label: t("routes.out.proxy"), icon: "shield_moon" },
-    { value: "direct", label: t("routes.out.direct"), icon: "near_me" },
-    { value: "block", label: t("routes.out.block"), icon: "block" },
-  ];
+  // The typed final target; the legacy string is only read when a route
+  // predates the typed field (the backend materializes the typed form for
+  // group targets, so a group final always arrives typed).
+  const finalTarget: RouteTarget = route.finalTarget ?? routeTargetFromLegacy(routeFinal(route));
+  const finalLabel = (() => {
+    switch (finalTarget.kind) {
+      case "active":
+        return t("routes.out.proxy");
+      case "direct":
+        return t("routes.out.direct");
+      case "block":
+        return t("routes.out.block");
+      case "proxyGroup":
+        return proxyGroups.find((g) => g.id === finalTarget.id)?.name ?? t("routes.out.deleted");
+      case "profile":
+        return profileRefText(labels, finalTarget.id, t("routes.out.deleted"));
+    }
+  })();
+  const finalDeleted =
+    (finalTarget.kind === "proxyGroup" && !proxyGroups.some((g) => g.id === finalTarget.id)) ||
+    (finalTarget.kind === "profile" && !labels.has(finalTarget.id));
 
   const insertButton = (index: number) => (
     <button
@@ -261,13 +296,24 @@ export function RoutesCard() {
               )}
             </div>
           </div>
-          <ProfilePickerTrigger
-            value={routeFinal(route)}
-            choices={finalChoices}
-            deletedLabel={t("routes.out.deleted")}
-            expanded={pickingFinal}
+          <button
+            type="button"
+            className="select-trigger"
+            aria-haspopup="dialog"
+            aria-expanded={pickingFinal}
             onClick={() => setPickingFinal(true)}
-          />
+          >
+            <span className="select-value picker-trigger-value">
+              <span
+                className="picker-trigger-name"
+                dir="auto"
+                style={finalDeleted ? { color: "var(--warn)" } : undefined}
+              >
+                {finalLabel}
+              </span>
+            </span>
+            <Icon name="expand_more" className="select-arrow" />
+          </button>
         </div>
       </div>
 
@@ -319,11 +365,10 @@ export function RoutesCard() {
           />
         )}
         {pickingFinal && (
-          <ProfilePickerSheet
+          <TargetPickerSheet
             title={t("routes.final.title")}
-            value={routeFinal(route)}
-            choices={finalChoices}
-            onPick={(finalOutbound) => update({ finalOutbound })}
+            value={finalTarget}
+            onPick={(target) => void setRouteFinalTarget(route.id, target)}
             onClose={() => setPickingFinal(false)}
           />
         )}

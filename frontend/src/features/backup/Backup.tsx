@@ -37,7 +37,7 @@ export default function Backup({ onClose }: { onClose: () => void }) {
   const settings = useAppStore((s) => s.settings);
   const activeId = useAppStore((s) => s.activeId);
   const activeTarget = useAppStore((s) => s.activeTarget);
-  const proxyGroups = useAppStore((s) => s.proxyGroups);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const importBackup = useAppStore((s) => s.importBackup);
   const notify = useAppStore((s) => s.notify);
   const t = useT();
@@ -114,6 +114,11 @@ export default function Backup({ onClose }: { onClose: () => void }) {
           subscriptions: subscriptions.length,
         })}
       />
+      {proxyGroups.length > 0 && (
+        <div className="hint" style={{ margin: "0 0 10px" }}>
+          {t("backup.proxyGroupsCount", { count: proxyGroups.length })}
+        </div>
+      )}
       <div style={{ display: "flex", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
         <Btn
           variant="tonal"
