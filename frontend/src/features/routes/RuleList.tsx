@@ -15,7 +15,7 @@ import { useProfileLabels } from "../profiles/labels";
 import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 import { ruleIcon, ruleSummary } from "../settings/helpers";
 import { makeQuickRule, QUICK_RULES } from "../settings/rule-presets";
-import { outboundLabel, routeTargetLabel, useTargetFallbackText } from "./labels";
+import { routeTargetForRule, routeTargetLabel, useTargetFallbackText } from "./labels";
 
 export function RuleList({
   block,
@@ -35,14 +35,12 @@ export function RuleList({
   const rules = block.rules;
   const labels = useProfileLabels();
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
-  const profileName = (tag: string) => outboundLabel(tag, t, labels, proxyGroups);
   // A typed target names its destination unambiguously (a profile id can
   // collide with the legacy group: encoding); the string field is only the
   // fallback for rules saved before typed targets existed.
+  const targetForRule = (rule: RoutingRule) => routeTargetForRule(rule, labels);
   const nameForRule = (rule: RoutingRule): string =>
-    rule.target
-      ? routeTargetLabel(rule.target, t, labels, proxyGroups)
-      : profileName(rule.outboundTag);
+    routeTargetLabel(targetForRule(rule), t, labels, proxyGroups);
   const fallbackText = useTargetFallbackText();
   const activeId = useAppStore((s) => s.activeId);
   const activeTarget = useAppStore((s) => s.activeTarget);
@@ -94,9 +92,9 @@ export function RuleList({
                       sub={
                         <>
                           {ruleSummary(rule, t, formatters, () => nameForRule(rule))}
-                          {fallbackText(rule.outboundTag) && (
+                          {fallbackText(targetForRule(rule)) && (
                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
-                              {fallbackText(rule.outboundTag)}
+                              {fallbackText(targetForRule(rule))}
                             </div>
                           )}
                           {groupEngineMismatchText(rule) && (

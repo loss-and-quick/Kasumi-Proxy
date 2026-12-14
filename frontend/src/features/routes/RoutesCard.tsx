@@ -34,7 +34,13 @@ import { useAppStore } from "../../store/useAppStore";
 import { profileRefText, useProfileLabels } from "../profiles/labels";
 import { proxyGroupIdFromTag } from "../proxy-groups/labels";
 import { TargetPickerSheet } from "../proxy-groups/TargetPickerSheet";
-import { routeName, routeTargetLabel, scopeSummary, useTargetFallbackText } from "./labels";
+import {
+  routeName,
+  routeTargetForRule,
+  routeTargetLabel,
+  scopeSummary,
+  useTargetFallbackText,
+} from "./labels";
 import { useRoutesView } from "./viewState";
 
 const RuleBlockSheet = lazy(() =>
@@ -109,7 +115,9 @@ export function RoutesCard() {
   const refs = routeBlocks(route);
   const deadFrom = catchAllBlockIndex(route, catchAllRules);
   const finalReachable = deadFrom < 0;
-  const finalFallback = fallbackText(routeFinal(route));
+  const finalFallback = fallbackText(
+    routeTargetForRule({ target: route.finalTarget, outboundTag: routeFinal(route) }, labels),
+  );
 
   const update = (patch: Partial<Route>) => void saveRoute({ ...route, ...patch });
   const onDragEnd = ({ active, over }: DragEndEvent) => {

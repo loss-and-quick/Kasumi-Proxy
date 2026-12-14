@@ -130,15 +130,35 @@ export function isPreservedSelection(stored: ProxyGroup | undefined, draft: Prox
   );
 }
 
-/** The members a save persists: the current resolution's re-signed list,
- *  unless it is empty — an empty resolution (a subscription restored onto a
- *  fresh install before its first fetch) must not erase the stored member
- *  snapshots, which stay as visible unavailable entries. */
+/** The members a save persists. The current resolution's re-signed list is
+ *  authoritative — including when it is genuinely empty (a folder group whose
+ *  last profile left: saving must not resubmit the removed profile). The one
+ *  exception is a subscription-origin group whose resolution came back empty
+ *  while stored snapshots remain: on a fresh install the subscription was
+ *  never fetched, and erasing those snapshots would lose member keys the
+ *  provider's re-offer rebinds to. */
 export function membersForSave(
   currentResolved: readonly ProxyGroupMember[] | null,
   draftMembers: readonly ProxyGroupMember[],
+  originKind: string | undefined,
 ): ProxyGroupMember[] {
-  return currentResolved && currentResolved.length > 0 ? [...currentResolved] : [...draftMembers];
+  if (currentResolved && currentResolved.length > 0) return [...currentResolved];
+  if (currentResolved && originKind === "subscription") return [...draftMembers];
+  return currentResolved ? [...currentResolved] : [...draftMembers];
+}
+
+/** Members to SHOW: the current resolution, except the same unfetched
+ *  subscription case — there the stored snapshots stay visible as
+ *  unavailable entries instead of an empty list hiding retained members and
+ *  the selection. A folder group that genuinely resolved empty shows empty. */
+export function displayMembers(
+  resolved: readonly ProxyGroupMember[] | null,
+  stored: readonly ProxyGroupMember[],
+  originKind: string | undefined,
+): ProxyGroupMember[] {
+  if (resolved && resolved.length > 0) return [...resolved];
+  if (resolved && originKind === "subscription") return [...stored];
+  return resolved ? [...resolved] : [...stored];
 }
 
 /** The engine that would run the saved active target right now: the active

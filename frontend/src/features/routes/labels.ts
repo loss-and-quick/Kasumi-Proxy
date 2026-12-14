@@ -4,6 +4,7 @@
 // ============================================================
 
 import type {
+  ActiveTarget,
   CoreEngine,
   CoreResolution,
   Group,
@@ -142,27 +143,47 @@ export function scopeSummary(
  * is active (when `activeId` is null).
  */
 export function targetFallbackForEngine(
-  tag: string,
-  selfTag: string | null,
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
   core: CoreEngine | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): { core: CoreEngine; fallback: TargetFallback } | null {
-  if (!core || tag === selfTag) return null;
-  const fallback = resolutions[tag]?.ruleTargetFallback?.[core];
+  if (!core || target.kind !== "profile" || isSelfTarget(target, activeTarget)) return null;
+  const fallback = resolutions[target.id]?.ruleTargetFallback?.[core];
   return fallback ? { core, fallback } : null;
 }
 
-export function targetFallback(
-  tag: string,
-  activeId: string | null,
-  resolutions: Readonly<Record<string, CoreResolution>>,
-): { core: CoreEngine; fallback: TargetFallback } | null {
-  return targetFallbackForEngine(
-    tag,
-    activeId,
-    activeId ? (resolutions[activeId]?.resolved ?? null) : null,
-    resolutions,
-  );
+/** Whether `target` IS the active target, by typed identity — never by
+ *  legacy string projection (a profile named `group:foo` is not group `foo`,
+ *  and group `foo` is not that profile). */
+export function isSelfTarget(
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
+): boolean {
+  if (!activeTarget) return false;
+  if (target.kind === "profile" && activeTarget.kind === "profile")
+    return target.id === activeTarget.id;
+  if (target.kind === "proxyGroup" && activeTarget.kind === "proxyGroup")
+    return target.id === activeTarget.id;
+  return false;
+}
+
+/** The typed destination of a rule: its typed target when present, else the
+ *  backend's legacy decoding (a stored profile id wins over the reserved
+ *  group encoding). */
+export function routeTargetForRule(
+  rule: { target?: RouteTarget | null; outboundTag: string },
+  labels: ProfileLabels,
+): RouteTarget {
+  if (rule.target) return rule.target;
+  const trimmed = rule.outboundTag.trim();
+  if (trimmed === "direct") return { kind: "direct" };
+  if (trimmed === "block") return { kind: "block" };
+  if (trimmed === "" || trimmed === "proxy" || trimmed === "active") return { kind: "active" };
+  if (labels.get(trimmed)) return { kind: "profile", id: trimmed };
+  if (trimmed.startsWith("group:") && trimmed.length > "group:".length)
+    return { kind: "proxyGroup", id: trimmed.slice("group:".length) };
+  return { kind: "profile", id: trimmed };
 }
 
 export function targetFallbackText(
@@ -183,29 +204,22 @@ export function targetFallbackText(
  * Settings of the rule's target profile that sing-box leaves out when it builds
  * the profile (the backend's `xrayOnlySettings`), when the active profile runs
  * on sing-box and so builds it. Empty on any other core, where the target is
- * built by xray or falls back (see {@link targetFallback}).
+ * built by xray or falls back (see {@link targetFallbackForEngine}).
  */
 export function targetIgnoredForEngine(
-  tag: string,
-  selfTag: string | null,
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
   core: CoreEngine | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): XrayOnlySetting[] {
-  if (!core || core !== "sing-box" || tag === selfTag) return [];
-  return resolutions[tag]?.xrayOnlySettings ?? [];
-}
-
-export function targetIgnored(
-  tag: string,
-  activeId: string | null,
-  resolutions: Readonly<Record<string, CoreResolution>>,
-): XrayOnlySetting[] {
-  return targetIgnoredForEngine(
-    tag,
-    activeId,
-    activeId ? (resolutions[activeId]?.resolved ?? null) : null,
-    resolutions,
-  );
+  if (
+    !core ||
+    core !== "sing-box" ||
+    target.kind !== "profile" ||
+    isSelfTarget(target, activeTarget)
+  )
+    return [];
+  return resolutions[target.id]?.xrayOnlySettings ?? [];
 }
 
 function ignoredSettingName(t: Translate, setting: XrayOnlySetting): string {
@@ -235,8 +249,8 @@ export function targetIgnoredText(
   });
 }
 
-/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a rule target under the current active target (profile or proxy group). */
-export function useTargetFallbackText(): (tag: string) => string | null {
+/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a typed rule destination under the current active target (profile or proxy group). */
+export function useTargetFallbackText(): (target: RouteTarget) => string | null {
   const t = useT();
   const formatters = useFormatters();
   const activeId = useAppStore((s) => s.activeId);
@@ -251,12 +265,10 @@ export function useTargetFallbackText(): (tag: string) => string | null {
     resolutions,
     serviceEngine,
   });
-  const selfTag =
-    activeId ?? (activeTarget?.kind === "proxyGroup" ? `group:${activeTarget.id}` : null);
-  return (tag) => {
-    const why = targetFallbackForEngine(tag, selfTag, core, resolutions);
+  return (target) => {
+    const why = targetFallbackForEngine(target, activeTarget, core, resolutions);
     if (why) return targetFallbackText(t, why);
-    const ignored = targetIgnoredForEngine(tag, selfTag, core, resolutions);
+    const ignored = targetIgnoredForEngine(target, activeTarget, core, resolutions);
     return ignored.length ? targetIgnoredText(t, formatters, ignored) : null;
   };
 }

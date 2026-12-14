@@ -5150,6 +5150,139 @@
           }
         ]
       }
+    },
+    {
+      "name": "upsertProxyGroup rename of a folder group that lost its last profile saves an empty member list",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-other",
+              "remarks": "Other",
+              "groupId": "g2"
+            },
+            "endpoint": {
+              "address": "z.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          },
+          {
+            "id": "g2",
+            "name": "Two"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Original",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "folder",
+              "folderId": "g-main",
+              "filter": null
+            },
+            "members": [
+              {
+                "key": "k1",
+                "profileId": "gone",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                }
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertProxyGroup",
+        "group": {
+          "id": "pg1",
+          "name": "Renamed",
+          "engine": "xray",
+          "origin": {
+            "kind": "user"
+          },
+          "mode": "manual",
+          "membership": {
+            "kind": "folder",
+            "folderId": "g-main",
+            "filter": null
+          },
+          "members": [
+            {
+              "key": "k1",
+              "profileId": "gone",
+              "identity": {
+                "protocol": "trojan",
+                "address": "a.example",
+                "port": 443,
+                "remarks": "A"
+              }
+            }
+          ],
+          "selectedMemberKey": "k1"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-other",
+              "remarks": "Other",
+              "groupId": "g2"
+            },
+            "endpoint": {
+              "address": "z.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "groups": [
+          {
+            "id": "g-main",
+            "name": "Main"
+          },
+          {
+            "id": "g2",
+            "name": "Two"
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Renamed",
+            "engine": "xray",
+            "origin": {
+              "kind": "user"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "folder",
+              "folderId": "g-main"
+            },
+            "members": [],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      }
     }
   ]
 }

@@ -1582,4 +1582,130 @@ describe("mockBridge proxy groups", () => {
       });
     }
   });
+
+  it("plans a subscription-refresh restart from the replacement profile, not the saved group target", async () => {
+    const before = (await mockBridge.readState()).state;
+    try {
+      const url = "https://example.com/sub";
+      const fresh = await mockBridge.fetchSubscription(url);
+      const fetched1 = fresh[0];
+      if (!fetched1) throw new Error("fetched profile missing");
+      const running = {
+        ...fetched1,
+        meta: { ...fetched1.meta, id: "p-run", subId: "s-test", groupId: "g-main" },
+      };
+      const seedSub = before.subscriptions[0];
+      if (!seedSub) throw new Error("seed subscription missing");
+      await mutateState({
+        kind: "upsertSub",
+        subscription: {
+          ...seedSub,
+          id: "s-test",
+          remarks: "Test",
+          url,
+          groupId: "g-main",
+        },
+        original: undefined,
+      });
+      await mutateState({ kind: "upsertProfile", profile: running });
+      await mutateState({
+        kind: "setSettings",
+        settings: { ...before.settings, routingMode: "rules" },
+      });
+      // A valid group the running profile's route reaches…
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: {
+          id: "pg-two",
+          name: "Two",
+          engine: "xray",
+          origin: { kind: "user" },
+          mode: "manual",
+          membership: { kind: "explicit" },
+          members: [
+            { key: "k-a", profileId: "p-run", identity: identityOf(fetched1), sourceTag: null },
+          ],
+          selectedMemberKey: "k-a",
+          probeUrl: null,
+          probeIntervalSecs: null,
+        },
+      });
+      // …and a saved group target that could never launch (unresolved member).
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: {
+          id: "pg-broken",
+          name: "Broken",
+          engine: "xray",
+          origin: { kind: "user" },
+          mode: "manual",
+          membership: { kind: "explicit" },
+          members: [
+            {
+              key: "k-x",
+              profileId: null,
+              identity: {
+                protocol: "custom" as const,
+                address: "nowhere.example",
+                port: null,
+                remarks: "Gone",
+              },
+              sourceTag: null,
+            },
+          ],
+          selectedMemberKey: "k-x",
+          probeUrl: null,
+          probeIntervalSecs: null,
+        },
+      });
+      const defaultRoute = before.routes[0];
+      if (!defaultRoute) throw new Error("seed route missing");
+      await mutateState({
+        kind: "upsertRuleBlock",
+        block: {
+          id: "b-two2",
+          name: "B2",
+          sourceSubId: null,
+          rules: [
+            {
+              id: "b-two2-rule",
+              remarks: "to two",
+              enabled: true,
+              outboundTag: "",
+              target: { kind: "proxyGroup", id: "pg-two" } as const,
+              domain: ["two.example"],
+            },
+          ],
+        },
+      });
+      await mutateState({
+        kind: "upsertRoute",
+        route: {
+          ...defaultRoute,
+          blocks: [{ blockId: "b-two2", enabled: true }],
+        },
+      });
+      await mockBridge.start("p-run");
+      await mutateState({
+        kind: "setActiveTarget",
+        target: { kind: "proxyGroup", id: "pg-broken" },
+      });
+
+      await mockBridge.applySubscription("s-test");
+
+      const status = await mockBridge.status();
+      expect(status.state).toBe("connected");
+      expect(status.runningTarget?.kind).toBe("profile");
+      expect(status.proxyGroups?.map((g) => g.groupId)).toEqual(["pg-two"]);
+      // The persisted selection was never rewritten by the restart.
+      const saved = (await mockBridge.readState()).state;
+      expect(saved.activeTarget).toEqual({ kind: "proxyGroup", id: "pg-broken" });
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 });

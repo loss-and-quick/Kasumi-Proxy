@@ -343,6 +343,14 @@ async function simStart(
   };
   await new Promise((r) => setTimeout(r, 600));
   const launched = snapshot();
+  if (!persistSelection) {
+    // A restart onto a replacement profile (subscription refresh) must plan
+    // from the profile actually launching, not the saved active target —
+    // which may name a group this launch never roots at. The persisted
+    // selection itself is untouched; only this launch snapshot is repointed.
+    launched.activeTarget = { kind: "profile", id: profileId };
+    launched.activeId = profileId;
+  }
   let statuses: ProxyGroupRuntimeStatus[];
   try {
     // A profile root whose active route reaches a broken group fails the

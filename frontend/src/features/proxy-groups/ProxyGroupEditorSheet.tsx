@@ -19,7 +19,12 @@ import { uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { ProfilePickerSheet } from "../profiles/ProfilePicker";
 import { draftResolutionKey, useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { groupDraftSaveBlocker, isPreservedSelection, membersForSave } from "./labels";
+import {
+  displayMembers,
+  groupDraftSaveBlocker,
+  isPreservedSelection,
+  membersForSave,
+} from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
 type MembershipKind = "explicit" | "folder" | "subscription";
@@ -188,7 +193,7 @@ export function ProxyGroupEditorSheet({
   const shownMembers =
     membershipKind === "explicit"
       ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
-      : (resolved?.members ?? draft.members);
+      : displayMembers(resolved?.members ?? null, draft.members, draft.origin.kind);
 
   // Saving persists the members of the CURRENT domain resolution — for
   // explicit lists too, whose drafted profile ids a subscription refresh may
@@ -228,7 +233,7 @@ export function ProxyGroupEditorSheet({
       // and dynamic keys resigned deterministically, exactly as the domain's
       // own fixup maintains the stored list on write — unless the resolution
       // is empty, which must not erase stored snapshots (see membersForSave).
-      members: membersForSave(resolved?.members ?? null, draft.members),
+      members: membersForSave(resolved?.members ?? null, draft.members, draft.origin.kind),
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };

@@ -111,7 +111,7 @@ export function RoutingRuleSheet({
   const resolutions = useAppStore((s) => s.coreResolutions);
   const serviceEngine = useAppStore((s) => s.service.engine);
   const labels = useProfileLabels();
-  const targetFallback = useTargetFallbackText()(draft.outboundTag);
+  const targetFallback = useTargetFallbackText()(draft.target);
   // The segment reads the typed kind directly — reconstructing it from the
   // legacy string would lose a profile literally named `active`/`direct`.
   const outboundKind =

@@ -28,7 +28,7 @@ import type { ProxyGroup } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
 import { useAppStore } from "../../store/useAppStore";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { proxyGroupReferences, runtimeMismatch } from "./labels";
+import { displayMembers, proxyGroupReferences, runtimeMismatch } from "./labels";
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
@@ -236,7 +236,7 @@ function ProxyGroupDetailSheet({
   if (!group) return null;
   const providerOwned = group.origin.kind === "subscription";
   const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === groupId;
-  const members = resolved?.members ?? group.members;
+  const members = displayMembers(resolved?.members ?? null, group.members, group.origin.kind);
   const memberName = (key: string | null) => {
     if (!key) return t("proxyGroups.detail.unknownMember");
     const member = members.find((m) => m.key === key);

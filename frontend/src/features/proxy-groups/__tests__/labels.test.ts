@@ -4,6 +4,7 @@ import { resolutionFingerprint } from "../hooks";
 import {
   activeEngine,
   desiredMemberKey,
+  displayMembers,
   groupDraftSaveBlocker,
   groupEngineMismatch,
   isPreservedSelection,
@@ -260,11 +261,38 @@ describe("isPreservedSelection", () => {
 });
 
 describe("membersForSave", () => {
-  it("uses the current resolution, but never an empty one over stored snapshots", () => {
-    const resolved = [member("k-a", "p-new")];
-    const stored = [member("k-a", "p-old"), member("k-b", "p-b")];
-    expect(membersForSave(resolved, stored)).toEqual(resolved);
-    expect(membersForSave([], stored)).toEqual(stored);
-    expect(membersForSave(null, stored)).toEqual(stored);
+  const resolved = [member("k-a", "p-new")];
+  const stored = [member("k-a", "p-old"), member("k-b", "p-b")];
+
+  it("uses the current resolution when it is non-empty", () => {
+    expect(membersForSave(resolved, stored, "subscription")).toEqual(resolved);
+    expect(membersForSave(resolved, stored, "user")).toEqual(resolved);
+  });
+
+  it("preserves stored snapshots only for subscription-origin groups", () => {
+    expect(membersForSave([], stored, "subscription")).toEqual(stored);
+    // A folder group that genuinely lost its last profile saves empty:
+    // resubmitting the removed profile's id would resurrect it.
+    expect(membersForSave([], stored, "user")).toEqual([]);
+    expect(membersForSave(null, stored, "user")).toEqual(stored);
+  });
+});
+
+describe("displayMembers", () => {
+  const stored = [member("k-a", null), member("k-b", "p-b")];
+  const resolved = [member("k-a", "p-a")];
+
+  it("shows the resolution when present", () => {
+    expect(displayMembers(resolved, stored, "subscription")).toEqual(resolved);
+    expect(displayMembers(resolved, stored, "user")).toEqual(resolved);
+  });
+
+  it("shows retained snapshots as unavailable for an unfetched subscription group", () => {
+    expect(displayMembers([], stored, "subscription")).toEqual(stored);
+  });
+
+  it("shows genuinely empty for a folder group that resolved empty", () => {
+    expect(displayMembers([], stored, "user")).toEqual([]);
+    expect(displayMembers(null, stored, "user")).toEqual(stored);
   });
 });
