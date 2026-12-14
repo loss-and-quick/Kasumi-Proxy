@@ -4278,40 +4278,82 @@ mod tests {
     #[tokio::test]
     async fn failed_fetch_keeps_profiles_and_provider_groups() {
         let (p, _d) = TestPlatform::new();
-        // A sing-box body with groups but no importable server: the fetch
-        // fails, so neither profiles nor groups may change.
+        // Seed through a successful refresh first: a saved provider group
+        // with a selection exists before the bad response arrives.
+        let good = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "B" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443,
+              "uuid": "11111111-1111-1111-1111-111111111111" },
+            { "type": "trojan", "tag": "B", "server": "b.example", "server_port": 443,
+              "password": "pw" },
+        ]})
+        .to_string();
+        let (good_base, _good_requests) =
+            serve(vec![http_response(200, &[], good.as_bytes())]).await;
+        let mut state = default_app_state();
+        state.subscriptions = vec![sub("s1", &good_base)];
+        seed_app_state(&p, &state).await.unwrap();
+
+        let lc = RecordingLifecycle::new();
+        let serialize = Mutex::new(());
+        update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
+            .await
+            .unwrap();
+        let seeded = read_app_state_or_skip(&p).await.unwrap();
+        assert_eq!(
+            seeded.proxy_groups.len(),
+            1,
+            "provider group saved: {seeded:?}"
+        );
+        let seeded_profile_ids: Vec<String> = seeded
+            .profiles
+            .iter()
+            .map(|profile| profile.meta().id.clone())
+            .collect();
+        let seeded_selected = seeded.proxy_groups[0].selected_member_key.clone();
+        let seeded_last_updated = seeded.subscriptions[0].last_updated.clone();
+        assert!(!seeded_last_updated.is_empty());
+
+        // The same subscription now serves a body with groups but no
+        // importable server: the fetch fails, the error is recorded, and
+        // nothing else changes. Point the saved subscription at it.
         let bad = serde_json::json!({ "outbounds": [
             { "type": "selector", "tag": "Proxy", "outbounds": ["direct"] },
             { "type": "direct", "tag": "direct" },
         ]})
         .to_string();
-        let (base, _requests) = serve(vec![http_response(200, &[], bad.as_bytes())]).await;
-        let stored = sub("s1", &base);
-        let mut state = default_app_state();
-        state.subscriptions = vec![stored.clone()];
-        let mut kept = sample_vless();
-        kept.meta_mut().sub_id = Some("s1".into());
-        state.profiles = vec![kept];
-        seed_app_state(&p, &state).await.unwrap();
+        let (bad_base, _bad_requests) = serve(vec![http_response(200, &[], bad.as_bytes())]).await;
+        let mut pointed = seeded.clone();
+        pointed.subscriptions[0].url = bad_base;
+        seed_app_state(&p, &pointed).await.unwrap();
 
-        let cookies = jar();
-        let filter = compile_subscription_filter(&stored.filter).unwrap();
-        let fetched = fetch_and_map(
-            &p,
-            &RequestIdentityDefaults::default(),
-            &cookies,
-            &stored,
-            &filter,
-            MergeMode::Full,
-        )
-        .await;
-        assert!(fetched.is_err(), "empty sing-box body must fail the fetch");
+        let returned =
+            update_subscription(&p, &lc, &serialize, &StateWriteLock::new(), &jar(), "s1")
+                .await
+                .unwrap()
+                .state();
+        assert!(
+            returned.subscriptions[0].last_error.is_some(),
+            "the fetch failure is recorded against the subscription"
+        );
         let persisted = read_app_state_or_skip(&p).await.unwrap();
-        assert_eq!(persisted.profiles.len(), 1);
-        assert_eq!(persisted.proxy_groups.len(), 0);
         assert_eq!(
-            persisted.subscriptions[0].last_updated,
-            state.subscriptions[0].last_updated
+            persisted
+                .profiles
+                .iter()
+                .map(|profile| profile.meta().id.clone())
+                .collect::<Vec<_>>(),
+            seeded_profile_ids,
+            "profiles unchanged by the failed refresh"
+        );
+        assert_eq!(persisted.proxy_groups.len(), 1);
+        assert_eq!(
+            persisted.proxy_groups[0].selected_member_key, seeded_selected,
+            "the saved provider group's selection is unchanged"
+        );
+        assert_eq!(
+            persisted.subscriptions[0].last_updated, seeded_last_updated,
+            "last_updated is unchanged by the failed refresh"
         );
     }
 
