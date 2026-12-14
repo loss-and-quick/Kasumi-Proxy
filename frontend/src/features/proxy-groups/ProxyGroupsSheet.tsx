@@ -409,7 +409,13 @@ function ProxyGroupDetailSheet({
       {resolved && resolved.excluded.length > 0 && (
         <div className="hint warn" style={{ marginTop: 8 }}>
           {t("proxyGroups.detail.excluded", {
-            names: formatList(resolved.excluded.map((e) => e.profileId)),
+            names: formatList(
+              resolved.excluded.map(
+                (e) =>
+                  snapshot.profiles.find((p) => p.meta.id === e.profileId)?.meta.remarks ??
+                  e.profileId,
+              ),
+            ),
           })}
         </div>
       )}
