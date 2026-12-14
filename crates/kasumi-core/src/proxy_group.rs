@@ -1561,8 +1561,16 @@ fn reconcile_provider_group(
     tier(&mut assigned, &mut claimed, &|(offer, m)| {
         resolved[*offer].is_some_and(|p| m.profile_id.as_deref() == Some(p.meta().id.as_str()))
     });
-    // Tier 3: the entry's identity snapshot. Tier 4: endpoint alone (a
-    // renamed member: new tag and remarks, same endpoint).
+    // Tier 3: exact identity snapshot match.
+    tier(&mut assigned, &mut claimed, &|(mi, m)| {
+        let offer = *mi;
+        let entry = &imported.members[offer];
+        let identity = resolved[offer]
+            .map(ProfileIdentity::from_profile)
+            .or_else(|| entry.identity.clone());
+        identity.is_some_and(|identity| m.identity == identity)
+    });
+    // Tier 4: endpoint alone (a renamed member: new tag and remarks, same endpoint).
     tier(&mut assigned, &mut claimed, &|(mi, m)| {
         let offer = *mi;
         let entry = &imported.members[offer];
@@ -1570,10 +1578,9 @@ fn reconcile_provider_group(
             .map(ProfileIdentity::from_profile)
             .or_else(|| entry.identity.clone());
         identity.is_some_and(|identity| {
-            m.identity == identity
-                || (m.identity.protocol == identity.protocol
-                    && m.identity.address == identity.address
-                    && m.identity.port == identity.port)
+            m.identity.protocol == identity.protocol
+                && m.identity.address == identity.address
+                && m.identity.port == identity.port
         })
     });
 

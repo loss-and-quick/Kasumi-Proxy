@@ -980,6 +980,11 @@ mod tests {
 
     #[test]
     fn earlier_endpoint_only_offer_does_not_steal_key_from_later_exact_identity() {
+        // Previous has [A, B]. New offer has [X, Y]: X is a new tag whose endpoint
+        // matches B's address/port (endpoint-only match), and Y matches A's
+        // exact identity (UUID_A).
+        // Under separate Tier 3 (exact identity) and Tier 4 (endpoint), Y (exact
+        // identity for A) claims A's key in Tier 3 before Tier 4 runs X.
         let mut state = default_app_state();
         let s = sub("s1", Some("g-main"));
         state.subscriptions.push(s.clone());
@@ -993,16 +998,10 @@ mod tests {
         let g1 = provider_group(&next1, "s1", "Proxy");
         let key_a = member_by_tag(g1, "A").key.clone();
 
-        // X has tag X (unknown in g1) and shares A's endpoint (UUID_A).
-        // Y has tag Y (unknown in g1) and also has UUID_A.
-        // Under unified endpoint matching, X (earlier) would take A's key.
-        // Under separated Tier 3 (exact identity) and Tier 4 (endpoint),
-        // or since X/Y both match endpoint, let's test X matching B's endpoint
-        // and Y matching A's exact identity via profile recreation.
         let body2 = serde_json::json!({ "outbounds": [
             { "type": "selector", "tag": "Proxy", "outbounds": ["X", "Y"], "default": "X" },
-            server("X", UUID_B, "b.example"),
-            server("Y", UUID_A, "a.example"),
+            { "type": "vless", "tag": "X", "server": "a.example", "server_port": 443, "uuid": "99999999-9999-9999-9999-999999999999" }, // endpoint match for A's address/port with different UUID
+            server("Y", UUID_A, "a.example"), // exact identity for A
         ]});
         let (mapped2, groups2) = fetched(&s, &body2);
         let next2 = apply_fetched(&next1, &s, &mapped2, &groups2);
@@ -1015,7 +1014,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             y_member.key, key_a,
-            "Y (exact identity for A) must claim A's key"
+            "Y (exact identity for A) must claim A's key in Tier 3 before Tier 4 endpoint match"
         );
     }
 }
