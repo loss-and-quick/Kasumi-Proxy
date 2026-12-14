@@ -32,18 +32,18 @@ describe("planLocateActive", () => {
   it("returns null when no active profile exists", () => {
     const plan = planLocateActive({
       activeProfile: null,
-      currentGroupFilter: "all",
+      currentGroupFilter: "g-1",
       currentQuery: "",
       groups: mockGroups,
     });
     expect(plan).toBeNull();
   });
 
-  it("plans locate with no filter changes when profile is visible in 'all' with no query", () => {
+  it("plans locate with no filter changes when the profile is in the picked group with no query", () => {
     const p = mockProfile({ id: "p-1", groupId: "g-1" });
     const plan = planLocateActive({
       activeProfile: p,
-      currentGroupFilter: "all",
+      currentGroupFilter: "g-1",
       currentQuery: "",
       groups: mockGroups,
     });
@@ -71,7 +71,7 @@ describe("planLocateActive", () => {
     });
   });
 
-  it("falls back to 'all' if active profile's group does not exist in groups", () => {
+  it("keeps the picked group if the active profile's group does not exist in groups", () => {
     const p = mockProfile({ id: "p-1", groupId: "deleted-g" });
     const plan = planLocateActive({
       activeProfile: p,
@@ -81,7 +81,7 @@ describe("planLocateActive", () => {
     });
     expect(plan).toEqual({
       targetId: "p-1",
-      nextGroupFilter: "all",
+      nextGroupFilter: "g-2",
       nextQuery: undefined,
       reason: "group_changed",
     });
@@ -91,7 +91,7 @@ describe("planLocateActive", () => {
     const p = mockProfile({ id: "p-1", remarks: "Tokyo VLESS", groupId: "g-1" });
     const plan = planLocateActive({
       activeProfile: p,
-      currentGroupFilter: "all",
+      currentGroupFilter: "g-1",
       currentQuery: "tokyo",
       groups: mockGroups,
     });
@@ -107,7 +107,7 @@ describe("planLocateActive", () => {
     const p = mockProfile({ id: "p-1", remarks: "Tokyo VLESS", groupId: "g-1" });
     const plan = planLocateActive({
       activeProfile: p,
-      currentGroupFilter: "all",
+      currentGroupFilter: "g-1",
       currentQuery: "london",
       groups: mockGroups,
     });
@@ -130,6 +130,40 @@ describe("planLocateActive", () => {
     expect(plan).toEqual({
       targetId: "p-1",
       nextGroupFilter: "g-1",
+      nextQuery: "",
+      reason: "both_changed",
+    });
+  });
+
+  it("leaves the proxy-groups section for the active profile's group", () => {
+    const p = mockProfile({ id: "p-1", groupId: "g-1" });
+    const plan = planLocateActive({
+      activeProfile: p,
+      currentGroupFilter: "g-1",
+      currentQuery: "",
+      groups: mockGroups,
+      inProxyGroups: true,
+    });
+    expect(plan).toEqual({
+      targetId: "p-1",
+      nextGroupFilter: "g-1",
+      nextQuery: undefined,
+      reason: "group_changed",
+    });
+  });
+
+  it("leaves the proxy-groups section and clears a query that hides the profile", () => {
+    const p = mockProfile({ id: "p-1", groupId: "g-2" });
+    const plan = planLocateActive({
+      activeProfile: p,
+      currentGroupFilter: "g-1",
+      currentQuery: "london",
+      groups: mockGroups,
+      inProxyGroups: true,
+    });
+    expect(plan).toEqual({
+      targetId: "p-1",
+      nextGroupFilter: "g-2",
       nextQuery: "",
       reason: "both_changed",
     });

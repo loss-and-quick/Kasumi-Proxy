@@ -1,0 +1,88 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../../../i18n";
+import type { ProxyGroup } from "../../../lib/bridge";
+import { ProxyGroupsManager } from "../ProxyGroupsSheet";
+
+// A mutable stand-in store: the real zustand store's server snapshot is
+// frozen at creation, so SSR renders would never see the seeded groups.
+type MockState = {
+  proxyGroups: ProxyGroup[];
+  activeTarget: unknown;
+  profiles: unknown[];
+  groups: unknown[];
+  subscriptions: unknown[];
+  ruleBlocks: unknown[];
+  routes: unknown[];
+  assetFiles: unknown[];
+  settings: Record<string, unknown>;
+  activeId: null;
+  version: number;
+  setActiveTarget: () => void;
+  reorderProxyGroups: () => void;
+};
+
+vi.mock("../../../store/useAppStore", () => {
+  const state: MockState = {
+    proxyGroups: [],
+    activeTarget: null,
+    profiles: [],
+    groups: [],
+    subscriptions: [],
+    ruleBlocks: [],
+    routes: [],
+    assetFiles: [],
+    settings: {},
+    activeId: null,
+    version: 1,
+    setActiveTarget: () => {},
+    reorderProxyGroups: () => {},
+  };
+  const useAppStore = (selector: (s: MockState) => unknown) => selector(state);
+  (useAppStore as unknown as { __state: MockState }).__state = state;
+  return { useAppStore };
+});
+
+import { useAppStore } from "../../../store/useAppStore";
+
+const state = (useAppStore as unknown as { __state: MockState }).__state;
+
+const group = (patch: Partial<ProxyGroup> = {}): ProxyGroup =>
+  ({
+    id: "pg1",
+    name: "Fast lane",
+    engine: "xray",
+    origin: { kind: "user" },
+    mode: "manual",
+    membership: { kind: "explicit" },
+    members: [],
+    selectedMemberKey: null,
+    probeUrl: null,
+    probeIntervalSecs: null,
+    ...patch,
+  }) as ProxyGroup;
+
+function render() {
+  return renderToStaticMarkup(
+    <I18nProvider>
+      <ProxyGroupsManager />
+    </I18nProvider>,
+  );
+}
+
+describe("ProxyGroupsManager", () => {
+  it("lists proxy groups without a competing create button of its own", () => {
+    state.proxyGroups = [group()];
+    const html = render();
+    expect(html).toContain("Fast lane");
+    // Creation comes from the screen's contextual "+" only.
+    expect(html).not.toContain("New proxy group");
+  });
+
+  it("shows the empty hint (and still no create button) when there are none", () => {
+    state.proxyGroups = [];
+    const html = render();
+    expect(html).toContain("No proxy groups yet.");
+    expect(html).not.toContain("New proxy group");
+  });
+});

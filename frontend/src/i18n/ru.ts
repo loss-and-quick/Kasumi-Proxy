@@ -138,7 +138,6 @@ const ru = {
   "profiles.closeBulk": "Закрыть массовый режим",
   "profiles.newProfile": "Новый",
   "profiles.searchPlaceholder": "Искать по имени или адресу",
-  "profiles.filterAll": "Все",
   "profiles.sortName": "Имя",
   "profiles.sortPing": "Пинг",
   "profiles.filterGroup": "Группа",
@@ -416,8 +415,6 @@ const ru = {
   "confirm.unreachable.body":
     "Это профили, у которых не прошёл последний пинг. Сервер, который лежал лишь минуту, тоже удалится.",
   "confirm.dedup.title": "Удалить дубликаты?",
-  "confirm.dedup.bodyAll":
-    "Профили с одинаковым сервером и учётными данными сократятся до одного во всех группах. Активный профиль всегда остаётся.",
   "confirm.dedup.bodyGroup":
     "Профили с одинаковым сервером и учётными данными в этой группе сократятся до одного. Активный профиль всегда остаётся.",
   "confirm.dedup.action": "Удалить",

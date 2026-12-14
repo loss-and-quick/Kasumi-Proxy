@@ -1,6 +1,7 @@
 // ============================================================
 // ProxyGroupsSheet.tsx
-// The proxy-group manager: the group list (reorderable, provider-owned
+// The proxy-group manager, shown inline on the Profiles screen: the group
+// list (reorderable, provider-owned
 // groups marked as such), a detail view with desired/effective member,
 // core health and live Manual switching, and the entry points to the
 // editor and clone-as-editable. Switching waits for the running core's
@@ -37,7 +38,13 @@ import {
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
-export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+/**
+ * The proxy-group list with its detail, editor and clone sheets. Shown
+ * inline as its own section of the Profiles screen; creating a group is
+ * the screen's contextual "+" button, signalled here by `createSignal`
+ * (bumped per press, so repeated presses reopen the editor).
+ */
+export function ProxyGroupsManager({ createSignal = 0 }: { createSignal?: number }) {
   const t = useT();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeTarget = useAppStore((s) => s.activeTarget);
@@ -57,7 +64,6 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
   // letting a group look healthy until it is started. The snapshot identity
   // is stable until a slice changes, so this runs once per real change.
   useEffect(() => {
-    if (!open) return;
     let alive = true;
     bridge
       .validateProxyGroups(snapshot)
@@ -66,7 +72,11 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
     return () => {
       alive = false;
     };
-  }, [open, snapshot]);
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (createSignal > 0) setCreating(true);
+  }, [createSignal]);
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
@@ -149,7 +159,7 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
   };
 
   return (
-    <Sheet open={open} title={t("proxyGroups.title")} onClose={onClose}>
+    <>
       <div className="hint" style={{ marginBottom: 10 }}>
         {t("proxyGroups.list.hint")}
       </div>
@@ -172,10 +182,6 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
           {t("proxyGroups.list.empty")}
         </div>
       )}
-      <Btn variant="filled" icon="add" onClick={() => setCreating(true)} style={{ marginTop: 12 }}>
-        {t("proxyGroups.list.newGroup")}
-      </Btn>
-
       {detailId && (
         <ProxyGroupDetailSheet
           groupId={detailId}
@@ -205,7 +211,7 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
           }}
         />
       )}
-    </Sheet>
+    </>
   );
 }
 

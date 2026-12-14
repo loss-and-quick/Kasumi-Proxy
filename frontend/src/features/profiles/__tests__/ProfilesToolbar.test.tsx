@@ -1,0 +1,73 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { I18nProvider } from "../../../i18n";
+import { ProfilesToolbar } from "../ProfilesToolbar";
+
+function renderToolbar(proxyGroupsActive: boolean) {
+  return renderToStaticMarkup(
+    <I18nProvider>
+      <ProfilesToolbar
+        profileCount={3}
+        groupCount={2}
+        searchOpen={false}
+        query=""
+        setQuery={() => {}}
+        onToggleSearch={() => {}}
+        onOpenPingSheet={() => {}}
+        bulkMode={false}
+        onToggleBulk={() => {}}
+        onOpenAdd={() => {}}
+        onManageGroups={() => {}}
+        proxyGroupsActive={proxyGroupsActive}
+        onSelectProxyGroups={() => {}}
+        groupFilter="g-1"
+        setGroupFilter={() => {}}
+        groups={[
+          { id: "g-1", name: "Default" },
+          { id: "g-2", name: "Backup" },
+        ]}
+        sort="name"
+        setSort={() => {}}
+        selectedCount={0}
+        visibleCount={0}
+        allVisibleSelected={false}
+        onSelectAll={() => {}}
+        moveGroup={{ id: "g-1" }}
+        setMoveGroup={() => {}}
+        onBulkPing={() => {}}
+        onBulkShare={() => {}}
+        onBulkMove={() => {}}
+        onBulkDelete={() => {}}
+        onBulkDedup={() => {}}
+      />
+    </I18nProvider>,
+  );
+}
+
+describe("ProfilesToolbar group navigation", () => {
+  it("has no All chip and no standalone proxy-groups button in the header", () => {
+    const html = renderToolbar(false);
+    expect(html).not.toContain(">All<");
+    // The old header hub button carried the title as its aria-label; the
+    // section chip is a labelled button with the name as its text instead.
+    expect(html).not.toContain('aria-label="Proxy groups"');
+    expect(html).toContain("Proxy groups");
+    expect(html).toContain("Default");
+    expect(html).toContain("Backup");
+  });
+
+  it("marks the proxy-groups chip pressed only in its section, and + adds a profile otherwise", () => {
+    const inProfiles = renderToolbar(false);
+    expect(inProfiles).toContain('aria-label="New"');
+    expect(inProfiles).not.toContain('aria-label="New proxy group"');
+    // Ordinary group chip is the pressed one.
+    expect(inProfiles).toContain('aria-pressed="true"');
+
+    const inProxyGroups = renderToolbar(true);
+    expect(inProxyGroups).toContain('aria-label="New proxy group"');
+    expect(inProxyGroups).not.toContain('aria-label="New"');
+    expect(inProxyGroups).toContain('aria-pressed="true"');
+    // Sort chips are not offered for proxy groups.
+    expect(inProxyGroups).not.toContain("Name");
+  });
+});

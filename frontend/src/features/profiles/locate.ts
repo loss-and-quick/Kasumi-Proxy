@@ -23,11 +23,15 @@ export function planLocateActive({
   currentGroupFilter,
   currentQuery,
   groups,
+  inProxyGroups = false,
 }: {
   activeProfile: Profile | null | undefined;
+  /** The ordinary group currently picked (already resolved to an existing one). */
   currentGroupFilter: string;
   currentQuery: string;
   groups: Group[];
+  /** The proxy-groups section is showing instead of any profiles. */
+  inProxyGroups?: boolean;
 }): LocatePlan | null {
   if (!activeProfile) {
     return null;
@@ -37,11 +41,11 @@ export function planLocateActive({
   const targetGroup = activeProfile.meta.groupId;
   let nextGroupFilter: string | undefined;
 
-  if (currentGroupFilter !== "all" && currentGroupFilter !== targetGroup) {
-    // Reveal the active node by switching to its group if that group exists,
-    // or to "all" if the group was deleted or missing.
+  if (inProxyGroups || currentGroupFilter !== targetGroup) {
+    // Reveal the active profile by showing the profiles half on its group;
+    // a group that no longer exists falls back to the one already picked.
     const groupExists = groups.some((g) => g.id === targetGroup);
-    nextGroupFilter = groupExists ? targetGroup : "all";
+    nextGroupFilter = groupExists ? targetGroup : currentGroupFilter;
   }
 
   let nextQuery: string | undefined;
