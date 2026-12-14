@@ -5224,18 +5224,7 @@
             "folderId": "g-main",
             "filter": null
           },
-          "members": [
-            {
-              "key": "k1",
-              "profileId": "gone",
-              "identity": {
-                "protocol": "trojan",
-                "address": "a.example",
-                "port": 443,
-                "remarks": "A"
-              }
-            }
-          ],
+          "members": [],
           "selectedMemberKey": "k1"
         }
       },
