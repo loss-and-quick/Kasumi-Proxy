@@ -1570,7 +1570,7 @@ fn reconcile_provider_group(
             .map(ProfileIdentity::from_profile)
             .or_else(|| entry.identity.clone());
         identity.is_some_and(|identity| {
-            &m.identity == &identity
+            m.identity == identity
                 || (m.identity.protocol == identity.protocol
                     && m.identity.address == identity.address
                     && m.identity.port == identity.port)
