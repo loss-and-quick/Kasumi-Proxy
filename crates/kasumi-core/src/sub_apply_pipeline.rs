@@ -185,7 +185,10 @@ where
                 _ => None,
             });
             match bumped {
-                Some(count) => *count += dropped,
+                // This apply's refusal count replaces any carried-over one:
+                // warnings from a previous result must not accumulate when
+                // the same offer is applied again.
+                Some(count) => *count = dropped,
                 None => {
                     warnings.push(crate::state::SubWarning::SkippedOutbounds { count: dropped })
                 }
@@ -411,6 +414,20 @@ mod tests {
         (mapped, imported.groups)
     }
 
+    fn provider_group_mut<'a>(
+        state: &'a mut AppState,
+        sub_id: &str,
+        tag: &str,
+    ) -> &'a mut crate::proxy_group::ProxyGroup {
+        state
+            .proxy_groups
+            .iter_mut()
+            .find(|g| {
+                matches!(&g.origin, crate::proxy_group::ProxyGroupOrigin::Subscription { sub_id: owner, source_tag } if owner == sub_id && source_tag.as_deref() == Some(tag))
+            })
+            .unwrap()
+    }
+
     fn provider_group<'a>(
         state: &'a AppState,
         sub_id: &str,
@@ -571,7 +588,13 @@ mod tests {
         let b = member_by_tag(manual, "B");
         assert_eq!(b.key, b_key);
         assert_eq!(b.profile_id, None);
-        assert_eq!(manual.selected_member_key.as_deref(), Some(b_key.as_str()));
+        assert!(b.withdrawn, "the removed member stays listed as withdrawn");
+        // The withdrawn selection is not retained: the new selector's
+        // default (A) applies instead.
+        assert_eq!(
+            manual.selected_member_key.as_deref(),
+            Some(member_by_tag(manual, "A").key.as_str())
+        );
         let errors = crate::proxy_group::proxy_group_target_errors(&after);
         assert!(
             errors.iter().any(|e| e.contains("unavailable")),
@@ -967,7 +990,12 @@ mod tests {
         let s = sub("s1", Some("g-main"));
         state.subscriptions.push(s.clone());
         let (mapped, groups) = fetched(&s, &singbox_body());
-        let next = apply_fetched(&state, &s, &mapped, &groups);
+        let mut next = apply_fetched(&state, &s, &mapped, &groups);
+        // Save A's key and select A before refreshing.
+        let a_key = member_by_tag(provider_group(&next, "s1", "Proxy"), "A")
+            .key
+            .clone();
+        provider_group_mut(&mut next, "s1", "Proxy").selected_member_key = Some(a_key.clone());
 
         let body = serde_json::json!({ "outbounds": [
             { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "A" },
@@ -979,6 +1007,10 @@ mod tests {
 
         let manual = provider_group(&after, "s1", "Proxy");
         let a = member_by_tag(manual, "A");
+        // The saved key still names A (not positional inheritance) and A
+        // remains selected; the endpoint assertion only supplements this.
+        assert_eq!(a.key, a_key);
+        assert_eq!(manual.selected_member_key.as_deref(), Some(a_key.as_str()));
         let profile_a = a.resolved_profile(&after.profiles).unwrap();
         assert_eq!(profile_a.address(), "b.example");
     }
@@ -1063,6 +1095,8 @@ mod tests {
         assert_eq!(member_by_tag(group, "A").key, key_a);
         assert_ne!(member_by_tag(group, "C").key, key_b);
         assert!(member_by_tag(group, "B").withdrawn);
-        assert_eq!(group.selected_member_key.as_deref(), Some(key_b.as_str()));
+        // B's selection does not survive withdrawal onto C (or onto B's
+        // historical row): the new selector's default A applies.
+        assert_eq!(group.selected_member_key.as_deref(), Some(key_a.as_str()));
     }
 }
