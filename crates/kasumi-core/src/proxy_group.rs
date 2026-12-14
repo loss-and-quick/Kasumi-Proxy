@@ -527,7 +527,7 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
     let mut excluded = Vec::new();
     for member in &group.members {
         let mut member = member.clone();
-        match resolve_member_profile(state, &member) {
+        match resolve_member_profile_scoped(state, &member, &group.origin) {
             Some(profile) => {
                 member.profile_id = Some(profile.meta().id.clone());
                 member.identity = ProfileIdentity::from_profile(profile);
@@ -676,6 +676,46 @@ pub fn resolve_member_profile<'a>(
         .profiles
         .iter()
         .find(|p| member.identity.matches_profile(p))
+}
+
+/// Whether `profile` is one the subscription's apply installed: owned by
+/// the subscription and still in its effective group (a copy the user moved
+/// elsewhere is theirs, not the subscription's).
+fn installed_for_subscription(state: &AppState, sub_id: &str, profile: &Profile) -> bool {
+    state
+        .subscriptions
+        .iter()
+        .find(|s| s.id == sub_id)
+        .is_some_and(|sub| crate::sub_apply::owned_by_sub(profile, sub_id, sub.group_id.as_deref()))
+}
+
+/// [`resolve_member_profile`] scoped by group origin. An explicit profile
+/// id is authoritative for every origin — that is how a dedup survivor
+/// (possibly another owner's copy the pipeline explicitly mapped the
+/// dropped copy to) and a moved profile resolve. The identity fallback,
+/// however, is how an unresolved member could silently bind to an
+/// arbitrary look-alike twin, so for a subscription-owned group it may only
+/// find profiles that subscription's apply actually installed; a user
+/// group keeps the anywhere-in-state fallback its authored members rely on.
+fn resolve_member_profile_scoped<'a>(
+    state: &'a AppState,
+    member: &ProxyGroupMember,
+    origin: &ProxyGroupOrigin,
+) -> Option<&'a Profile> {
+    if let Some(id) = &member.profile_id
+        && let Some(p) = state.profiles.iter().find(|p| p.meta().id == *id)
+    {
+        return Some(p);
+    }
+    match origin {
+        ProxyGroupOrigin::User => state
+            .profiles
+            .iter()
+            .find(|p| member.identity.matches_profile(p)),
+        ProxyGroupOrigin::Subscription { sub_id, .. } => state.profiles.iter().find(|p| {
+            installed_for_subscription(state, sub_id, p) && member.identity.matches_profile(p)
+        }),
+    }
 }
 
 fn validate_member_key(key: &str) -> Result<(), String> {
@@ -934,7 +974,7 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
             errors.push(format!("proxy group \"{}\": {e}", group.id));
         }
         for member in &group.members {
-            match resolve_member_profile(state, member) {
+            match resolve_member_profile_scoped(state, member, &group.origin) {
                 None => errors.push(format!(
                     "proxy group \"{}\" member \"{}\" is unavailable",
                     group.id, member.key
@@ -960,7 +1000,7 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                 .iter()
                 .filter(|m| m.key == key)
                 .filter(|m| {
-                    resolve_member_profile(state, m).is_some_and(|p| {
+                    resolve_member_profile_scoped(state, m, &group.origin).is_some_and(|p| {
                         member_incompatibility_reason_indexed(p, &by_id, group.engine).is_none()
                     })
                 })
@@ -1434,22 +1474,28 @@ fn reconcile_provider_group(
             .inspect(|&i| claimed[i] = true)
     };
     for entry in &imported.members {
+        // Resolution is limited to profiles this subscription's apply
+        // installed. An arbitrary identity twin (a user copy, another
+        // subscription's copy) must never claim the member: when the
+        // fetched profile was filtered or withheld the member stays
+        // visibly unavailable instead. A dedup survivor of another owner
+        // still resolves legitimately, but explicitly: the member points
+        // at the installed fresh copy here and the dedup pass repoints
+        // that id to the survivor.
         let resolved = entry
             .profile_id
             .as_deref()
-            .and_then(|id| state.profiles.iter().find(|p| p.meta().id == id))
+            .and_then(|id| {
+                state
+                    .profiles
+                    .iter()
+                    .find(|p| p.meta().id == id && installed_for_subscription(state, sub_id, p))
+            })
             .or_else(|| {
                 entry.identity.as_ref().and_then(|identity| {
-                    // Prefer this subscription's own copy of the endpoint; a
-                    // copy the user moved elsewhere still resolves the member.
-                    state
-                        .profiles
-                        .iter()
-                        .find(|p| {
-                            p.meta().sub_id.as_deref() == Some(sub_id)
-                                && identity.matches_profile(p)
-                        })
-                        .or_else(|| state.profiles.iter().find(|p| identity.matches_profile(p)))
+                    state.profiles.iter().find(|p| {
+                        installed_for_subscription(state, sub_id, p) && identity.matches_profile(p)
+                    })
                 })
             });
         let identity = resolved

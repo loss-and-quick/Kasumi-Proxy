@@ -774,4 +774,91 @@ mod tests {
             clone_before.selected_member_key
         );
     }
+
+    /// A profile imported from one sing-box server outbound, for seeding
+    /// look-alike copies already in the state.
+    fn imported_server(tag: &str, uuid: &str, host: &str) -> Profile {
+        let imported = crate::singbox_import::import_singbox(&serde_json::json!({ "outbounds": [
+            server(tag, uuid, host),
+        ]}));
+        imported.profiles.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn pipeline_filtered_member_never_binds_to_a_user_owned_twin() {
+        let mut state = default_app_state();
+        let mut s = sub("s1", Some("g-main"));
+        // The subscription filter keeps only B; A is fetched but filtered out.
+        s.filter = "b\\.example".into();
+        state.subscriptions.push(s.clone());
+        // A user-owned copy of A (identical identity) already exists.
+        let mut user_copy = imported_server("A", UUID_A, "a.example");
+        user_copy.meta_mut().id = "user-a".into();
+        user_copy.meta_mut().group_id = "g-main".into();
+        state.profiles = vec![user_copy];
+
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].meta().remarks, "B");
+        let after = apply_fetched(&state, &s, &mapped, &groups);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        let a = member_by_tag(manual, "A");
+        assert_eq!(a.profile_id, None, "filtered member must stay unresolved");
+        assert!(member_by_tag(manual, "B").profile_id.is_some());
+        let errors = crate::proxy_group::proxy_group_target_errors(&after);
+        assert!(
+            errors.iter().any(|e| e.contains("unavailable")),
+            "{errors:?}"
+        );
+        // Resolution for compilation agrees: A has no profile id to build.
+        let outcome = crate::proxy_group::resolve_proxy_group_members(&after, manual).unwrap();
+        let resolved_a = outcome
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some("A"))
+            .unwrap();
+        assert_eq!(resolved_a.profile_id, None);
+    }
+
+    #[test]
+    fn pipeline_dedup_survivor_of_another_owner_keeps_member_and_selection() {
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        // A user-owned copy of A with the same configuration (different
+        // remarks, so dedup — not identity — is what links them).
+        let mut user_copy = imported_server("A", UUID_A, "a.example");
+        user_copy.meta_mut().id = "user-a".into();
+        user_copy.meta_mut().remarks = "A user copy".into();
+        user_copy.meta_mut().group_id = "g-main".into();
+        state.profiles = vec![user_copy];
+
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+            server("C", UUID_C, "c.example"),
+        ]});
+        let (mapped, groups) = fetched(&s, &body);
+        let fresh_a = mapped
+            .iter()
+            .find(|p| p.meta().remarks == "A")
+            .unwrap()
+            .meta()
+            .id
+            .clone();
+        let after = apply_fetched(&state, &s, &mapped, &groups);
+
+        // The fresh A collapsed into the user's surviving copy.
+        assert!(!after.profiles.iter().any(|p| p.meta().id == fresh_a));
+        let manual = provider_group(&after, "s1", "Proxy");
+        let a = member_by_tag(manual, "A");
+        assert_eq!(a.profile_id.as_deref(), Some("user-a"));
+        assert_eq!(manual.selected_member_key.as_deref(), Some(a.key.as_str()));
+        let resolved = a.resolved_profile(&after.profiles).unwrap();
+        assert_eq!(resolved.meta().remarks, "A user copy");
+        assert_eq!(resolved.meta().sub_id, None);
+    }
 }
