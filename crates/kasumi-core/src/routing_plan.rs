@@ -1159,6 +1159,7 @@ mod tests {
             profile_id: Some(p.meta().id.clone()),
             identity: ProfileIdentity::from_profile(p),
             source_tag: None,
+            withdrawn: false,
         }
     }
 

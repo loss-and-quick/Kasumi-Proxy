@@ -347,6 +347,7 @@ fn import_groups(
 /// may carry fractions (`1.5s`); the total truncates toward zero.
 fn parse_go_duration_secs(raw: &str) -> Option<u64> {
     let s = raw.trim();
+    let s = s.strip_prefix('+').unwrap_or(s);
     if s.is_empty() || s.starts_with('-') {
         return None;
     }
@@ -1227,9 +1228,11 @@ mod tests {
     }
 
     #[test]
-    fn go_duration_parsing_covers_compound_intervals() {
+    fn go_duration_parsing_covers_compound_intervals_and_leading_plus() {
         assert_eq!(parse_go_duration_secs("30s"), Some(30));
+        assert_eq!(parse_go_duration_secs("+30s"), Some(30));
         assert_eq!(parse_go_duration_secs("1m0s"), Some(60));
+        assert_eq!(parse_go_duration_secs("+1m0s"), Some(60));
         assert_eq!(parse_go_duration_secs("1m30s"), Some(90));
         assert_eq!(parse_go_duration_secs("2h"), Some(7200));
         assert_eq!(parse_go_duration_secs("500ms"), Some(0));

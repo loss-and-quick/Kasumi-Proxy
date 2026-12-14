@@ -164,11 +164,30 @@ where
     // caller commits profiles and groups together or not at all. This runs
     // before dedup so a member dedup drops repoints to the survivor.
     if let Some(provider_groups) = options.provider_groups {
-        crate::proxy_group::reconcile_subscription_proxy_groups(
+        let dropped: u32 = crate::proxy_group::reconcile_subscription_proxy_groups(
             &mut next,
             &sub.id,
             provider_groups,
         );
+        // Groups the provider dropped (or the state's group limit refused)
+        // fold into the aggregate skipped-outbounds warning: a count, no
+        // provider details, so no URLs or config fragments are exposed.
+        if dropped > 0
+            && let Some(sub_rec) = next.subscriptions.iter_mut().find(|s| s.id == sub_id)
+        {
+            let mut warnings = sub_rec.warnings.clone();
+            let bumped = warnings.iter_mut().find_map(|w| match w {
+                crate::state::SubWarning::SkippedOutbounds { count } => Some(count),
+                _ => None,
+            });
+            match bumped {
+                Some(count) => *count += dropped,
+                None => {
+                    warnings.push(crate::state::SubWarning::SkippedOutbounds { count: dropped })
+                }
+            }
+            sub_rec.warnings = warnings;
+        }
     }
 
     let changed_sub = next
@@ -653,6 +672,7 @@ mod tests {
                 profile_id: Some("s2-zed".into()),
                 identity: crate::proxy_group::ProfileIdentity::from_profile(&s2_profile),
                 source_tag: Some("Zed".into()),
+                withdrawn: false,
             }],
             selected_member_key: None,
             probe_url: Some("https://probe.example/check".into()),
@@ -860,5 +880,101 @@ mod tests {
         let resolved = a.resolved_profile(&after.profiles).unwrap();
         assert_eq!(resolved.meta().remarks, "A user copy");
         assert_eq!(resolved.meta().sub_id, None);
+    }
+
+    #[test]
+    fn pipeline_clone_with_withdrawn_unavailable_members_gets_synthetic_placeholder() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let mut next = apply_fetched(&state, &s, &mapped, &groups);
+
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        next = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let source_id = {
+            let source = provider_group(&next, "s1", "Proxy");
+            source.id.clone()
+        };
+        crate::mutate::apply_mutation(
+            &mut next,
+            &crate::mutate::MutationIntent::CloneProxyGroup {
+                id: source_id,
+                new_id: "pg-clone".into(),
+                name: "Cloned".into(),
+            },
+        );
+        let clone = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-clone")
+            .unwrap();
+        let cloned_b = clone
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some("B"))
+            .unwrap();
+        assert!(!cloned_b.withdrawn);
+        assert_eq!(cloned_b.identity.protocol, crate::profile::Protocol::Custom);
+        assert_eq!(cloned_b.identity.remarks, "B");
+    }
+
+    #[test]
+    fn pipeline_withdrawn_member_leaves_server_outbound_unavailable() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let mut next = apply_fetched(&state, &s, &mapped, &groups);
+
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        next = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let manual = provider_group(&next, "s1", "Proxy");
+        let b = member_by_tag(manual, "B");
+        assert!(b.withdrawn);
+        assert_eq!(
+            b.profile_id, None,
+            "withdrawn member must not resolve by identity"
+        );
+        let outcome = crate::proxy_group::resolve_proxy_group_members(&next, manual).unwrap();
+        let resolved_b = outcome
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some("B"))
+            .unwrap();
+        assert_eq!(resolved_b.profile_id, None);
+    }
+
+    #[test]
+    fn tiered_claim_prefers_source_tag_over_endpoint_twin() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let next = apply_fetched(&state, &s, &mapped, &groups);
+
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "A" },
+            server("A", UUID_B, "b.example"),
+            server("B", UUID_A, "a.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        let after = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        let a = member_by_tag(manual, "A");
+        let profile_a = a.resolved_profile(&after.profiles).unwrap();
+        assert_eq!(profile_a.address(), "b.example");
     }
 }

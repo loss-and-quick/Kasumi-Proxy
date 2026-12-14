@@ -1820,6 +1820,14 @@ export type ProxyGroupMember_Deserialize = {
 	identity: ProfileIdentity_Deserialize,
 	/**  Provider outbound tag this member was imported from, when any. */
 	sourceTag?: string | null,
+	/**
+	 *  Subscription-origin only: the provider no longer offers this member,
+	 *  so its identity snapshot no longer resolves against any profile (the
+	 *  server outbound can still be there for other purposes). Re-offering
+	 *  the member clears the mark and re-resolves stably, because the member
+	 *  key never changed. Unset on user-authored members.
+	 */
+	withdrawn?: boolean,
 };
 
 /**  One member of a proxy group. */
@@ -1839,6 +1847,14 @@ export type ProxyGroupMember_Serialize = {
 	identity: ProfileIdentity_Serialize,
 	/**  Provider outbound tag this member was imported from, when any. */
 	sourceTag?: string | null,
+	/**
+	 *  Subscription-origin only: the provider no longer offers this member,
+	 *  so its identity snapshot no longer resolves against any profile (the
+	 *  server outbound can still be there for other purposes). Re-offering
+	 *  the member clears the mark and re-resolves stably, because the member
+	 *  key never changed. Unset on user-authored members.
+	 */
+	withdrawn?: boolean,
 };
 
 /**  How a proxy group's members are determined. */

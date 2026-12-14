@@ -901,6 +901,24 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                     }
                     key_map.insert(member.key.clone(), key.clone());
                     member.key = key;
+                    // An unresolved source member (a withdrawn provider
+                    // entry) becomes an explicit unavailable placeholder: a
+                    // user group's identity fallback is anywhere in state,
+                    // and an inherited provider identity snapshot would let
+                    // the clone silently bind to an arbitrary user twin. The
+                    // user can assign a profile by editing the member later.
+                    if member.profile_id.is_none() {
+                        member.withdrawn = false;
+                        let placeholder = member
+                            .source_tag
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| member.key.clone());
+                        member.identity =
+                            crate::proxy_group::unavailable_entry_identity(&placeholder);
+                    } else {
+                        member.withdrawn = false;
+                    }
                     remapped.push(member);
                 }
                 let mut copy = source;
@@ -3430,6 +3448,7 @@ mod tests {
                 remarks: "A".into(),
             },
             source_tag: None,
+            withdrawn: false,
         };
         let group = |id: &str| ProxyGroup {
             id: id.into(),
