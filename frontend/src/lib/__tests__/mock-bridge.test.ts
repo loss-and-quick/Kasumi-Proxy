@@ -1592,9 +1592,11 @@ describe("mockBridge proxy groups", () => {
         (g) => g.id === "pg-one",
       );
       if (!current) throw new Error("group missing");
+      // A structural edit (rename) carrying the selection change: a
+      // selection-only edit would switch live instead of pending restart.
       await mutateState({
         kind: "upsertProxyGroup",
-        group: { ...current, selectedMemberKey: "k-b" },
+        group: { ...current, name: "Renamed", selectedMemberKey: "k-b" },
       });
       const status = await mockBridge.status();
       expect(status.pendingRestart).toBe(true);

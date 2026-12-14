@@ -637,15 +637,30 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       // then the running projection keeps its previous desire. Every other
       // manual sibling keeps its committed desire across rebuilds — never
       // its launch-time one.
-      const committedDesires = (): Map<string, string | null> =>
+      // An unset selection desires the saved membership's first resolved
+      // member (the backend's compiled initial member), not the launched
+      // configuration's — a reorder of the saved group is a pending change
+      // the status must show, not hide behind the launched first member.
+      const committedDesires = async (): Promise<Map<string, string | null>> =>
         new Map(
-          (state.proxyGroups ?? [])
-            .filter(
-              (g) =>
-                g.mode === "manual" &&
-                launchedSnapshot?.proxyGroups?.find((lg) => lg.id === g.id)?.mode === "manual",
-            )
-            .map((g) => [g.id, g.selectedMemberKey ?? null]),
+          await Promise.all(
+            (state.proxyGroups ?? [])
+              .filter(
+                (g) =>
+                  g.mode === "manual" &&
+                  launchedSnapshot?.proxyGroups?.find((lg) => lg.id === g.id)?.mode === "manual",
+              )
+              .map(async (g): Promise<[string, string | null]> => {
+                if (g.selectedMemberKey) return [g.id, g.selectedMemberKey];
+                const resolved = await wasm
+                  .resolveProxyGroupMembers(state, g.id)
+                  .catch(() => null);
+                const first = (resolved?.members ?? g.members).find(
+                  (m) => m.profileId != null && !m.withdrawn,
+                );
+                return [g.id, first?.key ?? g.members[0]?.key ?? null];
+              }),
+          ),
         );
       if (up && requested.kind === "setProxyGroupMemberSelection") {
         // Live switching applies to the launched configuration: membership
@@ -659,7 +674,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
               launchedSnapshot,
               serviceState.proxyGroups ?? [],
               requested.groupId,
-              { desiredByGroup: committedDesires() },
+              { desiredByGroup: await committedDesires() },
             ),
           };
         }
@@ -676,7 +691,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
                 launchedSnapshot,
                 serviceState.proxyGroups ?? [],
                 undefined,
-                { desiredByGroup: committedDesires() },
+                { desiredByGroup: await committedDesires() },
               )
             : (serviceState.proxyGroups ?? []),
         };
