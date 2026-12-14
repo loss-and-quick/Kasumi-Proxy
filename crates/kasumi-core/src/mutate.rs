@@ -3503,6 +3503,144 @@ mod tests {
         assert_eq!(rules[0].route_target(), RouteTarget::proxy_group("pg-cur"));
     }
 
+    #[test]
+    fn rename_after_backup_restore_preserves_unresolved_subscription_member() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let identity = ProfileIdentity {
+            protocol: crate::profile::Protocol::Trojan,
+            address: "a.com".into(),
+            port: Some(443),
+            remarks: "A".into(),
+        };
+        let restored_group = |name: &str| ProxyGroup {
+            id: "pg1".into(),
+            name: name.into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: Some("sel".into()),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                // The backup's profile id: this install has no such profile
+                // (the subscription was never fetched here).
+                profile_id: Some("gone".into()),
+                identity: identity.clone(),
+                source_tag: Some("a".into()),
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let sub = || Subscription {
+            id: "s1".into(),
+            remarks: "S".into(),
+            url: "https://x.example/sub".into(),
+            enabled: true,
+            group_id: None,
+            auto_update: false,
+            interval: 60,
+            allow_insecure: false,
+            user_agent: String::new(),
+            filter: String::new(),
+            update_mode: Default::default(),
+            last_updated: String::new(),
+            count: 0,
+            last_error: None,
+            prev_profile: None,
+            next_profile: None,
+            ..Default::default()
+        };
+        for mode in [ImportMode::Replace, ImportMode::Merge] {
+            let mut s = base();
+            s.subscriptions = vec![sub()];
+            let mut incoming = default_app_state();
+            incoming.subscriptions = vec![sub()];
+            incoming.proxy_groups = vec![restored_group("Original")];
+            let restored = run_mutation_in_memory(
+                &s,
+                &MutationIntent::ImportBackup {
+                    incoming: Box::new(incoming),
+                    mode,
+                },
+                false,
+            )
+            .unwrap();
+            let stored = restored
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == "pg1")
+                .expect("restored group survives both modes")
+                .clone();
+
+            // A rename that carries the stale member over unchanged must not
+            // fail on the missing profile: it stays as an unresolved entry.
+            let mut renamed = stored.clone();
+            renamed.name = "Renamed".into();
+            let next = run_mutation_in_memory(
+                &restored,
+                &MutationIntent::UpsertProxyGroup {
+                    group: Box::new(renamed),
+                },
+                false,
+            )
+            .unwrap();
+            let member = &next.proxy_groups[0].members[0];
+            assert_eq!(member.profile_id, None, "{mode:?}");
+            assert_eq!(member.identity, identity, "{mode:?}");
+            assert_eq!(
+                next.proxy_groups[0].selected_member_key.as_deref(),
+                Some("k1"),
+                "{mode:?}"
+            );
+
+            // Pointing the member at a NEW missing profile is still an error,
+            // while assigning a profile that exists works.
+            let mut bogus = next.proxy_groups[0].clone();
+            bogus.members[0].profile_id = Some("still-gone".into());
+            assert!(
+                run_mutation_in_memory(
+                    &next,
+                    &MutationIntent::UpsertProxyGroup {
+                        group: Box::new(bogus),
+                    },
+                    false,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+            let with_profile = run_mutation_in_memory(
+                &next,
+                &MutationIntent::UpsertProfile {
+                    profile: Box::new(with_id("trojan://pw@a.com:443#A", "p-new", "g-main")),
+                },
+                false,
+            )
+            .unwrap();
+            let mut assigned = with_profile.proxy_groups[0].clone();
+            assigned.members[0].profile_id = Some("p-new".into());
+            let assigned = run_mutation_in_memory(
+                &with_profile,
+                &MutationIntent::UpsertProxyGroup {
+                    group: Box::new(assigned),
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                assigned.proxy_groups[0].members[0].profile_id.as_deref(),
+                Some("p-new"),
+                "{mode:?}"
+            );
+        }
+    }
+
     fn pg_value(id: &str, members: usize) -> ProxyGroup {
         serde_json::from_value(serde_json::json!({
             "id": id, "name": id, "engine": "xray",

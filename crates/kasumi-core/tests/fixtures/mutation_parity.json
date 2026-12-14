@@ -4862,6 +4862,294 @@
           }
         ]
       }
+    },
+    {
+      "name": "upsertProxyGroup rename preserves a restored subscription member whose profile is missing (replace shape)",
+      "state": {
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Original",
+            "engine": "xray",
+            "origin": {
+              "kind": "subscription",
+              "subId": "s1",
+              "sourceTag": "sel"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k1",
+                "profileId": "gone",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                },
+                "sourceTag": "a"
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertProxyGroup",
+        "group": {
+          "id": "pg1",
+          "name": "Renamed",
+          "engine": "xray",
+          "origin": {
+            "kind": "subscription",
+            "subId": "s1",
+            "sourceTag": "sel"
+          },
+          "mode": "manual",
+          "membership": {
+            "kind": "explicit"
+          },
+          "members": [
+            {
+              "key": "k1",
+              "profileId": "gone",
+              "identity": {
+                "protocol": "trojan",
+                "address": "a.example",
+                "port": 443,
+                "remarks": "A"
+              },
+              "sourceTag": "a"
+            }
+          ],
+          "selectedMemberKey": "k1"
+        }
+      },
+      "expected": {
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Renamed",
+            "engine": "xray",
+            "origin": {
+              "kind": "subscription",
+              "subId": "s1",
+              "sourceTag": "sel"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k1",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                },
+                "sourceTag": "a"
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "upsertProxyGroup rename preserves a restored subscription member whose profile is missing (merge shape)",
+      "state": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-other",
+              "remarks": "Other",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "z.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Original",
+            "engine": "xray",
+            "origin": {
+              "kind": "subscription",
+              "subId": "s1",
+              "sourceTag": "sel"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k1",
+                "profileId": "gone",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                },
+                "sourceTag": "a"
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      },
+      "intent": {
+        "kind": "upsertProxyGroup",
+        "group": {
+          "id": "pg1",
+          "name": "Renamed",
+          "engine": "xray",
+          "origin": {
+            "kind": "subscription",
+            "subId": "s1",
+            "sourceTag": "sel"
+          },
+          "mode": "manual",
+          "membership": {
+            "kind": "explicit"
+          },
+          "members": [
+            {
+              "key": "k1",
+              "profileId": "gone",
+              "identity": {
+                "protocol": "trojan",
+                "address": "a.example",
+                "port": 443,
+                "remarks": "A"
+              },
+              "sourceTag": "a"
+            }
+          ],
+          "selectedMemberKey": "k1"
+        }
+      },
+      "expected": {
+        "profiles": [
+          {
+            "protocol": "trojan",
+            "meta": {
+              "id": "p-other",
+              "remarks": "Other",
+              "groupId": "g-main"
+            },
+            "endpoint": {
+              "address": "z.example",
+              "port": 443
+            },
+            "password": "pw"
+          }
+        ],
+        "subscriptions": [
+          {
+            "id": "s1",
+            "remarks": "Sub",
+            "url": "https://sub.example/1",
+            "enabled": true,
+            "groupId": "g-main",
+            "autoUpdate": false,
+            "interval": 360,
+            "allowInsecure": false,
+            "userAgent": "",
+            "filter": "",
+            "lastUpdated": "",
+            "count": 1
+          }
+        ],
+        "proxyGroups": [
+          {
+            "id": "pg1",
+            "name": "Renamed",
+            "engine": "xray",
+            "origin": {
+              "kind": "subscription",
+              "subId": "s1",
+              "sourceTag": "sel"
+            },
+            "mode": "manual",
+            "membership": {
+              "kind": "explicit"
+            },
+            "members": [
+              {
+                "key": "k1",
+                "identity": {
+                  "protocol": "trojan",
+                  "address": "a.example",
+                  "port": 443,
+                  "remarks": "A"
+                },
+                "sourceTag": "a"
+              }
+            ],
+            "selectedMemberKey": "k1"
+          }
+        ]
+      }
     }
   ]
 }
