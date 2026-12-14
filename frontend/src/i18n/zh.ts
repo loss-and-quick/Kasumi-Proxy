@@ -724,6 +724,8 @@ const zh = {
   "proxyGroups.clone.copySuffix": "副本",
   "proxyGroups.picker.title": "选择目标",
   "proxyGroups.picker.engineMismatch": "为其他内核引擎构建",
+  "proxyGroups.editor.selectionStale": "所选成员不在当前成员列表中——请选择其他成员或调整过滤器",
+  "store.proxyGroupMember.unverified": "无法向运行中的内核确认切换结果：{error}",
   "routes.out.proxyGroup": "代理组",
   // common
   "common.xrayCore": "Xray core",

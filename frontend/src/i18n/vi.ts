@@ -758,6 +758,9 @@ const vi = {
   "proxyGroups.clone.copySuffix": "bản sao",
   "proxyGroups.picker.title": "Chọn đích",
   "proxyGroups.picker.engineMismatch": "Được tạo cho engine lõi khác",
+  "proxyGroups.editor.selectionStale":
+    "Thành viên đã chọn không có trong danh sách hiện tại — hãy chọn thành viên khác hoặc chỉnh bộ lọc",
+  "store.proxyGroupMember.unverified": "Không xác minh được chuyển đổi với lõi đang chạy: {error}",
   "routes.out.proxyGroup": "Nhóm proxy",
   // common
   "common.xrayCore": "Xray core",

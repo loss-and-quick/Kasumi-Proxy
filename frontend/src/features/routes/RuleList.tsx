@@ -12,9 +12,10 @@ import { useFormatters, useT } from "../../i18n";
 import type { RuleBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
+import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 import { ruleIcon, ruleSummary } from "../settings/helpers";
 import { makeQuickRule, QUICK_RULES } from "../settings/rule-presets";
-import { outboundLabel, useTargetFallbackText } from "./labels";
+import { outboundLabel, routeTargetLabel, useTargetFallbackText } from "./labels";
 
 export function RuleList({
   block,
@@ -35,10 +36,25 @@ export function RuleList({
   const labels = useProfileLabels();
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const profileName = (tag: string) => outboundLabel(tag, t, labels, proxyGroups);
+  // A typed target names its destination unambiguously (a profile id can
+  // collide with the legacy group: encoding); the string field is only the
+  // fallback for rules saved before typed targets existed.
+  const nameForRule = (rule: RoutingRule): string =>
+    rule.target
+      ? routeTargetLabel(rule.target, t, labels, proxyGroups)
+      : profileName(rule.outboundTag);
   const fallbackText = useTargetFallbackText();
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const resolutions = useAppStore((s) => s.coreResolutions);
-  const activeEngine = activeId ? (resolutions[activeId]?.resolved ?? null) : null;
+  const serviceEngine = useAppStore((s) => s.service.engine);
+  const activeEngine = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups,
+    resolutions,
+    serviceEngine,
+  });
   const groupEngineMismatchText = (rule: RoutingRule): string | null => {
     if (rule.target?.kind !== "proxyGroup") return null;
     const groupId = rule.target.id;
@@ -77,7 +93,7 @@ export function RuleList({
                       title={rule.remarks || t("settings.routingRuleDefault", { n: index + 1 })}
                       sub={
                         <>
-                          {ruleSummary(rule, t, formatters, profileName)}
+                          {ruleSummary(rule, t, formatters, () => nameForRule(rule))}
                           {fallbackText(rule.outboundTag) && (
                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
                               {fallbackText(rule.outboundTag)}

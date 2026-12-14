@@ -6,6 +6,7 @@
 // the draft selection radio; in the detail view — the live switch button.
 // ============================================================
 
+import { useId } from "react";
 import { Btn, Icon, IconBtn, Ping } from "../../components";
 import type { ProxyGroupRuntimeStatus } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -18,6 +19,7 @@ export function ProxyGroupMemberRow({
   runtime,
   draftSelected,
   onSelectDraft,
+  radioName,
   onSwitch,
   onRemove,
   onMoveUp,
@@ -30,6 +32,8 @@ export function ProxyGroupMemberRow({
   /** Editor: this member is the draft's Manual selection. */
   draftSelected?: boolean;
   onSelectDraft?: () => void;
+  /** Editor: shared name for the native radio group (one per sheet). */
+  radioName?: string;
   /** Detail view: switch the running group to this member live. */
   onSwitch?: () => void;
   /** Editor (explicit lists): drop the member from the draft. */
@@ -40,6 +44,7 @@ export function ProxyGroupMemberRow({
   excludedReason?: string;
 }) {
   const t = useT();
+  const fallbackRadioName = useId();
   const labels = useProfileLabels();
   const profileLabel = member.profileId ? labels.get(member.profileId) : undefined;
   const unavailable = memberUnavailableReason(member);
@@ -80,15 +85,14 @@ export function ProxyGroupMemberRow({
   return (
     <div className="list-row" style={{ cursor: "default" }}>
       {onSelectDraft ? (
-        <button
-          type="button"
-          aria-pressed={!!draftSelected}
+        <input
+          type="radio"
+          name={radioName ?? fallbackRadioName}
+          checked={!!draftSelected}
+          onChange={onSelectDraft}
           aria-label={t("proxyGroups.member.select", { name: title })}
-          className="btn-reset member-radio"
-          onClick={onSelectDraft}
-        >
-          <Icon name={draftSelected ? "check_circle" : "check_box_outline_blank"} />
-        </button>
+          className="member-radio-input"
+        />
       ) : (
         <div className="lr-icon">
           <Icon name={unavailable ? "error" : "dns"} />
@@ -152,12 +156,19 @@ export function ProxyGroupMemberRow({
           onClick={onRemove}
         />
       )}
+      {/* The effective member stays switchable while the desire differs (or a
+          failed switch is outstanding) so it can be restored; it is inert
+          only once desire and effective already agree. */}
       {onSwitch && (
         <Btn
           variant="tonal"
           sm
           icon="swap_horiz"
-          disabled={switching || unavailable != null || isEffective}
+          disabled={
+            switching ||
+            unavailable != null ||
+            (isEffective && runtime?.desiredMemberKey === member.key && !runtime?.error)
+          }
           onClick={onSwitch}
           aria-label={t("proxyGroups.member.switchTo", { name: title })}
         >

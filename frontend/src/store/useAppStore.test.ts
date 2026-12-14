@@ -4108,6 +4108,20 @@ describe("proxy groups", () => {
     expect(useAppStore.getState().service.pendingRestart).toBe(false);
   });
 
+  it("switchProxyGroupMember reports unverified when the status read fails", async () => {
+    seedGroup();
+    bridge.status.mockRejectedValueOnce(new Error("read down"));
+
+    const landed = await useAppStore.getState().switchProxyGroupMember("pg1", "k-b");
+
+    expect(landed).toBe(false);
+    const msgs = useAppStore.getState().toasts.map((x) => x.msg);
+    expect(
+      msgs.some((m) => m.includes("Could not verify the switch with the running core: read down")),
+    ).toBe(true);
+    expect(msgs.some((m) => m.includes("Switched member"))).toBe(false);
+  });
+
   it("switchProxyGroupMember resolves false when the group is not materialized", async () => {
     seedGroup();
     bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", proxyGroups: [] });

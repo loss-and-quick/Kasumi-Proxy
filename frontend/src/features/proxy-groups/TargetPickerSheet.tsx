@@ -3,22 +3,23 @@
 // Picking a typed route target: the built-in outbounds, a proxy group, or
 // a profile. The sheet speaks RouteTarget at its boundary; the string
 // values inside the list are local row ids, never domain tags. A group
-// whose engine differs from the engine that would run it is listed but
-// not pickable, with the reason shown — the backend stays the authority
-// that refuses a cross-engine build.
+// whose engine differs from the active target's engine carries the mismatch
+// as an advisory reason but stays pickable: routes serve profiles on either
+// engine, and the engine that runs a given route is not known here. The
+// backend stays the authority that refuses a cross-engine build.
 // ============================================================
 
 import { type ReactNode, useDeferredValue, useMemo, useState } from "react";
 import { BesideSheet, Icon, Ping, SectionLabel, Sheet } from "../../components";
 import type { RouteTarget } from "../../generated/bindings";
-import { useT } from "../../i18n";
+import { useFormatters, useT } from "../../i18n";
 import { fuzzyFilterSort, fuzzyScore, NO_MATCH } from "../../lib/fuzzy";
 import { profileSearchText } from "../../lib/profile-utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useOrderedProfiles } from "../profiles/order";
 import { PickerRow, pickerSections } from "../profiles/ProfilePicker";
 import { ProfileMetaLine } from "../profiles/ProfileRow";
-import { groupEngineMismatch } from "./labels";
+import { groupEngineMismatch, activeEngine as resolveActiveEngine } from "./labels";
 
 const CHOICE_PREFIX = "choice:";
 
@@ -42,6 +43,7 @@ export function TargetPickerSheet({
   onClose: () => void;
 }) {
   const t = useT();
+  const { formatNumber } = useFormatters();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const orgGroups = useAppStore((s) => s.groups);
   const tests = useAppStore((s) => s.testResults);
@@ -52,12 +54,14 @@ export function TargetPickerSheet({
   const [query, setQuery] = useState("");
   const deferred = useDeferredValue(query);
 
-  const activeEngine =
-    (activeId ? resolutions[activeId]?.resolved : undefined) ??
-    (activeTarget?.kind === "proxyGroup"
-      ? groups.find((g) => g.id === activeTarget.id)?.engine
-      : undefined) ??
-    null;
+  const serviceEngine = useAppStore((s) => s.service.engine);
+  const activeEngine = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups: groups,
+    resolutions,
+    serviceEngine,
+  });
 
   const sections = useMemo(() => {
     const found = deferred.trim() ? fuzzyFilterSort(ordered, deferred, profileSearchText) : ordered;
@@ -92,7 +96,6 @@ export function TargetPickerSheet({
     <PickerRow key={key} selected={selected} disabled={disabled} onClick={onClick}>
       {children}
       {why && <span className="picker-row-why">{why}</span>}
-      {selected && <Icon name="check_circle" className="picker-check" />}
     </PickerRow>
   );
 
@@ -125,7 +128,9 @@ export function TargetPickerSheet({
             ),
           )}
           {shownGroups.length > 0 && (
-            <SectionLabel action={<span className="group-count">{shownGroups.length}</span>}>
+            <SectionLabel
+              action={<span className="group-count">{formatNumber(shownGroups.length)}</span>}
+            >
               {t("proxyGroups.title")}
             </SectionLabel>
           )}
@@ -135,7 +140,7 @@ export function TargetPickerSheet({
             const selected = value.kind === "proxyGroup" && value.id === group.id;
             return row(
               selected,
-              mismatch && !selected,
+              false,
               why,
               () => pick({ kind: "proxyGroup", id: group.id }),
               <>
@@ -159,7 +164,9 @@ export function TargetPickerSheet({
           {includeProfiles &&
             sections.map(({ group, profiles }) => (
               <div key={group.id}>
-                <SectionLabel action={<span className="group-count">{profiles.length}</span>}>
+                <SectionLabel
+                  action={<span className="group-count">{formatNumber(profiles.length)}</span>}
+                >
                   {group.name}
                 </SectionLabel>
                 {profiles.map((p) => {
@@ -183,9 +190,11 @@ export function TargetPickerSheet({
                 })}
               </div>
             ))}
-          {sections.length === 0 && shownGroups.length === 0 && !includeBuiltins && (
-            <div className="select-empty">{t("common.noMatches")}</div>
-          )}
+          {shownGroups.length === 0 &&
+            builtinRows.length === 0 &&
+            (!includeProfiles || sections.length === 0) && (
+              <div className="select-empty">{t("common.noMatches")}</div>
+            )}
         </div>
       </Sheet>
     </BesideSheet>

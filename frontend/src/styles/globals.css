@@ -511,8 +511,8 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .member-marker.desired { background: var(--primary-container); color: var(--primary); }
 .member-marker.effective { background: var(--running-container, var(--primary-container)); color: var(--running, var(--primary)); }
 .member-marker.withdrawn, .member-marker.unavailable { background: var(--error-container); color: var(--error); }
-.member-radio { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: none; color: var(--primary); border-radius: 999px; }
-.member-radio:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.member-radio-input { width: 20px; height: 20px; flex: none; margin: 0 10px 0 6px; accent-color: var(--primary); cursor: pointer; }
+.member-radio-input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .tag.vless, .tag-vless { background: oklch(0.40 0.09 248); color: oklch(0.90 0.05 248); }
 .tag.vmess, .tag-vmess { background: oklch(0.40 0.09 300); color: oklch(0.90 0.05 300); }
 .tag.trojan, .tag-trojan { background: oklch(0.40 0.09 25); color: oklch(0.90 0.05 25); }

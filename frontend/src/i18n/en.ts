@@ -776,6 +776,9 @@ const en = {
   "proxyGroups.clone.copySuffix": "copy",
   "proxyGroups.picker.title": "Choose destination",
   "proxyGroups.picker.engineMismatch": "Built for a different core engine",
+  "proxyGroups.editor.selectionStale":
+    "The selected member is not in the current member list — pick another member or adjust the filter",
+  "store.proxyGroupMember.unverified": "Could not verify the switch with the running core: {error}",
   "routes.out.proxyGroup": "Proxy group",
   // common
   "common.xrayCore": "Xray core",

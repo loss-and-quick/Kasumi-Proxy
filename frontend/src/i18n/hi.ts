@@ -680,7 +680,7 @@ const hi = {
   "proxyGroups.editor.newTitle": "नया प्रॉक्सी समूह",
   "proxyGroups.editor.save": "सहेजें",
   "proxyGroups.editor.providerHint":
-    "यह समूह सदस्यता से आता है और उसी से обнов होता है। अपनी प्रति संपादित करने के लिए इसे क्लोन करें।",
+    "यह समूह सदस्यता से आता है और उसी से अपडेट होता है। अपनी प्रति संपादित करने के लिए इसे क्लोन करें।",
   "proxyGroups.editor.name": "नाम",
   "proxyGroups.editor.engine": "कोर इंजन",
   "proxyGroups.editor.mode": "मोड",
@@ -742,6 +742,9 @@ const hi = {
   "proxyGroups.clone.copySuffix": "प्रति",
   "proxyGroups.picker.title": "गंतव्य चुनें",
   "proxyGroups.picker.engineMismatch": "दूसरे कोर इंजन के लिए बनाया गया",
+  "proxyGroups.editor.selectionStale":
+    "चुना गया सदस्य वर्तमान सदस्य-सूची में नहीं है — दूसरा सदस्य चुनें या फ़िल्टर बदलें",
+  "store.proxyGroupMember.unverified": "चल रहे कोर से स्विच की पुष्टि नहीं हो सकी: {error}",
   "routes.out.proxyGroup": "प्रॉक्सी समूह",
   // common
   "common.xrayCore": "Xray core",

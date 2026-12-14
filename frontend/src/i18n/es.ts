@@ -777,6 +777,10 @@ const es = {
   "proxyGroups.clone.copySuffix": "copia",
   "proxyGroups.picker.title": "Elegir destino",
   "proxyGroups.picker.engineMismatch": "Creado para otro motor de núcleo",
+  "proxyGroups.editor.selectionStale":
+    "El miembro seleccionado no está en la lista actual: elige otro miembro o ajusta el filtro",
+  "store.proxyGroupMember.unverified":
+    "No se pudo verificar el cambio con el núcleo en ejecución: {error}",
   "routes.out.proxyGroup": "Grupo proxy",
   // common
   "common.xrayCore": "Core de Xray",

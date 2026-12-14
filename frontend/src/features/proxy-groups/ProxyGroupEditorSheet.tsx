@@ -8,7 +8,7 @@
 // (provider) group opens read-only with a clone-as-editable path.
 // ============================================================
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Btn, Field, Icon, Segmented, Select, Sheet } from "../../components";
 import type { ProxyGroupMode } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -19,6 +19,7 @@ import { uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { ProfilePickerSheet } from "../profiles/ProfilePicker";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
+import { groupDraftSaveBlocker } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
 type MembershipKind = "explicit" | "folder" | "subscription";
@@ -66,6 +67,7 @@ export function ProxyGroupEditorSheet({
   const profiles = useAppStore((s) => s.profiles);
   const upsertProxyGroup = useAppStore((s) => s.upsertProxyGroup);
   const snapshot = useAppStateSnapshot();
+  const selectionRadioName = useId();
 
   const providerOwned = stored?.origin.kind === "subscription";
   const [draft, setDraft] = useState<ProxyGroup>(() => stored ?? newProxyGroup());
@@ -94,56 +96,14 @@ export function ProxyGroupEditorSheet({
     };
   }, [filterText, membershipKind]);
 
-  // Resolution reads profiles/groups/subscriptions and the draft; the
-  // snapshot object itself is rebuilt on every render, so the candidate is
-  // keyed on the slice fields instead of the wrapper.
+  // The snapshot identity is stable until a slice changes (see hooks.ts),
+  // so the candidate rebuilds only when the draft or a slice actually did.
+  const resolutionState = useMemo(() => candidateState(snapshot, draft), [snapshot, draft]);
   const {
-    profiles: snapProfiles,
-    groups: snapGroups,
-    subscriptions: snapSubs,
-    ruleBlocks: snapBlocks,
-    routes: snapRoutes,
-    assetFiles: snapAssets,
-    settings: snapSettings,
-    activeId: snapActiveId,
-    activeTarget: snapActiveTarget,
-    proxyGroups: snapProxyGroups,
-    version: snapVersion,
-  } = snapshot;
-  const resolutionState = useMemo(
-    () =>
-      candidateState(
-        {
-          profiles: snapProfiles,
-          groups: snapGroups,
-          subscriptions: snapSubs,
-          ruleBlocks: snapBlocks,
-          routes: snapRoutes,
-          assetFiles: snapAssets,
-          settings: snapSettings,
-          activeId: snapActiveId,
-          activeTarget: snapActiveTarget,
-          proxyGroups: snapProxyGroups,
-          version: snapVersion,
-        },
-        draft,
-      ),
-    [
-      snapProfiles,
-      snapGroups,
-      snapSubs,
-      snapBlocks,
-      snapRoutes,
-      snapAssets,
-      snapSettings,
-      snapActiveId,
-      snapActiveTarget,
-      snapProxyGroups,
-      snapVersion,
-      draft,
-    ],
-  );
-  const { resolved, error: resolveError } = useResolvedProxyGroupMembers(resolutionState, draft.id);
+    resolved,
+    error: resolveError,
+    loading: resolving,
+  } = useResolvedProxyGroupMembers(resolutionState, draft.id);
 
   const set = (patch: Partial<ProxyGroup>) => setDraft((d) => ({ ...d, ...patch }));
 
@@ -221,8 +181,37 @@ export function ProxyGroupEditorSheet({
     });
   };
 
+  const excludedReason = (profileId: string) =>
+    resolved?.excluded.find((e) => e.profileId === profileId)?.reason;
+
+  const shownMembers =
+    membershipKind === "explicit"
+      ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
+      : (resolved?.members ?? draft.members);
+
+  // A dynamic group saves the members it currently resolves to, so saving is
+  // blocked while that resolution is in flight, failed, or belongs to an
+  // older draft (rapid filter/source edits). A Manual selection the current
+  // list no longer contains blocks too — persisting it would dangle.
+  const isDynamic = membershipKind !== "explicit";
+  const selectedKey = draft.mode === "manual" ? draft.selectedMemberKey : null;
+  const selectionStale =
+    selectedKey != null &&
+    (!isDynamic || resolved != null) &&
+    !shownMembers.some((m) => m.key === selectedKey);
+  const saveBlocker = groupDraftSaveBlocker({
+    name: draft.name,
+    filterValid,
+    dynamic: isDynamic,
+    resolving,
+    resolveFailed: resolveError != null,
+    hasCurrentResolution: resolved != null,
+    selectionStale,
+  });
+  const canSave = !providerOwned && saveBlocker === null;
+
   const save = () => {
-    const isDynamic = draft.membership.kind !== "explicit";
+    if (saveBlocker !== null) return;
     const group: ProxyGroup = {
       ...draft,
       name: draft.name.trim(),
@@ -237,16 +226,6 @@ export function ProxyGroupEditorSheet({
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };
-
-  const canSave = !providerOwned && draft.name.trim() !== "" && filterValid !== false;
-
-  const excludedReason = (profileId: string) =>
-    resolved?.excluded.find((e) => e.profileId === profileId)?.reason;
-
-  const shownMembers =
-    membershipKind === "explicit"
-      ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
-      : (resolved?.members ?? draft.members);
 
   return (
     <Sheet
@@ -421,16 +400,26 @@ export function ProxyGroupEditorSheet({
           {t("proxyGroups.editor.truncated")}
         </div>
       )}
+      {saveBlocker === "selection" && (
+        <div className="hint warn" style={{ marginBottom: 8 }}>
+          {t("proxyGroups.editor.selectionStale")}
+        </div>
+      )}
       {shownMembers.length === 0 && (
         <div className="hint" style={{ marginBottom: 8 }}>
           {t("proxyGroups.editor.noMembers")}
         </div>
       )}
-      <div role={draft.mode === "manual" ? "radiogroup" : undefined}>
+      <div
+        {...(draft.mode === "manual"
+          ? { role: "radiogroup" as const, "aria-label": t("proxyGroups.editor.members") }
+          : {})}
+      >
         {shownMembers.map((member, index) => (
           <ProxyGroupMemberRow
             key={member.key}
             member={member}
+            radioName={selectionRadioName}
             draftSelected={
               draft.mode === "manual" &&
               (draft.selectedMemberKey ?? shownMembers[0]?.key) === member.key

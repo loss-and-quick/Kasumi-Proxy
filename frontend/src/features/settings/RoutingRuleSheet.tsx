@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Btn, confirm, Field, Icon, RowToggle, Segmented, Sheet } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -7,7 +7,7 @@ import { normalizeList, toText, uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import { ProfilePickerSheet, ProfilePickerTrigger } from "../profiles/ProfilePicker";
-import { proxyGroupIdFromTag } from "../proxy-groups/labels";
+import { proxyGroupIdFromTag, activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 import { TargetPickerSheet } from "../proxy-groups/TargetPickerSheet";
 import { useTargetFallbackText } from "../routes/labels";
 
@@ -28,15 +28,25 @@ type Draft = {
   sourceIpText: string;
 };
 
-function makeDraft(rule?: RoutingRule | null): Draft {
+/** The sheet's draft for a rule. Exported for the target-preservation tests. */
+export function makeDraft(
+  rule?: RoutingRule | null,
+  profileIds: ReadonlySet<string> = new Set(),
+): Draft {
   return {
     remarks: rule?.remarks ?? "",
     enabled: rule?.enabled ?? true,
     outboundTag: rule?.outboundTag ?? "proxy",
+    // Only a rule saved before typed targets existed gets its group decoded
+    // from the legacy tag — and only when no stored profile owns that exact
+    // tag (the backend's precedence). An explicit typed target is never
+    // reinterpreted: a remarks-only edit must not retarget the rule.
     targetGroupId:
-      rule?.target?.kind === "proxyGroup"
-        ? rule.target.id
-        : rule
+      rule?.target != null
+        ? rule.target.kind === "proxyGroup"
+          ? rule.target.id
+          : null
+        : rule && !profileIds.has(rule.outboundTag)
           ? proxyGroupIdFromTag(rule.outboundTag)
           : null,
     domainText: toText(rule?.domain ?? undefined),
@@ -65,13 +75,18 @@ export function RoutingRuleSheet({
   onSave: (rule: RoutingRule) => void;
   onDelete: (id: string) => void;
 }) {
-  const [draft, setDraft] = useState<Draft>(makeDraft(rule));
+  const profiles = useAppStore((s) => s.profiles);
+  const [draft, setDraft] = useState<Draft>(() =>
+    makeDraft(rule, new Set(profiles.map((p) => p.meta.id))),
+  );
   const [picking, setPicking] = useState(false);
   const [pickingGroup, setPickingGroup] = useState(false);
-  const hasProfiles = useAppStore((s) => s.profiles.length > 0);
+  const hasProfiles = profiles.length > 0;
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const resolutions = useAppStore((s) => s.coreResolutions);
+  const serviceEngine = useAppStore((s) => s.service.engine);
   const labels = useProfileLabels();
   const targetFallback = useTargetFallbackText()(draft.outboundTag);
   // Built-in outbounds are one tap; a specific profile is picked from its own list.
@@ -83,13 +98,24 @@ export function RoutingRuleSheet({
   const targetGroup = draft.targetGroupId
     ? proxyGroups.find((g) => g.id === draft.targetGroupId)
     : undefined;
-  const activeEngine = activeId ? resolutions[activeId]?.resolved : undefined;
-  const groupEngineMismatch = targetGroup && activeEngine && targetGroup.engine !== activeEngine;
+  const activeEngine = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups,
+    resolutions,
+    serviceEngine,
+  });
+  const groupEngineMismatch =
+    targetGroup && activeEngine != null && targetGroup.engine !== activeEngine;
   const t = useT();
   const isDesktop = getRuntimeBridgeMode() === "tauri";
 
+  // Rule drafts seed from the profile ids at open time only; a profiles
+  // change while the sheet is up must not reset the user's edits.
+  const profileIdsRef = useRef(new Set<string>());
+  profileIdsRef.current = new Set(profiles.map((p) => p.meta.id));
   useEffect(() => {
-    if (open) setDraft(makeDraft(rule));
+    if (open) setDraft(makeDraft(rule, profileIdsRef.current));
   }, [open, rule]);
 
   // A rule needs something to match on: Xray refuses one without, and sing-box

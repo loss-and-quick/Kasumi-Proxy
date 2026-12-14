@@ -1517,19 +1517,32 @@ export const useAppStore = create<Store>((set, get) => {
       return mutate({ kind: "reorderProxyGroups", from, to });
     },
     async switchProxyGroupMember(groupId, memberKey) {
+      let writeFailed = false;
       try {
         await mutate({ kind: "setProxyGroupMemberSelection", groupId, memberKey });
       } catch {
         // The failed write already re-read canonical state and told the user;
-        // the status refresh below only settles what the core now proves.
-        await get().refreshStatus();
+        // the verification read below only settles what the core now proves.
+        writeFailed = true;
+      }
+      // Verify against a fresh status read, never the cached frame: a stale
+      // cache could report the previous member after a switch that landed,
+      // and a failed read must say verification is unavailable rather than
+      // read as a mismatch.
+      let fresh: ServiceStatus;
+      try {
+        fresh = await bridge.status();
+      } catch (e: unknown) {
+        if (!writeFailed) {
+          get().notify(
+            translateCurrent("store.proxyGroupMember.unverified", { error: errorMessage(e) }),
+          );
+        }
         return false;
       }
-      // No success until the running core's verified member reads back as the
-      // new desire — a persisted selection alone is not a live switch.
-      await get().refreshStatus();
-      const status = get().service.proxyGroups?.find((g) => g.groupId === groupId);
-      if (!status) return false;
+      syncService(fresh);
+      const status = fresh.proxyGroups?.find((g) => g.groupId === groupId);
+      if (!status || writeFailed) return false;
       if (
         status.mode === "manual" &&
         status.effectiveKnown &&

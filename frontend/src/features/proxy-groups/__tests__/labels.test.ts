@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { ProxyGroup, ProxyGroupRuntimeStatus, Route, RuleBlock } from "../../../lib/bridge";
+import type {
+  AppState,
+  ProxyGroup,
+  ProxyGroupRuntimeStatus,
+  Route,
+  RuleBlock,
+} from "../../../lib/bridge";
+import { resolutionFingerprint } from "../hooks";
 import {
+  activeEngine,
   desiredMemberKey,
+  groupDraftSaveBlocker,
   groupEngineMismatch,
   memberUnavailableReason,
   proxyGroupIdFromTag,
@@ -136,5 +145,146 @@ describe("groupEngineMismatch and tag decoding", () => {
     expect(proxyGroupIdFromTag("p-a")).toBeNull();
     expect(proxyGroupIdFromTag("group:")).toBeNull();
     expect(proxyGroupIdFromTag("proxy")).toBeNull();
+  });
+});
+
+describe("groupDraftSaveBlocker", () => {
+  const base = {
+    name: "Group",
+    filterValid: true,
+    dynamic: false,
+    resolving: false,
+    resolveFailed: false,
+    hasCurrentResolution: false,
+    selectionStale: false,
+  };
+
+  it("blocks dynamic saves until the current resolution lands", () => {
+    expect(groupDraftSaveBlocker({ ...base, dynamic: true, resolving: true })).toBe("resolution");
+    expect(groupDraftSaveBlocker({ ...base, dynamic: true, resolveFailed: true })).toBe(
+      "resolution",
+    );
+    expect(groupDraftSaveBlocker({ ...base, dynamic: true })).toBe("resolution");
+    expect(
+      groupDraftSaveBlocker({ ...base, dynamic: true, hasCurrentResolution: true }),
+    ).toBeNull();
+  });
+
+  it("blocks a stale Manual selection, but not before a resolution exists", () => {
+    expect(groupDraftSaveBlocker({ ...base, selectionStale: true })).toBe("selection");
+    expect(
+      groupDraftSaveBlocker({ ...base, dynamic: true, resolving: true, selectionStale: true }),
+    ).toBe("resolution");
+  });
+
+  it("keeps name and filter gates first", () => {
+    expect(groupDraftSaveBlocker({ ...base, name: "  " })).toBe("name");
+    expect(groupDraftSaveBlocker({ ...base, filterValid: false })).toBe("filter");
+    expect(groupDraftSaveBlocker(base)).toBeNull();
+  });
+});
+
+describe("activeEngine", () => {
+  const groups = [group(), group({ id: "pg2", engine: "sing-box" })];
+
+  it("uses the active group's engine when a proxy group is the target", () => {
+    expect(
+      activeEngine({
+        activeId: null,
+        activeTarget: { kind: "proxyGroup", id: "pg2" },
+        proxyGroups: groups,
+        resolutions: {},
+        serviceEngine: "xray",
+      }),
+    ).toBe("sing-box");
+  });
+
+  it("falls back to the active profile's resolved core, then the running engine", () => {
+    expect(
+      activeEngine({
+        activeId: "p1",
+        activeTarget: { kind: "profile", id: "p1" },
+        proxyGroups: groups,
+        resolutions: { p1: { resolved: "xray" } },
+        serviceEngine: "sing-box",
+      }),
+    ).toBe("xray");
+    expect(
+      activeEngine({
+        activeId: null,
+        activeTarget: null,
+        proxyGroups: groups,
+        resolutions: {},
+        serviceEngine: "sing-box",
+      }),
+    ).toBe("sing-box");
+    expect(
+      activeEngine({
+        activeId: null,
+        activeTarget: { kind: "proxyGroup", id: "gone" },
+        proxyGroups: groups,
+        resolutions: {},
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("resolutionFingerprint", () => {
+  const state = (patch: Partial<AppState> = {}): AppState =>
+    ({
+      profiles: [
+        {
+          protocol: "trojan",
+          meta: { id: "p-a", remarks: "A", groupId: "g-main" },
+          endpoint: { address: "a.example", port: 443 },
+          password: "pw",
+        },
+      ],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [],
+      ruleBlocks: [],
+      routes: [],
+      assetFiles: [],
+      settings: {} as AppState["settings"],
+      activeId: "p-a",
+      activeTarget: { kind: "profile", id: "p-a" },
+      proxyGroups: [
+        group({
+          membership: { kind: "folder", folderId: "g-main", filter: "A" },
+          members: [],
+        }),
+      ],
+      version: "1",
+      ...patch,
+    }) as AppState;
+
+  it("is stable across unrelated state changes", () => {
+    const a = state();
+    expect(resolutionFingerprint({ ...a, activeId: null, activeTarget: null }, "pg1")).toBe(
+      resolutionFingerprint(a, "pg1"),
+    );
+  });
+
+  it("changes when the membership source, filter or a profile's home changes", () => {
+    const a = state();
+    const fp = resolutionFingerprint(a, "pg1");
+    const g = a.proxyGroups?.[0];
+    if (!g) throw new Error("group missing");
+    const renamed = group({
+      ...g,
+      membership: { kind: "folder", folderId: "g-main", filter: "B" },
+    });
+    expect(resolutionFingerprint({ ...a, proxyGroups: [renamed] }, "pg1")).not.toBe(fp);
+    const moved = state({
+      profiles: [
+        {
+          protocol: "trojan",
+          meta: { id: "p-a", remarks: "A", groupId: "g-other" },
+          endpoint: { address: "a.example", port: 443 },
+          password: "pw",
+        },
+      ] as AppState["profiles"],
+    });
+    expect(resolutionFingerprint(moved, "pg1")).not.toBe(fp);
   });
 });

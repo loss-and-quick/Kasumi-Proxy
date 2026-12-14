@@ -839,6 +839,10 @@ const ru = {
   "proxyGroups.clone.copySuffix": "копия",
   "proxyGroups.picker.title": "Выбрать назначение",
   "proxyGroups.picker.engineMismatch": "Собран для другого движка ядра",
+  "proxyGroups.editor.selectionStale":
+    "Выбранного участника нет в текущем списке — выберите другого или поправьте фильтр",
+  "store.proxyGroupMember.unverified":
+    "Не удалось проверить переключение у работающего ядра: {error}",
   "routes.out.proxyGroup": "Прокси-группа",
   // common
   "common.xrayCore": "Xray core",

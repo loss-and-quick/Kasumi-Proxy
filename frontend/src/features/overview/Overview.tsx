@@ -107,7 +107,10 @@ export default function Overview({
   const activeGroupMemberName = (() => {
     if (!activeGroup || !activeGroupRuntime) return null;
     const key = activeGroupRuntime.effectiveMemberKey;
-    return key ? (activeGroup.members.find((m) => m.key === key)?.identity.remarks ?? null) : null;
+    // A structural edit can drop the effective member from the saved group
+    // while the core keeps running it until restart; the key itself stays
+    // visible rather than hiding a member the core is proven to run.
+    return key ? (activeGroup.members.find((m) => m.key === key)?.identity.remarks ?? key) : null;
   })();
   const ready = Boolean(
     readinessReport?.ok &&

@@ -88,3 +88,48 @@ export function memberUnavailableReason(
   if (member.profileId == null) return "unavailable";
   return null;
 }
+
+/** Why an editor draft cannot be saved yet, in the order the sheet should
+ *  surface it. `null` means the draft may save. */
+export type GroupDraftBlocker = "name" | "filter" | "selection" | "resolution";
+
+export function groupDraftSaveBlocker(args: {
+  name: string;
+  filterValid: boolean | null;
+  /** Folder/subscription membership saves the members it resolves to, so it
+   *  needs a current resolution; an explicit list is authored locally. */
+  dynamic: boolean;
+  resolving: boolean;
+  resolveFailed: boolean;
+  hasCurrentResolution: boolean;
+  selectionStale: boolean;
+}): GroupDraftBlocker | null {
+  if (!args.name.trim()) return "name";
+  if (args.filterValid === false) return "filter";
+  if (args.dynamic && (args.resolving || args.resolveFailed || !args.hasCurrentResolution)) {
+    return "resolution";
+  }
+  if (args.selectionStale) return "selection";
+  return null;
+}
+
+/** The engine that would run the saved active target right now: the active
+ *  group's bound engine, else the active profile's resolved core, else the
+ *  running core's engine. `null` when none is known. */
+export function activeEngine(args: {
+  activeId: string | null;
+  activeTarget: ActiveTarget | null | undefined;
+  proxyGroups: readonly ProxyGroup[];
+  resolutions: Readonly<Record<string, { resolved?: CoreEngine }>>;
+  serviceEngine?: CoreEngine | null;
+}): CoreEngine | null {
+  if (args.activeTarget?.kind === "proxyGroup") {
+    const group = args.proxyGroups.find((g) => g.id === args.activeTarget?.id);
+    if (group) return group.engine;
+  }
+  if (args.activeId) {
+    const resolved = args.resolutions[args.activeId]?.resolved;
+    if (resolved) return resolved;
+  }
+  return args.serviceEngine ?? null;
+}

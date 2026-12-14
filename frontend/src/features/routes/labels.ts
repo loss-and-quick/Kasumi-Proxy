@@ -8,6 +8,7 @@ import type {
   CoreResolution,
   Group,
   Route,
+  RouteTarget,
   TargetFallback,
   XrayOnlySetting,
 } from "../../generated/bindings";
@@ -38,6 +39,11 @@ export function outboundParts(
   if (tag === "direct") return { title: t("routes.out.direct") };
   if (tag === "block") return { title: t("routes.out.block") };
   if (tag === "proxy" || !tag) return { title: t("routes.out.proxy") };
+  // A stored profile id wins over the reserved `group:<id>` projection,
+  // matching the backend's legacy decoding precedence; a typed target
+  // (routeTargetLabel) never needs this guessing.
+  const label = labels.get(tag);
+  if (label) return { title: label.name, sub: label.detail.join(" · ") || undefined };
   // A proxy-group target rides the reserved legacy `group:<id>` projection
   // in this string field; naming it is display-only (picks write typed).
   const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
@@ -47,9 +53,7 @@ export function outboundParts(
       ? { title: group.name, sub: t("routes.out.proxyGroup") }
       : { title: t("routes.out.proxyGroup"), sub: t("profiles.label.deleted") };
   }
-  const label = labels.get(tag);
-  if (!label) return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
-  return { title: label.name, sub: label.detail.join(" · ") || undefined };
+  return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
 }
 
 export function outboundLabel(
@@ -67,6 +71,34 @@ export function outboundLabel(
   }
   const { title, sub } = outboundParts(tag, t, labels, proxyGroups);
   return sub ? t("routes.out.deleted") : title;
+}
+
+/** A name for a typed route target. Unlike the legacy string field, the
+ *  typed form keeps a profile whose id collides with the `group:` encoding
+ *  distinct from the group of that id, so displays that have the typed
+ *  target must prefer this over outboundLabel. */
+export function routeTargetLabel(
+  target: RouteTarget,
+  t: T,
+  labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
+): string {
+  switch (target.kind) {
+    case "active":
+      return t("routes.out.proxy");
+    case "direct":
+      return t("routes.out.direct");
+    case "block":
+      return t("routes.out.block");
+    case "proxyGroup": {
+      const group = proxyGroups?.find((g) => g.id === target.id);
+      return group ? group.name : t("routes.out.deleted");
+    }
+    case "profile": {
+      const label = labels.get(target.id);
+      return label ? profileLabelText(label) : t("routes.out.deleted");
+    }
+  }
 }
 
 /** "Everyone else" (plus pinned profiles), or the groups and profiles a route lists. */

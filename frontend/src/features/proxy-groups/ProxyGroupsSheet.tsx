@@ -49,56 +49,19 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
 
   // Broken references (a deleted folder source, a missing member profile)
   // are the domain's to word; the list shows them verbatim rather than
-  // letting a group look healthy until it is started.
-  const {
-    profiles: snapProfiles,
-    groups: snapGroups,
-    subscriptions: snapSubs,
-    ruleBlocks: snapBlocks,
-    routes: snapRoutes,
-    assetFiles: snapAssets,
-    settings: snapSettings,
-    activeId: snapActiveId,
-    activeTarget: snapActiveTarget,
-    proxyGroups: snapProxyGroups,
-    version: snapVersion,
-  } = snapshot;
+  // letting a group look healthy until it is started. The snapshot identity
+  // is stable until a slice changes, so this runs once per real change.
   useEffect(() => {
     if (!open) return;
     let alive = true;
     bridge
-      .validateProxyGroups({
-        profiles: snapProfiles,
-        groups: snapGroups,
-        subscriptions: snapSubs,
-        ruleBlocks: snapBlocks,
-        routes: snapRoutes,
-        assetFiles: snapAssets,
-        settings: snapSettings,
-        activeId: snapActiveId,
-        activeTarget: snapActiveTarget,
-        proxyGroups: snapProxyGroups,
-        version: snapVersion,
-      })
+      .validateProxyGroups(snapshot)
       .then((errs) => alive && setValidationErrors(errs))
       .catch(() => alive && setValidationErrors([]));
     return () => {
       alive = false;
     };
-  }, [
-    open,
-    snapProfiles,
-    snapGroups,
-    snapSubs,
-    snapBlocks,
-    snapRoutes,
-    snapAssets,
-    snapSettings,
-    snapActiveId,
-    snapActiveTarget,
-    snapProxyGroups,
-    snapVersion,
-  ]);
+  }, [open, snapshot]);
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
@@ -332,10 +295,12 @@ function ProxyGroupDetailSheet({
         )}
       </div>
 
+      {/* Runtime presentation follows the mode the core launched with; a
+          saved mode edit only applies at restart. */}
       {runtime && (
         <div style={{ marginTop: 12 }}>
           <SectionLabel>{t("proxyGroups.detail.runtime")}</SectionLabel>
-          {group.mode === "manual" ? (
+          {runtime.mode === "manual" ? (
             <div className="hint" style={{ marginBottom: 4 }}>
               {t("proxyGroups.detail.desiredEffective", {
                 desired: memberName(runtime.desiredMemberKey),
@@ -402,7 +367,9 @@ function ProxyGroupDetailSheet({
           runtime={runtime}
           switching={switchingKey != null}
           onSwitch={
-            runtime && group.mode === "manual" ? () => void switchTo(member.key) : undefined
+            runtime && group.mode === "manual" && runtime.mode === "manual"
+              ? () => void switchTo(member.key)
+              : undefined
           }
         />
       ))}
