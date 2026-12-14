@@ -117,13 +117,12 @@ body {
   flex-direction: column;
 }
 
-/* Content column. Mobile: fills. Desktop: capped + centred beside the rail. */
+/* Content column. Mobile: fills. Desktop: expands beside the rail. */
 .app-main { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
 
 @media (min-width: 900px) {
   .device.wide { flex-direction: row; }
-  /* Content fills the area beside the rail; a bit more side breathing room. */
-  .device.wide .app-main { width: 100%; min-width: 0; }
+  .device.wide .app-main { flex: 1 1 auto; max-width: 1280px; margin-inline: auto; }
   .device.wide .scroll { padding-left: 28px; padding-right: 28px; }
   /* No bottom nav on desktop: drop its scroll clearance and lower the FAB. */
   .device.wide .scroll { padding-bottom: 32px; }
@@ -133,9 +132,13 @@ body {
   .device.wide .scroll.with-fab { padding-bottom: calc(112px + var(--window-inset-bottom, 0px)); }
   .device.wide .fab { bottom: calc(28px + var(--window-inset-bottom, 0px)); }
   /* The snackbar clears the bottom nav on mobile; there is none on desktop. */
-  .device.wide .snackbar-stack { bottom: calc(24px + var(--window-inset-bottom, 0px)); }
+  .device.wide .snackbar-stack {
+    bottom: calc(24px + var(--window-inset-bottom, 0px));
+    left: 0; right: 0; max-width: 480px; margin-inline: auto;
+  }
   /* Full-width primary actions look absurd stretched across a desktop card. */
   .device.wide .primary-actions { max-width: 480px; }
+  .device.wide :is(.scrim, .dialog, .sheet) { position: fixed; }
 }
 
 /* ---------- Side rail (desktop nav) ---------- */
@@ -466,7 +469,7 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 /* Settings: category list + page. On wide windows the two sit side by side. */
 .settings-split { display: flex; flex: 1 1 auto; min-height: 0; }
-.settings-split > .settings-nav { flex: 0 0 360px; border-right: 1px solid var(--outline-variant); }
+.settings-split > .settings-nav { flex: 0 0 clamp(240px, 32%, 360px); min-width: 0; border-right: 1px solid var(--outline-variant); }
 .settings-split > .settings-page { flex: 1 1 auto; min-width: 0; }
 .settings-split .scroll { height: 100%; }
 .device.wide .settings-nav .scroll { padding-left: 16px; padding-right: 16px; }
@@ -685,10 +688,28 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .sheet-grab:active { cursor: grabbing; }
 .sheet-handle { width: 34px; height: 4px; border-radius: 2px; background: var(--outline); margin: 12px auto 4px; flex: 0 0 auto; }
 .sheet-head { padding: 8px 20px 12px; display: flex; align-items: center; gap: 10px; }
-.sheet-title { font-size: 19px; font-weight: 600; flex: 1; }
+.sheet-title {
+  font-size: 19px; font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
 .sheet-body { padding: 4px 20px calc(24px + var(--window-inset-bottom, 0px)); overflow-y: auto; }
 .sheet.full { height: calc(100% - 16px); max-height: none; }
 .sheet.full .sheet-body { flex: 1 1 auto; min-height: 0; }
+
+@media (min-width: 900px) {
+  .device.wide .sheet {
+    inset: 0; margin: auto; width: min(760px, 100% - 48px);
+    height: fit-content; max-height: calc(100% - 48px);
+    border-radius: 26px; border: 1px solid var(--hairline); overflow: hidden;
+    animation-name: panel-in;
+  }
+  .device.wide .sheet.full { height: calc(100% - 48px); }
+  .device.wide .sheet:has(.route-graph) { width: min(1440px, 100% - 48px); }
+  .device.wide .sheet-handle { display: none; }
+  .device.wide .sheet-head { padding-top: 14px; }
+  .device.wide .sheet.leaving { opacity: 0; }
+}
+@keyframes panel-in { from { opacity: 0; transform: translateY(16px); } }
 
 /* Profile picker: search pinned over a long grouped list. Off-screen rows skip
    layout and paint, which keeps hundreds of them cheap on a phone. */
@@ -726,7 +747,7 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
    back onto the text line. */
 .emoji-lead { vertical-align: -0.1em; }
 
-.dialog { position: absolute; left: 0; right: 0; margin-inline: auto; width: min(calc(100% - 48px), 360px); top: 50%; transform: translateY(-50%); background: var(--sc-high); border-radius: 28px; z-index: 41; padding: 24px; animation: pop var(--dur-base) var(--ease-enter); }
+.dialog { position: absolute; left: 0; right: 0; margin-inline: auto; width: min(calc(100% - 48px), 360px); top: 50%; transform: translateY(-50%); background: var(--sc-high); border-radius: 28px; z-index: 41; padding: 24px; animation: pop var(--dur-base) var(--ease-enter); max-height: calc(100% - 48px); overflow-y: auto; }
 @keyframes pop { from { transform: translateY(-50%) scale(0.9); opacity: 0; } }
 .dialog.leaving { pointer-events: none; animation: pop-out var(--dur-base) var(--ease-exit) forwards; }
 @keyframes pop-out { to { transform: translateY(-50%) scale(0.92); opacity: 0; } }
@@ -775,3 +796,14 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 
 /* Compact number box on the right of a setting row. */
 .input.compact { width: 104px; padding: 8px 10px; font-family: var(--font-ui); text-align: right; }
+
+.profile-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.sub-cards { display: flow-root; column-gap: 12px; }
+.sub-cards > .card { break-inside: avoid; overflow-wrap: anywhere; }
+.sub-cards > .card + .card { margin-top: 12px; }
+.counter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+
+.device.wide .profile-rows { grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); }
+.device.wide .sub-cards { columns: 380px 3; }
+.device.wide .quick-grid { grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }

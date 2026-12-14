@@ -513,9 +513,7 @@ export default function Overview({
           </div>
         </Card>
 
-        <div
-          style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginTop: 12 }}
-        >
+        <div className="counter-grid">
           <Counter
             n={profiles.length}
             label={t("overview.profilesCounter")}
@@ -537,7 +535,7 @@ export default function Overview({
         </div>
 
         <SectionLabel>{t("overview.quickActions")}</SectionLabel>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div className="quick-grid">
           <QuickAction
             icon="dns"
             label={t("overview.openProfiles")}

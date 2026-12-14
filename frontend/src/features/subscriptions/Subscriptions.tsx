@@ -195,7 +195,7 @@ export default function Subscriptions({
 
       <div className="scroll">
         <IdentityNotice />
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="sub-cards">
           {subs.map((s) => (
             <SubCard
               key={s.id}

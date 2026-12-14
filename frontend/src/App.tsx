@@ -186,10 +186,7 @@ export default function App() {
   return (
     <div className={`device${isWide ? " wide" : ""}`}>
       {isWide && (
-        <nav
-          className={`siderail${!navVisible || sheetOpen ? " hidden" : ""}`}
-          aria-hidden={!navVisible || sheetOpen}
-        >
+        <nav className="siderail" inert={!navVisible || sheetOpen}>
           <div className="siderail-brand">kasumi</div>
           {navItems.map((n) => (
             <button
