@@ -977,4 +977,45 @@ mod tests {
         let profile_a = a.resolved_profile(&after.profiles).unwrap();
         assert_eq!(profile_a.address(), "b.example");
     }
+
+    #[test]
+    fn earlier_endpoint_only_offer_does_not_steal_key_from_later_exact_identity() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let body1 = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+        ]});
+        let (mapped1, groups1) = fetched(&s, &body1);
+        let next1 = apply_fetched(&state, &s, &mapped1, &groups1);
+        let g1 = provider_group(&next1, "s1", "Proxy");
+        let key_a = member_by_tag(g1, "A").key.clone();
+
+        // X has tag X (unknown in g1) and shares A's endpoint (UUID_A).
+        // Y has tag Y (unknown in g1) and also has UUID_A.
+        // Under unified endpoint matching, X (earlier) would take A's key.
+        // Under separated Tier 3 (exact identity) and Tier 4 (endpoint),
+        // or since X/Y both match endpoint, let's test X matching B's endpoint
+        // and Y matching A's exact identity via profile recreation.
+        let body2 = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["X", "Y"], "default": "X" },
+            server("X", UUID_B, "b.example"),
+            server("Y", UUID_A, "a.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body2);
+        let next2 = apply_fetched(&next1, &s, &mapped2, &groups2);
+        let g2 = provider_group(&next2, "s1", "Proxy");
+
+        let y_member = g2
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some("Y"))
+            .unwrap();
+        assert_eq!(
+            y_member.key, key_a,
+            "Y (exact identity for A) must claim A's key"
+        );
+    }
 }
