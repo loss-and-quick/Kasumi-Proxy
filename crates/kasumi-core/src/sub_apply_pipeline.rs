@@ -176,24 +176,19 @@ where
         // skipped-outbounds warning: a count, no provider details, so no
         // URLs or config fragments are exposed.
         reconciliation_skipped_outbounds = dropped;
-        if dropped > 0
-            && let Some(sub_rec) = next.subscriptions.iter_mut().find(|s| s.id == sub_id)
-        {
-            let mut warnings = sub_rec.warnings.clone();
-            let bumped = warnings.iter_mut().find_map(|w| match w {
-                crate::state::SubWarning::SkippedOutbounds { count } => Some(count),
-                _ => None,
-            });
-            match bumped {
-                // This apply's refusal count replaces any carried-over one:
-                // warnings from a previous result must not accumulate when
-                // the same offer is applied again.
-                Some(count) => *count = dropped,
-                None => {
-                    warnings.push(crate::state::SubWarning::SkippedOutbounds { count: dropped })
-                }
+        if let Some(sub_rec) = next.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+            // This apply's refusal count replaces any carried-over one —
+            // including removing the warning entirely when this apply
+            // refused nothing, so a stale count never reports groups the
+            // current apply did not refuse.
+            sub_rec
+                .warnings
+                .retain(|w| !matches!(w, crate::state::SubWarning::SkippedOutbounds { .. }));
+            if dropped > 0 {
+                sub_rec
+                    .warnings
+                    .push(crate::state::SubWarning::SkippedOutbounds { count: dropped });
             }
-            sub_rec.warnings = warnings;
         }
     }
 
@@ -982,6 +977,25 @@ mod tests {
             .find(|m| m.source_tag.as_deref() == Some("B"))
             .unwrap();
         assert_eq!(resolved_b.profile_id, None);
+    }
+
+    #[test]
+    fn pipeline_zero_refusals_clear_a_carried_skipped_outbounds_warning() {
+        let mut state = default_app_state();
+        let mut s = sub("s1", Some("g-main"));
+        s.warnings = vec![crate::state::SubWarning::SkippedOutbounds { count: 2 }];
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let next = apply_fetched(&state, &s, &mapped, &groups);
+        let sub_rec = next.subscriptions.iter().find(|x| x.id == "s1").unwrap();
+        assert!(
+            !sub_rec
+                .warnings
+                .iter()
+                .any(|w| matches!(w, crate::state::SubWarning::SkippedOutbounds { .. })),
+            "a zero-refusal apply reports zero refusals: {:?}",
+            sub_rec.warnings
+        );
     }
 
     #[test]
