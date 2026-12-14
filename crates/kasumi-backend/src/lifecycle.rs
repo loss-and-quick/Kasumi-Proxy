@@ -1590,6 +1590,7 @@ mod tests {
             profile_id: Some(prof.meta().id.clone()),
             identity: ProfileIdentity::from_profile(prof),
             source_tag: None,
+            withdrawn: false,
         };
         let mut state = default_app_state();
         state.profiles = vec![m1.clone(), m2.clone()];

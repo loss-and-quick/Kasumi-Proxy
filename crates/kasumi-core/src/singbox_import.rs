@@ -27,9 +27,59 @@ use crate::share::{apply_ss_plugin, as_cc, as_fingerprint, as_flow, as_ss_method
 #[derive(Debug, Default)]
 pub struct SingboxImport {
     pub profiles: Vec<Profile>,
-    /// Entries Kasumi can't import: unknown or unsupported types and unreadable
-    /// servers. Routing outbounds such as `direct` or `selector` are not counted.
+    /// `selector`/`urltest` outbounds offered as subscription-owned proxy
+    /// groups. The subscription id and profile-id resolution are applied
+    /// later by the shared subscription pipeline, which reconciles these
+    /// against the profiles it actually installs.
+    pub groups: Vec<ImportedProxyGroup>,
+    /// Entries Kasumi can't import: unknown or unsupported types, unreadable
+    /// servers, and group members that aren't importable servers (nested
+    /// groups, service outbounds, unknown tags). Routing outbounds such as
+    /// `direct` themselves are not counted.
     pub skipped: u32,
+}
+
+/// One provider `selector`/`urltest` outbound, before it is bound to a
+/// subscription. `source_tag` is the provider's stable identity for the
+/// group; member entries keep the provider's member tags in order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedProxyGroup {
+    pub source_tag: String,
+    /// Display name derived from the tag, capped like a profile remarks.
+    pub name: String,
+    pub mode: crate::proxy_group::ProxyGroupMode,
+    pub members: Vec<ImportedGroupMember>,
+    /// Manual only: the selector's `default` outbound tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source_tag: Option<String>,
+    /// AutoLatency only, and only when the provider's probe URL is one
+    /// Kasumi accepts in normalized form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_url: Option<String>,
+    /// AutoLatency only, when the provider's probe interval parses and
+    /// meets the shared minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_interval_secs: Option<u64>,
+}
+
+/// One entry of a provider group's `outbounds` list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedGroupMember {
+    /// The provider outbound tag this entry names.
+    pub source_tag: String,
+    /// The fresh profile this tag imported to, when it did. The pipeline
+    /// resolves it against the profiles it installs (filtering, withholding
+    /// and dedup may still leave the member unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Identity snapshot of that profile, kept so a member whose profile
+    /// was filtered or withheld stays a visible unavailable entry instead
+    /// of vanishing. `None` for entries that never became a profile
+    /// (nested groups, service outbounds, unknown or unreadable tags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::proxy_group::ProfileIdentity>,
 }
 
 /// Outbounds that route or group traffic instead of reaching a server. Nearly
@@ -134,7 +184,9 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
 
     // `detour` dials through another outbound: Kasumi's chain, when that one is a
     // server here too.
-    for (index, (mut p, _, detour)) in pending.into_iter().enumerate() {
+    let mut servers: HashMap<String, (String, crate::proxy_group::ProfileIdentity)> =
+        HashMap::new();
+    for (index, (mut p, tag, detour)) in pending.into_iter().enumerate() {
         if removed[index] {
             continue;
         }
@@ -148,9 +200,187 @@ pub fn import_singbox(config: &Value) -> SingboxImport {
             Some(via.clone())
         };
         p.meta_mut().via = via;
+        if !tag.is_empty() {
+            servers.entry(tag).or_insert_with(|| {
+                (
+                    p.meta().id.clone(),
+                    crate::proxy_group::ProfileIdentity::from_profile(&p),
+                )
+            });
+        }
         out.profiles.push(p);
     }
+    out.groups = import_groups(config, &servers, &mut out.skipped);
     out
+}
+
+/// The provider's `selector`/`urltest` outbounds as importable proxy groups.
+///
+/// A member entry is supported only when its tag imported to a surviving
+/// server profile; nested groups, service outbounds and unknown or
+/// unreadable tags stay as unsupported entries (counted in `skipped`) so
+/// the pipeline can keep them visible as unavailable members instead of
+/// dropping them or, worse, routing through them silently.
+fn import_groups(
+    config: &Value,
+    servers: &HashMap<String, (String, crate::proxy_group::ProfileIdentity)>,
+    skipped: &mut u32,
+) -> Vec<ImportedProxyGroup> {
+    use crate::proxy_group::{MAX_PROXY_GROUP_MEMBERS, MAX_PROXY_GROUPS, ProxyGroupMode};
+    let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    let mut seen_tags: HashSet<String> = HashSet::new();
+    for entry in outbounds {
+        let kind = text(entry, "type");
+        let mode = match kind.as_str() {
+            "selector" => ProxyGroupMode::Manual,
+            "urltest" => ProxyGroupMode::AutoLatency,
+            _ => continue,
+        };
+        let source_tag = text(entry, "tag");
+        if source_tag.trim().is_empty() || !seen_tags.insert(source_tag.clone()) {
+            *skipped += 1;
+            continue;
+        }
+        if groups.len() >= MAX_PROXY_GROUPS {
+            *skipped += 1;
+            continue;
+        }
+        let sanitized = single_line(&normalize_untrusted_text(&source_tag));
+        let name_source = if sanitized.is_empty() {
+            source_tag.as_str()
+        } else {
+            sanitized.as_str()
+        };
+        let name: String = name_source
+            .chars()
+            .take(crate::proxy_group::MAX_PROXY_GROUP_NAME_LEN)
+            .collect();
+        let mut members = Vec::new();
+        let mut seen_members: HashSet<String> = HashSet::new();
+        for member_tag in strings(entry, "outbounds") {
+            if !seen_members.insert(member_tag.clone()) {
+                continue;
+            }
+            if members.len() >= MAX_PROXY_GROUP_MEMBERS {
+                *skipped += 1;
+                continue;
+            }
+            match servers.get(&member_tag) {
+                Some((profile_id, identity)) => members.push(ImportedGroupMember {
+                    source_tag: member_tag,
+                    profile_id: Some(profile_id.clone()),
+                    identity: Some(identity.clone()),
+                }),
+                None => {
+                    *skipped += 1;
+                    members.push(ImportedGroupMember {
+                        source_tag: member_tag,
+                        profile_id: None,
+                        identity: None,
+                    });
+                }
+            }
+        }
+        let (default_source_tag, probe_url, probe_interval_secs) = match mode {
+            ProxyGroupMode::Manual => {
+                let default = text(entry, "default");
+                ((!default.is_empty()).then_some(default), None, None)
+            }
+            ProxyGroupMode::AutoLatency => {
+                let raw_url = text(entry, "url");
+                let probe_url = if raw_url.trim().is_empty() {
+                    None
+                } else {
+                    match crate::provider_graph::normalized_probe_url(&raw_url) {
+                        Some(url) => Some(url),
+                        None => {
+                            *skipped += 1;
+                            None
+                        }
+                    }
+                };
+                let raw_interval = text(entry, "interval");
+                let probe_interval_secs = if raw_interval.trim().is_empty() {
+                    None
+                } else {
+                    match parse_go_duration_secs(&raw_interval).filter(|secs| {
+                        *secs >= crate::provider_graph::MIN_PROBE_INTERVAL.as_secs()
+                            && *secs <= 9_223_372_036
+                    }) {
+                        Some(secs) => Some(secs),
+                        None => {
+                            *skipped += 1;
+                            None
+                        }
+                    }
+                };
+                // Kasumi's probe steals no tolerance/idle settings from the
+                // provider: it applies its own, so a group carrying them is
+                // imported without those options and counted as skipped.
+                let has_tolerance = entry
+                    .get("tolerance")
+                    .is_some_and(|v| v.as_f64().map(|f| f != 0.0).unwrap_or(!v.is_null()));
+                let has_idle = entry.get("idle_timeout").is_some_and(|v| !v.is_null());
+                if has_tolerance || has_idle {
+                    *skipped += 1;
+                }
+                (None, probe_url, probe_interval_secs)
+            }
+        };
+        groups.push(ImportedProxyGroup {
+            source_tag,
+            name,
+            mode,
+            members,
+            default_source_tag,
+            probe_url,
+            probe_interval_secs,
+        });
+    }
+    groups
+}
+
+/// A sing-box duration (`1m0s`, `90s`, `1h30m`) as whole seconds. Components
+/// may carry fractions (`1.5s`); the total truncates toward zero.
+fn parse_go_duration_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total = 0.0f64;
+    let mut any = false;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        let value: f64 = s[start..i].parse().ok()?;
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+            i += 1;
+        }
+        let factor = match &s[unit_start..i] {
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += value * factor;
+        any = true;
+    }
+    any.then_some(total as u64)
 }
 
 /// Skip outbounds whose detour chain loops: the members of a cycle and everything
@@ -924,7 +1154,91 @@ mod tests {
               "password": "pw", "detour": "proxy-auto" },
         ]}));
         assert!(imported.profiles.is_empty());
-        assert_eq!(imported.skipped, 2);
+        // The two detouring servers, plus each group's `ok` member, which
+        // names no outbound in this config.
+        assert_eq!(imported.skipped, 4);
+        assert_eq!(imported.groups.len(), 2);
+    }
+
+    #[test]
+    fn selector_and_urltest_import_as_provider_groups_with_probe_options() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "B" },
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A"],
+              "url": "https://user:secret@Probe.Example:443/check#frag", "interval": "1m0s" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443, "uuid": UUID },
+            { "type": "trojan", "tag": "B", "server": "b.example", "server_port": 443, "password": "pw" },
+        ]}));
+        assert_eq!(imported.skipped, 0);
+        let [manual, auto] = imported.groups.as_slice() else {
+            panic!("{:?}", imported.groups);
+        };
+        assert_eq!(manual.source_tag, "Proxy");
+        assert_eq!(manual.mode, crate::proxy_group::ProxyGroupMode::Manual);
+        assert_eq!(manual.default_source_tag.as_deref(), Some("B"));
+        assert_eq!(manual.members.len(), 2);
+        assert!(
+            manual
+                .members
+                .iter()
+                .all(|m| m.profile_id.is_some() && m.identity.is_some())
+        );
+        assert_eq!(auto.mode, crate::proxy_group::ProxyGroupMode::AutoLatency);
+        // Userinfo and fragment never survive into a probe URL.
+        assert_eq!(
+            auto.probe_url.as_deref(),
+            Some("https://probe.example/check")
+        );
+        assert_eq!(auto.probe_interval_secs, Some(60));
+    }
+
+    #[test]
+    fn unsupported_probe_options_are_dropped_and_counted() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A"],
+              "url": "ftp://probe.example/check", "interval": "5s", "tolerance": 50 },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443, "uuid": UUID },
+        ]}));
+        let [auto] = imported.groups.as_slice() else {
+            panic!("{:?}", imported.groups);
+        };
+        assert_eq!(auto.probe_url, None);
+        assert_eq!(auto.probe_interval_secs, None);
+        // Bad URL, too-fast interval, and the unsupported tolerance.
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn nested_service_and_unknown_members_import_as_unsupported_entries() {
+        let imported = import_singbox(&json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy",
+              "outbounds": ["Auto", "direct", "ghost", "A", "A"] },
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A"] },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443, "uuid": UUID },
+            { "type": "direct", "tag": "direct" },
+        ]}));
+        let manual = &imported.groups[0];
+        // Duplicate A collapses; the other three stay as entries.
+        assert_eq!(manual.members.len(), 4);
+        for (member, supported) in manual.members.iter().zip([false, false, false, true]) {
+            assert_eq!(member.profile_id.is_some(), supported, "{member:?}");
+            assert_eq!(member.identity.is_some(), supported, "{member:?}");
+        }
+        assert_eq!(imported.skipped, 3);
+    }
+
+    #[test]
+    fn go_duration_parsing_covers_compound_intervals_and_leading_plus() {
+        assert_eq!(parse_go_duration_secs("30s"), Some(30));
+        assert_eq!(parse_go_duration_secs("+30s"), Some(30));
+        assert_eq!(parse_go_duration_secs("1m0s"), Some(60));
+        assert_eq!(parse_go_duration_secs("+1m0s"), Some(60));
+        assert_eq!(parse_go_duration_secs("1m30s"), Some(90));
+        assert_eq!(parse_go_duration_secs("2h"), Some(7200));
+        assert_eq!(parse_go_duration_secs("500ms"), Some(0));
+        assert_eq!(parse_go_duration_secs("-5s"), None);
+        assert_eq!(parse_go_duration_secs("soon"), None);
+        assert_eq!(parse_go_duration_secs(""), None);
     }
 
     #[test]
@@ -1090,7 +1404,9 @@ mod tests {
               "uuid": UUID, "detour": "mid" },
         ]}));
         assert!(imported.profiles.is_empty());
-        assert_eq!(imported.skipped, 3);
+        // Three detouring servers, plus the selector's `entry` member,
+        // which never became a profile.
+        assert_eq!(imported.skipped, 4);
 
         let imported_self = import_singbox(&json!({ "outbounds": [
             { "type": "trojan", "tag": "entry", "server": "entry.example", "server_port": 443,
@@ -1183,7 +1499,8 @@ mod tests {
             { "type": "selector", "tag": "entry", "outbounds": ["nowhere"] },
         ]}));
         assert!(backward_rejection.profiles.is_empty());
-        assert_eq!(backward_rejection.skipped, 2);
+        // The two detouring servers, plus the selector's dangling member.
+        assert_eq!(backward_rejection.skipped, 3);
     }
 
     #[test]

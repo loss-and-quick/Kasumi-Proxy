@@ -206,6 +206,14 @@ pub enum WasmRequest {
         fresh_raw: Vec<Profile>,
         #[serde(rename = "fetchedAt")]
         fetched_at: String,
+        /// Provider proxy groups the fetch imported. Absent on pre-group
+        /// callers: their existing provider-owned groups stay untouched.
+        #[serde(
+            default,
+            rename = "providerGroups",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_groups: Option<Vec<kasumi_core::singbox_import::ImportedProxyGroup>>,
     },
     /// Where each of the subscription's profile ids points in `fresh_raw`, by the
     /// same resolution a refresh applies (`sub_apply::refreshed_ids`).
@@ -453,6 +461,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
             sub_id,
             fresh_raw,
             fetched_at,
+            provider_groups,
         } => {
             let sub = state
                 .subscriptions
@@ -474,6 +483,7 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
                     withhold_unavailable: false,
                     allow_provider_configs: sub.allow_provider_configs,
                     dedup_on_update: state.settings.dedup_on_update,
+                    provider_groups: provider_groups.as_deref(),
                 },
                 |_next, _changed| {},
             )?;
@@ -1282,6 +1292,7 @@ mod tests {
                 withhold_unavailable: false,
                 allow_provider_configs: sub.allow_provider_configs,
                 dedup_on_update: state.settings.dedup_on_update,
+                provider_groups: None,
             },
             |_next, _changed| {},
         )
@@ -1290,6 +1301,139 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&wasm_state).unwrap(),
             serde_json::to_value(&pipeline.state).unwrap()
+        );
+    }
+
+    #[test]
+    fn apply_subscription_with_provider_groups_matches_pipeline() {
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let config = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "B" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443,
+              "uuid": "11111111-1111-1111-1111-111111111111" },
+            { "type": "vless", "tag": "B", "server": "b.example", "server_port": 443,
+              "uuid": "22222222-2222-2222-2222-222222222222" },
+        ]});
+        let imported = kasumi_core::singbox_import::import_singbox(&config);
+        assert_eq!(imported.groups.len(), 1);
+        let fresh = imported.profiles.clone();
+
+        let wasm_res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state.clone(),
+            "subId": "s1",
+            "freshRaw": fresh,
+            "fetchedAt": "2026-06-14T00:00:00Z",
+            "providerGroups": imported.groups,
+        }));
+        assert_eq!(wasm_res["ok"], true, "{wasm_res}");
+        let wasm_state: AppState = serde_json::from_value(wasm_res["value"].clone()).unwrap();
+
+        let sub = state.subscriptions[0].clone();
+        let mapped =
+            kasumi_core::sub_apply::map_subscription_profiles(&sub, &imported.profiles).unwrap();
+        let pipeline = kasumi_core::sub_apply_pipeline::run_subscription_apply_pipeline(
+            &state,
+            "s1",
+            &mapped,
+            "2026-06-14T00:00:00Z",
+            kasumi_core::sub_apply_pipeline::SubApplyOptions {
+                dedup_scope: kasumi_core::sub_apply::DedupScope::for_subscription_group(
+                    sub.group_id.as_deref(),
+                ),
+                unavailable_protocols: &[],
+                withhold_unavailable: false,
+                allow_provider_configs: sub.allow_provider_configs,
+                dedup_on_update: state.settings.dedup_on_update,
+                provider_groups: Some(&imported.groups),
+            },
+            |_next, _changed| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&wasm_state).unwrap(),
+            serde_json::to_value(&pipeline.state).unwrap()
+        );
+        let group = wasm_state
+            .proxy_groups
+            .first()
+            .expect("provider group imported");
+        assert_eq!(group.name, "Proxy");
+        assert!(matches!(
+            &group.origin,
+            kasumi_core::proxy_group::ProxyGroupOrigin::Subscription { sub_id, .. } if sub_id == "s1"
+        ));
+        let selected = group.selected_member().expect("selector default selected");
+        assert_eq!(selected.source_tag.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn apply_subscription_without_provider_groups_leaves_them_untouched() {
+        // Pre-group callers send no providerGroups: an existing provider
+        // group rides only the profile-id repointing, never a rebuild.
+        let mut state = default_app_state();
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let config = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A"], "default": "A" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443,
+              "uuid": "11111111-1111-1111-1111-111111111111" },
+        ]});
+        let imported = kasumi_core::singbox_import::import_singbox(&config);
+        // First apply through the pipeline creates the provider group.
+        let sub = state.subscriptions[0].clone();
+        let mapped =
+            kasumi_core::sub_apply::map_subscription_profiles(&sub, &imported.profiles).unwrap();
+        state = kasumi_core::sub_apply_pipeline::run_subscription_apply_pipeline(
+            &state,
+            "s1",
+            &mapped,
+            "2026-06-14T00:00:00Z",
+            kasumi_core::sub_apply_pipeline::SubApplyOptions {
+                dedup_scope: kasumi_core::sub_apply::DedupScope::for_subscription_group(
+                    sub.group_id.as_deref(),
+                ),
+                unavailable_protocols: &[],
+                withhold_unavailable: false,
+                allow_provider_configs: sub.allow_provider_configs,
+                dedup_on_update: state.settings.dedup_on_update,
+                provider_groups: Some(&imported.groups),
+            },
+            |_next, _changed| {},
+        )
+        .unwrap()
+        .state;
+        assert_eq!(state.proxy_groups.len(), 1);
+
+        let wasm_res = call_json(json!({
+            "op": "applySubscriptionProfiles",
+            "state": state.clone(),
+            "subId": "s1",
+            "freshRaw": imported.profiles.clone(),
+            "fetchedAt": "2026-06-15T00:00:00Z"
+        }));
+        assert_eq!(wasm_res["ok"], true, "{wasm_res}");
+        let after: AppState = serde_json::from_value(wasm_res["value"].clone()).unwrap();
+        assert_eq!(after.proxy_groups.len(), 1);
+        assert_eq!(after.proxy_groups[0].id, state.proxy_groups[0].id);
+        assert_eq!(
+            after.proxy_groups[0].selected_member_key,
+            state.proxy_groups[0].selected_member_key
         );
     }
     #[test]

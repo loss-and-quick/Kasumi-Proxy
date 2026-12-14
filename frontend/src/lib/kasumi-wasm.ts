@@ -11,6 +11,7 @@ import type {
   HopConflict,
   HwidSource,
   IdentityInput_Serialize as IdentityInput,
+  ImportedProxyGroup,
   ImportMode,
   MutationIntent_Serialize as MutationIntent,
   PortCollision,
@@ -377,6 +378,7 @@ export function applySubscriptionProfiles(
   subId: string,
   freshRaw: Profile[],
   fetchedAt: string,
+  providerGroups?: ImportedProxyGroup[],
 ): Promise<AppState> {
   return callWasm<AppState>({
     op: "applySubscriptionProfiles",
@@ -384,6 +386,7 @@ export function applySubscriptionProfiles(
     subId,
     freshRaw,
     fetchedAt,
+    providerGroups,
   });
 }
 
