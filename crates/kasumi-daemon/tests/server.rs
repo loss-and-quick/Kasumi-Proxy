@@ -185,6 +185,7 @@ fn status_with(state: RunState) -> ServiceStatus {
         },
         active_id: None,
         running_id: None,
+        running_target: None,
         core: String::new(),
         pending_restart: false,
         latency_ms: None,

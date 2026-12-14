@@ -4,10 +4,12 @@
 // ============================================================
 
 import type {
+  ActiveTarget,
   CoreEngine,
   CoreResolution,
   Group,
   Route,
+  RouteTarget,
   TargetFallback,
   XrayOnlySetting,
 } from "../../generated/bindings";
@@ -16,6 +18,7 @@ import { coreConflictText } from "../../lib/core-conflict";
 import { isDefaultRoute, routeGroups, routeProfiles } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { type ProfileLabels, profileLabelText } from "../profiles/labels";
+import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 
 type T = ReturnType<typeof useT>;
 type Formatters = ReturnType<typeof useFormatters>;
@@ -33,20 +36,71 @@ export function outboundParts(
   tag: string,
   t: T,
   labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
 ): { title: string; sub?: string } {
   if (tag === "direct") return { title: t("routes.out.direct") };
   if (tag === "block") return { title: t("routes.out.block") };
   if (tag === "proxy" || !tag) return { title: t("routes.out.proxy") };
+  // A stored profile id wins over the reserved `group:<id>` projection,
+  // matching the backend's legacy decoding precedence; a typed target
+  // (routeTargetLabel) never needs this guessing.
   const label = labels.get(tag);
-  if (!label) return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
-  return { title: label.name, sub: label.detail.join(" · ") || undefined };
+  if (label) return { title: label.name, sub: label.detail.join(" · ") || undefined };
+  // A proxy-group target rides the reserved legacy `group:<id>` projection
+  // in this string field; naming it is display-only (picks write typed).
+  const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
+  if (groupId) {
+    const group = proxyGroups?.find((g) => g.id === groupId);
+    return group
+      ? { title: group.name, sub: t("routes.out.proxyGroup") }
+      : { title: t("routes.out.proxyGroup"), sub: t("routes.out.proxyGroupDeleted") };
+  }
+  return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
 }
 
-export function outboundLabel(tag: string, t: T, labels: ProfileLabels): string {
+export function outboundLabel(
+  tag: string,
+  t: T,
+  labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
+): string {
   const label = labels.get(tag);
   if (label) return profileLabelText(label);
-  const { title, sub } = outboundParts(tag, t, labels);
+  const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
+  if (groupId) {
+    const group = proxyGroups?.find((g) => g.id === groupId);
+    return group ? group.name : t("routes.out.proxyGroupDeleted");
+  }
+  const { title, sub } = outboundParts(tag, t, labels, proxyGroups);
   return sub ? t("routes.out.deleted") : title;
+}
+
+/** A name for a typed route target. Unlike the legacy string field, the
+ *  typed form keeps a profile whose id collides with the `group:` encoding
+ *  distinct from the group of that id, so displays that have the typed
+ *  target must prefer this over outboundLabel. */
+export function routeTargetLabel(
+  target: RouteTarget,
+  t: T,
+  labels: ProfileLabels,
+  proxyGroups?: readonly { id: string; name: string }[],
+): string {
+  switch (target.kind) {
+    case "active":
+      return t("routes.out.proxy");
+    case "direct":
+      return t("routes.out.direct");
+    case "block":
+      return t("routes.out.block");
+    case "proxyGroup": {
+      const group = proxyGroups?.find((g) => g.id === target.id);
+      return group ? group.name : t("routes.out.proxyGroupDeleted");
+    }
+    case "profile": {
+      const label = labels.get(target.id);
+      return label ? profileLabelText(label) : t("routes.out.deleted");
+    }
+  }
 }
 
 /** "Everyone else" (plus pinned profiles), or the groups and profiles a route lists. */
@@ -80,20 +134,56 @@ export function scopeSummary(
 }
 
 /**
- * Why the active profile's core can't send a rule's traffic to the profile
- * `tag`, so the config builders send it through the active proxy: the
+ * Why the core running the active target can't send a rule's traffic to the
+ * profile `tag`, so the config builders send it through the active proxy: the
  * backend's `ruleTargetFallback`. Null for the built-in outbounds, a deleted
- * profile (named as such already) and the active profile, which is the proxy.
+ * profile (named as such already) and the active target itself, which is the
+ * proxy. The engine comes from the active target — a profile's resolved core
+ * or a proxy group's bound engine — so the warning also fires while a group
+ * is active (when `activeId` is null).
  */
-export function targetFallback(
-  tag: string,
-  activeId: string | null,
+export function targetFallbackForEngine(
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
+  core: CoreEngine | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): { core: CoreEngine; fallback: TargetFallback } | null {
-  if (!activeId || tag === activeId) return null;
-  const core = resolutions[activeId]?.resolved;
-  const fallback = core && resolutions[tag]?.ruleTargetFallback?.[core];
-  return core && fallback ? { core, fallback } : null;
+  if (!core || target.kind !== "profile" || isSelfTarget(target, activeTarget)) return null;
+  const fallback = resolutions[target.id]?.ruleTargetFallback?.[core];
+  return fallback ? { core, fallback } : null;
+}
+
+/** Whether `target` IS the active target, by typed identity — never by
+ *  legacy string projection (a profile named `group:foo` is not group `foo`,
+ *  and group `foo` is not that profile). */
+export function isSelfTarget(
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
+): boolean {
+  if (!activeTarget) return false;
+  if (target.kind === "profile" && activeTarget.kind === "profile")
+    return target.id === activeTarget.id;
+  if (target.kind === "proxyGroup" && activeTarget.kind === "proxyGroup")
+    return target.id === activeTarget.id;
+  return false;
+}
+
+/** The typed destination of a rule: its typed target when present, else the
+ *  backend's legacy decoding (a stored profile id wins over the reserved
+ *  group encoding). */
+export function routeTargetForRule(
+  rule: { target?: RouteTarget | null; outboundTag: string },
+  labels: ProfileLabels,
+): RouteTarget {
+  if (rule.target) return rule.target;
+  const trimmed = rule.outboundTag.trim();
+  if (trimmed === "direct") return { kind: "direct" };
+  if (trimmed === "block") return { kind: "block" };
+  if (trimmed === "" || trimmed === "proxy" || trimmed === "active") return { kind: "active" };
+  if (labels.get(trimmed)) return { kind: "profile", id: trimmed };
+  if (trimmed.startsWith("group:") && trimmed.length > "group:".length)
+    return { kind: "proxyGroup", id: trimmed.slice("group:".length) };
+  return { kind: "profile", id: trimmed };
 }
 
 export function targetFallbackText(
@@ -114,16 +204,22 @@ export function targetFallbackText(
  * Settings of the rule's target profile that sing-box leaves out when it builds
  * the profile (the backend's `xrayOnlySettings`), when the active profile runs
  * on sing-box and so builds it. Empty on any other core, where the target is
- * built by xray or falls back (see {@link targetFallback}).
+ * built by xray or falls back (see {@link targetFallbackForEngine}).
  */
-export function targetIgnored(
-  tag: string,
-  activeId: string | null,
+export function targetIgnoredForEngine(
+  target: RouteTarget,
+  activeTarget: ActiveTarget | null | undefined,
+  core: CoreEngine | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): XrayOnlySetting[] {
-  if (!activeId || tag === activeId) return [];
-  if (resolutions[activeId]?.resolved !== "sing-box") return [];
-  return resolutions[tag]?.xrayOnlySettings ?? [];
+  if (
+    !core ||
+    core !== "sing-box" ||
+    target.kind !== "profile" ||
+    isSelfTarget(target, activeTarget)
+  )
+    return [];
+  return resolutions[target.id]?.xrayOnlySettings ?? [];
 }
 
 function ignoredSettingName(t: Translate, setting: XrayOnlySetting): string {
@@ -153,16 +249,26 @@ export function targetIgnoredText(
   });
 }
 
-/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a rule target under the current active profile. */
-export function useTargetFallbackText(): (tag: string) => string | null {
+/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a typed rule destination under the current active target (profile or proxy group). */
+export function useTargetFallbackText(): (target: RouteTarget) => string | null {
   const t = useT();
   const formatters = useFormatters();
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const resolutions = useAppStore((s) => s.coreResolutions);
-  return (tag) => {
-    const why = targetFallback(tag, activeId, resolutions);
+  const serviceEngine = useAppStore((s) => s.service.engine);
+  const core = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups,
+    resolutions,
+    serviceEngine,
+  });
+  return (target) => {
+    const why = targetFallbackForEngine(target, activeTarget, core, resolutions);
     if (why) return targetFallbackText(t, why);
-    const ignored = targetIgnored(tag, activeId, resolutions);
+    const ignored = targetIgnoredForEngine(target, activeTarget, core, resolutions);
     return ignored.length ? targetIgnoredText(t, formatters, ignored) : null;
   };
 }

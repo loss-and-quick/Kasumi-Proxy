@@ -235,6 +235,13 @@ pub enum WasmRequest {
     ValidateProxyGroups {
         state: Box<AppState>,
     },
+    /// The proxy groups a launch for the state's saved active root would
+    /// materialize — the shared routing plan's reachable set only, so a
+    /// group an inactive route names is not among them. Answers `[]` when
+    /// nothing is selected or the plan materializes no group.
+    MaterializedProxyGroups {
+        state: Box<AppState>,
+    },
     CheckReadiness {
         state: Box<AppState>,
         #[serde(default, rename = "profileId")]
@@ -528,6 +535,32 @@ pub fn dispatch_request(req: WasmRequest) -> Result<serde_json::Value, String> {
         WasmRequest::ValidateProxyGroups { state } => {
             serde_json::to_value(kasumi_core::proxy_group::proxy_group_target_errors(&state))
                 .map_err(|e| e.to_string())
+        }
+        WasmRequest::MaterializedProxyGroups { state } => {
+            let root = state.active_target.clone().or_else(|| {
+                state
+                    .active_id
+                    .clone()
+                    .map(kasumi_core::proxy_group::ActiveTarget::profile)
+            });
+            let ids = match root {
+                Some(root) => {
+                    kasumi_core::core_config::compiled_routing_plan_for_root(&state, &root)
+                        .map(|plan| {
+                            plan.map(|p| {
+                                p.groups
+                                    .groups
+                                    .iter()
+                                    .map(|g| g.id.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                        })
+                        .map_err(|e| e.to_string())?
+                }
+                None => Vec::new(),
+            };
+            serde_json::to_value(ids).map_err(|e| e.to_string())
         }
         WasmRequest::CheckReadiness {
             state,

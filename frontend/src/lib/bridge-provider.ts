@@ -182,6 +182,12 @@ export const bridge: Bridge = {
   async subOwnership(subId) {
     return (await loadBridge()).subOwnership(subId);
   },
+  async resolveProxyGroupMembers(state, groupId) {
+    return (await loadBridge()).resolveProxyGroupMembers(state, groupId);
+  },
+  async validateProxyGroups(state) {
+    return (await loadBridge()).validateProxyGroups(state);
+  },
   async validateProfile(profile) {
     return (await loadBridge()).validateProfile(profile);
   },

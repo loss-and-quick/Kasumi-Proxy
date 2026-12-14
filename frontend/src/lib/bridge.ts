@@ -7,6 +7,7 @@
 // impl never touches a screen.
 // ============================================================
 import type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetDraftInput,
   AssetDraftIssue,
@@ -28,6 +29,7 @@ import type {
   ReadinessReport,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
+  ResolvedProxyGroupMembers_Serialize,
   Route,
   RouteAssignment,
   RoutePackage_Serialize as RoutePackage,
@@ -46,6 +48,7 @@ import type {
 // source of truth shared with the daemon). The `_Serialize` variants are the
 // concrete all-fields-present shapes the UI holds in memory.
 export type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetFile,
   AssetsUpdatedEvent,
@@ -66,6 +69,9 @@ export type {
   ProfileFieldIssue,
   ProfileValidationIssue,
   Protocol,
+  ProxyGroup_Serialize as ProxyGroup,
+  ProxyGroupMember_Serialize as ProxyGroupMember,
+  ProxyGroupRuntimeStatus,
   ReadinessIssue,
   ReadinessReport,
   RequestClient,
@@ -78,6 +84,7 @@ export type {
   RoutePackage_Serialize as RoutePackage,
   RouteReason,
   RouteSharePayload,
+  RouteTarget,
   RoutingImport_Serialize as RoutingImport,
   RoutingRule,
   RuleBlock_Serialize as RuleBlock,
@@ -168,8 +175,9 @@ export type ProbeTlsCertRequest = {
 export type BatchProgress = (profileId: string, value: number) => void;
 
 export interface Bridge {
-  // service control
-  start(profileId: string): Promise<ServiceStatus>;
+  // service control. Without a profile id the backend starts the saved active
+  // target — a profile, or a proxy group when one is selected.
+  start(profileId?: string): Promise<ServiceStatus>;
   stop(): Promise<ServiceStatus>;
   restart(): Promise<ServiceStatus>;
   status(): Promise<ServiceStatus>;
@@ -277,6 +285,18 @@ export interface Bridge {
   // Subscription ownership details (empty owned group and provider config count).
   subOwnership(subId: string): Promise<SubOwnershipInfo>;
 
+  // A proxy group's membership as Rust resolves it against `state` (explicit
+  // members re-resolved by identity, dynamic sources filtered and capped):
+  // the UI renders the answer instead of re-implementing resolution.
+  resolveProxyGroupMembers(
+    state: AppState,
+    groupId: string,
+  ): Promise<ResolvedProxyGroupMembers_Serialize>;
+
+  // Every unresolved/invalid proxy-group reference in the state, as the
+  // domain words it (missing groups, missing sources, cross-engine members).
+  validateProxyGroups(state: AppState): Promise<string[]>;
+
   // Profile validation and protocol switching
   validateProfile(profile: Profile): Promise<ProfileFieldIssue[]>;
   switchProfileProtocol(profile: Profile, protocol: Protocol): Promise<Profile>;
@@ -340,6 +360,7 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     stateError: parseStateReadError(s.stateError),
     activeId: typeof s.activeId === "string" ? s.activeId : null,
     runningId: typeof s.runningId === "string" ? s.runningId : null,
+    runningTarget: parseRunningTarget(s),
     uploadBytes: typeof s.uploadBytes === "number" ? s.uploadBytes : 0,
     downloadBytes: typeof s.downloadBytes === "number" ? s.downloadBytes : 0,
     uptimeSec: typeof s.uptimeSec === "number" ? s.uptimeSec : 0,
@@ -350,6 +371,22 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     tetherOffloadBypass: s.tetherOffloadBypass === true,
     proxyGroups: parseProxyGroupRuntimeStatuses(s.proxyGroups),
   };
+}
+
+/** The typed running root off the wire. Absent (an older daemon) stays
+ *  `undefined` — unknown, conservatively distinct from an explicit `null`
+ *  (nothing runs, or the backend knows the root is unknown). */
+function parseRunningTarget(s: Record<string, unknown>): ActiveTarget | null | undefined {
+  if (!("runningTarget" in s)) return undefined;
+  const v = s.runningTarget;
+  if (v === null) return null;
+  if (v && typeof v === "object") {
+    const t = v as Record<string, unknown>;
+    if (t.kind === "profile" && typeof t.id === "string") return { kind: "profile", id: t.id };
+    if (t.kind === "proxyGroup" && typeof t.id === "string")
+      return { kind: "proxyGroup", id: t.id };
+  }
+  return undefined;
 }
 
 /** Parse the wire's materialized groups: desired beside proven-effective,

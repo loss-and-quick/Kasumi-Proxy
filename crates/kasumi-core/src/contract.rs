@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::CoreEngine;
 use crate::profile::Protocol;
-use crate::proxy_group::ProxyGroupMode;
+use crate::proxy_group::{ActiveTarget, ProxyGroupMode};
 use crate::state::{AppState, Group, PortCollision, StateReadError};
 pub use crate::tls_descriptor::{TlsProbeDescriptor, resolve_tls_probe_descriptor};
 
@@ -246,6 +246,14 @@ pub struct ServiceStatus {
     /// `service.engine` plus what its own edit removed.
     #[serde(default)]
     pub running_id: Option<String>,
+    /// The typed root the running core was started with (a profile or a proxy
+    /// group), or `null` when nothing runs or the root is unknown (a core
+    /// that outlived its process with an older record). Unlike `running_id`,
+    /// a group root is visible here instead of collapsing to `null`, so a
+    /// client acting on the running core never has to guess whether "no
+    /// profile" means "a group runs" or "unknown".
+    #[serde(default)]
+    pub running_target: Option<ActiveTarget>,
     /// e.g. `"Xray 25.5.16"`.
     pub core: String,
     /// The running data path was started from settings that have since changed;
@@ -519,6 +527,7 @@ mod tests {
             },
             active_id: Some("p1".into()),
             running_id: Some("p0".into()),
+            running_target: Some(ActiveTarget::profile("p0")),
             core: "Xray 25.5.16".into(),
             pending_restart: true,
             latency_ms: Some(42),

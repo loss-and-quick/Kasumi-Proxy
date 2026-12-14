@@ -151,6 +151,55 @@ describe("routes", () => {
     const into = graph.edges.filter((e) => e.target === "block:ads" && !e.ruleOut);
     expect(into.map((e) => e.routeId).sort()).toEqual([DEFAULT_ROUTE_ID, "w"]);
     const finals = graph.edges.filter((e) => e.id.endsWith(":final")).map((e) => e.target);
-    expect(finals.sort()).toEqual(["out:direct", "out:proxy"]);
+    expect(finals.sort()).toEqual(["out:active:", "out:direct:"]);
+  });
+
+  it("keeps a typed group target and a colliding profile id as distinct out nodes", () => {
+    const blocks: RuleBlock[] = [
+      {
+        id: "b",
+        name: "B",
+        rules: [
+          rule("to-group", {
+            outboundTag: "group:foo",
+            target: { kind: "proxyGroup", id: "foo" },
+          }),
+          rule("to-profile", {
+            outboundTag: "group:foo",
+            target: { kind: "profile", id: "group:foo" },
+          }),
+        ],
+      },
+    ];
+    const graph = buildRouteGraph(
+      [route(DEFAULT_ROUTE_ID, ["b"])],
+      blocks,
+      {},
+      new Set(["group:foo"]),
+    );
+    const outs = graph.nodes.filter((n) => n.kind === "out");
+    expect(outs.map((n) => n.id).sort()).toEqual([
+      "out:active:",
+      "out:profile:group:foo",
+      "out:proxyGroup:foo",
+    ]);
+    const ruleOuts = graph.edges.filter((e) => e.ruleOut).map((e) => e.target);
+    expect(ruleOuts.sort()).toEqual(["out:profile:group:foo", "out:proxyGroup:foo"]);
+  });
+
+  it("decodes a legacy group tag to the group only when no typed target and no colliding profile", () => {
+    const blocks: RuleBlock[] = [
+      { id: "b", name: "B", rules: [rule("legacy", { outboundTag: "group:foo" })] },
+    ];
+    const asGroup = buildRouteGraph([route(DEFAULT_ROUTE_ID, ["b"])], blocks, {});
+    expect(asGroup.nodes.some((n) => n.id === "out:proxyGroup:foo")).toBe(true);
+    const asProfile = buildRouteGraph(
+      [route(DEFAULT_ROUTE_ID, ["b"])],
+      blocks,
+      {},
+      new Set(["group:foo"]),
+    );
+    expect(asProfile.nodes.some((n) => n.id === "out:profile:group:foo")).toBe(true);
+    expect(asProfile.nodes.some((n) => n.id === "out:proxyGroup:foo")).toBe(false);
   });
 });

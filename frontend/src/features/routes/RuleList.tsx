@@ -12,9 +12,10 @@ import { useFormatters, useT } from "../../i18n";
 import type { RuleBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
+import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 import { ruleIcon, ruleSummary } from "../settings/helpers";
 import { makeQuickRule, QUICK_RULES } from "../settings/rule-presets";
-import { outboundLabel, useTargetFallbackText } from "./labels";
+import { routeTargetForRule, routeTargetLabel, useTargetFallbackText } from "./labels";
 
 export function RuleList({
   block,
@@ -33,8 +34,32 @@ export function RuleList({
   const reorderRoutingRules = useAppStore((s) => s.reorderRoutingRules);
   const rules = block.rules;
   const labels = useProfileLabels();
-  const profileName = (tag: string) => outboundLabel(tag, t, labels);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  // A typed target names its destination unambiguously (a profile id can
+  // collide with the legacy group: encoding); the string field is only the
+  // fallback for rules saved before typed targets existed.
+  const targetForRule = (rule: RoutingRule) => routeTargetForRule(rule, labels);
+  const nameForRule = (rule: RoutingRule): string =>
+    routeTargetLabel(targetForRule(rule), t, labels, proxyGroups);
   const fallbackText = useTargetFallbackText();
+  const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const resolutions = useAppStore((s) => s.coreResolutions);
+  const serviceEngine = useAppStore((s) => s.service.engine);
+  const activeEngine = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups,
+    resolutions,
+    serviceEngine,
+  });
+  const groupEngineMismatchText = (rule: RoutingRule): string | null => {
+    if (rule.target?.kind !== "proxyGroup") return null;
+    const groupId = rule.target.id;
+    const group = proxyGroups.find((g) => g.id === groupId);
+    if (!group || !activeEngine || group.engine === activeEngine) return null;
+    return t("proxyGroups.picker.engineMismatch");
+  };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
     const from = rules.findIndex((r) => r.id === active.id);
@@ -66,10 +91,15 @@ export function RuleList({
                       title={rule.remarks || t("settings.routingRuleDefault", { n: index + 1 })}
                       sub={
                         <>
-                          {ruleSummary(rule, t, formatters, profileName)}
-                          {fallbackText(rule.outboundTag) && (
+                          {ruleSummary(rule, t, formatters, () => nameForRule(rule))}
+                          {fallbackText(targetForRule(rule)) && (
                             <div style={{ color: "var(--warn)", marginTop: 2 }}>
-                              {fallbackText(rule.outboundTag)}
+                              {fallbackText(targetForRule(rule))}
+                            </div>
+                          )}
+                          {groupEngineMismatchText(rule) && (
+                            <div style={{ color: "var(--warn)", marginTop: 2 }}>
+                              {groupEngineMismatchText(rule)}
                             </div>
                           )}
                           {index === catchAllIndex && (

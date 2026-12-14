@@ -13,6 +13,7 @@ export const Btn = ({
   block,
   disabled,
   style,
+  "aria-label": ariaLabel,
 }: {
   variant?: Variant;
   icon?: string;
@@ -23,12 +24,14 @@ export const Btn = ({
   block?: boolean;
   disabled?: boolean;
   style?: CSSProperties;
+  "aria-label"?: string;
 }) => (
   <button
     type="button"
     className={`btn btn-${variant} ${sm ? "btn-sm " : ""}${block ? "btn-block " : ""}${className}`}
     onClick={onClick}
     disabled={disabled}
+    aria-label={ariaLabel}
     style={style}
   >
     {icon && <Icon name={icon} />}

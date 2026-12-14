@@ -507,6 +507,12 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
 .tag { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.5px; padding: 3px 7px; border-radius: 6px; text-transform: uppercase; }
+.member-marker { font-size: 10.5px; font-weight: 600; letter-spacing: 0.3px; padding: 2px 6px; border-radius: 999px; margin-inline-start: 6px; vertical-align: 2px; white-space: nowrap; }
+.member-marker.desired { background: var(--primary-container); color: var(--primary); }
+.member-marker.effective { background: var(--running-container, var(--primary-container)); color: var(--running, var(--primary)); }
+.member-marker.withdrawn, .member-marker.unavailable { background: var(--error-container); color: var(--error); }
+.member-radio-input { width: 20px; height: 20px; flex: none; margin: 0 10px 0 6px; accent-color: var(--primary); cursor: pointer; }
+.member-radio-input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .tag.vless, .tag-vless { background: oklch(0.40 0.09 248); color: oklch(0.90 0.05 248); }
 .tag.vmess, .tag-vmess { background: oklch(0.40 0.09 300); color: oklch(0.90 0.05 300); }
 .tag.trojan, .tag-trojan { background: oklch(0.40 0.09 25); color: oklch(0.90 0.05 25); }

@@ -851,7 +851,28 @@ pub fn validate_proxy_group(
         }
         if let Some(profile_id) = &member.profile_id {
             let Some(profile) = state.profiles.iter().find(|p| p.meta().id == *profile_id) else {
-                return Err(format!("member profile not found: {profile_id}"));
+                // A member carried over unchanged from the stored group may
+                // legitimately not resolve — a backup restored onto a fresh
+                // install keeps its subscription members until the first
+                // fetch re-creates them. Fixup re-resolves it to an
+                // unavailable entry (profileId=None, identity snapshot and
+                // selection kept) instead of blocking unrelated edits like a
+                // rename. A member this edit newly points at a missing
+                // profile still fails.
+                let unchanged = previous.is_some_and(|p| {
+                    p.members.iter().any(|pm| {
+                        pm.key == member.key
+                            && pm.identity == member.identity
+                            // The stored form may already be the resolved
+                            // unresolved entry (profileId=None after a read
+                            // fixup): the same missing member, unchanged.
+                            && (pm.profile_id == member.profile_id || pm.profile_id.is_none())
+                    })
+                });
+                if !unchanged {
+                    return Err(format!("member profile not found: {profile_id}"));
+                }
+                continue;
             };
             // A stored id that still resolves is authoritative even if the
             // identity snapshot drifted (resolution refreshes it); there is no

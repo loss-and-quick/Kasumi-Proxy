@@ -35,6 +35,24 @@ const PORT_LABEL = {
   force: "settings.portForce",
 } as const;
 
+/** Which readiness notice (if any) the header shows: the checking/failed
+ *  affordances belong to whatever target is saved — a profile or a proxy
+ *  group — while the core is down and no action is in flight. */
+export function readinessNoticeKind(args: {
+  activeId: string | null;
+  hasActiveGroup: boolean;
+  checking: boolean;
+  failed: boolean;
+  up: boolean;
+  busy: boolean;
+}): "checking" | "failed" | null {
+  if (args.up || args.busy) return null;
+  if (!args.activeId && !args.hasActiveGroup) return null;
+  if (args.checking) return "checking";
+  if (args.failed) return "failed";
+  return null;
+}
+
 export default function Overview({
   onNavigate,
   onOpenLogs,
@@ -93,11 +111,39 @@ export default function Overview({
   const resolvedCore = useAppStore((s) =>
     activeId ? (s.coreResolutions[activeId]?.resolved ?? null) : null,
   );
-  const ready = Boolean(
-    activeId &&
-      readinessReport?.ok &&
-      (readinessReport.profileId == null || readinessReport.profileId === activeId),
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
+  const activeGroup =
+    activeTarget?.kind === "proxyGroup"
+      ? proxyGroups.find((g) => g.id === activeTarget.id)
+      : undefined;
+  const activeGroupRuntime = useAppStore((s) =>
+    activeTarget?.kind === "proxyGroup"
+      ? s.service.proxyGroups?.find((g) => g.groupId === activeTarget.id)
+      : undefined,
   );
+  const activeGroupMemberName = (() => {
+    if (!activeGroup || !activeGroupRuntime) return null;
+    const key = activeGroupRuntime.effectiveMemberKey;
+    // A structural edit can drop the effective member from the saved group
+    // while the core keeps running it until restart; the key itself stays
+    // visible rather than hiding a member the core is proven to run.
+    return key ? (activeGroup.members.find((m) => m.key === key)?.identity.remarks ?? key) : null;
+  })();
+  const ready = Boolean(
+    readinessReport?.ok &&
+      (activeId
+        ? readinessReport.profileId == null || readinessReport.profileId === activeId
+        : activeGroup != null && readinessReport.profileId == null),
+  );
+  const readinessNotice = readinessNoticeKind({
+    activeId,
+    hasActiveGroup: activeGroup != null,
+    checking: readinessChecking,
+    failed: readinessFailed,
+    up: isServiceUp(service.state),
+    busy,
+  });
   const missingAssets =
     readinessReport?.issues.find((i) => i.kind === "missingGeoAssets")?.assets ?? [];
   const needsAssets = missingAssets.length > 0;
@@ -236,6 +282,28 @@ export default function Overview({
                 </div>
               </button>
             ) : null}
+            {!active && activeGroup && (
+              <button type="button" className="btn-reset" onClick={() => onNavigate("profiles")}>
+                <div style={{ fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>
+                  {activeGroup.name}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
+                  <EngineTag engine={activeGroup.engine} />
+                  <span
+                    className="mono truncate"
+                    style={{ fontSize: 12.5, color: "var(--on-surface-variant)" }}
+                  >
+                    {t(
+                      activeGroup.mode === "manual"
+                        ? "proxyGroups.mode.manual"
+                        : "proxyGroups.mode.auto",
+                    )}
+                    {activeGroupMemberName &&
+                      ` · ${t("proxyGroups.member.effective")}: ${activeGroupMemberName}`}
+                  </span>
+                </div>
+              </button>
+            )}
             {active && activeRoute && (
               <button
                 type="button"
@@ -248,8 +316,8 @@ export default function Overview({
                 <Icon name="chevron_right" />
               </button>
             )}
-            {active ? null : (
-              // Start stays disabled without a profile, so this is the way forward.
+            {active || activeGroup ? null : (
+              // Start stays disabled without a target, so this is the way forward.
               <button
                 type="button"
                 className="btn-reset"
@@ -316,6 +384,14 @@ export default function Overview({
                 </span>
               </div>
             )}
+            {up && activeGroupRuntime?.error && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
+                <Icon name="warning" style={{ fontSize: 18, color: "var(--error)" }} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
+                  {t("proxyGroups.member.switchFailed", { error: activeGroupRuntime.error })}
+                </span>
+              </div>
+            )}
             {needsAssets && !up && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
@@ -379,14 +455,14 @@ export default function Overview({
                 </span>
               </div>
             )}
-            {activeId && readinessChecking && !up && !busy && (
+            {readinessNotice === "checking" && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--muted)" }}>
                   {t("settings.updateChecking")}
                 </span>
               </div>
             )}
-            {activeId && readinessFailed && !up && !busy && (
+            {readinessNotice === "failed" && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
                   {t("overview.failed")}
