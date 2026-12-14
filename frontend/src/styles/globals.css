@@ -565,8 +565,8 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .list-row .lr-lock { flex: 0 0 auto; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; color: var(--on-surface-faint); cursor: default; }
 .list-row .lr-lock .material-symbols-rounded { font-size: 19px; }
 .list-row .lr-main { flex: 1; min-width: 0; }
-.list-row .lr-title { font-size: var(--fs-title); font-weight: 500; overflow-wrap: anywhere; }
-.list-row .lr-sub { font-size: var(--fs-support); color: var(--on-surface-variant); margin-top: 2px; line-height: 1.4; overflow-wrap: anywhere; }
+.list-row .lr-title { display: block; font-size: var(--fs-title); font-weight: 500; overflow-wrap: anywhere; }
+.list-row .lr-sub { display: block; font-size: var(--fs-support); color: var(--on-surface-variant); margin-top: 2px; line-height: 1.4; overflow-wrap: anywhere; }
 /* On a phone the outbound icon repeats what the summary already says ("→ direct");
    dropping it gives the summary the width back. */
 @media (max-width: 480px) { .routing-rules .list-row .lr-icon { display: none; } }
