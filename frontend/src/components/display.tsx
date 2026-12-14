@@ -184,8 +184,24 @@ export function splitEmojiLead(text: string): [string, string] {
     const chars = Array.from(text);
     lead = chars[0] ?? "";
     const isRI = (c: string) => c >= "\u{1F1E6}" && c <= "\u{1F1FF}";
-    if (isRI(lead) && chars[1] && isRI(chars[1])) lead += chars[1];
-    else if (chars[1] === "\uFE0F") lead += chars[1];
+    const isModifier = (c: string) => c === "\uFE0F" || (c >= "\u{1F3FB}" && c <= "\u{1F3FF}");
+    let i = 1;
+    if (isRI(lead) && chars[1] && isRI(chars[1])) {
+      lead += chars[1];
+      i = 2;
+    }
+    while (chars[i] && isModifier(chars[i])) {
+      lead += chars[i];
+      i += 1;
+    }
+    while (chars[i] === "\u200D" && chars[i + 1]) {
+      lead += chars[i] + chars[i + 1];
+      i += 2;
+      while (chars[i] && isModifier(chars[i])) {
+        lead += chars[i];
+        i += 1;
+      }
+    }
   }
   return EMOJI_CHAR.test(lead) ? [lead, text.slice(lead.length)] : ["", text];
 }

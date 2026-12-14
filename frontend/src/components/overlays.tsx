@@ -123,7 +123,7 @@ export const Sheet = ({
         className={`sheet${full ? " full" : ""}${closing ? " leaving" : ""}${!isTop ? " stacked-behind" : ""}`}
         onTransitionEnd={onTransitionEnd}
         aria-hidden={!isTop}
-        inert={!isTop}
+        inert={sheetId !== null && !isTop}
         style={
           // `leaving` slides fully out; otherwise follow the drag. Disable the
           // transition only mid-drag so the gesture tracks the pointer 1:1.

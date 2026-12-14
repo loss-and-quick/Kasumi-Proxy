@@ -689,7 +689,16 @@ function Counter({
     <Card onClick={onClick} style={{ cursor: "pointer", padding: 14, textAlign: "left" }}>
       <Icon name={icon} style={{ fontSize: 20, color: "var(--primary)" }} />
       <div style={{ fontSize: 26, fontWeight: 700, marginTop: 6, lineHeight: 1 }}>{n}</div>
-      <div style={{ fontSize: 12, color: "var(--on-surface-variant)", marginTop: 3 }}>{label}</div>
+      <div
+        style={{
+          fontSize: 12,
+          color: "var(--on-surface-variant)",
+          marginTop: 3,
+          overflowWrap: "anywhere",
+        }}
+      >
+        {label}
+      </div>
     </Card>
   );
 }
@@ -723,7 +732,17 @@ function QuickAction({
       >
         <Icon name={icon} style={{ fontSize: 20 }} />
       </div>
-      <span style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.25 }}>{label}</span>
+      <span
+        style={{
+          fontSize: 13,
+          fontWeight: 500,
+          lineHeight: 1.25,
+          minWidth: 0,
+          overflowWrap: "anywhere",
+        }}
+      >
+        {label}
+      </span>
     </Card>
   );
 }
