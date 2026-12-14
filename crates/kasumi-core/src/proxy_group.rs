@@ -1769,15 +1769,15 @@ fn manual_selection(
         && let Some(member) = group
             .members
             .iter()
-            .find(|m| m.source_tag.as_deref() == Some(default))
+            .find(|m| m.source_tag.as_deref() == Some(default) && !m.withdrawn)
     {
         return Some(member.key.clone());
     }
     group
         .members
         .iter()
-        .find(|m| m.profile_id.is_some())
-        .or_else(|| group.members.first())
+        .find(|m| m.profile_id.is_some() && !m.withdrawn)
+        .or_else(|| group.members.iter().find(|m| !m.withdrawn))
         .map(|m| m.key.clone())
 }
 
