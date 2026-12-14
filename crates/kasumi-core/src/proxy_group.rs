@@ -862,8 +862,11 @@ pub fn validate_proxy_group(
                 let unchanged = previous.is_some_and(|p| {
                     p.members.iter().any(|pm| {
                         pm.key == member.key
-                            && pm.profile_id == member.profile_id
                             && pm.identity == member.identity
+                            // The stored form may already be the resolved
+                            // unresolved entry (profileId=None after a read
+                            // fixup): the same missing member, unchanged.
+                            && (pm.profile_id == member.profile_id || pm.profile_id.is_none())
                     })
                 });
                 if !unchanged {

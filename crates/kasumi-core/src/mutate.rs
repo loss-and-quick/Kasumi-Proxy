@@ -3600,10 +3600,19 @@ mod tests {
                 "{mode:?}"
             );
 
-            // Pointing the member at a NEW missing profile is still an error,
-            // while assigning a profile that exists works.
+            // A NEW member key pointing at a missing profile is still an
+            // error. (Repointing the carried-over unresolved member at
+            // another missing id is indistinguishable from carrying it over
+            // after read-fixup nulled the stored id, and simply stays
+            // unresolved — visible, identity snapshot kept.)
             let mut bogus = next.proxy_groups[0].clone();
-            bogus.members[0].profile_id = Some("still-gone".into());
+            bogus.members.push(crate::proxy_group::ProxyGroupMember {
+                key: "k-bogus".into(),
+                profile_id: Some("still-gone".into()),
+                identity: identity.clone(),
+                source_tag: None,
+                withdrawn: false,
+            });
             assert!(
                 run_mutation_in_memory(
                     &next,
