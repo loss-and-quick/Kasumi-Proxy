@@ -463,6 +463,7 @@ impl Service {
                     continue;
                 }
                 if !up {
+                    this.reset_orphan_dead_streak();
                     if this.reset_connectivity() {
                         this.emit_status().await;
                     }
@@ -494,6 +495,10 @@ impl Service {
                             recover.emit_status().await;
                         }
                     }));
+                } else if group_due {
+                    // No orphaned core is being observed this tick: any
+                    // streak counted against a previous one is void.
+                    this.reset_orphan_dead_streak();
                 }
                 // Process is up: probe end-to-end connectivity (outside the lifecycle
                 // lock — it can take seconds) and re-emit only when the verdict changes.

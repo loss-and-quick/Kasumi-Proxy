@@ -7141,6 +7141,18 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
         assert_eq!(platform.start_count(), 0);
     }
     assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 2);
+    // A watchdog observation gap (data path down / no orphaned root this
+    // tick) resets the streak through the same helper the watchdog calls.
+    svc.reset_orphan_dead_streak();
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 0);
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} after the gap restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 2);
     // The orphan disappears: the streak resets with it, so the next
     // orphaned core needs its own three refusals.
     *platform.recorded_root.lock().unwrap() = None;

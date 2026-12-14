@@ -980,6 +980,13 @@ impl Service {
         }
     }
 
+    /// Clear the orphaned core's refused-probe streak: called whenever no
+    /// orphaned core is being observed (watchdog gaps included), so a
+    /// later orphan always needs its own full dead-poll streak.
+    pub(super) fn reset_orphan_dead_streak(&self) {
+        *self.orphan_dead_streak.lock().unwrap() = 0;
+    }
+
     pub(super) async fn recover_orphaned_group_session(&self) -> bool {
         if self.startup_proof_pending.load(Ordering::SeqCst)
             || self.user_stop_suppressed_now().await
@@ -995,11 +1002,11 @@ impl Service {
         let Some(_root) = self.orphaned_group_root().await else {
             // No orphaned core is being observed: a streak counted against
             // a previous one must not carry over to the next.
-            *self.orphan_dead_streak.lock().unwrap() = 0;
+            self.reset_orphan_dead_streak();
             return false;
         };
         if !self.data_path_up().await {
-            *self.orphan_dead_streak.lock().unwrap() = 0;
+            self.reset_orphan_dead_streak();
             return false;
         }
         // Without a judged record there is no verified artifact to install:
@@ -1051,7 +1058,7 @@ impl Service {
                 }
             }
             OrphanEndpointProbe::Alive | OrphanEndpointProbe::Inconclusive => {
-                *self.orphan_dead_streak.lock().unwrap() = 0;
+                self.reset_orphan_dead_streak();
                 ks_debug!(
                     crate::targets::LIFECYCLE,
                     "orphaned group core endpoint could not be verified dead; leaving it running"
@@ -1064,7 +1071,7 @@ impl Service {
             .await
         {
             Ok(_) => {
-                *self.orphan_dead_streak.lock().unwrap() = 0;
+                self.reset_orphan_dead_streak();
                 true
             }
             Err(e) => {
