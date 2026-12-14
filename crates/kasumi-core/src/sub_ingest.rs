@@ -270,6 +270,9 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
             xray_configs(input, &parsed.meta, &a, kind, &mut warnings)?
         }
         Payload::SingBoxJson(v) => {
+            // The body is the whole provider config under either merge mode
+            // (the mode only merges response meta), so the groups it offers
+            // are authoritative for the subscription, like its profiles.
             let SingboxImport {
                 profiles,
                 groups,
@@ -716,6 +719,67 @@ pub(crate) mod tests {
         assert_eq!(group.members.len(), 2);
         assert!(group.members[0].profile_id.is_some());
         assert!(group.members[1].profile_id.is_none());
+    }
+
+    #[test]
+    fn partial_merge_keeps_meta_but_provider_groups_are_the_full_body() {
+        // MergeMode only governs response-meta merging (happ-sub's
+        // `refresh_merge`): Partial keeps meta keys the response omits.
+        // The payload is the whole body either way, so the provider groups
+        // a sing-box body offers are authoritative under both modes — the
+        // same full-document contract the profiles already follow.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A"], "default": "A" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443,
+              "uuid": "11111111-1111-1111-1111-111111111111" },
+        ]});
+        let body = serde_json::to_vec(&body).unwrap();
+        let mut meta = happ_sub::MetaMap::new();
+        meta.insert("profile-title", "Old Title");
+        meta.insert("announce", "Old banner");
+        let stored = StoredSubMeta {
+            source_url: URL.into(),
+            meta,
+            ..Default::default()
+        };
+        // A known response key, so the merge actually arbitrates: Full
+        // drops absent keys, Partial keeps them.
+        let headers = [("profile-title".to_owned(), "New Title".to_owned())];
+        let full = ingest(&IngestInput {
+            stored: Some(&stored),
+            merge: MergeMode::Full,
+            ..input(URL, &headers, &body)
+        })
+        .unwrap();
+        let partial = ingest(&IngestInput {
+            stored: Some(&stored),
+            merge: MergeMode::Partial,
+            ..input(URL, &headers, &body)
+        })
+        .unwrap();
+
+        assert_eq!(full.meta.profile_title(), Some("New Title"));
+        assert_eq!(full.meta.get("announce"), None);
+        assert_eq!(partial.meta.profile_title(), Some("New Title"));
+        assert_eq!(partial.meta.get("announce"), Some("Old banner"));
+        // The offered groups are the same full-document offer either way.
+        let shape = |ing: &Ingested| {
+            ing.provider_groups
+                .iter()
+                .map(|g| {
+                    (
+                        g.source_tag.clone(),
+                        g.members
+                            .iter()
+                            .map(|m| (m.source_tag.clone(), m.identity.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&full), shape(&partial));
+        assert_eq!(partial.provider_groups.len(), 1);
+        assert_eq!(partial.profiles.len(), 1);
     }
 
     fn encrypted(key_id: &str, plaintext: &[u8]) -> (Vec<(String, String)>, Vec<u8>) {
