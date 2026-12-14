@@ -330,6 +330,19 @@ pub enum Command {
     SubOwnership {
         sub_id: String,
     },
+    /// Resolve one proxy group's membership against the state the caller
+    /// supplies (which may carry an unsaved draft group): the same pure
+    /// domain resolution the WASM/mock path runs.
+    #[serde(rename_all = "camelCase")]
+    ResolveProxyGroupMembers {
+        state: Box<AppState>,
+        group_id: String,
+    },
+    /// Every unresolved/invalid proxy-group reference in the supplied state.
+    #[serde(rename_all = "camelCase")]
+    ValidateProxyGroups {
+        state: Box<AppState>,
+    },
     #[serde(rename_all = "camelCase")]
     Ping {
         profile_id: String,
@@ -453,6 +466,10 @@ pub enum Response {
     TlsCert(Box<TlsCertInfo>),
     RouteAssignments(std::collections::HashMap<String, RouteAssignment>),
     SubOwnership(SubOwnershipInfo),
+    /// One proxy group's resolved membership (members, exclusions, truncation).
+    ProxyGroupMembers(Box<kasumi_core::proxy_group::ResolvedProxyGroupMembers>),
+    /// Unresolved/invalid proxy-group references, in the domain's wording.
+    ProxyGroupErrors(Vec<String>),
 }
 
 pub use kasumi_core::contract::{
@@ -991,6 +1008,23 @@ pub async fn dispatch(
                 kasumi_core::mutate::sub_ownership_info(&state, &sub_id),
             ))
         }
+
+        Command::ResolveProxyGroupMembers { state, group_id } => {
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| err(format!("proxy group not found: {group_id}")))?
+                .clone();
+            Ok(Response::ProxyGroupMembers(Box::new(
+                kasumi_core::proxy_group::resolve_proxy_group_members(&state, &group)
+                    .map_err(err)?,
+            )))
+        }
+
+        Command::ValidateProxyGroups { state } => Ok(Response::ProxyGroupErrors(
+            kasumi_core::proxy_group::proxy_group_target_errors(&state),
+        )),
 
         Command::ResolveCores { profiles } => {
             // The shell supplies settings. Stored profiles are walked only

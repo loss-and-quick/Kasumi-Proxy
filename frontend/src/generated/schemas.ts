@@ -1748,6 +1748,10 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("resolveImportInput"),
 	text: z.string(),
 }), z.object({
+	cmd: z.literal("resolveProxyGroupMembers"),
+	state: AppState_SerializeSchema,
+	groupId: z.string(),
+}), z.object({
 	cmd: z.literal("resolveRequestIdentity"),
 	subId: z.string().nullable(),
 	input: IdentityInput_SerializeSchema.nullable(),
@@ -1793,6 +1797,9 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("validateProfile"),
 	profile: ProfileSchema,
+}), z.object({
+	cmd: z.literal("validateProxyGroups"),
+	state: AppState_SerializeSchema,
 }), z.object({
 	cmd: z.literal("wsInfo"),
 })]);
@@ -2097,6 +2104,10 @@ export const Command_DeserializeSchema = z.union([z.object({
 	cmd: z.literal("resolveImportInput"),
 	text: z.string(),
 }), z.object({
+	cmd: z.literal("resolveProxyGroupMembers"),
+	state: AppState_DeserializeSchema,
+	groupId: z.string(),
+}), z.object({
 	cmd: z.literal("resolveRequestIdentity"),
 	subId: z.string().nullable().optional(),
 	input: IdentityInput_DeserializeSchema.nullable().optional(),
@@ -2142,6 +2153,9 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("validateProfile"),
 	profile: ProfileSchema,
+}), z.object({
+	cmd: z.literal("validateProxyGroups"),
+	state: AppState_DeserializeSchema,
 }), z.object({
 	cmd: z.literal("wsInfo"),
 })]);
@@ -2258,6 +2272,13 @@ export type DeviceFacts_Deserialize = z.infer<typeof DeviceFacts_DeserializeSche
 
 export const DeviceFactsSchema = z.union([DeviceFacts_DeserializeSchema, DeviceFacts_SerializeSchema]);
 export type DeviceFacts = z.infer<typeof DeviceFactsSchema>;
+
+
+export const ExcludedProxyGroupMemberSchema = z.object({
+	profileId: z.string(),
+	reason: z.string(),
+});
+export type ExcludedProxyGroupMember = z.infer<typeof ExcludedProxyGroupMemberSchema>;
 
 
 export const GroupSchema = z.union([Group_DeserializeSchema, Group_SerializeSchema]);
@@ -2503,6 +2524,26 @@ export const ResolvedImportSchema = z.union([ResolvedImport_DeserializeSchema, R
 export type ResolvedImport = z.infer<typeof ResolvedImportSchema>;
 
 
+export const ResolvedProxyGroupMembers_SerializeSchema = z.object({
+	members: z.array(ProxyGroupMember_SerializeSchema),
+	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	truncated: z.boolean(),
+});
+export type ResolvedProxyGroupMembers_Serialize = z.infer<typeof ResolvedProxyGroupMembers_SerializeSchema>;
+
+
+export const ResolvedProxyGroupMembers_DeserializeSchema = z.object({
+	members: z.array(ProxyGroupMember_DeserializeSchema),
+	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	truncated: z.boolean(),
+});
+export type ResolvedProxyGroupMembers_Deserialize = z.infer<typeof ResolvedProxyGroupMembers_DeserializeSchema>;
+
+
+export const ResolvedProxyGroupMembersSchema = z.union([ResolvedProxyGroupMembers_DeserializeSchema, ResolvedProxyGroupMembers_SerializeSchema]);
+export type ResolvedProxyGroupMembers = z.infer<typeof ResolvedProxyGroupMembersSchema>;
+
+
 export const WsInfoSchema = z.object({
 	port: z.number(),
 	token: z.string(),
@@ -2662,6 +2703,12 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("profiles"),
 	value: z.array(ProfileSchema),
 }), z.object({
+	kind: z.literal("proxyGroupErrors"),
+	value: z.array(z.string()),
+}), z.object({
+	kind: z.literal("proxyGroupMembers"),
+	value: ResolvedProxyGroupMembers_SerializeSchema,
+}), z.object({
 	kind: z.literal("readiness"),
 	value: ReadinessReportSchema,
 }), z.object({
@@ -2806,6 +2853,12 @@ export const Response_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("profiles"),
 	value: z.array(ProfileSchema),
+}), z.object({
+	kind: z.literal("proxyGroupErrors"),
+	value: z.array(z.string()),
+}), z.object({
+	kind: z.literal("proxyGroupMembers"),
+	value: ResolvedProxyGroupMembers_DeserializeSchema,
 }), z.object({
 	kind: z.literal("readiness"),
 	value: ReadinessReportSchema,
