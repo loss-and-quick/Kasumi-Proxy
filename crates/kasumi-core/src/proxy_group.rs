@@ -1386,10 +1386,9 @@ pub fn reconcile_subscription_proxy_groups(
     for group in imported {
         offered.entry(group.source_tag.as_str()).or_insert(group);
     }
-    // Provider groups this fetch dropped or refused by the state's group
-    // limit: counted (not detailed — the aggregate warning carries counts
-    // only) so the caller can fold them into the existing skipped-outbounds
-    // warning.
+    // Provider groups refused by the state's group limit: counted (not
+    // detailed — the aggregate warning carries counts only) so the caller
+    // can fold them into the existing skipped-outbounds warning.
     let mut dropped_groups: u32 = 0;
     let mut rebuilt: Vec<ProxyGroup> = Vec::with_capacity(state.proxy_groups.len());
     for previous in &state.proxy_groups {
@@ -1413,8 +1412,6 @@ pub fn reconcile_subscription_proxy_groups(
                 imported_group,
                 sub_id,
             ));
-        } else {
-            dropped_groups += 1;
         }
         // A group the provider no longer offers is dropped: it is
         // provider-owned, so its existence is the provider's to decide.
@@ -1536,7 +1533,7 @@ fn reconcile_provider_group(
     let mut claimed = vec![false; previous.members.len()];
     let tier = |assigned: &mut Vec<Option<usize>>,
                 claimed: &mut [bool],
-                pred: &dyn Fn(&(usize, &ProxyGroupMember)) -> bool| {
+                pred: &dyn Fn(usize, usize, &ProxyGroupMember) -> bool| {
         for (i, _entry) in imported.members.iter().enumerate() {
             if assigned[i].is_some() {
                 continue;
@@ -1545,7 +1542,7 @@ fn reconcile_provider_group(
                 .members
                 .iter()
                 .enumerate()
-                .find(|(mi, m)| !claimed[*mi] && pred(&(*mi, m)))
+                .find(|(mi, m)| !claimed[*mi] && pred(i, *mi, m))
                 .map(|(mi, _)| mi)
             {
                 claimed[mi] = true;
@@ -1554,16 +1551,15 @@ fn reconcile_provider_group(
         }
     };
     // Tier 1: the provider's own stable member identity.
-    tier(&mut assigned, &mut claimed, &|(_, m)| {
-        m.source_tag.is_some()
+    tier(&mut assigned, &mut claimed, &|offer, _, m| {
+        m.source_tag.as_deref() == Some(imported.members[offer].source_tag.as_str())
     });
     // Tier 2: the profile the entry resolved to (a recreated id).
-    tier(&mut assigned, &mut claimed, &|(offer, m)| {
-        resolved[*offer].is_some_and(|p| m.profile_id.as_deref() == Some(p.meta().id.as_str()))
+    tier(&mut assigned, &mut claimed, &|offer, _, m| {
+        resolved[offer].is_some_and(|p| m.profile_id.as_deref() == Some(p.meta().id.as_str()))
     });
     // Tier 3: exact identity snapshot match.
-    tier(&mut assigned, &mut claimed, &|(mi, m)| {
-        let offer = *mi;
+    tier(&mut assigned, &mut claimed, &|offer, _, m| {
         let entry = &imported.members[offer];
         let identity = resolved[offer]
             .map(ProfileIdentity::from_profile)
@@ -1571,8 +1567,7 @@ fn reconcile_provider_group(
         identity.is_some_and(|identity| m.identity == identity)
     });
     // Tier 4: endpoint alone (a renamed member: new tag and remarks, same endpoint).
-    tier(&mut assigned, &mut claimed, &|(mi, m)| {
-        let offer = *mi;
+    tier(&mut assigned, &mut claimed, &|offer, _, m| {
         let entry = &imported.members[offer];
         let identity = resolved[offer]
             .map(ProfileIdentity::from_profile)

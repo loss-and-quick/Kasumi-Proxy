@@ -54,6 +54,8 @@ pub struct SubApplyPipelineResult {
     pub dedup_dropped_profile_ids: Vec<String>,
     /// Profiles withheld because their protocol is unavailable on the target.
     pub unavailable_profiles_withheld: usize,
+    /// Provider groups this fetch could not add because the group limit was reached.
+    pub reconciliation_skipped_outbounds: u32,
     /// Whether the active profile, or a hop it uses, belonged to this
     /// subscription before the refresh.
     pub active_affected: bool,
@@ -163,15 +165,17 @@ where
     // profiles: a fetch that fails earlier never reaches here, and the
     // caller commits profiles and groups together or not at all. This runs
     // before dedup so a member dedup drops repoints to the survivor.
+    let mut reconciliation_skipped_outbounds = 0;
     if let Some(provider_groups) = options.provider_groups {
         let dropped: u32 = crate::proxy_group::reconcile_subscription_proxy_groups(
             &mut next,
             &sub.id,
             provider_groups,
         );
-        // Groups the provider dropped (or the state's group limit refused)
-        // fold into the aggregate skipped-outbounds warning: a count, no
-        // provider details, so no URLs or config fragments are exposed.
+        // Groups the state limit refused fold into the aggregate
+        // skipped-outbounds warning: a count, no provider details, so no
+        // URLs or config fragments are exposed.
+        reconciliation_skipped_outbounds = dropped;
         if dropped > 0
             && let Some(sub_rec) = next.subscriptions.iter_mut().find(|s| s.id == sub_id)
         {
@@ -224,6 +228,7 @@ where
         refresh_dropped_profile_ids,
         dedup_dropped_profile_ids,
         unavailable_profiles_withheld,
+        reconciliation_skipped_outbounds,
         active_affected: res.active_affected,
         write_fixups_applied: true,
     })
@@ -981,10 +986,9 @@ mod tests {
     #[test]
     fn earlier_endpoint_only_offer_does_not_steal_key_from_later_exact_identity() {
         // Previous has [A, B]. New offer has [X, Y]: X is a new tag whose endpoint
-        // matches B's address/port (endpoint-only match), and Y matches A's
-        // exact identity (UUID_A).
-        // Under separate Tier 3 (exact identity) and Tier 4 (endpoint), Y (exact
-        // identity for A) claims A's key in Tier 3 before Tier 4 runs X.
+        // matches A's address/port, and Y carries A's exact identity snapshot.
+        // Under separate Tier 3 (exact identity) and Tier 4 (endpoint), Y claims
+        // A's key in Tier 3 before Tier 4 runs X.
         let mut state = default_app_state();
         let s = sub("s1", Some("g-main"));
         state.subscriptions.push(s.clone());
@@ -997,13 +1001,21 @@ mod tests {
         let next1 = apply_fetched(&state, &s, &mapped1, &groups1);
         let g1 = provider_group(&next1, "s1", "Proxy");
         let key_a = member_by_tag(g1, "A").key.clone();
+        let identity_a = member_by_tag(g1, "A").identity.clone();
 
         let body2 = serde_json::json!({ "outbounds": [
             { "type": "selector", "tag": "Proxy", "outbounds": ["X", "Y"], "default": "X" },
             { "type": "vless", "tag": "X", "server": "a.example", "server_port": 443, "uuid": "99999999-9999-9999-9999-999999999999" }, // endpoint match for A's address/port with different UUID
-            server("Y", UUID_A, "a.example"), // exact identity for A
+            server("Y", UUID_A, "a.example"),
         ]});
-        let (mapped2, groups2) = fetched(&s, &body2);
+        let (mapped2, mut groups2) = fetched(&s, &body2);
+        let y = groups2[0]
+            .members
+            .iter_mut()
+            .find(|member| member.source_tag == "Y")
+            .unwrap();
+        y.profile_id = None;
+        y.identity = Some(identity_a);
         let next2 = apply_fetched(&next1, &s, &mapped2, &groups2);
         let g2 = provider_group(&next2, "s1", "Proxy");
 
@@ -1016,5 +1028,41 @@ mod tests {
             y_member.key, key_a,
             "Y (exact identity for A) must claim A's key in Tier 3 before Tier 4 endpoint match"
         );
+    }
+
+    #[test]
+    fn withdrawn_selection_is_not_reassigned_to_a_new_member() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let body1 = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+        ]});
+        let (mapped1, groups1) = fetched(&s, &body1);
+        let mut next1 = apply_fetched(&state, &s, &mapped1, &groups1);
+        let group = next1
+            .proxy_groups
+            .iter_mut()
+            .find(|group| group.id == provider_group_id("s1", "Proxy"))
+            .unwrap();
+        let key_a = member_by_tag(group, "A").key.clone();
+        let key_b = member_by_tag(group, "B").key.clone();
+        group.selected_member_key = Some(key_b.clone());
+
+        let body2 = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "C"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+            server("C", UUID_C, "c.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body2);
+        let next2 = apply_fetched(&next1, &s, &mapped2, &groups2);
+        let group = provider_group(&next2, "s1", "Proxy");
+
+        assert_eq!(member_by_tag(group, "A").key, key_a);
+        assert_ne!(member_by_tag(group, "C").key, key_b);
+        assert!(member_by_tag(group, "B").withdrawn);
+        assert_eq!(group.selected_member_key.as_deref(), Some(key_b.as_str()));
     }
 }

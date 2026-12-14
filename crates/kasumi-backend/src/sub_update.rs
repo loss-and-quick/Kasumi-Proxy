@@ -823,6 +823,26 @@ fn log_warnings(sub: &Subscription, warnings: &[SubWarning]) {
     }
 }
 
+fn with_reconciliation_warnings(
+    mut fresh_warnings: Vec<SubWarning>,
+    reconciliation_skipped_outbounds: u32,
+) -> Vec<SubWarning> {
+    if reconciliation_skipped_outbounds == 0 {
+        return fresh_warnings;
+    }
+    if let Some(SubWarning::SkippedOutbounds { count }) = fresh_warnings
+        .iter_mut()
+        .find(|warning| matches!(warning, SubWarning::SkippedOutbounds { .. }))
+    {
+        *count += reconciliation_skipped_outbounds;
+    } else {
+        fresh_warnings.push(SubWarning::SkippedOutbounds {
+            count: reconciliation_skipped_outbounds,
+        });
+    }
+    fresh_warnings
+}
+
 /// Whether `current` still describes the subscription whose fields the fetch used:
 /// the URL (and its fallback), the name filter, the fetch client/mode and the
 /// TLS/provider-config consent the mapping was computed with. A batch fetched from
@@ -935,33 +955,7 @@ async fn apply(
                     let first_import = o.imported && cur_sub.last_updated.is_empty();
                     let disposition = o.record.content_disposition.as_deref();
                     apply_auto(&mut updated, &o.record.meta, disposition, first_import);
-                    // Combine base outcome warnings with any pipeline-produced warnings
-                    // (such as group cap SkippedOutbounds) without double-counting.
-                    let mut combined_warnings = o.warnings.clone();
-                    for pipeline_w in &updated.warnings {
-                        match pipeline_w {
-                            SubWarning::SkippedOutbounds { count: p_count } => {
-                                let found = combined_warnings.iter_mut().find_map(|w| match w {
-                                    SubWarning::SkippedOutbounds { count } => Some(count),
-                                    _ => None,
-                                });
-                                match found {
-                                    Some(c) => {
-                                        if *c < *p_count {
-                                            *c = *p_count;
-                                        }
-                                    }
-                                    None => combined_warnings.push(pipeline_w.clone()),
-                                }
-                            }
-                            other => {
-                                if !combined_warnings.contains(other) {
-                                    combined_warnings.push(other.clone());
-                                }
-                            }
-                        }
-                    }
-                    updated.warnings = combined_warnings;
+                    updated.warnings = o.warnings.clone();
                     updated.body_encrypted = o.record.encrypted;
                     let now = now_iso();
                     let offers = offer_changes(
@@ -993,7 +987,14 @@ async fn apply(
         let Some(out) = out.ok() else {
             return Ok(None);
         };
+        let reconciliation_skipped_outbounds = out.reconciliation_skipped_outbounds;
         let mut next = out.state;
+        if let Some(o) = outcome_ref
+            && let Some(updated) = next.subscriptions.iter_mut().find(|x| x.id == sub.id)
+        {
+            updated.warnings =
+                with_reconciliation_warnings(o.warnings.clone(), reconciliation_skipped_outbounds);
+        }
         let refreshed = out.refreshed_ids;
         // Same write tail as the intent path: run the write-side chain (invariants) then
         // persist at the revision read above, so a concurrent generation is
@@ -1584,6 +1585,32 @@ mod tests {
             prev_profile: None,
             next_profile: None,
             ..Default::default()
+        }
+    }
+
+    fn imported_group(source_tag: &str) -> kasumi_core::singbox_import::ImportedProxyGroup {
+        kasumi_core::singbox_import::ImportedProxyGroup {
+            source_tag: source_tag.into(),
+            name: source_tag.into(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            members: vec![],
+            default_source_tag: None,
+            probe_url: None,
+            probe_interval_secs: None,
+        }
+    }
+
+    fn outcome(
+        warnings: Vec<SubWarning>,
+        provider_groups: Vec<kasumi_core::singbox_import::ImportedProxyGroup>,
+    ) -> Outcome {
+        Outcome {
+            record: StoredSubMeta::default(),
+            previous: None,
+            routing: vec![],
+            warnings,
+            imported: false,
+            provider_groups,
         }
     }
 
@@ -4140,6 +4167,112 @@ mod tests {
             persisted.proxy_groups.len(),
             committed.state.proxy_groups.len()
         );
+    }
+
+    #[tokio::test]
+    async fn backend_persists_fresh_parse_and_group_cap_warnings_without_stale_count() {
+        use kasumi_core::proxy_group::{
+            MAX_PROXY_GROUPS, ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let (p, _d) = TestPlatform::new();
+        let stored = sub("s1", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        state.subscriptions[0].warnings = vec![SubWarning::SkippedOutbounds { count: 9 }];
+        state.proxy_groups = (0..MAX_PROXY_GROUPS)
+            .map(|i| ProxyGroup {
+                id: format!("pg-{i}"),
+                name: format!("Group {i}"),
+                engine: kasumi_core::enums::CoreEngine::SingBox,
+                origin: ProxyGroupOrigin::User,
+                mode: ProxyGroupMode::Manual,
+                membership: ProxyGroupMembership::Explicit,
+                members: vec![],
+                selected_member_key: None,
+                probe_url: None,
+                probe_interval_secs: None,
+            })
+            .collect();
+        seed_app_state(&p, &state).await.unwrap();
+
+        let next = apply(
+            &p,
+            &RecordingLifecycle::new(),
+            &StateWriteLock::new(),
+            &stored,
+            map_fetched_subscription_profiles(
+                &[sample_vless()],
+                &stored,
+                &profile_filter_regex(""),
+            ),
+            Some(outcome(
+                vec![SubWarning::SkippedOutbounds { count: 1 }],
+                vec![imported_group("Provider")],
+            )),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds")
+        .committed
+        .state;
+
+        assert_eq!(
+            next.subscriptions[0].warnings,
+            vec![SubWarning::SkippedOutbounds { count: 2 }]
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_does_not_count_intentional_provider_group_removal_as_a_cap_warning() {
+        use kasumi_core::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+
+        let (p, _d) = TestPlatform::new();
+        let stored = sub("s1", "u");
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        state.subscriptions[0].warnings = vec![SubWarning::SkippedOutbounds { count: 9 }];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "provider".into(),
+            name: "Provider".into(),
+            engine: kasumi_core::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s1".into(),
+                source_tag: Some("Provider".into()),
+            },
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![],
+            selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        seed_app_state(&p, &state).await.unwrap();
+
+        let next = apply(
+            &p,
+            &RecordingLifecycle::new(),
+            &StateWriteLock::new(),
+            &stored,
+            map_fetched_subscription_profiles(
+                &[sample_vless()],
+                &stored,
+                &profile_filter_regex(""),
+            ),
+            Some(outcome(vec![], vec![])),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds")
+        .committed
+        .state;
+
+        assert!(next.subscriptions[0].warnings.is_empty());
+        assert!(next.proxy_groups.is_empty());
     }
 
     #[tokio::test]
