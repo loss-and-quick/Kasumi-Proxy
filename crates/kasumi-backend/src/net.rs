@@ -257,7 +257,10 @@ async fn fetch_once(
     }
     let mut res = req.send().await?;
     let status = res.status().as_u16();
-    if !res.status().is_success() {
+    // 206 is a partial body: this client never sends Range, so a 206 is a
+    // truncated response masquerading as success — accepting it could
+    // delete saved provider groups over a half-body. Non-success path.
+    if status == 206 || !res.status().is_success() {
         return Err(HttpStatusError(status).into());
     }
     let headers = res
