@@ -317,6 +317,10 @@ interface Store extends AppState {
   recentActivity: ActivityEvent[];
   recentProfileIds: string[]; // most-recently-activated first, for the tray quick-switch
   recentGroupIds: string[]; // proxy groups most recently made the active target, for the tray
+  /** Revision of the newest applied snapshot (#536 ordering counter): any
+   *  committed state change advances it, so it is the invalidation key for
+   *  domain answers computed against the persisted slice. */
+  stateRevision: number;
 
   hydrate: () => Promise<void>;
   refreshReadiness: () => void;
@@ -509,6 +513,10 @@ export const useAppStore = create<Store>((set, get) => {
   // re-read, a subscription apply that fetched before a newer edit committed)
   // therefore cannot overwrite newer state, whatever order replies land in.
   let appliedRevision: number | null = null;
+  // Live-switch supersession: only the newest switch request may publish its
+  // verification (status frame sync, success/mismatch toast). A sheet-local
+  // guard would reset on close/reopen; the store epoch survives both.
+  let switchEpoch = 0;
   const applyState = (snapshot: StateSnapshot): boolean => {
     if (appliedRevision !== null && snapshot.revision < appliedRevision) return false;
     appliedRevision = snapshot.revision;
@@ -535,6 +543,7 @@ export const useAppStore = create<Store>((set, get) => {
         activeTarget: next.activeTarget ?? null,
         proxyGroups: next.proxyGroups ?? [],
         version: next.version ?? __MODULE_VERSION__,
+        stateRevision: snapshot.revision,
         testResults,
       };
     });
@@ -921,6 +930,7 @@ export const useAppStore = create<Store>((set, get) => {
     recentActivity: [],
     recentProfileIds: [],
     recentGroupIds: [],
+    stateRevision: 0,
     caps: null,
     uploadRate: 0,
     downloadRate: 0,
@@ -1010,6 +1020,7 @@ export const useAppStore = create<Store>((set, get) => {
           hydrated: true,
           recentProfileIds: state.activeId ? [state.activeId] : [],
           recentGroupIds: state.activeTarget?.kind === "proxyGroup" ? [state.activeTarget.id] : [],
+          stateRevision: snapshot.revision,
           testResults: restoredTestResults,
         });
         refreshCoreResolutions(state.profiles);
@@ -1517,6 +1528,8 @@ export const useAppStore = create<Store>((set, get) => {
       return mutate({ kind: "reorderProxyGroups", from, to });
     },
     async switchProxyGroupMember(groupId, memberKey) {
+      const myEpoch = ++switchEpoch;
+      const superseded = () => myEpoch !== switchEpoch;
       let writeFailed = false;
       try {
         await mutate({ kind: "setProxyGroupMemberSelection", groupId, memberKey });
@@ -1525,6 +1538,7 @@ export const useAppStore = create<Store>((set, get) => {
         // the verification read below only settles what the core now proves.
         writeFailed = true;
       }
+      if (superseded()) return false;
       // Verify against a fresh status read, never the cached frame: a stale
       // cache could report the previous member after a switch that landed,
       // and a failed read must say verification is unavailable rather than
@@ -1533,13 +1547,14 @@ export const useAppStore = create<Store>((set, get) => {
       try {
         fresh = await bridge.status();
       } catch (e: unknown) {
-        if (!writeFailed) {
+        if (!writeFailed && !superseded()) {
           get().notify(
             translateCurrent("store.proxyGroupMember.unverified", { error: errorMessage(e) }),
           );
         }
         return false;
       }
+      if (superseded()) return false;
       syncService(fresh);
       const status = fresh.proxyGroups?.find((g) => g.groupId === groupId);
       if (!status || writeFailed) return false;
@@ -1621,14 +1636,24 @@ export const useAppStore = create<Store>((set, get) => {
       const after = get();
       if (!isServiceUp(after.service.state)) return;
       const running = after.service.runningId;
+      const runningTarget = after.service.runningTarget;
       // A profile the daemon cannot name (a core that outlived the process that
       // started it, with no selection to recover it from) cannot be checked against
       // the list: the removal's own deletions are the only evidence there is, and
       // leaving a deleted profile dialing is worse than stopping a core we can't
-      // attribute.
-      const lost = running
-        ? !after.profiles.some((p) => p.meta.id === running)
-        : [...had].some((id) => !after.profiles.some((p) => p.meta.id === id));
+      // attribute. A typed running root settles it directly instead: a running
+      // proxy group is lost only when the group itself is gone, never merely
+      // because its profiles changed under an unrelated removal. The
+      // deletion-evidence fallback stays for a genuinely unknown root (an
+      // older daemon frame, or a backend that knows no root while up).
+      const lost =
+        runningTarget?.kind === "proxyGroup"
+          ? !(after.proxyGroups ?? []).some((g) => g.id === runningTarget.id)
+          : runningTarget?.kind === "profile"
+            ? !after.profiles.some((p) => p.meta.id === runningTarget.id)
+            : running
+              ? !after.profiles.some((p) => p.meta.id === running)
+              : [...had].some((id) => !after.profiles.some((p) => p.meta.id === id));
       if (!lost) return;
       try {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedSubRemoved"));

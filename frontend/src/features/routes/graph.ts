@@ -7,7 +7,7 @@
 // ============================================================
 
 import dagre from "@dagrejs/dagre";
-import type { Route } from "../../generated/bindings";
+import type { Route, RouteTarget } from "../../generated/bindings";
 import {
   type CatchAllRules,
   catchAllBlockIndex,
@@ -21,7 +21,7 @@ import {
 export type GraphNode =
   | { id: string; kind: "route"; routeId: string }
   | { id: string; kind: "block"; blockId: string }
-  | { id: string; kind: "out"; tag: string };
+  | { id: string; kind: "out"; target: RouteTarget };
 
 export type GraphEdge = {
   id: string;
@@ -39,18 +39,38 @@ export type GraphEdge = {
 
 export const routeNodeId = (id: string) => `route:${id}`;
 export const blockNodeId = (id: string) => `block:${id}`;
-export const outNodeId = (tag: string) => `out:${tag}`;
+/** Outbound node identity is the typed target (kind + id), so a profile
+ *  literally named `group:foo` and proxy group `foo` never collapse into one
+ *  node even though their legacy tags coincide. */
+export const outNodeId = (target: RouteTarget) =>
+  `out:${target.kind}:${target.kind === "profile" || target.kind === "proxyGroup" ? target.id : ""}`;
+
+/** Decode a legacy outbound tag the way the backend resolves it (a stored
+ *  profile id wins over the reserved group encoding), for destinations with
+ *  no typed target. Typed targets always win upstream of this. */
+function legacyTarget(tag: string, profileIds: ReadonlySet<string>): RouteTarget {
+  const trimmed = tag.trim();
+  if (trimmed === "direct") return { kind: "direct" };
+  if (trimmed === "block") return { kind: "block" };
+  if (trimmed === "" || trimmed === PROXY_OUTBOUND || trimmed === "active")
+    return { kind: "active" };
+  if (profileIds.has(trimmed)) return { kind: "profile", id: trimmed };
+  if (trimmed.startsWith("group:") && trimmed.length > "group:".length)
+    return { kind: "proxyGroup", id: trimmed.slice("group:".length) };
+  return { kind: "profile", id: trimmed };
+}
 
 export function buildRouteGraph(
   routes: Route[],
   blocks: RuleBlock[],
   catchAll: CatchAllRules,
+  profileIds: ReadonlySet<string> = new Set(),
 ): { nodes: GraphNode[]; edges: GraphEdge[] } {
   const nodes = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
-  const addOut = (tag: string) => {
-    const id = outNodeId(tag || PROXY_OUTBOUND);
-    if (!nodes.has(id)) nodes.set(id, { id, kind: "out", tag: tag || PROXY_OUTBOUND });
+  const addOut = (target: RouteTarget) => {
+    const id = outNodeId(target);
+    if (!nodes.has(id)) nodes.set(id, { id, kind: "out", target });
     return id;
   };
 
@@ -76,22 +96,26 @@ export function buildRouteGraph(
     edges.push({
       id: `${route.id}:final`,
       source: prev,
-      target: addOut(routeFinal(route)),
+      target: addOut(route.finalTarget ?? legacyTarget(routeFinal(route), profileIds)),
       routeId: route.id,
       faint: deadFrom >= 0,
     });
   }
 
-  // Each block's rule outbounds, once per block and outbound.
+  // Each block's rule outbounds, once per block and typed destination.
   for (const node of [...nodes.values()]) {
     if (node.kind !== "block") continue;
     const block = blocks.find((b) => b.id === node.blockId);
-    const tags = new Set(block?.rules.filter((r) => r.enabled).map((r) => r.outboundTag));
-    for (const tag of tags) {
+    const targets = new Map<string, RouteTarget>();
+    for (const rule of block?.rules.filter((r) => r.enabled) ?? []) {
+      const target = rule.target ?? legacyTarget(rule.outboundTag, profileIds);
+      targets.set(outNodeId(target), target);
+    }
+    for (const target of targets.values()) {
       edges.push({
-        id: `${node.id}->${tag}`,
+        id: `${node.id}->${outNodeId(target)}`,
         source: node.id,
-        target: addOut(tag),
+        target: addOut(target),
         ruleOut: true,
       });
     }

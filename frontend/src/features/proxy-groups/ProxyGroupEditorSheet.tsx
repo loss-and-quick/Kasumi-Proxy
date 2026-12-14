@@ -18,7 +18,7 @@ import { profileAddress, profilePort } from "../../lib/profile-utils";
 import { uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { ProfilePickerSheet } from "../profiles/ProfilePicker";
-import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
+import { draftResolutionKey, useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
 import { groupDraftSaveBlocker } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
@@ -99,11 +99,12 @@ export function ProxyGroupEditorSheet({
   // The snapshot identity is stable until a slice changes (see hooks.ts),
   // so the candidate rebuilds only when the draft or a slice actually did.
   const resolutionState = useMemo(() => candidateState(snapshot, draft), [snapshot, draft]);
+  const draftKey = useMemo(() => draftResolutionKey(draft), [draft]);
   const {
     resolved,
     error: resolveError,
     loading: resolving,
-  } = useResolvedProxyGroupMembers(resolutionState, draft.id);
+  } = useResolvedProxyGroupMembers(resolutionState, draft.id, draftKey);
 
   const set = (patch: Partial<ProxyGroup>) => setDraft((d) => ({ ...d, ...patch }));
 
@@ -189,20 +190,18 @@ export function ProxyGroupEditorSheet({
       ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
       : (resolved?.members ?? draft.members);
 
-  // A dynamic group saves the members it currently resolves to, so saving is
-  // blocked while that resolution is in flight, failed, or belongs to an
-  // older draft (rapid filter/source edits). A Manual selection the current
-  // list no longer contains blocks too — persisting it would dangle.
-  const isDynamic = membershipKind !== "explicit";
+  // Saving persists the members of the CURRENT domain resolution — for
+  // explicit lists too, whose drafted profile ids a subscription refresh may
+  // have re-created (identity re-signing is the domain's, via resolution).
+  // Saving is therefore blocked while that resolution is in flight, failed,
+  // or belongs to an older draft (rapid filter/source edits). A Manual
+  // selection the current list no longer contains blocks too.
   const selectedKey = draft.mode === "manual" ? draft.selectedMemberKey : null;
   const selectionStale =
-    selectedKey != null &&
-    (!isDynamic || resolved != null) &&
-    !shownMembers.some((m) => m.key === selectedKey);
+    selectedKey != null && resolved != null && !shownMembers.some((m) => m.key === selectedKey);
   const saveBlocker = groupDraftSaveBlocker({
     name: draft.name,
     filterValid,
-    dynamic: isDynamic,
     resolving,
     resolveFailed: resolveError != null,
     hasCurrentResolution: resolved != null,
@@ -219,10 +218,10 @@ export function ProxyGroupEditorSheet({
       selectedMemberKey: draft.mode === "manual" ? draft.selectedMemberKey : null,
       probeUrl: draft.mode === "autoLatency" ? draft.probeUrl || null : null,
       probeIntervalSecs: draft.mode === "autoLatency" ? draft.probeIntervalSecs || null : null,
-      // A dynamic group persists the members it currently resolves to: the
-      // stored list is what resigns member keys (and a Manual selection)
-      // across refreshes, exactly as the domain's own fixup maintains it.
-      members: isDynamic && resolved ? resolved.members : draft.members,
+      // The current resolution's members: profile ids re-signed by identity
+      // and dynamic keys resigned deterministically, exactly as the domain's
+      // own fixup maintains the stored list on write.
+      members: resolved ? resolved.members : draft.members,
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };

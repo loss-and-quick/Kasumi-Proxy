@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type {
-  AppState,
-  ProxyGroup,
-  ProxyGroupRuntimeStatus,
-  Route,
-  RuleBlock,
-} from "../../../lib/bridge";
+import type { ProxyGroup, ProxyGroupRuntimeStatus, Route, RuleBlock } from "../../../lib/bridge";
 import { resolutionFingerprint } from "../hooks";
 import {
   activeEngine,
@@ -152,29 +146,24 @@ describe("groupDraftSaveBlocker", () => {
   const base = {
     name: "Group",
     filterValid: true,
-    dynamic: false,
     resolving: false,
     resolveFailed: false,
-    hasCurrentResolution: false,
+    hasCurrentResolution: true,
     selectionStale: false,
   };
 
-  it("blocks dynamic saves until the current resolution lands", () => {
-    expect(groupDraftSaveBlocker({ ...base, dynamic: true, resolving: true })).toBe("resolution");
-    expect(groupDraftSaveBlocker({ ...base, dynamic: true, resolveFailed: true })).toBe(
-      "resolution",
-    );
-    expect(groupDraftSaveBlocker({ ...base, dynamic: true })).toBe("resolution");
-    expect(
-      groupDraftSaveBlocker({ ...base, dynamic: true, hasCurrentResolution: true }),
-    ).toBeNull();
+  it("blocks saves until the current resolution lands, explicit lists too", () => {
+    expect(groupDraftSaveBlocker({ ...base, resolving: true })).toBe("resolution");
+    expect(groupDraftSaveBlocker({ ...base, resolveFailed: true })).toBe("resolution");
+    expect(groupDraftSaveBlocker({ ...base, hasCurrentResolution: false })).toBe("resolution");
+    expect(groupDraftSaveBlocker(base)).toBeNull();
   });
 
   it("blocks a stale Manual selection, but not before a resolution exists", () => {
     expect(groupDraftSaveBlocker({ ...base, selectionStale: true })).toBe("selection");
-    expect(
-      groupDraftSaveBlocker({ ...base, dynamic: true, resolving: true, selectionStale: true }),
-    ).toBe("resolution");
+    expect(groupDraftSaveBlocker({ ...base, resolving: true, selectionStale: true })).toBe(
+      "resolution",
+    );
   });
 
   it("keeps name and filter gates first", () => {
@@ -230,61 +219,23 @@ describe("activeEngine", () => {
 });
 
 describe("resolutionFingerprint", () => {
-  const state = (patch: Partial<AppState> = {}): AppState =>
-    ({
-      profiles: [
-        {
-          protocol: "trojan",
-          meta: { id: "p-a", remarks: "A", groupId: "g-main" },
-          endpoint: { address: "a.example", port: 443 },
-          password: "pw",
-        },
-      ],
-      groups: [{ id: "g-main", name: "Main" }],
-      subscriptions: [],
-      ruleBlocks: [],
-      routes: [],
-      assetFiles: [],
-      settings: {} as AppState["settings"],
-      activeId: "p-a",
-      activeTarget: { kind: "profile", id: "p-a" },
-      proxyGroups: [
-        group({
-          membership: { kind: "folder", folderId: "g-main", filter: "A" },
-          members: [],
-        }),
-      ],
-      version: "1",
-      ...patch,
-    }) as AppState;
+  it("is keyed by the committed revision plus the caller's draft key only", () => {
+    expect(resolutionFingerprint(7, "pg1")).toBe("7:pg1:");
+    expect(resolutionFingerprint(7, "pg1", "draft-a")).toBe("7:pg1:draft-a");
+  });
 
-  it("is stable across unrelated state changes", () => {
-    const a = state();
-    expect(resolutionFingerprint({ ...a, activeId: null, activeTarget: null }, "pg1")).toBe(
-      resolutionFingerprint(a, "pg1"),
+  it("changes on any committed revision, including a same-endpoint credential or subscription-group change", () => {
+    // A subscription refresh that re-creates profile ids, rotates credentials, or
+    // moves the subscription to another folder all land as a new committed
+    // revision; the fingerprint must not survive any of them.
+    expect(resolutionFingerprint(8, "pg1", "draft-a")).not.toBe(
+      resolutionFingerprint(7, "pg1", "draft-a"),
     );
   });
 
-  it("changes when the membership source, filter or a profile's home changes", () => {
-    const a = state();
-    const fp = resolutionFingerprint(a, "pg1");
-    const g = a.proxyGroups?.[0];
-    if (!g) throw new Error("group missing");
-    const renamed = group({
-      ...g,
-      membership: { kind: "folder", folderId: "g-main", filter: "B" },
-    });
-    expect(resolutionFingerprint({ ...a, proxyGroups: [renamed] }, "pg1")).not.toBe(fp);
-    const moved = state({
-      profiles: [
-        {
-          protocol: "trojan",
-          meta: { id: "p-a", remarks: "A", groupId: "g-other" },
-          endpoint: { address: "a.example", port: 443 },
-          password: "pw",
-        },
-      ] as AppState["profiles"],
-    });
-    expect(resolutionFingerprint(moved, "pg1")).not.toBe(fp);
+  it("changes when the draft changes at the same revision", () => {
+    expect(resolutionFingerprint(7, "pg1", "draft-b")).not.toBe(
+      resolutionFingerprint(7, "pg1", "draft-a"),
+    );
   });
 });

@@ -7,6 +7,7 @@
 // impl never touches a screen.
 // ============================================================
 import type {
+  ActiveTarget,
   AdvancedSettings_Serialize as AdvancedSettings,
   AssetDraftInput,
   AssetDraftIssue,
@@ -24,11 +25,11 @@ import type {
   Profile,
   ProfileFieldIssue,
   Protocol,
-  ProxyGroupMember_Serialize as ProxyGroupMember,
   ProxyGroupRuntimeStatus,
   ReadinessReport,
   ResolvedIdentity,
   ResolvedImport_Serialize as ResolvedImport,
+  ResolvedProxyGroupMembers_Serialize,
   Route,
   RouteAssignment,
   RoutePackage_Serialize as RoutePackage,
@@ -95,15 +96,6 @@ export type {
   TlsCertInfo,
   TunnelSetting,
 } from "../generated/bindings";
-
-/** Membership resolution as the Rust/WASM domain resolved it: the members a
- *  group actually has, the profiles it had to leave out (with the domain's
- *  reason), and whether the deterministic member cap cut the list short. */
-export interface ResolvedProxyGroupMembers {
-  members: ProxyGroupMember[];
-  excluded: { profileId: string; reason: string }[];
-  truncated: boolean;
-}
 
 import type {
   AppState_Serialize,
@@ -296,7 +288,10 @@ export interface Bridge {
   // A proxy group's membership as Rust resolves it against `state` (explicit
   // members re-resolved by identity, dynamic sources filtered and capped):
   // the UI renders the answer instead of re-implementing resolution.
-  resolveProxyGroupMembers(state: AppState, groupId: string): Promise<ResolvedProxyGroupMembers>;
+  resolveProxyGroupMembers(
+    state: AppState,
+    groupId: string,
+  ): Promise<ResolvedProxyGroupMembers_Serialize>;
 
   // Every unresolved/invalid proxy-group reference in the state, as the
   // domain words it (missing groups, missing sources, cross-engine members).
@@ -365,6 +360,7 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     stateError: parseStateReadError(s.stateError),
     activeId: typeof s.activeId === "string" ? s.activeId : null,
     runningId: typeof s.runningId === "string" ? s.runningId : null,
+    runningTarget: parseRunningTarget(s),
     uploadBytes: typeof s.uploadBytes === "number" ? s.uploadBytes : 0,
     downloadBytes: typeof s.downloadBytes === "number" ? s.downloadBytes : 0,
     uptimeSec: typeof s.uptimeSec === "number" ? s.uptimeSec : 0,
@@ -375,6 +371,22 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     tetherOffloadBypass: s.tetherOffloadBypass === true,
     proxyGroups: parseProxyGroupRuntimeStatuses(s.proxyGroups),
   };
+}
+
+/** The typed running root off the wire. Absent (an older daemon) stays
+ *  `undefined` — unknown, conservatively distinct from an explicit `null`
+ *  (nothing runs, or the backend knows the root is unknown). */
+function parseRunningTarget(s: Record<string, unknown>): ActiveTarget | null | undefined {
+  if (!("runningTarget" in s)) return undefined;
+  const v = s.runningTarget;
+  if (v === null) return null;
+  if (v && typeof v === "object") {
+    const t = v as Record<string, unknown>;
+    if (t.kind === "profile" && typeof t.id === "string") return { kind: "profile", id: t.id };
+    if (t.kind === "proxyGroup" && typeof t.id === "string")
+      return { kind: "proxyGroup", id: t.id };
+  }
+  return undefined;
 }
 
 /** Parse the wire's materialized groups: desired beside proven-effective,

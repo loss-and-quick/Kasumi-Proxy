@@ -35,6 +35,24 @@ const PORT_LABEL = {
   force: "settings.portForce",
 } as const;
 
+/** Which readiness notice (if any) the header shows: the checking/failed
+ *  affordances belong to whatever target is saved — a profile or a proxy
+ *  group — while the core is down and no action is in flight. */
+export function readinessNoticeKind(args: {
+  activeId: string | null;
+  hasActiveGroup: boolean;
+  checking: boolean;
+  failed: boolean;
+  up: boolean;
+  busy: boolean;
+}): "checking" | "failed" | null {
+  if (args.up || args.busy) return null;
+  if (!args.activeId && !args.hasActiveGroup) return null;
+  if (args.checking) return "checking";
+  if (args.failed) return "failed";
+  return null;
+}
+
 export default function Overview({
   onNavigate,
   onOpenLogs,
@@ -118,6 +136,14 @@ export default function Overview({
         ? readinessReport.profileId == null || readinessReport.profileId === activeId
         : activeGroup != null && readinessReport.profileId == null),
   );
+  const readinessNotice = readinessNoticeKind({
+    activeId,
+    hasActiveGroup: activeGroup != null,
+    checking: readinessChecking,
+    failed: readinessFailed,
+    up: isServiceUp(service.state),
+    busy,
+  });
   const missingAssets =
     readinessReport?.issues.find((i) => i.kind === "missingGeoAssets")?.assets ?? [];
   const needsAssets = missingAssets.length > 0;
@@ -429,14 +455,14 @@ export default function Overview({
                 </span>
               </div>
             )}
-            {activeId && readinessChecking && !up && !busy && (
+            {readinessNotice === "checking" && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--muted)" }}>
                   {t("settings.updateChecking")}
                 </span>
               </div>
             )}
-            {activeId && readinessFailed && !up && !busy && (
+            {readinessNotice === "failed" && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, paddingBottom: 4 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--error)" }}>
                   {t("overview.failed")}

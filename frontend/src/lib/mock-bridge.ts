@@ -71,6 +71,7 @@ let serviceState: ServiceStatus = {
   state: "stopped",
   activeId: null,
   runningId: null,
+  runningTarget: null,
   uploadBytes: 0,
   downloadBytes: 0,
   uptimeSec: 0,
@@ -132,17 +133,28 @@ function cloneServiceStatus(): ServiceStatus {
   };
 }
 
-/** The groups a simulated core materializes: the active group root plus every
- *  group a route or rule targets, in state order. */
-function materializedGroupIds(s: AppState): string[] {
-  const ids = new Set<string>();
-  if (s.activeTarget?.kind === "proxyGroup") ids.add(s.activeTarget.id);
-  const addTarget = (target: { kind: string; id?: string } | null | undefined) => {
-    if (target?.kind === "proxyGroup" && target.id) ids.add(target.id);
-  };
-  for (const route of s.routes) addTarget(route.finalTarget);
-  for (const block of s.ruleBlocks) for (const rule of block.rules) addTarget(rule.target);
-  return (s.proxyGroups ?? []).filter((g) => ids.has(g.id)).map((g) => g.id);
+/** The groups a simulated core materializes: exactly the reachable set the
+ *  shared Rust routing plan compiles for the saved active root (root group
+ *  plus groups the selected route's rules reach) — never a scan of every
+ *  group a route merely mentions. On a plan error only the root group is
+ *  simulated, so a broken start still fails at selection verification. */
+async function materializedGroupIds(s: AppState): Promise<string[]> {
+  let ids: string[];
+  try {
+    ids = await wasm.materializedProxyGroups(s);
+  } catch {
+    ids = [];
+  }
+  const known = new Set((s.proxyGroups ?? []).map((g) => g.id));
+  const reachable = ids.filter((id) => known.has(id));
+  if (
+    reachable.length === 0 &&
+    s.activeTarget?.kind === "proxyGroup" &&
+    known.has(s.activeTarget.id)
+  ) {
+    return [s.activeTarget.id];
+  }
+  return reachable;
 }
 
 /** One simulated core-reported health verdict per resolved member. */
@@ -173,21 +185,20 @@ async function buildGroupRuntimeStatuses(
   liveSwitchGroupId?: string,
 ): Promise<ProxyGroupRuntimeStatus[]> {
   const out: ProxyGroupRuntimeStatus[] = [];
-  for (const groupId of materializedGroupIds(s)) {
+  for (const groupId of await materializedGroupIds(s)) {
     const group = (s.proxyGroups ?? []).find((g) => g.id === groupId) as ProxyGroup;
     const resolved = await wasm.resolveProxyGroupMembers(s, groupId).catch(() => null);
     const members = (resolved?.members ?? group.members) as ProxyGroupMember[];
     const prev = previous.find((g) => g.groupId === groupId);
     const firstKey = members[0]?.key ?? null;
-    const desired =
-      group.mode === "manual"
-        ? (group.selectedMemberKey ?? firstKey)
-        : (prev?.effectiveMemberKey ?? firstKey);
+    // Auto has no desired member — the core's effective choice is the only
+    // truth, and it is named only when a resolved member can be it.
+    const desired = group.mode === "manual" ? (group.selectedMemberKey ?? firstKey) : null;
     let effective = prev?.effectiveMemberKey ?? null;
     let effectiveKnown = prev?.effectiveKnown ?? false;
     let error: string | null = prev?.error ?? null;
     if (group.mode === "autoLatency") {
-      effective = members.find((m) => m.profileId != null)?.key ?? firstKey;
+      effective = members.find((m) => m.profileId != null && !m.withdrawn)?.key ?? null;
       effectiveKnown = effective != null;
       error = null;
     } else if (!prev) {
@@ -238,6 +249,7 @@ async function simStartGroup(groupId: string): Promise<ServiceStatus> {
     state: "connecting",
     activeId: null,
     runningId: null,
+    runningTarget: { kind: "proxyGroup", id: groupId },
     engine: group.engine,
     proxyGroups: [],
   };
@@ -245,7 +257,7 @@ async function simStartGroup(groupId: string): Promise<ServiceStatus> {
   const statuses = await buildGroupRuntimeStatuses(state, []);
   const mine = statuses.find((g) => g.groupId === groupId);
   if (group.mode === "manual" && mine && !mine.effectiveKnown) {
-    serviceState = { ...serviceState, state: "stopped", proxyGroups: [] };
+    serviceState = { ...serviceState, state: "stopped", runningTarget: null, proxyGroups: [] };
     throw new Error("selected proxy group member unavailable");
   }
   serviceState = {
@@ -298,6 +310,7 @@ async function simStart(
     state: "connecting",
     activeId: profileId,
     runningId: profileId,
+    runningTarget: { kind: "profile", id: profileId },
   };
   await new Promise((r) => setTimeout(r, 600));
   serviceState = {
@@ -329,6 +342,7 @@ async function simStop(): Promise<ServiceStatus> {
     state: "stopped",
     activeId: null,
     runningId: null,
+    runningTarget: null,
     pendingRestart: false,
     uploadBytes: 0,
     downloadBytes: 0,

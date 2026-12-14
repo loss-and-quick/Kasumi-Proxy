@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Btn, confirm, Field, Icon, RowToggle, Segmented, Sheet } from "../../components";
-import type { RoutingRule } from "../../generated/bindings";
+import type { RouteTarget, RoutingRule } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { getRuntimeBridgeMode } from "../../lib/ksu-webui";
 import { normalizeList, toText, uid } from "../../lib/utils";
@@ -36,7 +36,16 @@ export function makeDraft(
   return {
     remarks: rule?.remarks ?? "",
     enabled: rule?.enabled ?? true,
-    outboundTag: rule?.outboundTag ?? "proxy",
+    // The picker reads the legacy field, so a typed target is projected back
+    // into it here (the backend re-derives the stored projection on save).
+    outboundTag:
+      rule?.target?.kind === "profile"
+        ? rule.target.id
+        : rule?.target?.kind === "active"
+          ? "proxy"
+          : rule?.target?.kind === "direct" || rule?.target?.kind === "block"
+            ? rule.target.kind
+            : (rule?.outboundTag ?? "proxy"),
     // Only a rule saved before typed targets existed gets its group decoded
     // from the legacy tag — and only when no stored profile owns that exact
     // tag (the backend's precedence). An explicit typed target is never
@@ -58,6 +67,25 @@ export function makeDraft(
     packageText: toText(rule?.packageName ?? undefined),
     sourceIpText: toText(rule?.sourceIp ?? undefined),
   };
+}
+
+/**
+ * The destination a save writes, always explicit: every kind (including the
+ * proxy/direct/block builtins and a plain profile) is sent as the typed
+ * target, so switching a group destination to a profile replaces the target
+ * atomically in the same upsert instead of omitting it and merging over the
+ * old group target. The legacy tag rides empty; the backend projects it.
+ */
+export function ruleTargetForDraft(draft: {
+  targetGroupId: string | null;
+  outboundTag: string;
+}): RouteTarget {
+  if (draft.targetGroupId) return { kind: "proxyGroup", id: draft.targetGroupId };
+  const tag = draft.outboundTag.trim();
+  if (tag === "direct") return { kind: "direct" };
+  if (tag === "block") return { kind: "block" };
+  if (tag === "proxy" || tag === "active" || tag === "") return { kind: "active" };
+  return { kind: "profile", id: tag };
 }
 
 const BUILTIN_OUTBOUNDS = new Set(["proxy", "direct", "block"]);
@@ -143,12 +171,10 @@ export function RoutingRuleSheet({
       id: rule?.id ?? uid(),
       remarks: draft.remarks.trim() || t("routingSheet.defaultName"),
       enabled: draft.enabled,
-      // A typed group target carries no legacy tag of the UI's making: the
-      // empty string leaves the projection to the backend's target sync.
-      outboundTag: draft.targetGroupId ? "" : draft.outboundTag.trim() || "proxy",
-      ...(draft.targetGroupId
-        ? { target: { kind: "proxyGroup", id: draft.targetGroupId } as const }
-        : {}),
+      // The typed target is always explicit (see ruleTargetForDraft); the
+      // legacy tag rides empty and the backend projects it from the target.
+      outboundTag: "",
+      target: ruleTargetForDraft(draft),
       ...(domain ? { domain } : {}),
       ...(ip ? { ip } : {}),
       ...(draft.port.trim() ? { port: draft.port.trim() } : {}),

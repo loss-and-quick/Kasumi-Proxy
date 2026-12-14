@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RoutingRule } from "../../../generated/bindings";
-import { makeDraft } from "../RoutingRuleSheet";
+import { makeDraft, ruleTargetForDraft } from "../RoutingRuleSheet";
 
 const rule = (patch: Partial<RoutingRule>): RoutingRule =>
   ({
@@ -40,5 +40,39 @@ describe("makeDraft target preservation", () => {
     expect(
       makeDraft(rule({ outboundTag: "group:foo" }), new Set(["group:foo"])).targetGroupId,
     ).toBeNull();
+  });
+
+  it("projects a typed profile id back into the picker field", () => {
+    const draft = makeDraft(
+      rule({ outboundTag: "", target: { kind: "profile", id: "group:foo" } }),
+      new Set(["group:foo"]),
+    );
+    expect(draft.outboundTag).toBe("group:foo");
+    expect(draft.targetGroupId).toBeNull();
+  });
+});
+
+describe("ruleTargetForDraft", () => {
+  it("always writes an explicit typed target, replacing a group destination atomically", () => {
+    expect(ruleTargetForDraft({ targetGroupId: "foo", outboundTag: "group:foo" })).toEqual({
+      kind: "proxyGroup",
+      id: "foo",
+    });
+    // Switching the picker from the group to the profile literally named
+    // group:foo must write the profile target, never omit it (which would
+    // merge over the old group target in the store patch).
+    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "group:foo" })).toEqual({
+      kind: "profile",
+      id: "group:foo",
+    });
+    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "proxy" })).toEqual({
+      kind: "active",
+    });
+    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "direct" })).toEqual({
+      kind: "direct",
+    });
+    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "block" })).toEqual({
+      kind: "block",
+    });
   });
 });

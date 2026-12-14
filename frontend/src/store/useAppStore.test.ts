@@ -161,6 +161,8 @@ function makeState(overrides: Partial<AppState> = {}): AppState {
     assetFiles: overrides.assetFiles ?? [],
     settings: overrides.settings ?? DEFAULT_SETTINGS,
     activeId: overrides.activeId ?? null,
+    activeTarget: overrides.activeTarget ?? null,
+    proxyGroups: overrides.proxyGroups ?? [],
     version: overrides.version,
   };
 }
@@ -4131,5 +4133,121 @@ describe("proxy groups", () => {
     expect(landed).toBe(false);
     const msgs = useAppStore.getState().toasts.map((x) => x.msg);
     expect(msgs.some((m) => m.includes("Switched member"))).toBe(false);
+  });
+
+  it("a superseded switch publishes no frame and no toast", async () => {
+    seedGroup();
+    useAppStore.setState({
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+    });
+    const runtime = (effective: string) => ({
+      ...DEFAULT_STATUS,
+      state: "connected" as const,
+      proxyGroups: [
+        {
+          groupId: "pg1",
+          mode: "manual" as const,
+          desiredMemberKey: effective,
+          effectiveMemberKey: effective,
+          effectiveKnown: true,
+          error: null,
+          members: [],
+          healthError: null,
+          stale: false,
+        },
+      ],
+    });
+    // B's mutate hangs; C (started later) completes through the emulated
+    // backend and verifies against its own fresh read.
+    let resolveB: ((v: StateSnapshot) => void) | undefined;
+    bridge.mutate.mockImplementationOnce(
+      () =>
+        new Promise<StateSnapshot>((resolve) => {
+          resolveB = resolve;
+        }),
+    );
+    bridge.status.mockResolvedValue(runtime("k-a"));
+
+    const switchB = useAppStore.getState().switchProxyGroupMember("pg1", "k-b");
+    const landedC = await useAppStore.getState().switchProxyGroupMember("pg1", "k-a");
+    expect(landedC).toBe(true);
+
+    // B now completes and would read back a frame naming k-b. As a stale
+    // epoch it must neither sync that frame nor toast.
+    bridge.status.mockResolvedValue(runtime("k-b"));
+    resolveB?.(
+      snap(
+        await applyMutation(
+          makeState({
+            profiles: useAppStore.getState().profiles,
+            proxyGroups: [makeGroup({ selectedMemberKey: "k-b" })],
+            activeId: "p1",
+          }),
+          { kind: "setProxyGroupMemberSelection", groupId: "pg1", memberKey: "k-b" },
+        ),
+        mockRevision,
+      ),
+    );
+    expect(await switchB).toBe(false);
+    expect(useAppStore.getState().service.proxyGroups?.[0]?.effectiveMemberKey).toBe("k-a");
+    const msgs = useAppStore.getState().toasts.map((x) => x.msg);
+    expect(msgs.filter((m) => m.includes("Switched member"))).toHaveLength(1);
+  });
+
+  it("removeSub does not stop a running proxy group when an unrelated subscription goes", async () => {
+    const sub = makeSub({ id: "s1", remarks: "Sub", groupId: "gs" });
+    const p1 = makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } });
+    const p2 = makeVless({
+      meta: { id: "p2", groupId: "g-main" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [p1, p2],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [sub],
+      settings: DEFAULT_SETTINGS,
+      activeId: null,
+      activeTarget: { kind: "proxyGroup", id: "pg1" },
+      proxyGroups: [makeGroup()],
+      service: { ...DEFAULT_STATUS, state: "connected" },
+    });
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      runningId: null,
+      runningTarget: { kind: "proxyGroup", id: "pg1" },
+      proxyGroups: [],
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(useAppStore.getState().profiles.map((p) => p.meta.id)).toEqual(["p2"]);
+    expect(bridge.stop).not.toHaveBeenCalled();
+  });
+
+  it("removeSub keeps the conservative stop when the running root is genuinely unknown", async () => {
+    const sub = makeSub({ id: "s1", remarks: "Sub", groupId: "gs" });
+    const p1 = makeVless({ meta: { id: "p1", groupId: "gs", subId: "s1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      groups: [{ id: "g-main", name: "Main" }],
+      subscriptions: [sub],
+      settings: DEFAULT_SETTINGS,
+      activeId: "p1",
+      activeTarget: { kind: "profile", id: "p1" },
+      proxyGroups: [],
+      service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+    });
+    // No runningTarget on the frame (older daemon): the removal deleted the
+    // only profile that was there, so the conservative fallback stops the core.
+    bridge.status.mockResolvedValue({
+      ...DEFAULT_STATUS,
+      state: "connected",
+      runningId: null,
+    });
+
+    await useAppStore.getState().removeSub("s1");
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
   });
 });

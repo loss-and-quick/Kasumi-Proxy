@@ -39,7 +39,7 @@ import {
   routeColor,
   routeNodeId,
 } from "./graph";
-import { outboundParts, routeName, scopeSummary } from "./labels";
+import { routeName, routeTargetLabel, scopeSummary } from "./labels";
 
 type NodeData = {
   title: string;
@@ -103,6 +103,7 @@ export function RouteGraphSheet({
   const labels = useProfileLabels();
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
+  const profiles = useAppStore((s) => s.profiles);
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
   const notify = useAppStore((s) => s.notify);
@@ -112,13 +113,19 @@ export function RouteGraphSheet({
 
   const graph = useMemo(() => {
     const colorOf = (routeId: string) => routeColor(routes.findIndex((r) => r.id === routeId));
-    const graph = buildRouteGraph(routes, ruleBlocks, catchAllRules);
-    const proxyId = outNodeId(PROXY_OUTBOUND);
+    const graph = buildRouteGraph(
+      routes,
+      ruleBlocks,
+      catchAllRules,
+      new Set(profiles.map((p) => p.meta.id)),
+    );
+    const proxyId = outNodeId({ kind: "active" });
     const hasProxy = graph.nodes.some((n) => n.id === proxyId);
     if (activeId && activeId !== PROXY_OUTBOUND && hasProxy) {
-      const activeNodeId = outNodeId(activeId);
+      const activeTarget = { kind: "profile" as const, id: activeId };
+      const activeNodeId = outNodeId(activeTarget);
       if (!graph.nodes.some((n) => n.id === activeNodeId)) {
-        graph.nodes.push({ id: activeNodeId, kind: "out", tag: activeId });
+        graph.nodes.push({ id: activeNodeId, kind: "out", target: activeTarget });
       }
       graph.edges.push({
         id: "proxy-resolves",
@@ -176,14 +183,20 @@ export function RouteGraphSheet({
           kind: n.kind,
           vertical,
           icon:
-            n.tag === "block"
+            n.target.kind === "block"
               ? "block"
-              : n.tag === "direct"
+              : n.target.kind === "direct"
                 ? "near_me"
-                : n.tag.startsWith("group:")
+                : n.target.kind === "proxyGroup"
                   ? "hub"
                   : "shield_moon",
-          ...outboundParts(n.tag, t, labels, proxyGroups),
+          title: routeTargetLabel(n.target, t, labels, proxyGroups),
+          sub:
+            n.target.kind === "profile"
+              ? labels.get(n.target.id)?.detail.join(" · ") || undefined
+              : n.target.kind === "proxyGroup"
+                ? t("routes.out.proxyGroup")
+                : undefined,
           dim,
           hasSource: resolveEdge != null && n.id === resolveEdge.source,
         },
@@ -240,6 +253,7 @@ export function RouteGraphSheet({
     activeId,
     refs,
     proxyGroups,
+    profiles,
   ]);
 
   // The flow keeps its own copy (measured sizes, the selected link to delete);

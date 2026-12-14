@@ -1,17 +1,18 @@
 // ============================================================
 // hooks.ts
-// The persisted-state slice as one AppState for the domain queries the
-// editor needs (membership resolution), and the debounced resolution call.
-// The snapshot is memoized on its slices, and each resolution outcome is
-// tagged with the fingerprint of the state it belongs to: a status tick or
-// an unrelated slice change neither re-asks the domain nor paints a stale
-// answer over the current draft. Resolution itself is Rust/WASM's.
+// The persisted-state slice as one AppState for the domain queries, and the
+// debounced membership-resolution call. The snapshot is memoized on its
+// slices; resolution outcomes are tagged with the store's committed-state
+// revision (#536) plus the caller's draft key, so ANY committed change
+// (a credential rotation, a subscription moving profiles) invalidates the
+// previous answer, while status ticks and uncommitted renders do not.
+// Resolution itself is Rust/WASM's.
 // ============================================================
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AppState, ResolvedProxyGroupMembers } from "../../lib/bridge";
+import type { ResolvedProxyGroupMembers_Serialize } from "../../generated/bindings";
+import type { AppState } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
-import { profileAddress, profilePort } from "../../lib/profile-utils";
 import { useAppStore } from "../../store/useAppStore";
 
 /** The store's persisted slice as the AppState the domain queries take.
@@ -60,51 +61,45 @@ export function useAppStateSnapshot(): AppState {
   );
 }
 
-/** What a membership resolution can actually observe: the group's own
- *  definition (source, filter, engine, stored members) and the profile
- *  facts resolution reads (folder/subscription home, identity, chain hop).
- *  Two states with the same fingerprint resolve identically, so an outcome
- *  tagged with it is current exactly while the fingerprint matches. */
-export function resolutionFingerprint(state: AppState, groupId: string): string {
-  const group = (state.proxyGroups ?? []).find((g) => g.id === groupId);
+/** The invalidation key for a resolution: the committed-state revision
+ *  (any backend commit advances it, including ones this client did not
+ *  originate) plus the caller's own draft key for not-yet-committed state.
+ *  No second, hand-maintained model of the domain's observable fields. */
+export function resolutionFingerprint(
+  stateRevision: number,
+  groupId: string,
+  draftKey = "",
+): string {
+  return `${stateRevision}:${groupId}:${draftKey}`;
+}
+
+/** A stable key for an unsaved editor draft: the fields the draft itself
+ *  contributes to resolution (its definition and authored members). */
+export function draftResolutionKey(draft: {
+  engine: string;
+  mode: string;
+  membership: unknown;
+  members: readonly { key: string; profileId?: string | null; identity: unknown }[];
+}): string {
   return JSON.stringify([
-    groupId,
-    group?.engine ?? null,
-    group?.mode ?? null,
-    group?.origin ?? null,
-    group?.membership ?? null,
-    (group?.members ?? []).map((m) => [
-      m.key,
-      m.profileId ?? null,
-      m.identity,
-      m.withdrawn ?? false,
-    ]),
-    (state.groups ?? []).map((g) => g.id),
-    (state.subscriptions ?? []).map((s) => s.id),
-    (state.profiles ?? []).map((p) => [
-      p.meta.id,
-      p.meta.groupId,
-      p.meta.subId ?? null,
-      p.meta.remarks,
-      p.meta.via ?? null,
-      p.protocol,
-      profileAddress(p),
-      profilePort(p),
-    ]),
+    draft.engine,
+    draft.mode,
+    draft.membership,
+    draft.members.map((m) => [m.key, m.profileId ?? null, m.identity]),
   ]);
 }
 
 interface ResolutionOutcome {
   fingerprint: string;
-  resolved: ResolvedProxyGroupMembers | null;
+  resolved: ResolvedProxyGroupMembers_Serialize | null;
   error: string | null;
 }
 
 export interface ResolvedMembersState {
   /** The resolution for the current fingerprint; `null` while it is still
    *  in flight (or after it failed — see `error`). Never a stale answer
-   *  from an earlier state. */
-  resolved: ResolvedProxyGroupMembers | null;
+   *  from an earlier committed state. */
+  resolved: ResolvedProxyGroupMembers_Serialize | null;
   error: string | null;
   loading: boolean;
   fingerprint: string;
@@ -119,8 +114,10 @@ export interface ResolvedMembersState {
 export function useResolvedProxyGroupMembers(
   state: AppState,
   groupId: string,
+  draftKey = "",
 ): ResolvedMembersState {
-  const fingerprint = useMemo(() => resolutionFingerprint(state, groupId), [state, groupId]);
+  const stateRevision = useAppStore((s) => s.stateRevision);
+  const fingerprint = resolutionFingerprint(stateRevision, groupId, draftKey);
   const [outcome, setOutcome] = useState<ResolutionOutcome | null>(null);
   const requestSeq = useRef(0);
   useEffect(() => {

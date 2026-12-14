@@ -96,9 +96,9 @@ export type GroupDraftBlocker = "name" | "filter" | "selection" | "resolution";
 export function groupDraftSaveBlocker(args: {
   name: string;
   filterValid: boolean | null;
-  /** Folder/subscription membership saves the members it resolves to, so it
-   *  needs a current resolution; an explicit list is authored locally. */
-  dynamic: boolean;
+  /** Saving persists the members of the CURRENT domain resolution (profile
+   *  ids re-signed by identity), for explicit lists too: a draft's member
+   *  snapshots can be stale after a subscription refresh recreated ids. */
   resolving: boolean;
   resolveFailed: boolean;
   hasCurrentResolution: boolean;
@@ -106,7 +106,7 @@ export function groupDraftSaveBlocker(args: {
 }): GroupDraftBlocker | null {
   if (!args.name.trim()) return "name";
   if (args.filterValid === false) return "filter";
-  if (args.dynamic && (args.resolving || args.resolveFailed || !args.hasCurrentResolution)) {
+  if (args.resolving || args.resolveFailed || !args.hasCurrentResolution) {
     return "resolution";
   }
   if (args.selectionStale) return "selection";

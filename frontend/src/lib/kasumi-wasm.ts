@@ -288,6 +288,12 @@ export function validateProxyGroups(state: AppState): Promise<string[]> {
   return callWasm<string[]>({ op: "validateProxyGroups", state });
 }
 
+/** The groups the shared routing plan materializes for the state's saved
+ *  active root — reachable only, exactly as a launch would compile them. */
+export function materializedProxyGroups(state: AppState): Promise<string[]> {
+  return callWasm<string[]>({ op: "materializedProxyGroups", state });
+}
+
 export function checkSubscriptionUrlSecurity(url: string): Promise<SubscriptionUrlSecurity> {
   return callWasm<SubscriptionUrlSecurity>({ op: "checkSubscriptionUrlSecurity", url });
 }

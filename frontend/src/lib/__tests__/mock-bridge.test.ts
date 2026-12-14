@@ -2,7 +2,11 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { wasmPath } from "../../../scripts/build-wasm";
 import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
-import type { AppState_Serialize, Profile } from "../../generated/bindings";
+import type {
+  AppState_Serialize,
+  Profile,
+  ProxyGroupMember_Serialize,
+} from "../../generated/bindings";
 import { SCHEMA_VERSION } from "../../generated/defaults";
 import { AppStateSchema } from "../../generated/schemas";
 import {
@@ -1244,5 +1248,140 @@ describe("mockBridge proxy groups", () => {
         "pg-bad",
       ),
     ).rejects.toThrow("folder not found");
+  });
+
+  it("reports Auto groups with no desired member and only a resolved effective member", async () => {
+    const before = (await mockBridge.readState()).state;
+    const [pa] = before.profiles;
+    if (!pa) throw new Error("seed profiles missing");
+    const gone = {
+      key: "k-x",
+      profileId: null,
+      identity: { protocol: "custom" as const, address: "", port: null, remarks: "Gone" },
+      sourceTag: null,
+    };
+    const autoGroup = (id: string, members: ProxyGroupMember_Serialize[]) => ({
+      id,
+      name: id,
+      engine: "xray" as const,
+      origin: { kind: "user" as const },
+      mode: "autoLatency" as const,
+      membership: { kind: "explicit" as const },
+      members,
+      selectedMemberKey: null,
+      probeUrl: null,
+      probeIntervalSecs: null,
+    });
+    try {
+      // Only an unresolved member: no effective member may be invented.
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: autoGroup("pg-auto-empty", [gone]),
+      });
+      await mutateState({
+        kind: "setActiveTarget",
+        target: { kind: "proxyGroup", id: "pg-auto-empty" },
+      });
+      const emptyStart = await mockBridge.start(undefined);
+      expect(emptyStart.proxyGroups?.[0]).toMatchObject({
+        groupId: "pg-auto-empty",
+        mode: "autoLatency",
+        desiredMemberKey: null,
+        effectiveMemberKey: null,
+        effectiveKnown: false,
+      });
+      expect(emptyStart.runningTarget).toEqual({ kind: "proxyGroup", id: "pg-auto-empty" });
+
+      // An unavailable member first, a resolved one second: the effective
+      // member is the resolved one, still with no desire beside it.
+      await mockBridge.stop();
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: autoGroup("pg-auto", [
+          gone,
+          { key: "k-a", profileId: pa.meta.id, identity: identityOf(pa), sourceTag: null },
+        ]),
+      });
+      await mutateState({
+        kind: "setActiveTarget",
+        target: { kind: "proxyGroup", id: "pg-auto" },
+      });
+      const started = await mockBridge.start(undefined);
+      expect(started.proxyGroups?.[0]).toMatchObject({
+        desiredMemberKey: null,
+        effectiveMemberKey: "k-a",
+        effectiveKnown: true,
+      });
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("does not materialize a group only an inactive route names", async () => {
+    const before = (await mockBridge.readState()).state;
+    const [pa, pb] = before.profiles;
+    if (!pa || !pb) throw new Error("seed profiles missing");
+    try {
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: {
+          id: "pg-inactive",
+          name: "Inactive",
+          engine: "xray",
+          origin: { kind: "user" },
+          mode: "manual",
+          membership: { kind: "explicit" },
+          members: [
+            { key: "k-a", profileId: pa.meta.id, identity: identityOf(pa), sourceTag: null },
+          ],
+          selectedMemberKey: "k-a",
+          probeUrl: null,
+          probeIntervalSecs: null,
+        },
+      });
+      const defaultRoute = before.routes[0];
+      if (!defaultRoute) throw new Error("seed route missing");
+      await mutateState({
+        kind: "upsertRoute",
+        route: {
+          ...defaultRoute,
+          id: "r-inactive",
+          name: "Inactive",
+          enabled: true,
+          profiles: [pb.meta.id],
+          groups: [],
+          blocks: [],
+          finalOutbound: "",
+          finalTarget: { kind: "proxyGroup", id: "pg-inactive" },
+          sourceSubId: null,
+        },
+      });
+      await mutateState({
+        kind: "setActiveTarget",
+        target: { kind: "profile", id: pa.meta.id },
+      });
+      const started = await mockBridge.start(pa.meta.id);
+      expect(started.runningTarget).toEqual({ kind: "profile", id: pa.meta.id });
+      expect(started.proxyGroups?.map((g) => g.groupId)).not.toContain("pg-inactive");
+
+      // A live switch against a non-materialized group changes nothing in the
+      // running core's status.
+      await mutateState({
+        kind: "setProxyGroupMemberSelection",
+        groupId: "pg-inactive",
+        memberKey: "k-a",
+      });
+      expect((await mockBridge.status()).proxyGroups).toEqual([]);
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
   });
 });
