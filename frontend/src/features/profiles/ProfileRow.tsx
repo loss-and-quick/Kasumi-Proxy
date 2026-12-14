@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import { Card, EngineTag, Icon, Ping, ProtoTag, Speed, Spinner } from "../../components";
+import { Card, EmojiLead, EngineTag, Icon, Ping, ProtoTag, Speed, Spinner } from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { coreConflictText } from "../../lib/core-conflict";
@@ -128,7 +128,7 @@ export function ProfileRow({
                 color: active ? "var(--on-primary-container)" : "var(--on-surface)",
               }}
             >
-              {profile.meta.remarks}
+              <EmojiLead text={profile.meta.remarks} />
             </span>
             {active && (
               <Icon

@@ -9,7 +9,7 @@
 // ============================================================
 
 import { useEffect, useId, useMemo, useState } from "react";
-import { Btn, Field, Icon, Segmented, Select, Sheet } from "../../components";
+import { Btn, EmojiLead, Field, Icon, Segmented, Select, Sheet } from "../../components";
 import type { ProxyGroupMode } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { AppState, ProxyGroup } from "../../lib/bridge";
@@ -468,7 +468,8 @@ export function ProxyGroupEditorSheet({
         const profile = profiles.find((p) => p.meta.id === e.profileId);
         return (
           <div key={e.profileId} className="hint warn" style={{ marginTop: 4 }}>
-            <Icon name="warning" /> {profile?.meta.remarks ?? e.profileId} — {e.reason}
+            <Icon name="warning" />{" "}
+            <EmojiLead text={`${profile?.meta.remarks ?? e.profileId} — ${e.reason}`} />
           </div>
         );
       })}

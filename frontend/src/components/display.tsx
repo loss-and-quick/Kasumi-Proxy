@@ -113,7 +113,7 @@ export const Card = ({
 
 export const SectionLabel = ({ children, action }: { children: ReactNode; action?: ReactNode }) => (
   <div className="section-label">
-    <span>{children}</span>
+    <span>{typeof children === "string" ? <EmojiLead text={children} /> : children}</span>
     {action}
   </div>
 );
@@ -156,5 +156,47 @@ export function MiddleEllipsis({
       <span className="mid-head">{chars.slice(0, cut).join("")}</span>
       <span className="mid-tail">{chars.slice(cut).join("")}</span>
     </span>
+  );
+}
+
+type GraphemeSegmenter = {
+  segment(input: string): Iterable<{ segment: string }>;
+};
+type GraphemeSegmenterCtor = new (
+  locale: string | undefined,
+  options: { granularity: "grapheme" },
+) => GraphemeSegmenter;
+const graphemeSegmenter: GraphemeSegmenter | null = (() => {
+  const Ctor = (Intl as { Segmenter?: GraphemeSegmenterCtor }).Segmenter;
+  return Ctor ? new Ctor(undefined, { granularity: "grapheme" }) : null;
+})();
+
+const EMOJI_CHAR = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}]/u;
+
+/** Splits a leading emoji (a flag, a symbol) from the text after it, so it can
+ *  be aligned on the text's baseline instead of the emoji font's. */
+export function splitEmojiLead(text: string): [string, string] {
+  let lead = "";
+  if (graphemeSegmenter) {
+    const first = graphemeSegmenter.segment(text)[Symbol.iterator]().next().value;
+    lead = first?.segment ?? "";
+  } else {
+    const chars = Array.from(text);
+    lead = chars[0] ?? "";
+    const isRI = (c: string) => c >= "\u{1F1E6}" && c <= "\u{1F1FF}";
+    if (isRI(lead) && chars[1] && isRI(chars[1])) lead += chars[1];
+    else if (chars[1] === "\uFE0F") lead += chars[1];
+  }
+  return EMOJI_CHAR.test(lead) ? [lead, text.slice(lead.length)] : ["", text];
+}
+
+export function EmojiLead({ text }: { text: string }) {
+  const [lead, rest] = splitEmojiLead(text);
+  if (!lead) return <>{text}</>;
+  return (
+    <>
+      <span className="emoji-lead">{lead}</span>
+      {rest}
+    </>
   );
 }

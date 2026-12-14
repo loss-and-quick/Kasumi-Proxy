@@ -7,7 +7,7 @@
 // ============================================================
 
 import { useId } from "react";
-import { Btn, Icon, IconBtn, Ping } from "../../components";
+import { Btn, EmojiLead, Icon, IconBtn, Ping } from "../../components";
 import type { ProxyGroupRuntimeStatus } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { ProxyGroupMember } from "../../lib/bridge";
@@ -100,7 +100,7 @@ export function ProxyGroupMemberRow({
       )}
       <div className="lr-main">
         <div className="lr-title" dir="auto">
-          {title}
+          <EmojiLead text={title} />
           {marker}
         </div>
         <div className="lr-sub">
@@ -120,7 +120,7 @@ export function ProxyGroupMemberRow({
         )}
         {excludedReason && (
           <div className="lr-sub" style={{ color: "var(--warn)" }}>
-            {excludedReason}
+            <EmojiLead text={excludedReason} />
           </div>
         )}
         {mismatch && isDesired && runtime?.error && (
