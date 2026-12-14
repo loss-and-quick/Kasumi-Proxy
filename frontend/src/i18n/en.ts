@@ -780,6 +780,7 @@ const en = {
     "The selected member is not in the current member list — pick another member or adjust the filter",
   "store.proxyGroupMember.unverified": "Could not verify the switch with the running core: {error}",
   "routes.out.proxyGroup": "Proxy group",
+  "routes.out.proxyGroupDeleted": "Proxy group deleted",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "Not installed",
@@ -1473,6 +1474,8 @@ const en = {
   "profilePicker.title": "Choose a profile",
   "routingSheet.outboundDeletedHint":
     "The profile this rule pointed at was deleted, so its traffic goes through the proxy. Pick another one.",
+  "routingSheet.outboundGroupDeletedHint":
+    "The proxy group this rule pointed at was deleted, so the rule resolves nowhere until you pick another destination.",
   "routes.block.add": "Add block",
   "routes.block.insertHere": "Insert a block here",
   "routes.block.reorder": "Drag to reorder",

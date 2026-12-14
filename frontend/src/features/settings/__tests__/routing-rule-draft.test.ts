@@ -20,8 +20,17 @@ describe("makeDraft target preservation", () => {
       }),
       new Set(["group:foo"]),
     );
-    expect(draft.targetGroupId).toBeNull();
+    expect(draft.target).toEqual({ kind: "profile", id: "group:foo" });
     expect(draft.outboundTag).toBe("group:foo");
+  });
+
+  it("keeps an explicit typed profile target named active a profile, not the builtin", () => {
+    const draft = makeDraft(
+      rule({ outboundTag: "", target: { kind: "profile", id: "active" } }),
+      new Set(["active"]),
+    );
+    expect(draft.target).toEqual({ kind: "profile", id: "active" });
+    expect(ruleTargetForDraft(draft)).toEqual({ kind: "profile", id: "active" });
   });
 
   it("keeps an explicit typed group target a group even when a profile shares the legacy tag", () => {
@@ -32,14 +41,18 @@ describe("makeDraft target preservation", () => {
       }),
       new Set(["group:foo"]),
     );
-    expect(draft.targetGroupId).toBe("foo");
+    expect(draft.target).toEqual({ kind: "proxyGroup", id: "foo" });
   });
 
   it("decodes a legacy group tag only when no typed target exists and no profile owns the tag", () => {
-    expect(makeDraft(rule({ outboundTag: "group:foo" }), new Set()).targetGroupId).toBe("foo");
-    expect(
-      makeDraft(rule({ outboundTag: "group:foo" }), new Set(["group:foo"])).targetGroupId,
-    ).toBeNull();
+    expect(makeDraft(rule({ outboundTag: "group:foo" }), new Set()).target).toEqual({
+      kind: "proxyGroup",
+      id: "foo",
+    });
+    expect(makeDraft(rule({ outboundTag: "group:foo" }), new Set(["group:foo"])).target).toEqual({
+      kind: "profile",
+      id: "group:foo",
+    });
   });
 
   it("projects a typed profile id back into the picker field", () => {
@@ -48,31 +61,25 @@ describe("makeDraft target preservation", () => {
       new Set(["group:foo"]),
     );
     expect(draft.outboundTag).toBe("group:foo");
-    expect(draft.targetGroupId).toBeNull();
+    expect(draft.target).toEqual({ kind: "profile", id: "group:foo" });
   });
 });
 
 describe("ruleTargetForDraft", () => {
-  it("always writes an explicit typed target, replacing a group destination atomically", () => {
-    expect(ruleTargetForDraft({ targetGroupId: "foo", outboundTag: "group:foo" })).toEqual({
+  it("returns the draft's explicit typed target unchanged", () => {
+    expect(ruleTargetForDraft({ target: { kind: "proxyGroup", id: "foo" } })).toEqual({
       kind: "proxyGroup",
       id: "foo",
     });
     // Switching the picker from the group to the profile literally named
-    // group:foo must write the profile target, never omit it (which would
-    // merge over the old group target in the store patch).
-    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "group:foo" })).toEqual({
+    // group:foo writes the profile target, never an omission that would
+    // merge over the old group target in the store patch.
+    expect(ruleTargetForDraft({ target: { kind: "profile", id: "group:foo" } })).toEqual({
       kind: "profile",
       id: "group:foo",
     });
-    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "proxy" })).toEqual({
-      kind: "active",
-    });
-    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "direct" })).toEqual({
-      kind: "direct",
-    });
-    expect(ruleTargetForDraft({ targetGroupId: null, outboundTag: "block" })).toEqual({
-      kind: "block",
-    });
+    expect(ruleTargetForDraft({ target: { kind: "active" } })).toEqual({ kind: "active" });
+    expect(ruleTargetForDraft({ target: { kind: "direct" } })).toEqual({ kind: "direct" });
+    expect(ruleTargetForDraft({ target: { kind: "block" } })).toEqual({ kind: "block" });
   });
 });

@@ -51,7 +51,7 @@ export function outboundParts(
     const group = proxyGroups?.find((g) => g.id === groupId);
     return group
       ? { title: group.name, sub: t("routes.out.proxyGroup") }
-      : { title: t("routes.out.proxyGroup"), sub: t("profiles.label.deleted") };
+      : { title: t("routes.out.proxyGroup"), sub: t("routes.out.proxyGroupDeleted") };
   }
   return { title: t("routes.out.proxy"), sub: t("profiles.label.deleted") };
 }
@@ -67,7 +67,7 @@ export function outboundLabel(
   const groupId = tag.trim().startsWith("group:") ? tag.trim().slice("group:".length) : null;
   if (groupId) {
     const group = proxyGroups?.find((g) => g.id === groupId);
-    return group ? group.name : t("routes.out.deleted");
+    return group ? group.name : t("routes.out.proxyGroupDeleted");
   }
   const { title, sub } = outboundParts(tag, t, labels, proxyGroups);
   return sub ? t("routes.out.deleted") : title;
@@ -92,7 +92,7 @@ export function routeTargetLabel(
       return t("routes.out.block");
     case "proxyGroup": {
       const group = proxyGroups?.find((g) => g.id === target.id);
-      return group ? group.name : t("routes.out.deleted");
+      return group ? group.name : t("routes.out.proxyGroupDeleted");
     }
     case "profile": {
       const label = labels.get(target.id);

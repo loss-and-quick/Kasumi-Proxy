@@ -15,9 +15,10 @@ type Draft = {
   remarks: string;
   enabled: boolean;
   outboundTag: string;
-  /** Typed proxy-group destination; its legacy tag is the backend's to
-   *  project, so a group-bound rule saves an empty outboundTag. */
-  targetGroupId: string | null;
+  /** The destination KEPT AS ITS KIND: a profile literally named `active` or
+   *  `group:foo` must never be reconstructed from the legacy string field,
+   *  where its kind would be lost. The backend projects the legacy tag. */
+  target: RouteTarget;
   domainText: string;
   ipText: string;
   port: string;
@@ -28,36 +29,40 @@ type Draft = {
   sourceIpText: string;
 };
 
+/** Decode a legacy outbound tag the way the backend resolves it (a stored
+ *  profile id wins over the reserved group encoding), for rules saved before
+ *  typed targets existed. An explicit typed target is never reinterpreted. */
+function legacyDraftTarget(tag: string, profileIds: ReadonlySet<string>): RouteTarget {
+  const trimmed = tag.trim();
+  if (trimmed === "direct") return { kind: "direct" };
+  if (trimmed === "block") return { kind: "block" };
+  if (trimmed === "" || trimmed === "proxy" || trimmed === "active") return { kind: "active" };
+  if (profileIds.has(trimmed)) return { kind: "profile", id: trimmed };
+  const groupId = proxyGroupIdFromTag(trimmed);
+  return groupId ? { kind: "proxyGroup", id: groupId } : { kind: "profile", id: trimmed };
+}
+
 /** The sheet's draft for a rule. Exported for the target-preservation tests. */
 export function makeDraft(
   rule?: RoutingRule | null,
   profileIds: ReadonlySet<string> = new Set(),
 ): Draft {
+  const target = rule?.target ?? legacyDraftTarget(rule?.outboundTag ?? "proxy", profileIds);
   return {
     remarks: rule?.remarks ?? "",
     enabled: rule?.enabled ?? true,
-    // The picker reads the legacy field, so a typed target is projected back
-    // into it here (the backend re-derives the stored projection on save).
+    // The picker reads the legacy field; a group target keeps the stored
+    // projection there (unused by its picker), everything else projects from
+    // the typed kind — never the other way round.
     outboundTag:
-      rule?.target?.kind === "profile"
-        ? rule.target.id
-        : rule?.target?.kind === "active"
+      target.kind === "profile"
+        ? target.id
+        : target.kind === "active"
           ? "proxy"
-          : rule?.target?.kind === "direct" || rule?.target?.kind === "block"
-            ? rule.target.kind
-            : (rule?.outboundTag ?? "proxy"),
-    // Only a rule saved before typed targets existed gets its group decoded
-    // from the legacy tag — and only when no stored profile owns that exact
-    // tag (the backend's precedence). An explicit typed target is never
-    // reinterpreted: a remarks-only edit must not retarget the rule.
-    targetGroupId:
-      rule?.target != null
-        ? rule.target.kind === "proxyGroup"
-          ? rule.target.id
-          : null
-        : rule && !profileIds.has(rule.outboundTag)
-          ? proxyGroupIdFromTag(rule.outboundTag)
-          : null,
+          : target.kind === "direct" || target.kind === "block"
+            ? target.kind
+            : (rule?.outboundTag ?? ""),
+    target,
     domainText: toText(rule?.domain ?? undefined),
     ipText: toText(rule?.ip ?? undefined),
     port: rule?.port ?? "",
@@ -76,19 +81,9 @@ export function makeDraft(
  * atomically in the same upsert instead of omitting it and merging over the
  * old group target. The legacy tag rides empty; the backend projects it.
  */
-export function ruleTargetForDraft(draft: {
-  targetGroupId: string | null;
-  outboundTag: string;
-}): RouteTarget {
-  if (draft.targetGroupId) return { kind: "proxyGroup", id: draft.targetGroupId };
-  const tag = draft.outboundTag.trim();
-  if (tag === "direct") return { kind: "direct" };
-  if (tag === "block") return { kind: "block" };
-  if (tag === "proxy" || tag === "active" || tag === "") return { kind: "active" };
-  return { kind: "profile", id: tag };
+export function ruleTargetForDraft(draft: { target: RouteTarget }): RouteTarget {
+  return draft.target;
 }
-
-const BUILTIN_OUTBOUNDS = new Set(["proxy", "direct", "block"]);
 
 export function RoutingRuleSheet({
   open,
@@ -117,15 +112,18 @@ export function RoutingRuleSheet({
   const serviceEngine = useAppStore((s) => s.service.engine);
   const labels = useProfileLabels();
   const targetFallback = useTargetFallbackText()(draft.outboundTag);
-  // Built-in outbounds are one tap; a specific profile is picked from its own list.
-  const outboundKind = draft.targetGroupId
-    ? "proxyGroup"
-    : BUILTIN_OUTBOUNDS.has(draft.outboundTag)
-      ? (draft.outboundTag as "proxy" | "direct" | "block")
-      : "profile";
-  const targetGroup = draft.targetGroupId
-    ? proxyGroups.find((g) => g.id === draft.targetGroupId)
-    : undefined;
+  // The segment reads the typed kind directly — reconstructing it from the
+  // legacy string would lose a profile literally named `active`/`direct`.
+  const outboundKind =
+    draft.target.kind === "active"
+      ? "proxy"
+      : draft.target.kind === "direct"
+        ? "direct"
+        : draft.target.kind === "block"
+          ? "block"
+          : draft.target.kind;
+  const targetGroupId = draft.target.kind === "proxyGroup" ? draft.target.id : null;
+  const targetGroup = targetGroupId ? proxyGroups.find((g) => g.id === targetGroupId) : undefined;
   const activeEngine = resolveActiveEngine({
     activeId,
     activeTarget,
@@ -221,7 +219,16 @@ export function RoutingRuleSheet({
           } else if (kind === "proxyGroup") {
             setPickingGroup(true);
           } else {
-            setDraft((current) => ({ ...current, outboundTag: kind, targetGroupId: null }));
+            setDraft((current) => ({
+              ...current,
+              outboundTag: kind,
+              target:
+                kind === "direct"
+                  ? { kind: "direct" }
+                  : kind === "block"
+                    ? { kind: "block" }
+                    : { kind: "active" },
+            }));
           }
         }}
         options={[
@@ -278,7 +285,7 @@ export function RoutingRuleSheet({
                 dir="auto"
                 style={!targetGroup ? { color: "var(--warn)" } : undefined}
               >
-                {targetGroup?.name ?? t("routes.out.deleted")}
+                {targetGroup?.name ?? t("routes.out.proxyGroupDeleted")}
               </span>
               {targetGroup && (
                 <span className="picker-trigger-detail">
@@ -295,7 +302,7 @@ export function RoutingRuleSheet({
           </button>
           {!targetGroup ? (
             <div className="hint warn" style={{ marginTop: 6 }}>
-              {t("routingSheet.outboundDeletedHint")}
+              {t("routingSheet.outboundGroupDeletedHint")}
             </div>
           ) : groupEngineMismatch ? (
             <div className="hint warn" style={{ marginTop: 6 }}>
@@ -388,7 +395,11 @@ export function RoutingRuleSheet({
         <ProfilePickerSheet
           value={draft.outboundTag}
           onPick={(id) =>
-            setDraft((current) => ({ ...current, outboundTag: id, targetGroupId: null }))
+            setDraft((current) => ({
+              ...current,
+              outboundTag: id,
+              target: { kind: "profile", id },
+            }))
           }
           onClose={() => setPicking(false)}
         />
@@ -396,16 +407,11 @@ export function RoutingRuleSheet({
       {pickingGroup && (
         <TargetPickerSheet
           title={t("proxyGroups.title")}
-          value={
-            draft.targetGroupId
-              ? { kind: "proxyGroup", id: draft.targetGroupId }
-              : { kind: "active" }
-          }
+          value={draft.target.kind === "proxyGroup" ? draft.target : { kind: "active" }}
           includeBuiltins={false}
           includeProfiles={false}
           onPick={(target) => {
-            if (target.kind === "proxyGroup")
-              setDraft((current) => ({ ...current, targetGroupId: target.id }));
+            if (target.kind === "proxyGroup") setDraft((current) => ({ ...current, target }));
           }}
           onClose={() => setPickingGroup(false)}
         />

@@ -67,6 +67,13 @@ function mk<P extends Protocol>(
 
 /** Simulated state (in-memory, lost on reload) */
 let state: AppState = seedAppState();
+/** The state as launched: runtime statuses are built from the configuration
+ *  the simulated core actually started with, so a saved structural edit
+ *  (pending restart) cannot rewrite the running group's mode, members or
+ *  reachability before the restart — exactly like the real backend, which
+ *  reads them from its running snapshot. */
+let launchedSnapshot: AppState | null = null;
+
 let serviceState: ServiceStatus = {
   state: "stopped",
   activeId: null,
@@ -138,11 +145,14 @@ function cloneServiceStatus(): ServiceStatus {
  *  plus groups the selected route's rules reach) — never a scan of every
  *  group a route merely mentions. On a plan error only the root group is
  *  simulated, so a broken start still fails at selection verification. */
-async function materializedGroupIds(s: AppState): Promise<string[]> {
+async function materializedGroupIds(s: AppState, strict = false): Promise<string[]> {
   let ids: string[];
   try {
     ids = await wasm.materializedProxyGroups(s);
-  } catch {
+  } catch (e) {
+    // At startup a plan failure is the launch verdict (an unresolved member
+    // rejects the build); mid-run rebuilds keep the launched set instead.
+    if (strict) throw e;
     ids = [];
   }
   const known = new Set((s.proxyGroups ?? []).map((g) => g.id));
@@ -183,17 +193,23 @@ async function buildGroupRuntimeStatuses(
   s: AppState,
   previous: ProxyGroupRuntimeStatus[],
   liveSwitchGroupId?: string,
+  opts: { strictPlan?: boolean; desiredByGroup?: ReadonlyMap<string, string | null> } = {},
 ): Promise<ProxyGroupRuntimeStatus[]> {
   const out: ProxyGroupRuntimeStatus[] = [];
-  for (const groupId of await materializedGroupIds(s)) {
+  for (const groupId of await materializedGroupIds(s, opts.strictPlan ?? false)) {
     const group = (s.proxyGroups ?? []).find((g) => g.id === groupId) as ProxyGroup;
     const resolved = await wasm.resolveProxyGroupMembers(s, groupId).catch(() => null);
     const members = (resolved?.members ?? group.members) as ProxyGroupMember[];
     const prev = previous.find((g) => g.groupId === groupId);
     const firstKey = members[0]?.key ?? null;
     // Auto has no desired member — the core's effective choice is the only
-    // truth, and it is named only when a resolved member can be it.
-    const desired = group.mode === "manual" ? (group.selectedMemberKey ?? firstKey) : null;
+    // truth, and it is named only when a resolved member can be it. A live
+    // switch's desire comes from the just-committed state, while membership
+    // still resolves against the launched configuration.
+    const desired =
+      group.mode === "manual"
+        ? (opts.desiredByGroup?.get(groupId) ?? group.selectedMemberKey ?? firstKey)
+        : null;
     let effective = prev?.effectiveMemberKey ?? null;
     let effectiveKnown = prev?.effectiveKnown ?? false;
     let error: string | null = prev?.error ?? null;
@@ -254,12 +270,23 @@ async function simStartGroup(groupId: string): Promise<ServiceStatus> {
     proxyGroups: [],
   };
   await new Promise((r) => setTimeout(r, 600));
-  const statuses = await buildGroupRuntimeStatuses(state, []);
+  let statuses: ProxyGroupRuntimeStatus[];
+  try {
+    statuses = await buildGroupRuntimeStatuses(state, [], undefined, { strictPlan: true });
+  } catch (e) {
+    // A plan compilation failure (e.g. an unresolved member) is the launch
+    // verdict: settle stopped instead of falling back to a partial status.
+    launchedSnapshot = null;
+    serviceState = { ...serviceState, state: "stopped", runningTarget: null, proxyGroups: [] };
+    throw e;
+  }
   const mine = statuses.find((g) => g.groupId === groupId);
   if (group.mode === "manual" && mine && !mine.effectiveKnown) {
+    launchedSnapshot = null;
     serviceState = { ...serviceState, state: "stopped", runningTarget: null, proxyGroups: [] };
     throw new Error("selected proxy group member unavailable");
   }
+  launchedSnapshot = snapshot();
   serviceState = {
     ...serviceState,
     state: "connected",
@@ -313,6 +340,7 @@ async function simStart(
     runningTarget: { kind: "profile", id: profileId },
   };
   await new Promise((r) => setTimeout(r, 600));
+  launchedSnapshot = snapshot();
   serviceState = {
     ...serviceState,
     state: "connected",
@@ -321,7 +349,7 @@ async function simStart(
     downloadBytes: Math.floor(Math.random() * 2000000),
     uptimeSec: 0,
     latencyMs: simPing(),
-    proxyGroups: await buildGroupRuntimeStatuses(state, []),
+    proxyGroups: await buildGroupRuntimeStatuses(launchedSnapshot, []),
   };
   uptimeTimer = setInterval(() => {
     serviceState.uptimeSec++;
@@ -333,6 +361,7 @@ async function simStart(
 
 /** Stop the simulated service. Runs inside the transition queue. */
 async function simStop(): Promise<ServiceStatus> {
+  launchedSnapshot = null;
   if (uptimeTimer) {
     clearInterval(uptimeTimer);
     uptimeTimer = null;
@@ -574,20 +603,27 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
         "setRouteFinalTarget",
       ].includes(requested.kind);
       if (up && requested.kind === "setProxyGroupMemberSelection") {
-        serviceState = {
-          ...serviceState,
-          proxyGroups: await buildGroupRuntimeStatuses(
-            state,
-            serviceState.proxyGroups ?? [],
-            requested.groupId,
-          ),
-        };
+        // Live switching applies to the launched configuration: membership
+        // resolves against what the core started with, and only the desire
+        // comes from the just-committed state. A group the launch did not
+        // materialize is untouched.
+        if (launchedSnapshot) {
+          serviceState = {
+            ...serviceState,
+            proxyGroups: await buildGroupRuntimeStatuses(
+              launchedSnapshot,
+              serviceState.proxyGroups ?? [],
+              requested.groupId,
+              {
+                desiredByGroup: new Map([[requested.groupId, requested.memberKey]]),
+              },
+            ),
+          };
+        }
       } else if (up && structural) {
-        serviceState = {
-          ...serviceState,
-          pendingRestart: true,
-          proxyGroups: await buildGroupRuntimeStatuses(state, serviceState.proxyGroups ?? []),
-        };
+        // Structural edits wait for restart: the running core keeps its
+        // launched mode, members and reachability until then.
+        serviceState = { ...serviceState, pendingRestart: true };
       }
       return snapshotReply();
     });

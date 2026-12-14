@@ -103,6 +103,7 @@ export function RouteGraphSheet({
   const labels = useProfileLabels();
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
   const profiles = useAppStore((s) => s.profiles);
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
@@ -122,15 +123,29 @@ export function RouteGraphSheet({
     const proxyId = outNodeId({ kind: "active" });
     const hasProxy = graph.nodes.some((n) => n.id === proxyId);
     if (activeId && activeId !== PROXY_OUTBOUND && hasProxy) {
-      const activeTarget = { kind: "profile" as const, id: activeId };
-      const activeNodeId = outNodeId(activeTarget);
+      const profileTarget = { kind: "profile" as const, id: activeId };
+      const activeNodeId = outNodeId(profileTarget);
       if (!graph.nodes.some((n) => n.id === activeNodeId)) {
-        graph.nodes.push({ id: activeNodeId, kind: "out", target: activeTarget });
+        graph.nodes.push({ id: activeNodeId, kind: "out", target: profileTarget });
       }
       graph.edges.push({
         id: "proxy-resolves",
         source: proxyId,
         target: activeNodeId,
+        resolve: true,
+      });
+    } else if (activeTarget?.kind === "proxyGroup" && hasProxy) {
+      // A group active root names no profile: the generic proxy outbound
+      // resolves to the group node instead.
+      const groupTarget = { kind: "proxyGroup" as const, id: activeTarget.id };
+      const groupNodeId = outNodeId(groupTarget);
+      if (!graph.nodes.some((n) => n.id === groupNodeId)) {
+        graph.nodes.push({ id: groupNodeId, kind: "out", target: groupTarget });
+      }
+      graph.edges.push({
+        id: "proxy-resolves-group",
+        source: proxyId,
+        target: groupNodeId,
         resolve: true,
       });
     }
@@ -251,6 +266,7 @@ export function RouteGraphSheet({
     t,
     formatters,
     activeId,
+    activeTarget,
     refs,
     proxyGroups,
     profiles,

@@ -19,7 +19,7 @@ import { uid } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { ProfilePickerSheet } from "../profiles/ProfilePicker";
 import { draftResolutionKey, useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { groupDraftSaveBlocker } from "./labels";
+import { groupDraftSaveBlocker, isPreservedSelection, membersForSave } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
 type MembershipKind = "explicit" | "folder" | "subscription";
@@ -197,8 +197,14 @@ export function ProxyGroupEditorSheet({
   // or belongs to an older draft (rapid filter/source edits). A Manual
   // selection the current list no longer contains blocks too.
   const selectedKey = draft.mode === "manual" ? draft.selectedMemberKey : null;
+  // A stored selection the domain itself keeps unresolved (its member left
+  // the source after a refresh) does not block unrelated edits; only a
+  // selection this draft stranded does.
   const selectionStale =
-    selectedKey != null && resolved != null && !shownMembers.some((m) => m.key === selectedKey);
+    selectedKey != null &&
+    resolved != null &&
+    !shownMembers.some((m) => m.key === selectedKey) &&
+    !isPreservedSelection(stored, draft);
   const saveBlocker = groupDraftSaveBlocker({
     name: draft.name,
     filterValid,
@@ -220,8 +226,9 @@ export function ProxyGroupEditorSheet({
       probeIntervalSecs: draft.mode === "autoLatency" ? draft.probeIntervalSecs || null : null,
       // The current resolution's members: profile ids re-signed by identity
       // and dynamic keys resigned deterministically, exactly as the domain's
-      // own fixup maintains the stored list on write.
-      members: resolved ? resolved.members : draft.members,
+      // own fixup maintains the stored list on write — unless the resolution
+      // is empty, which must not erase stored snapshots (see membersForSave).
+      members: membersForSave(resolved?.members ?? null, draft.members),
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };

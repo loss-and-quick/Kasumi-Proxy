@@ -844,6 +844,7 @@ const ru = {
   "store.proxyGroupMember.unverified":
     "Не удалось проверить переключение у работающего ядра: {error}",
   "routes.out.proxyGroup": "Прокси-группа",
+  "routes.out.proxyGroupDeleted": "Прокси-группа удалена",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "Не установлено",
@@ -1652,6 +1653,8 @@ const ru = {
   "profilePicker.title": "Выберите профиль",
   "routingSheet.outboundDeletedHint":
     "Профиль этого правила удалён, поэтому его трафик идёт через прокси. Выберите другой.",
+  "routingSheet.outboundGroupDeletedHint":
+    "Прокси-группа, на которую указывало правило, удалена: правило никуда не ведёт, пока не выбрано другое назначение.",
   "routes.block.add": "Добавить блок",
   "routes.block.insertHere": "Вставить блок сюда",
   "routes.block.reorder": "Перетащите, чтобы изменить порядок",

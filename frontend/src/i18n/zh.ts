@@ -727,6 +727,7 @@ const zh = {
   "proxyGroups.editor.selectionStale": "所选成员不在当前成员列表中——请选择其他成员或调整过滤器",
   "store.proxyGroupMember.unverified": "无法向运行中的内核确认切换结果：{error}",
   "routes.out.proxyGroup": "代理组",
+  "routes.out.proxyGroupDeleted": "代理组已删除",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "未安装",
@@ -1382,6 +1383,8 @@ const zh = {
   "profilePicker.title": "选择配置",
   "routingSheet.outboundDeletedHint": "此规则指向的配置已删除，其流量改走代理。请另选一个。",
   "routes.block.add": "添加规则块",
+  "routingSheet.outboundGroupDeletedHint":
+    "此规则指向的代理组已被删除，在你选择其他目标之前，该规则无处可去。",
   "routes.block.insertHere": "在此插入规则块",
   "routes.block.reorder": "拖动以排序",
   "routes.block.rules": plural("count", { other: "# 条规则" }),

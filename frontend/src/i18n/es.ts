@@ -782,6 +782,7 @@ const es = {
   "store.proxyGroupMember.unverified":
     "No se pudo verificar el cambio con el núcleo en ejecución: {error}",
   "routes.out.proxyGroup": "Grupo proxy",
+  "routes.out.proxyGroupDeleted": "Grupo proxy eliminado",
   // common
   "common.xrayCore": "Core de Xray",
   "common.notInstalled": "No instalado",
@@ -1497,6 +1498,8 @@ const es = {
   "profilePicker.title": "Elige un perfil",
   "routingSheet.outboundDeletedHint":
     "El perfil de esta regla se eliminó, así que su tráfico va por el proxy. Elige otro.",
+  "routingSheet.outboundGroupDeletedHint":
+    "El grupo proxy al que apuntaba esta regla fue eliminado, así que la regla no resuelve a nada hasta que elijas otro destino.",
   "routes.block.add": "Añadir bloque",
   "routes.block.insertHere": "Insertar un bloque aquí",
   "routes.block.reorder": "Arrastra para reordenar",

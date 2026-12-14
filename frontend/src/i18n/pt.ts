@@ -782,6 +782,7 @@ const pt = {
   "store.proxyGroupMember.unverified":
     "Não foi possível verificar a troca com o núcleo em execução: {error}",
   "routes.out.proxyGroup": "Grupo proxy",
+  "routes.out.proxyGroupDeleted": "Grupo proxy excluído",
   // common
   "common.xrayCore": "Núcleo Xray",
   "common.notInstalled": "Não instalado",
@@ -1490,6 +1491,8 @@ const pt = {
   "profilePicker.title": "Escolha um perfil",
   "routingSheet.outboundDeletedHint":
     "O perfil desta regra foi excluído, então o tráfego dela passa pelo proxy. Escolha outro.",
+  "routingSheet.outboundGroupDeletedHint":
+    "O grupo proxy para o qual esta regra apontava foi excluído, então a regra não resolve para nada até você escolher outro destino.",
   "routes.block.add": "Adicionar bloco",
   "routes.block.insertHere": "Inserir um bloco aqui",
   "routes.block.reorder": "Arraste para reordenar",

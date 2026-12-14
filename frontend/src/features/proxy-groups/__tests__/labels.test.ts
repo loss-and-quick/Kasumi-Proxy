@@ -6,6 +6,8 @@ import {
   desiredMemberKey,
   groupDraftSaveBlocker,
   groupEngineMismatch,
+  isPreservedSelection,
+  membersForSave,
   memberUnavailableReason,
   proxyGroupIdFromTag,
   proxyGroupReferences,
@@ -237,5 +239,32 @@ describe("resolutionFingerprint", () => {
     expect(resolutionFingerprint(7, "pg1", "draft-b")).not.toBe(
       resolutionFingerprint(7, "pg1", "draft-a"),
     );
+  });
+});
+
+describe("isPreservedSelection", () => {
+  const stored = group({ selectedMemberKey: "k-b" });
+
+  it("is true only for the untouched stored selection on an otherwise unchanged group", () => {
+    expect(isPreservedSelection(stored, { ...stored, name: "Renamed" })).toBe(true);
+    expect(isPreservedSelection(stored, { ...stored, selectedMemberKey: "k-a" })).toBe(false);
+    expect(
+      isPreservedSelection(stored, {
+        ...stored,
+        membership: { kind: "folder", folderId: "g-main", filter: null },
+      }),
+    ).toBe(false);
+    expect(isPreservedSelection(undefined, stored)).toBe(false);
+    expect(isPreservedSelection(stored, group({ mode: "autoLatency" }))).toBe(false);
+  });
+});
+
+describe("membersForSave", () => {
+  it("uses the current resolution, but never an empty one over stored snapshots", () => {
+    const resolved = [member("k-a", "p-new")];
+    const stored = [member("k-a", "p-old"), member("k-b", "p-b")];
+    expect(membersForSave(resolved, stored)).toEqual(resolved);
+    expect(membersForSave([], stored)).toEqual(stored);
+    expect(membersForSave(null, stored)).toEqual(stored);
   });
 });

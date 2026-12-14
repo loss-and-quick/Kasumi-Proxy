@@ -113,6 +113,34 @@ export function groupDraftSaveBlocker(args: {
   return null;
 }
 
+/** Whether the draft's Manual selection is the stored group's own selection,
+ *  untouched together with the group's engine/mode/membership. Such a
+ *  selection may legitimately be unresolved today (a subscription refresh
+ *  removed its member from the source): the domain keeps it visible rather
+ *  than forcing a re-pick before any unrelated edit (a rename) can save. */
+export function isPreservedSelection(stored: ProxyGroup | undefined, draft: ProxyGroup): boolean {
+  return (
+    stored != null &&
+    draft.mode === "manual" &&
+    stored.mode === "manual" &&
+    draft.selectedMemberKey != null &&
+    draft.selectedMemberKey === stored.selectedMemberKey &&
+    draft.engine === stored.engine &&
+    JSON.stringify(draft.membership) === JSON.stringify(stored.membership)
+  );
+}
+
+/** The members a save persists: the current resolution's re-signed list,
+ *  unless it is empty — an empty resolution (a subscription restored onto a
+ *  fresh install before its first fetch) must not erase the stored member
+ *  snapshots, which stay as visible unavailable entries. */
+export function membersForSave(
+  currentResolved: readonly ProxyGroupMember[] | null,
+  draftMembers: readonly ProxyGroupMember[],
+): ProxyGroupMember[] {
+  return currentResolved && currentResolved.length > 0 ? [...currentResolved] : [...draftMembers];
+}
+
 /** The engine that would run the saved active target right now: the active
  *  group's bound engine, else the active profile's resolved core, else the
  *  running core's engine. `null` when none is known. */

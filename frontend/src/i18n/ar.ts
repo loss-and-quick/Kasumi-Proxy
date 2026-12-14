@@ -862,6 +862,7 @@ const ar = {
     "العضو المحدد ليس في قائمة الأعضاء الحالية — اختر عضوًا آخر أو عدّل المرشح",
   "store.proxyGroupMember.unverified": "تعذّر التحقق من التبديل مع النواة العاملة: {error}",
   "routes.out.proxyGroup": "مجموعة بروكسي",
+  "routes.out.proxyGroupDeleted": "حُذفت مجموعة البروكسي",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "غير مثبَّت",
@@ -1746,6 +1747,8 @@ const ar = {
   "profilePicker.title": "اختر ملفًا",
   "routingSheet.outboundDeletedHint":
     "حُذف الملف الذي تشير إليه هذه القاعدة، لذا تمر حركتها عبر الوكيل. اختر ملفًا آخر.",
+  "routingSheet.outboundGroupDeletedHint":
+    "حُذفت مجموعة البروكسي التي أشارت إليها هذه القاعدة، لذا لا تؤول إلى أي مكان حتى تختار وجهة أخرى.",
   "routes.block.add": "إضافة كتلة",
   "routes.block.insertHere": "إدراج كتلة هنا",
   "routes.block.reorder": "اسحب لإعادة الترتيب",

@@ -45,7 +45,7 @@ describe("routeTargetLabel", () => {
     expect(routeTargetLabel({ kind: "active" }, t, labels, groups)).toBe("Proxy");
     expect(routeTargetLabel({ kind: "direct" }, t, labels, groups)).toBe("Direct");
     expect(routeTargetLabel({ kind: "proxyGroup", id: "gone" }, t, labels, groups)).toBe(
-      "Proxy (profile deleted)",
+      "Proxy group deleted",
     );
   });
 });

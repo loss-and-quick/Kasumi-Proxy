@@ -746,6 +746,7 @@ const hi = {
     "चुना गया सदस्य वर्तमान सदस्य-सूची में नहीं है — दूसरा सदस्य चुनें या फ़िल्टर बदलें",
   "store.proxyGroupMember.unverified": "चल रहे कोर से स्विच की पुष्टि नहीं हो सकी: {error}",
   "routes.out.proxyGroup": "प्रॉक्सी समूह",
+  "routes.out.proxyGroupDeleted": "प्रॉक्सी समूह हटाया गया",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "इंस्टॉल नहीं है",
@@ -1427,6 +1428,8 @@ const hi = {
   "profilePicker.title": "प्रोफ़ाइल चुनें",
   "routingSheet.outboundDeletedHint":
     "इस नियम की प्रोफ़ाइल हटा दी गई है, इसलिए इसका ट्रैफ़िक प्रॉक्सी से जाता है। कोई दूसरी चुनें।",
+  "routingSheet.outboundGroupDeletedHint":
+    "यह नियम जिस प्रॉक्सी समूह की ओर इंगित करता था वह हटा दिया गया है, इसलिए जब तक आप दूसरा गंतव्य न चुनें, यह कहीं नहीं जाता।",
   "routes.block.add": "ब्लॉक जोड़ें",
   "routes.block.insertHere": "यहाँ ब्लॉक डालें",
   "routes.block.reorder": "क्रम बदलने के लिए खींचें",

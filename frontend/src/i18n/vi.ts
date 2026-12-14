@@ -762,6 +762,7 @@ const vi = {
     "Thành viên đã chọn không có trong danh sách hiện tại — hãy chọn thành viên khác hoặc chỉnh bộ lọc",
   "store.proxyGroupMember.unverified": "Không xác minh được chuyển đổi với lõi đang chạy: {error}",
   "routes.out.proxyGroup": "Nhóm proxy",
+  "routes.out.proxyGroupDeleted": "Nhóm proxy đã bị xóa",
   // common
   "common.xrayCore": "Xray core",
   "common.notInstalled": "Chưa cài đặt",
@@ -1443,6 +1444,8 @@ const vi = {
   "profilePicker.title": "Chọn hồ sơ",
   "routingSheet.outboundDeletedHint":
     "Hồ sơ của quy tắc này đã bị xóa nên lưu lượng của nó đi qua proxy. Hãy chọn hồ sơ khác.",
+  "routingSheet.outboundGroupDeletedHint":
+    "Nhóm proxy mà quy tắc này trỏ tới đã bị xóa, nên quy tắc không đi tới đâu cho đến khi bạn chọn đích khác.",
   "routes.block.add": "Thêm khối",
   "routes.block.insertHere": "Chèn khối vào đây",
   "routes.block.reorder": "Kéo để sắp xếp",
