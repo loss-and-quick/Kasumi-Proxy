@@ -56,6 +56,10 @@ pub struct IngestInput<'a> {
 pub struct Ingested {
     /// Not yet stamped with the subscription and group.
     pub profiles: Vec<Profile>,
+    /// Provider proxy groups the body offered (sing-box only; empty for
+    /// other payloads). The apply pipeline reconciles the subscription's
+    /// owned groups from these in the same transaction as the profiles.
+    pub provider_groups: Vec<crate::singbox_import::ImportedProxyGroup>,
     pub meta: MetaMap,
     pub routing: Vec<RoutingAction>,
     pub encrypted: bool,
@@ -231,6 +235,7 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
     let encrypted = decrypted || stored_encrypted;
     let mut warnings = map_warnings(&parsed.warnings);
 
+    let mut provider_groups = Vec::new();
     let profiles = match parsed.payload {
         Payload::Links(links) => {
             let mut seen = HashSet::new();
@@ -265,7 +270,12 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
             xray_configs(input, &parsed.meta, &a, kind, &mut warnings)?
         }
         Payload::SingBoxJson(v) => {
-            let SingboxImport { profiles, skipped } = import_singbox(&v);
+            let SingboxImport {
+                profiles,
+                groups,
+                skipped,
+            } = import_singbox(&v);
+            provider_groups = groups;
             if skipped > 0 {
                 warnings.push(SubWarning::SkippedOutbounds { count: skipped });
             }
@@ -278,6 +288,7 @@ fn ingest_body(input: &IngestInput) -> Result<Ingested, IngestError> {
 
     Ok(Ingested {
         profiles,
+        provider_groups,
         meta: parsed.meta,
         routing: parsed.routing,
         encrypted,
@@ -452,6 +463,7 @@ fn legacy_fallback(
     }
     Some(Ingested {
         profiles,
+        provider_groups: Vec::new(),
         meta,
         routing,
         encrypted,
@@ -671,8 +683,15 @@ pub(crate) mod tests {
         assert_eq!(ing.profiles.len(), 29);
         assert_eq!(count(&ing.profiles, "vless"), 25);
         assert_eq!(count(&ing.profiles, "hysteria2"), 4);
-        // Its selector, urltest group and `direct` are no reason to warn.
-        assert!(ing.warnings.is_empty(), "{:?}", ing.warnings);
+        // Its selector and urltest group import as provider groups; the
+        // selector's nested urltest member is the one skipped entry.
+        assert_eq!(ing.provider_groups.len(), 2);
+        assert_eq!(
+            ing.warnings,
+            [SubWarning::SkippedOutbounds { count: 1 }],
+            "{:?}",
+            ing.warnings
+        );
         assert_eq!(ing.meta.profile_title(), Some("Example VPN 🗽"));
     }
 
@@ -688,7 +707,15 @@ pub(crate) mod tests {
         let body = serde_json::to_vec(&body).unwrap();
         let ing = ingest(&input(URL, &[], &body)).unwrap();
         assert_eq!(ing.profiles.len(), 1);
-        assert_eq!(ing.warnings, [SubWarning::SkippedOutbounds { count: 1 }]);
+        // The unreadable `new` server, and the selector member naming it.
+        assert_eq!(ing.warnings, [SubWarning::SkippedOutbounds { count: 2 }]);
+        let [group] = ing.provider_groups.as_slice() else {
+            panic!("{:?}", ing.provider_groups);
+        };
+        assert_eq!(group.source_tag, "proxy");
+        assert_eq!(group.members.len(), 2);
+        assert!(group.members[0].profile_id.is_some());
+        assert!(group.members[1].profile_id.is_none());
     }
 
     fn encrypted(key_id: &str, plaintext: &[u8]) -> (Vec<(String, String)>, Vec<u8>) {

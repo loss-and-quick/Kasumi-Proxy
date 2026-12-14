@@ -29,6 +29,13 @@ pub struct SubApplyOptions<'a> {
     pub allow_provider_configs: bool,
     /// Deduplicate resulting profiles within `dedup_scope`.
     pub dedup_on_update: bool,
+    /// The provider proxy groups this fetch imported, when the caller
+    /// carries them. `Some` makes the fetch authoritative for this
+    /// subscription's owned groups (reconciled in the pipeline, before
+    /// dedup so dropped members repoint to survivors); `None` is a caller
+    /// with no group source, and existing provider-owned groups are left
+    /// as the profile repointing above leaves them.
+    pub provider_groups: Option<&'a [crate::singbox_import::ImportedProxyGroup]>,
 }
 
 /// Result of the pure apply pipeline.
@@ -152,6 +159,18 @@ where
         }
     }
 
+    // Provider-owned proxy groups reconcile in the same transaction as the
+    // profiles: a fetch that fails earlier never reaches here, and the
+    // caller commits profiles and groups together or not at all. This runs
+    // before dedup so a member dedup drops repoints to the survivor.
+    if let Some(provider_groups) = options.provider_groups {
+        crate::proxy_group::reconcile_subscription_proxy_groups(
+            &mut next,
+            &sub.id,
+            provider_groups,
+        );
+    }
+
     let changed_sub = next
         .subscriptions
         .iter()
@@ -244,6 +263,7 @@ mod tests {
                 withhold_unavailable: true,
                 allow_provider_configs: true,
                 dedup_on_update: false,
+                provider_groups: None,
             },
             |_next, _changed| {},
         )
@@ -294,6 +314,7 @@ mod tests {
                 withhold_unavailable: false,
                 allow_provider_configs: s.allow_provider_configs,
                 dedup_on_update: state.settings.dedup_on_update,
+                provider_groups: None,
             },
             |_next, _changed| {},
         )
@@ -324,5 +345,433 @@ mod tests {
             p("vless://11111111-1111-1111-1111-111111111111@e.example:443?security=tls#Node");
         let err = crate::sub_apply::map_subscription_profiles(&s, &[fresh]).unwrap_err();
         assert_eq!(err, "invalid profile filter");
+    }
+
+    // ---- provider-owned proxy groups through the shared pipeline ----
+
+    use crate::proxy_group::{
+        ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin, provider_group_id,
+    };
+
+    const UUID_A: &str = "11111111-1111-1111-1111-111111111111";
+    const UUID_B: &str = "22222222-2222-2222-2222-222222222222";
+    const UUID_C: &str = "33333333-3333-3333-3333-333333333333";
+
+    fn server(tag: &str, uuid: &str, host: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "vless", "tag": tag, "server": host, "server_port": 443,
+            "uuid": uuid,
+        })
+    }
+
+    /// One sing-box fetch: selector `Proxy` (default B) and urltest `Auto`.
+    fn singbox_body() -> serde_json::Value {
+        serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "B" },
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A", "C"],
+              "url": "https://probe.example/check", "interval": "2m" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+            server("C", UUID_C, "c.example"),
+            { "type": "direct", "tag": "direct" },
+        ]})
+    }
+
+    /// Import `body` and map it onto `s`, exactly as a fetch handler does.
+    fn fetched(
+        s: &Subscription,
+        body: &serde_json::Value,
+    ) -> (Vec<Profile>, Vec<crate::singbox_import::ImportedProxyGroup>) {
+        let imported = crate::singbox_import::import_singbox(body);
+        let mapped = crate::sub_apply::map_subscription_profiles(s, &imported.profiles).unwrap();
+        (mapped, imported.groups)
+    }
+
+    fn provider_group<'a>(
+        state: &'a AppState,
+        sub_id: &str,
+        tag: &str,
+    ) -> &'a crate::proxy_group::ProxyGroup {
+        state
+            .proxy_groups
+            .iter()
+            .find(|g| {
+                matches!(&g.origin, ProxyGroupOrigin::Subscription { sub_id: owner, source_tag } if owner == sub_id && source_tag.as_deref() == Some(tag))
+            })
+            .unwrap_or_else(|| panic!("provider group {tag} missing: {:?}", state.proxy_groups.iter().map(|g| &g.id).collect::<Vec<_>>()))
+    }
+
+    fn member_by_tag<'a>(
+        group: &'a crate::proxy_group::ProxyGroup,
+        tag: &str,
+    ) -> &'a crate::proxy_group::ProxyGroupMember {
+        group
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some(tag))
+            .unwrap_or_else(|| panic!("member {tag} missing in {:?}", group.members))
+    }
+
+    /// Apply with provider groups actually supplied (the helper above keeps
+    /// the options shape in one place; this is the real entry).
+    fn apply_fetched(
+        state: &AppState,
+        s: &Subscription,
+        mapped: &[Profile],
+        groups: &[crate::singbox_import::ImportedProxyGroup],
+    ) -> AppState {
+        run_subscription_apply_pipeline(
+            state,
+            &s.id,
+            mapped,
+            "2026-06-14T00:00:00Z",
+            SubApplyOptions {
+                dedup_scope: DedupScope::for_subscription_group(s.group_id.as_deref()),
+                unavailable_protocols: &[],
+                withhold_unavailable: false,
+                allow_provider_configs: s.allow_provider_configs,
+                dedup_on_update: state.settings.dedup_on_update,
+                provider_groups: Some(groups),
+            },
+            |_next, _changed| {},
+        )
+        .unwrap()
+        .state
+    }
+
+    #[test]
+    fn pipeline_imports_provider_selector_and_urltest_groups() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let next = apply_fetched(&state, &s, &mapped, &groups);
+
+        let manual = provider_group(&next, "s1", "Proxy");
+        assert_eq!(manual.id, provider_group_id("s1", "Proxy"));
+        assert_eq!(manual.engine, crate::enums::CoreEngine::SingBox);
+        assert_eq!(manual.mode, ProxyGroupMode::Manual);
+        assert_eq!(manual.membership, ProxyGroupMembership::Explicit);
+        let b = member_by_tag(manual, "B");
+        assert_eq!(manual.selected_member_key.as_deref(), Some(b.key.as_str()));
+        for tag in ["A", "B"] {
+            let member = member_by_tag(manual, tag);
+            let profile = member.resolved_profile(&next.profiles).unwrap();
+            assert_eq!(profile.meta().remarks, tag);
+            assert_eq!(profile.meta().sub_id.as_deref(), Some("s1"));
+        }
+
+        let auto = provider_group(&next, "s1", "Auto");
+        assert_eq!(auto.mode, ProxyGroupMode::AutoLatency);
+        assert_eq!(auto.selected_member_key, None);
+        assert_eq!(auto.probe_interval_secs, Some(120));
+        let (url, interval) = crate::proxy_group::validated_probe_options(auto).unwrap();
+        assert_eq!(url, "https://probe.example/check");
+        assert_eq!(interval, std::time::Duration::from_secs(120));
+        assert!(crate::proxy_group::proxy_group_target_errors(&next).is_empty());
+    }
+
+    #[test]
+    fn pipeline_refresh_with_recreated_ids_keeps_manual_selection() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let mut next = apply_fetched(&state, &s, &mapped, &groups);
+        // The user switches the Manual selection to A inside the provider group.
+        let a_key = member_by_tag(provider_group(&next, "s1", "Proxy"), "A")
+            .key
+            .clone();
+        next.proxy_groups
+            .iter_mut()
+            .find(|g| g.id == provider_group_id("s1", "Proxy"))
+            .unwrap()
+            .selected_member_key = Some(a_key.clone());
+
+        // Refresh: the parser re-creates every profile id and the provider
+        // reorders the selector members.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["B", "A"], "default": "B" },
+            server("A", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+            server("C", UUID_C, "c.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        assert!(
+            mapped2
+                .iter()
+                .all(|p| !next.profiles.iter().any(|o| o.meta().id == p.meta().id))
+        );
+        let after = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        assert_eq!(manual.id, provider_group_id("s1", "Proxy"));
+        assert_eq!(manual.selected_member_key.as_deref(), Some(a_key.as_str()));
+        let a = member_by_tag(manual, "A");
+        assert!(a.profile_id.is_some());
+        let resolved = a.resolved_profile(&after.profiles).unwrap();
+        assert_ne!(resolved.meta().id, a_key);
+        assert!(mapped2.iter().any(|p| p.meta().id == resolved.meta().id));
+        // The urltest group this fetch no longer offers is gone; a later
+        // re-offer rebuilds it under the same deterministic id.
+        assert!(
+            after
+                .proxy_groups
+                .iter()
+                .all(|g| g.id != provider_group_id("s1", "Auto")),
+            "{:?}",
+            after.proxy_groups.iter().map(|g| &g.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pipeline_refresh_removed_member_stays_unavailable_and_selected() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let next = apply_fetched(&state, &s, &mapped, &groups);
+        let b_key = member_by_tag(provider_group(&next, "s1", "Proxy"), "B")
+            .key
+            .clone();
+
+        // B disappears from the provider config entirely.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A"], "default": "A" },
+            server("A", UUID_A, "a.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        let after = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        let b = member_by_tag(manual, "B");
+        assert_eq!(b.key, b_key);
+        assert_eq!(b.profile_id, None);
+        assert_eq!(manual.selected_member_key.as_deref(), Some(b_key.as_str()));
+        let errors = crate::proxy_group::proxy_group_target_errors(&after);
+        assert!(
+            errors.iter().any(|e| e.contains("unavailable")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn pipeline_refresh_renamed_tag_keeps_member_key_by_endpoint() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let next = apply_fetched(&state, &s, &mapped, &groups);
+        let a_key = member_by_tag(provider_group(&next, "s1", "Proxy"), "A")
+            .key
+            .clone();
+
+        // A is renamed to A2 (tag and remarks), same endpoint and uuid.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A2", "B"], "default": "B" },
+            server("A2", UUID_A, "a.example"),
+            server("B", UUID_B, "b.example"),
+        ]});
+        let (mapped2, groups2) = fetched(&s, &body);
+        let after = apply_fetched(&next, &s, &mapped2, &groups2);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        let renamed = member_by_tag(manual, "A2");
+        assert_eq!(renamed.key, a_key);
+        assert!(renamed.profile_id.is_some());
+    }
+
+    #[test]
+    fn pipeline_dedup_repoints_provider_members_to_survivor() {
+        let mut state = default_app_state();
+        state.settings.dedup_on_update = true;
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        // X and Y are the same configuration under different names.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["X", "Y"] },
+            server("X", UUID_A, "a.example"),
+            server("Y", UUID_A, "a.example"),
+        ]});
+        let (mapped, groups) = fetched(&s, &body);
+        let after = apply_fetched(&state, &s, &mapped, &groups);
+        assert_eq!(after.profiles.len(), 1);
+        let manual = provider_group(&after, "s1", "Proxy");
+        let survivor = after.profiles[0].meta().id.clone();
+        assert_eq!(
+            member_by_tag(manual, "X").profile_id.as_deref(),
+            Some(survivor.as_str())
+        );
+        assert_eq!(
+            member_by_tag(manual, "Y").profile_id.as_deref(),
+            Some(survivor.as_str())
+        );
+    }
+
+    #[test]
+    fn pipeline_provider_refresh_never_rewrites_other_groups() {
+        let mut state = default_app_state();
+        let s1 = sub("s1", Some("g-main"));
+        let s2 = sub("s2", Some("g-main"));
+        state.subscriptions = vec![s1.clone(), s2.clone()];
+        let (mapped, groups) = fetched(&s1, &singbox_body());
+        let mut next = apply_fetched(&state, &s1, &mapped, &groups);
+
+        // A user-owned group and s2's provider group share the state.
+        let user_group = crate::proxy_group::ProxyGroup {
+            id: "pg-user".into(),
+            name: "Mine".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member_by_tag(provider_group(&next, "s1", "Proxy"), "A").clone()],
+            selected_member_key: member_by_tag(provider_group(&next, "s1", "Proxy"), "A")
+                .key
+                .clone()
+                .into(),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let mut s2_profile =
+            p("vless://44444444-4444-4444-4444-444444444444@z.example:443?security=tls#Zed");
+        s2_profile.meta_mut().id = "s2-zed".into();
+        s2_profile.meta_mut().sub_id = Some("s2".into());
+        next.profiles.push(s2_profile.clone());
+        let other = crate::proxy_group::ProxyGroup {
+            id: provider_group_id("s2", "Auto"),
+            name: "Auto".into(),
+            engine: crate::enums::CoreEngine::SingBox,
+            origin: ProxyGroupOrigin::Subscription {
+                sub_id: "s2".into(),
+                source_tag: Some("Auto".into()),
+            },
+            mode: ProxyGroupMode::AutoLatency,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![crate::proxy_group::ProxyGroupMember {
+                key: "s2-zed-key".into(),
+                profile_id: Some("s2-zed".into()),
+                identity: crate::proxy_group::ProfileIdentity::from_profile(&s2_profile),
+                source_tag: Some("Zed".into()),
+            }],
+            selected_member_key: None,
+            probe_url: Some("https://probe.example/check".into()),
+            probe_interval_secs: Some(120),
+        };
+        let user_a_key = member_by_tag(&user_group, "A").key.clone();
+        next.proxy_groups.push(user_group);
+        next.proxy_groups.push(other.clone());
+
+        let (mapped2, groups2) = fetched(&s1, &singbox_body());
+        let after = apply_fetched(&next, &s1, &mapped2, &groups2);
+
+        let user_after = after
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-user")
+            .unwrap();
+        assert_eq!(user_after.name, "Mine");
+        assert_eq!(user_after.origin, ProxyGroupOrigin::User);
+        assert_eq!(user_after.members.len(), 1);
+        assert_eq!(
+            user_after.selected_member_key.as_deref(),
+            Some(user_a_key.as_str())
+        );
+        let other_after = provider_group(&after, "s2", "Auto");
+        assert_eq!(other_after, &other);
+    }
+
+    #[test]
+    fn pipeline_unsupported_members_stay_visible_unavailable() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        // The selector names a nested urltest, a service outbound and a
+        // missing tag alongside one real server; the default is the nested
+        // group, so the selection names that unavailable entry.
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy",
+              "outbounds": ["Auto", "direct", "ghost", "A"], "default": "Auto" },
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A"] },
+            server("A", UUID_A, "a.example"),
+            { "type": "direct", "tag": "direct" },
+        ]});
+        let (mapped, groups) = fetched(&s, &body);
+        let after = apply_fetched(&state, &s, &mapped, &groups);
+
+        let manual = provider_group(&after, "s1", "Proxy");
+        for tag in ["Auto", "direct", "ghost"] {
+            let member = member_by_tag(manual, tag);
+            assert_eq!(member.profile_id, None, "{tag}");
+        }
+        assert!(member_by_tag(manual, "A").profile_id.is_some());
+        assert_eq!(
+            manual.selected_member_key.as_deref(),
+            Some(member_by_tag(manual, "Auto").key.as_str())
+        );
+        let errors = crate::proxy_group::proxy_group_target_errors(&after);
+        assert!(
+            errors.iter().any(|e| e.contains("unavailable")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn pipeline_clone_as_editable_detaches_from_provider_refresh() {
+        let mut state = default_app_state();
+        let s = sub("s1", Some("g-main"));
+        state.subscriptions.push(s.clone());
+        let (mapped, groups) = fetched(&s, &singbox_body());
+        let mut next = apply_fetched(&state, &s, &mapped, &groups);
+        let (source_id, source_keys, source_selected) = {
+            let source = provider_group(&next, "s1", "Proxy");
+            (
+                source.id.clone(),
+                source
+                    .members
+                    .iter()
+                    .map(|m| m.key.clone())
+                    .collect::<Vec<_>>(),
+                source.selected_member_key.clone(),
+            )
+        };
+        crate::mutate::apply_mutation(
+            &mut next,
+            &crate::mutate::MutationIntent::CloneProxyGroup {
+                id: source_id,
+                new_id: "pg-clone".into(),
+                name: "My Proxy".into(),
+            },
+        );
+        let clone = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-clone")
+            .unwrap();
+        assert_eq!(clone.origin, ProxyGroupOrigin::User);
+        assert_eq!(clone.membership, ProxyGroupMembership::Explicit);
+        assert_ne!(clone.selected_member_key, source_selected);
+        let remapped_selected = clone.selected_member_key.clone().unwrap();
+        assert!(
+            clone.members.iter().all(|m| !source_keys.contains(&m.key)),
+            "clone members keep no source key"
+        );
+        assert!(clone.members.iter().any(|m| m.key == remapped_selected));
+
+        // A later provider refresh never rewrites the clone.
+        let clone_before = clone.clone();
+        let (mapped2, groups2) = fetched(&s, &singbox_body());
+        let after = apply_fetched(&next, &s, &mapped2, &groups2);
+        let clone_after = after
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-clone")
+            .unwrap();
+        assert_eq!(clone_after.origin, ProxyGroupOrigin::User);
+        assert_eq!(clone_after.members.len(), clone_before.members.len());
+        assert_eq!(
+            clone_after.selected_member_key,
+            clone_before.selected_member_key
+        );
     }
 }

@@ -879,10 +879,42 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         }
         MutationIntent::CloneProxyGroup { id, new_id, name } => {
             if let Some(idx) = state.proxy_groups.iter().position(|g| g.id == *id) {
-                let mut copy = state.proxy_groups[idx].clone();
+                let source = state.proxy_groups[idx].clone();
+                // Clone-as-editable: the copy is a user group with an
+                // explicit member list materialized from the source's
+                // resolution, so no later provider refresh rewrites it.
+                // Dynamic membership (folder/subscription) becomes the
+                // members it resolves to right now.
+                let members = crate::proxy_group::resolve_proxy_group_members(state, &source)
+                    .map(|outcome| outcome.members)
+                    .unwrap_or_else(|_| source.members.clone());
+                let mut used_keys: std::collections::HashSet<String> = Default::default();
+                let mut key_map: std::collections::HashMap<String, String> = Default::default();
+                let mut remapped = Vec::with_capacity(members.len());
+                for mut member in members {
+                    let base = crate::proxy_group::cloned_member_key(new_id, &member.key);
+                    let mut key = base.clone();
+                    let mut n = 2u32;
+                    while !used_keys.insert(key.clone()) {
+                        key = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    key_map.insert(member.key.clone(), key.clone());
+                    member.key = key;
+                    remapped.push(member);
+                }
+                let mut copy = source;
                 copy.id = new_id.clone();
                 copy.name = name.clone();
                 copy.origin = crate::proxy_group::ProxyGroupOrigin::User;
+                copy.membership = crate::proxy_group::ProxyGroupMembership::Explicit;
+                copy.members = remapped;
+                if copy.mode == ProxyGroupMode::Manual {
+                    copy.selected_member_key = copy
+                        .selected_member_key
+                        .as_deref()
+                        .and_then(|key| key_map.get(key).cloned());
+                }
                 state.proxy_groups.insert(idx + 1, copy);
             }
         }

@@ -1259,6 +1259,366 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
     // `proxy_group_target_errors` instead of losing entities.
 }
 
+/// Short deterministic hash of length-prefixed parts, the same recipe
+/// [`ProfileIdentity::deterministic_key`] uses, for provider-derived ids.
+fn deterministic_hash16(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+/// The stable id of the proxy group a subscription's provider tag maps to.
+/// Deriving it from the subscription id and the tag keeps the group's
+/// identity across refreshes that re-create profile ids around it.
+pub fn provider_group_id(sub_id: &str, source_tag: &str) -> String {
+    format!("pg-sub-{}", deterministic_hash16(&[sub_id, source_tag]))
+}
+
+/// The stable member key a provider member tag maps to inside its group.
+fn provider_member_key(source_tag: &str) -> String {
+    format!("src-{}", deterministic_hash16(&[source_tag]))
+}
+
+/// The member key a clone-as-editable copy gets for `member_key`: derived
+/// from the clone's group id and the source key, so the copy's keys are new
+/// (a later provider refresh can never claim them) yet reproducible.
+pub fn cloned_member_key(group_id: &str, member_key: &str) -> String {
+    format!("clone-{}", deterministic_hash16(&[group_id, member_key]))
+}
+
+/// Identity of a member entry that never became a profile (a nested group, a
+/// service outbound, an unknown tag). It names the entry by its tag and
+/// matches no real profile's endpoint, so it stays visibly unavailable.
+fn unavailable_entry_identity(source_tag: &str) -> ProfileIdentity {
+    ProfileIdentity {
+        protocol: Protocol::Custom,
+        address: String::new(),
+        port: None,
+        remarks: source_tag.to_string(),
+    }
+}
+
+/// Reconcile `state`'s subscription-owned proxy groups for `sub_id` against
+/// the groups one fetch imported.
+///
+/// Only groups whose origin is this subscription are touched; user-owned
+/// groups and other subscriptions' groups keep their stored form. A group
+/// the fetch still offers is rebuilt from the import: member keys a previous
+/// version assigned survive (matched by source tag, then by resolved
+/// profile, then by identity snapshot), so a Manual selection keeps naming
+/// the same member while that member is still offered — including when the
+/// provider merely re-created the profile under a fresh id. Previous
+/// members the provider no longer offers stay as unavailable entries at the
+/// end, never silently deleted; a group the provider dropped entirely is
+/// removed instead, leaving references to it as explicit unresolved targets
+/// rather than a group that silently keeps working. New groups are appended
+/// in import order; a replaced group keeps its position and id.
+pub fn reconcile_subscription_proxy_groups(
+    state: &mut AppState,
+    sub_id: &str,
+    imported: &[crate::singbox_import::ImportedProxyGroup],
+) {
+    // Groups this fetch still offers, by source tag (first offer wins).
+    let mut offered: HashMap<&str, &crate::singbox_import::ImportedProxyGroup> = HashMap::new();
+    for group in imported {
+        offered.entry(group.source_tag.as_str()).or_insert(group);
+    }
+    let mut rebuilt: Vec<ProxyGroup> = Vec::with_capacity(state.proxy_groups.len());
+    for previous in &state.proxy_groups {
+        let ProxyGroupOrigin::Subscription {
+            sub_id: owner,
+            source_tag: previous_tag,
+        } = &previous.origin
+        else {
+            rebuilt.push(previous.clone());
+            continue;
+        };
+        if owner != sub_id {
+            rebuilt.push(previous.clone());
+            continue;
+        }
+        let tag = previous_tag.clone().unwrap_or_default();
+        if let Some(imported_group) = offered.get(tag.as_str()) {
+            rebuilt.push(reconcile_provider_group(
+                state,
+                previous,
+                imported_group,
+                sub_id,
+            ));
+        }
+        // A group the provider no longer offers is dropped: it is
+        // provider-owned, so its existence is the provider's to decide.
+        // References to it stay as explicit unresolved targets (readiness
+        // reports them) instead of silently falling back, and the
+        // deterministic id makes a later re-offer rebuild the same group.
+    }
+    // Groups new to this subscription, in import order, until the group
+    // limit — a group past the limit is dropped whole rather than evicting
+    // an existing one.
+    for group in imported {
+        if offered.get(group.source_tag.as_str()) != Some(&group) {
+            continue;
+        }
+        if rebuilt.iter().any(|g| {
+            matches!(&g.origin, ProxyGroupOrigin::Subscription { sub_id: owner, source_tag: Some(tag) } if owner == sub_id && tag == &group.source_tag)
+        }) {
+            continue;
+        }
+        if rebuilt.len() >= MAX_PROXY_GROUPS {
+            continue;
+        }
+        rebuilt.push(reconcile_provider_group(
+            state,
+            &empty_provider_group(sub_id, group, &rebuilt),
+            group,
+            sub_id,
+        ));
+    }
+    state.proxy_groups = rebuilt;
+}
+
+/// A placeholder previous group for an import with no stored counterpart:
+/// its id is the deterministic provider id, already disambiguated against
+/// the groups that exist, and it carries no members or selection.
+fn empty_provider_group(
+    sub_id: &str,
+    imported: &crate::singbox_import::ImportedProxyGroup,
+    existing: &[ProxyGroup],
+) -> ProxyGroup {
+    let mut id = provider_group_id(sub_id, &imported.source_tag);
+    let mut n = 2u32;
+    while existing.iter().any(|g| g.id == id) {
+        id = format!("{}-{n}", provider_group_id(sub_id, &imported.source_tag));
+        n += 1;
+    }
+    ProxyGroup {
+        id,
+        name: imported.name.clone(),
+        engine: CoreEngine::SingBox,
+        origin: ProxyGroupOrigin::Subscription {
+            sub_id: sub_id.to_string(),
+            source_tag: Some(imported.source_tag.clone()),
+        },
+        mode: imported.mode,
+        membership: ProxyGroupMembership::Explicit,
+        members: Vec::new(),
+        selected_member_key: None,
+        probe_url: None,
+        probe_interval_secs: None,
+    }
+}
+
+/// Rebuild one provider group from its previous stored form and the import.
+/// `previous` is either the stored group for this tag or the placeholder
+/// from [`empty_provider_group`].
+fn reconcile_provider_group(
+    state: &AppState,
+    previous: &ProxyGroup,
+    imported: &crate::singbox_import::ImportedProxyGroup,
+    sub_id: &str,
+) -> ProxyGroup {
+    let mut claimed = vec![false; previous.members.len()];
+    let mut key_map: HashMap<String, String> = HashMap::new();
+    let mut members: Vec<ProxyGroupMember> = Vec::with_capacity(imported.members.len());
+    let mut used_keys: HashSet<String> = HashSet::new();
+    let claim = |claimed: &mut Vec<bool>, pred: &dyn Fn(&ProxyGroupMember) -> bool| {
+        previous
+            .members
+            .iter()
+            .position(pred)
+            .filter(|&i| !claimed[i])
+            .inspect(|&i| claimed[i] = true)
+    };
+    for entry in &imported.members {
+        let resolved = entry
+            .profile_id
+            .as_deref()
+            .and_then(|id| state.profiles.iter().find(|p| p.meta().id == id))
+            .or_else(|| {
+                entry.identity.as_ref().and_then(|identity| {
+                    // Prefer this subscription's own copy of the endpoint; a
+                    // copy the user moved elsewhere still resolves the member.
+                    state
+                        .profiles
+                        .iter()
+                        .find(|p| {
+                            p.meta().sub_id.as_deref() == Some(sub_id)
+                                && identity.matches_profile(p)
+                        })
+                        .or_else(|| state.profiles.iter().find(|p| identity.matches_profile(p)))
+                })
+            });
+        let identity = resolved
+            .map(ProfileIdentity::from_profile)
+            .or_else(|| {
+                entry
+                    .identity
+                    .clone()
+                    .or_else(|| Some(unavailable_entry_identity(&entry.source_tag)))
+            })
+            .expect("an entry always yields an identity");
+        let claimed_idx = claim(&mut claimed, &|m| {
+            m.source_tag.as_deref() == Some(entry.source_tag.as_str())
+        })
+        .or_else(|| {
+            resolved.and_then(|p| {
+                claim(&mut claimed, &|m| {
+                    m.profile_id.as_deref() == Some(p.meta().id.as_str())
+                })
+            })
+        })
+        .or_else(|| {
+            entry
+                .identity
+                .as_ref()
+                .and_then(|identity| claim(&mut claimed, &|m| &m.identity == identity))
+        })
+        .or_else(|| {
+            // A renamed member (new tag and remarks, same endpoint) still
+            // claims its predecessor's key by endpoint alone.
+            claim(&mut claimed, &|m| {
+                m.identity.protocol == identity.protocol
+                    && m.identity.address == identity.address
+                    && m.identity.port == identity.port
+            })
+        });
+        let mut key = claimed_idx
+            .map(|i| previous.members[i].key.clone())
+            .unwrap_or_else(|| provider_member_key(&entry.source_tag));
+        if used_keys.contains(&key) {
+            let base = provider_member_key(&entry.source_tag);
+            let mut n = 2u32;
+            while used_keys.contains(&base) {
+                key = format!("{base}-{n}");
+                n += 1;
+            }
+        }
+        used_keys.insert(key.clone());
+        if let Some(i) = claimed_idx {
+            key_map.insert(previous.members[i].key.clone(), key.clone());
+        }
+        members.push(ProxyGroupMember {
+            key,
+            profile_id: resolved.map(|p| p.meta().id.clone()),
+            identity,
+            source_tag: Some(entry.source_tag.clone()),
+        });
+    }
+    // Members the provider stopped offering stay listed, unavailable, so a
+    // selection naming one remains visible and recoverable.
+    for (i, member) in previous.members.iter().enumerate() {
+        if claimed[i] {
+            continue;
+        }
+        let mut member = member.clone();
+        member.profile_id = None;
+        if used_keys.contains(&member.key) {
+            let base = member.key.clone();
+            let mut n = 2u32;
+            while used_keys.contains(&format!("{base}-{n}")) {
+                n += 1;
+            }
+            member.key = format!("{base}-{n}");
+        }
+        used_keys.insert(member.key.clone());
+        key_map.insert(previous.members[i].key.clone(), member.key.clone());
+        members.push(member);
+    }
+
+    let name: String = {
+        let source = if imported.name.trim().is_empty() {
+            imported.source_tag.as_str()
+        } else {
+            imported.name.as_str()
+        };
+        source.chars().take(MAX_PROXY_GROUP_NAME_LEN).collect()
+    };
+    let mut group = ProxyGroup {
+        id: previous.id.clone(),
+        name,
+        engine: CoreEngine::SingBox,
+        origin: ProxyGroupOrigin::Subscription {
+            sub_id: sub_id.to_string(),
+            source_tag: Some(imported.source_tag.clone()),
+        },
+        mode: imported.mode,
+        membership: ProxyGroupMembership::Explicit,
+        members,
+        selected_member_key: None,
+        probe_url: imported.probe_url.clone(),
+        probe_interval_secs: imported.probe_interval_secs,
+    };
+    if group.mode == ProxyGroupMode::AutoLatency {
+        // Probe options that don't validate fall back to the shared
+        // defaults instead of failing the whole subscription apply.
+        let probe_ok = validated_probe_options(&group).is_ok();
+        if !probe_ok {
+            group.probe_url = None;
+            group.probe_interval_secs = None;
+        }
+    } else {
+        group.probe_url = None;
+        group.probe_interval_secs = None;
+    }
+    if group.mode == ProxyGroupMode::Manual {
+        group.selected_member_key = manual_selection(&group, previous, &key_map, imported);
+    }
+    if group.members.len() > MAX_PROXY_GROUP_MEMBERS {
+        // Keep the selected member inside the deterministic limit; the
+        // entries past it are the tail of the provider's list.
+        let selected = group
+            .selected_member_key
+            .as_deref()
+            .and_then(|key| group.members.iter().find(|m| m.key == key).cloned());
+        group.members.truncate(MAX_PROXY_GROUP_MEMBERS);
+        if let Some(member) = selected
+            && !group.members.iter().any(|m| m.key == member.key)
+        {
+            if group.members.len() >= MAX_PROXY_GROUP_MEMBERS {
+                group.members.pop();
+            }
+            group.members.push(member);
+        }
+    }
+    group
+}
+
+/// The Manual selection for a reconciled provider group: the previous
+/// selection while its member is still offered, else the provider's
+/// selector default, else the first resolved member (the core's own
+/// first-member fallback, made explicit so desired state is visible).
+fn manual_selection(
+    group: &ProxyGroup,
+    previous: &ProxyGroup,
+    key_map: &HashMap<String, String>,
+    imported: &crate::singbox_import::ImportedProxyGroup,
+) -> Option<String> {
+    if let Some(previous_key) = previous.selected_member_key.as_deref()
+        && let Some(mapped) = key_map.get(previous_key)
+        && group.members.iter().any(|m| &m.key == mapped)
+    {
+        return Some(mapped.clone());
+    }
+    if let Some(default) = imported.default_source_tag.as_deref()
+        && let Some(member) = group
+            .members
+            .iter()
+            .find(|m| m.source_tag.as_deref() == Some(default))
+    {
+        return Some(member.key.clone());
+    }
+    group
+        .members
+        .iter()
+        .find(|m| m.profile_id.is_some())
+        .or_else(|| group.members.first())
+        .map(|m| m.key.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
