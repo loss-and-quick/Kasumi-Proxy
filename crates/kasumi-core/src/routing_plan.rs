@@ -1000,6 +1000,13 @@ fn compile_group(
     let mut members: Vec<CompiledGroupMember> = Vec::with_capacity(outcome.members.len());
     let mut seen_keys: HashSet<&str> = HashSet::new();
     for member in &outcome.members {
+        // Withdrawn historical rows stay in saved state for display and
+        // re-offer matching, but never enter a build: a selected survivor
+        // must not fail the whole group over a member the provider withdrew.
+        // Currently-offered members that fail to resolve still error below.
+        if member.withdrawn {
+            continue;
+        }
         if !seen_keys.insert(member.key.as_str()) {
             return Err(GroupBuildError::DuplicateMemberKey {
                 id: group.id.clone(),

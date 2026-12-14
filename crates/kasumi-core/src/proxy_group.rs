@@ -726,6 +726,16 @@ fn resolve_member_profile_scoped<'a>(
     {
         return Some(p);
     }
+    // Placeholder identities (see `unavailable_entry_identity`: Custom
+    // protocol, empty address, no port) are ineligible for identity
+    // fallback until the user assigns a profile: they would otherwise
+    // bind to an unrelated Custom profile with the same empty endpoint.
+    let placeholder = member.identity.protocol == crate::profile::Protocol::Custom
+        && member.identity.address.is_empty()
+        && member.identity.port.is_none();
+    if placeholder {
+        return None;
+    }
     match origin {
         ProxyGroupOrigin::User => state
             .profiles
@@ -1495,6 +1505,14 @@ fn resolve_entry_profile<'a>(
                 .find(|p| p.meta().id == id && installed_for_subscription(state, sub_id, p))
         })
         .or_else(|| {
+            // Identity fallback is only for entries that never carried a
+            // fetched profile id. An entry whose id was filtered/withheld
+            // out of this apply must stay unavailable — falling back by
+            // identity would bind it to a surviving twin with the same
+            // endpoint and different credentials.
+            if entry.profile_id.is_some() {
+                return None;
+            }
             entry.identity.as_ref().and_then(|identity| {
                 state.profiles.iter().find(|p| {
                     installed_for_subscription(state, sub_id, p) && identity.matches_profile(p)
@@ -1558,8 +1576,14 @@ fn reconcile_provider_group(
     tier(&mut assigned, &mut claimed, &|offer, _, m| {
         resolved[offer].is_some_and(|p| m.profile_id.as_deref() == Some(p.meta().id.as_str()))
     });
-    // Tier 3: exact identity snapshot match.
+    // Tier 3: exact identity snapshot match. Withdrawn rows are excluded:
+    // a later offer with the same endpoint must not silently inherit a
+    // withdrawn member's key and selection (only an exact-tag re-offer,
+    // tier 1, may claim it back).
     tier(&mut assigned, &mut claimed, &|offer, _, m| {
+        if m.withdrawn {
+            return false;
+        }
         let entry = &imported.members[offer];
         let identity = resolved[offer]
             .map(ProfileIdentity::from_profile)
@@ -1568,6 +1592,9 @@ fn reconcile_provider_group(
     });
     // Tier 4: endpoint alone (a renamed member: new tag and remarks, same endpoint).
     tier(&mut assigned, &mut claimed, &|offer, _, m| {
+        if m.withdrawn {
+            return false;
+        }
         let entry = &imported.members[offer];
         let identity = resolved[offer]
             .map(ProfileIdentity::from_profile)
@@ -1598,25 +1625,41 @@ fn reconcile_provider_group(
         }
         unreachable!("suffixes above the member count are never all taken")
     }
+    // Reserve every tier-assigned member's saved key before allocating
+    // keys for unassigned offers, so a new offer processed earlier in the
+    // list can never take a key a later exact match owns.
+    let mut keys: Vec<String> = vec![String::new(); imported.members.len()];
+    for (i, _entry) in imported.members.iter().enumerate() {
+        if let Some(mi) = assigned[i] {
+            let key = allocate_key(&previous.members[mi].key, &mut used_keys);
+            key_map.insert(previous.members[mi].key.clone(), key.clone());
+            keys[i] = key;
+        }
+    }
+    for (i, entry) in imported.members.iter().enumerate() {
+        if assigned[i].is_none() {
+            keys[i] = allocate_key(&provider_member_key(&entry.source_tag), &mut used_keys);
+        }
+    }
     for (i, entry) in imported.members.iter().enumerate() {
         let resolved_profile = resolved[i];
         let identity = resolved_profile
             .map(ProfileIdentity::from_profile)
             .or_else(|| {
-                entry
-                    .identity
-                    .clone()
-                    .or_else(|| Some(unavailable_entry_identity(&entry.source_tag)))
+                if entry.profile_id.is_some() {
+                    // Filtered/withheld out of this apply: keep the
+                    // placeholder identity so later write fixups cannot
+                    // bind this entry to a surviving identity twin.
+                    Some(unavailable_entry_identity(&entry.source_tag))
+                } else {
+                    entry
+                        .identity
+                        .clone()
+                        .or_else(|| Some(unavailable_entry_identity(&entry.source_tag)))
+                }
             })
             .expect("an entry always yields an identity");
-        let key = match assigned[i] {
-            Some(mi) => {
-                let key = allocate_key(&previous.members[mi].key, &mut used_keys);
-                key_map.insert(previous.members[mi].key.clone(), key.clone());
-                key
-            }
-            None => allocate_key(&provider_member_key(&entry.source_tag), &mut used_keys),
-        };
+        let key = keys[i].clone();
         members.push(ProxyGroupMember {
             key,
             profile_id: resolved_profile.map(|p| p.meta().id.clone()),
@@ -1715,7 +1758,10 @@ fn manual_selection(
 ) -> Option<String> {
     if let Some(previous_key) = previous.selected_member_key.as_deref()
         && let Some(mapped) = key_map.get(previous_key)
-        && group.members.iter().any(|m| &m.key == mapped)
+        && group
+            .members
+            .iter()
+            .any(|m| &m.key == mapped && !m.withdrawn)
     {
         return Some(mapped.clone());
     }
