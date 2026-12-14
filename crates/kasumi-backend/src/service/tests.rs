@@ -7140,9 +7140,33 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
         );
         assert_eq!(platform.start_count(), 0);
     }
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 2);
+    // The orphan disappears: the streak resets with it, so the next
+    // orphaned core needs its own three refusals.
+    *platform.recorded_root.lock().unwrap() = None;
+    assert!(!svc.recover_orphaned_group_session().await);
+    assert_eq!(
+        *svc.orphan_dead_streak.lock().unwrap(),
+        0,
+        "no orphan observed, no carried-over streak"
+    );
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} of the new orphan's own streak restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
     assert!(
         svc.recover_orphaned_group_session().await,
         "the orphaned group session is recovered once via its judged record"
+    );
+    assert_eq!(
+        *svc.orphan_dead_streak.lock().unwrap(),
+        0,
+        "a completed recovery clears the streak"
     );
     let running = svc.running_config.lock().unwrap().clone().unwrap();
     assert_eq!(

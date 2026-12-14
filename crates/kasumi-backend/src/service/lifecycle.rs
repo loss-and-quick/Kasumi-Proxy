@@ -1392,6 +1392,7 @@ impl Service {
         *self.running_config.lock().unwrap() = None;
         // The old core's verdict (and its latency) says nothing about the next one.
         self.reset_connectivity();
+        *self.orphan_dead_streak.lock().unwrap() = 0;
         self.pending_restart.store(false, Ordering::SeqCst);
         // A stopped run's dead polls are not evidence about the next one.
         {

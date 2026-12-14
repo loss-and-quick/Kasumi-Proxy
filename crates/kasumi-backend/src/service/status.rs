@@ -993,9 +993,13 @@ impl Service {
             return false;
         }
         let Some(_root) = self.orphaned_group_root().await else {
+            // No orphaned core is being observed: a streak counted against
+            // a previous one must not carry over to the next.
+            *self.orphan_dead_streak.lock().unwrap() = 0;
             return false;
         };
         if !self.data_path_up().await {
+            *self.orphan_dead_streak.lock().unwrap() = 0;
             return false;
         }
         // Without a judged record there is no verified artifact to install:
@@ -1059,7 +1063,10 @@ impl Service {
             .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
             .await
         {
-            Ok(_) => true,
+            Ok(_) => {
+                *self.orphan_dead_streak.lock().unwrap() = 0;
+                true
+            }
             Err(e) => {
                 ks_warn!(
                     crate::targets::SERVICE,
