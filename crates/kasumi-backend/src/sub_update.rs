@@ -935,7 +935,33 @@ async fn apply(
                     let first_import = o.imported && cur_sub.last_updated.is_empty();
                     let disposition = o.record.content_disposition.as_deref();
                     apply_auto(&mut updated, &o.record.meta, disposition, first_import);
-                    updated.warnings.clone_from(&o.warnings);
+                    // Combine base outcome warnings with any pipeline-produced warnings
+                    // (such as group cap SkippedOutbounds) without double-counting.
+                    let mut combined_warnings = o.warnings.clone();
+                    for pipeline_w in &updated.warnings {
+                        match pipeline_w {
+                            SubWarning::SkippedOutbounds { count: p_count } => {
+                                let found = combined_warnings.iter_mut().find_map(|w| match w {
+                                    SubWarning::SkippedOutbounds { count } => Some(count),
+                                    _ => None,
+                                });
+                                match found {
+                                    Some(c) => {
+                                        if *c < *p_count {
+                                            *c = *p_count;
+                                        }
+                                    }
+                                    None => combined_warnings.push(pipeline_w.clone()),
+                                }
+                            }
+                            other => {
+                                if !combined_warnings.contains(other) {
+                                    combined_warnings.push(other.clone());
+                                }
+                            }
+                        }
+                    }
+                    updated.warnings = combined_warnings;
                     updated.body_encrypted = o.record.encrypted;
                     let now = now_iso();
                     let offers = offer_changes(
