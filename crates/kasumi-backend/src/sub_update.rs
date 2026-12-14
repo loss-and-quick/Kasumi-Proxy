@@ -1045,7 +1045,7 @@ async fn apply(
             ));
         }
         RefreshVerdict::Stop => {
-            if let Err(e) = lifecycle.stop().await {
+            if let Err(e) = lifecycle.teardown().await {
                 restart_failure = Some(format!(
                     "stopping the core whose profile the refresh removed failed: {e}"
                 ));
@@ -1613,8 +1613,8 @@ mod tests {
             self.calls.lock().unwrap().push(format!("start:{id:?}"));
             Ok(())
         }
-        async fn stop(&self) -> Result<(), String> {
-            self.calls.lock().unwrap().push("stop".into());
+        async fn teardown(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("teardown".into());
             Ok(())
         }
         async fn restart(&self, id: Option<String>) -> Result<(), String> {
@@ -1692,7 +1692,7 @@ mod tests {
         async fn start(&self, _id: Option<String>) -> Result<(), String> {
             Ok(())
         }
-        async fn stop(&self) -> Result<(), String> {
+        async fn teardown(&self) -> Result<(), String> {
             Ok(())
         }
         async fn restart(&self, _id: Option<String>) -> Result<(), String> {
@@ -4491,7 +4491,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c.starts_with("restart:") || c == "stop"),
+                .any(|c| c.starts_with("restart:") || c == "teardown"),
             "{:?}",
             lc.calls.lock().unwrap()
         );
@@ -4670,7 +4670,7 @@ mod tests {
             lc.calls.lock().unwrap()
         );
         assert!(
-            !lc.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            !lc.calls.lock().unwrap().iter().any(|c| c == "teardown"),
             "{:?}",
             lc.calls.lock().unwrap()
         );
@@ -4732,7 +4732,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c.starts_with("restart:") || c == "stop"),
+                .any(|c| c.starts_with("restart:") || c == "teardown"),
             "the working core is kept: {:?}",
             lc.calls.lock().unwrap()
         );
@@ -5024,7 +5024,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c == "stop" || c.starts_with("restart:")),
+                .any(|c| c == "teardown" || c.starts_with("restart:")),
             "the old core is never touched: {:?}",
             lc.calls.lock().unwrap()
         );
@@ -5599,7 +5599,7 @@ mod tests {
             "owed retry installs"
         );
         assert!(
-            !lc2.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            !lc2.calls.lock().unwrap().iter().any(|c| c == "teardown"),
             "working core must not be stopped: {:?}",
             lc2.calls.lock().unwrap()
         );
@@ -5676,7 +5676,7 @@ mod tests {
         .expect("second apply commits");
         assert!(out2.restart_failure.is_none(), "{:?}", out2.restart_failure);
         assert!(
-            !lc2.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            !lc2.calls.lock().unwrap().iter().any(|c| c == "teardown"),
             "changed successor must not stop the working core: {:?}",
             lc2.calls.lock().unwrap()
         );
@@ -5958,7 +5958,7 @@ mod tests {
         .expect("apply commits");
         assert!(out.restart_failure.is_none(), "{:?}", out.restart_failure);
         assert!(
-            lc.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            lc.calls.lock().unwrap().iter().any(|c| c == "teardown"),
             "no successor and no record: ordinary Stop"
         );
         assert!(lc.installed.lock().unwrap().is_empty());

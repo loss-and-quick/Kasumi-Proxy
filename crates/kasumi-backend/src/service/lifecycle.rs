@@ -31,7 +31,13 @@ const LIVE_MEMBER_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub(super) enum LifecycleCmd {
     Start(Option<String>),
+    /// An explicit user stop: records durable stop intent first and
+    /// suppresses automatic starts until an explicit successful start.
     Stop,
+    /// An internal teardown (a subscription refresh removed the running
+    /// profile): stops the core without recording user-stop intent, so
+    /// boot/recovery stay authorized afterwards.
+    Teardown,
     Restart(Option<String>),
     ReloadAppFilter,
 }
@@ -58,15 +64,27 @@ pub(super) struct RunningPath {
     pub generation: u64,
 }
 
-/// One materialized Manual group's live selection state for a run: the
+/// One member's health verdict as the running core last reported it,
+/// beside its stable key. Observation only — health never selects.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct LiveMemberHealth {
+    pub alive: Option<bool>,
+    pub delay_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// One materialized group's live state for a run: for a Manual group, the
 /// committed desire last reconciled, the member last verified effective
-/// in the running core, and the failure that keeps them apart. Keys are
-/// stable member keys; tags are the running config's own names. In-memory
-/// only — a restart re-proves the effective member at startup instead of
-/// trusting a previous process's word for it.
+/// in the running core, and the failure that keeps them apart; for an
+/// Auto group, the core's own effective choice as last collected. Both
+/// carry per-member health verdicts from the core's probe surface. Keys
+/// are stable member keys; tags are the running config's own names.
+/// In-memory only — a restart re-proves the effective member at startup
+/// instead of trusting a previous process's word for it.
 #[derive(Debug, Clone)]
 pub(super) struct LiveGroupState {
     pub group_id: String,
+    pub mode: kasumi_core::proxy_group::ProxyGroupMode,
     /// The group's name at launch.
     pub name: String,
     /// Launch-time key -> profile resolution, in launch member order.
@@ -100,6 +118,16 @@ pub(super) struct LiveGroupState {
     /// The next convergence may re-attempt the current desire once — that
     /// completes the interrupted attempt, it does not replay a failure.
     pub superseded: bool,
+    /// Per-member health in launch member order, as last collected.
+    /// Unknown (all `None`) until the first successful collection.
+    pub health: Vec<LiveMemberHealth>,
+    /// When the last successful health collection landed (epoch ms,
+    /// display only — freshness itself is judged on the monotonic
+    /// `health_checked_at`, so a wall-clock step cannot extend it).
+    pub health_checked_at_ms: Option<u64>,
+    pub health_checked_at: Option<std::time::Instant>,
+    /// Why the latest health collection failed, when it did.
+    pub health_error: Option<String>,
 }
 
 /// Whether a freshly compiled group diverged structurally from the launch
@@ -123,8 +151,6 @@ fn group_structurally_diverged(
 }
 
 impl LiveGroupState {
-    /// The entry a successful startup proof publishes: desired and
-    /// effective are the proven launch selection, known by construction.
     fn from_launch(group: &crate::group_control::ManualGroupControl, revision: u64) -> Self {
         let desired_member_key = group.desired_member_key.clone().or_else(|| {
             group
@@ -135,6 +161,7 @@ impl LiveGroupState {
         });
         Self {
             group_id: group.group_id.clone(),
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
             name: group.name.clone(),
             launch_members: group
                 .members
@@ -156,17 +183,62 @@ impl LiveGroupState {
             // this desire, so it counts as the last published attempt.
             last_attempted_member_key: desired_member_key,
             superseded: false,
+            health: group
+                .members
+                .iter()
+                .map(|_| LiveMemberHealth::default())
+                .collect(),
+            health_checked_at_ms: None,
+            health_checked_at: None,
+            health_error: None,
         }
     }
 
-    fn tag_for_key(&self, key: &str) -> Option<&str> {
+    /// The entry an Auto group's launch publishes: no desire exists, and
+    /// the effective member is unknown until the first health collection
+    /// reports the core's own choice.
+    fn from_health_launch(group: &crate::group_control::GroupHealthControl, revision: u64) -> Self {
+        Self {
+            group_id: group.group_id.clone(),
+            mode: group.mode,
+            name: group.name.clone(),
+            launch_members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.profile_id.clone()))
+                .collect(),
+            config_tag: group.config_tag.clone(),
+            members: group
+                .members
+                .iter()
+                .map(|member| (member.key.clone(), member.tag.clone()))
+                .collect(),
+            effective_member_key: None,
+            desired_member_key: None,
+            effective_known: false,
+            error: None,
+            revision,
+            last_attempted_member_key: None,
+            superseded: false,
+            health: group
+                .members
+                .iter()
+                .map(|_| LiveMemberHealth::default())
+                .collect(),
+            health_checked_at_ms: None,
+            health_checked_at: None,
+            health_error: None,
+        }
+    }
+
+    pub(super) fn tag_for_key(&self, key: &str) -> Option<&str> {
         self.members
             .iter()
             .find(|(member_key, _)| member_key == key)
             .map(|(_, tag)| tag.as_str())
     }
 
-    fn key_for_tag(&self, tag: &str) -> Option<&str> {
+    pub(super) fn key_for_tag(&self, tag: &str) -> Option<&str> {
         self.members
             .iter()
             .find(|(_, member_tag)| member_tag == tag)
@@ -285,6 +357,17 @@ impl RunningPath {
     }
 }
 
+/// Why a judged-artifact recovery is running. Only control-session loss
+/// recovery charges the bounded restart budget at the install boundary;
+/// boot/resume judged recovery is ordinary lifecycle work (a plain-profile
+/// run with no control session must never be budget-blocked from retrying
+/// its recorded artifact when a transient failure clears).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryOrigin {
+    ControlSession,
+    Ordinary,
+}
+
 /// What a judged-refresh recovery attempt did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JudgedRecovery {
@@ -326,6 +409,19 @@ pub(super) struct WatermarkPause {
 #[cfg(test)]
 pub(super) static WATERMARK_PAUSE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Interpret a marker read: only an authoritative NotFound (or a clean
+/// empty read) says the marker is absent. Every other error — permission,
+/// IsADirectory, host-unreachable, an unnamed platform kind — counts as
+/// present, because suppressing automatic starts on uncertain evidence
+/// is the fail-closed direction on every platform.
+fn marker_read_is_present(read: std::io::Result<Option<Vec<u8>>>) -> bool {
+    match read {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl Service {
     /// Run a lifecycle command under the serializer, then emit the new status.
     pub(super) async fn serialized(&self, lc: LifecycleCmd) -> Result<Response, CommandError> {
@@ -348,6 +444,7 @@ impl Service {
         let verb = match &cmd {
             LifecycleCmd::Start(_) => "start",
             LifecycleCmd::Stop => "stop",
+            LifecycleCmd::Teardown => "teardown",
             LifecycleCmd::Restart(_) => "restart",
             LifecycleCmd::ReloadAppFilter => "reload-app-filter",
         };
@@ -361,7 +458,7 @@ impl Service {
                 // install happens inside bring_up only after the old core
                 // stopped, so a failed stop never leaves a new config beside
                 // the still-running old core.
-                let (built, root, control_groups) =
+                let (built, root, control_groups, health_groups) =
                     build_launch_snapshot(&*self.platform, id.as_deref(), Some(&self.state_write))
                         .await?;
                 ks_info!(
@@ -388,6 +485,7 @@ impl Service {
                     built.engine(),
                     &built.config,
                     &control_groups,
+                    &health_groups,
                     &runtime_path,
                     &reserved_ports,
                 )
@@ -419,56 +517,8 @@ impl Service {
                 ks_info!(AREA, "{verb} complete");
                 Ok(())
             }
-            LifecycleCmd::Stop => {
-                // An explicit user stop invalidates any judged refresh
-                // artifact on record *first*: even if the platform stop then
-                // fails, a later recovery must never resurrect a core the
-                // user just stopped. The stop itself always proceeds; a
-                // failed invalidation is reported (and kept in status)
-                // instead of silently claiming a clean stop.
-                let clear_result = self.invalidate_judged_record().await;
-                {
-                    let mut blocked = self.os_proxy_blocked.lock().await;
-                    *blocked = true;
-                    // A stopped core must never leave the OS pointed at a dead port.
-                    if let Err(e) = self.platform.clear_os_proxy().await {
-                        ks_warn!(SERVICE_AREA, "OS proxy clear on stop failed: {e}");
-                        self.os_proxy_valid.store(false, Ordering::SeqCst);
-                    } else {
-                        self.os_proxy_valid.store(true, Ordering::SeqCst);
-                    }
-                }
-                let stop_result = self
-                    .platform
-                    .stop_data_path(StopDataPath::default())
-                    .await
-                    .map_err(|e| err(e.to_string()));
-                // The stop was attempted: no runtime launch config (which
-                // may hold a control secret) outlives it, success or not.
-                // A still-running core already loaded its config, so
-                // unlinking the path cannot disturb it.
-                self.remove_runtime_configs().await;
-                match (clear_result, stop_result) {
-                    (Ok(()), Ok(())) => {
-                        // Only once the data path is down: drop the running-config
-                        // baseline and clear the stale-assets flag.
-                        self.note_data_path_stopped();
-                        self.release_startup_proof_gate();
-                        self.assets_stale.store(false, Ordering::SeqCst);
-                        Ok(())
-                    }
-                    (Err(clear_err), Ok(())) => {
-                        self.note_data_path_stopped();
-                        self.release_startup_proof_gate();
-                        self.assets_stale.store(false, Ordering::SeqCst);
-                        Err(clear_err)
-                    }
-                    (Ok(()), Err(stop_err)) => Err(stop_err),
-                    (Err(clear_err), Err(stop_err)) => {
-                        Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
-                    }
-                }
-            }
+            LifecycleCmd::Stop => self.stop_data_path_command(true).await,
+            LifecycleCmd::Teardown => self.stop_data_path_command(false).await,
             LifecycleCmd::ReloadAppFilter => {
                 // The filter is part of what a start builds (the core config, or the OS
                 // routing in front of an external helper), so applying it is a restart.
@@ -479,6 +529,105 @@ impl Service {
                 Box::pin(self.run_lifecycle(LifecycleCmd::Restart(None))).await
             }
         }
+    }
+
+    /// Stop the data path (user stop or internal teardown). The two differ
+    /// only in intent recording: a user stop lands the durable marker
+    /// first (fail-closed if it cannot be recorded or verified visible),
+    /// while an internal teardown records nothing and suppresses nothing.
+    async fn stop_data_path_command(&self, user_stop: bool) -> Result<(), CommandError> {
+        let mut marker_sync_warning: Option<String> = None;
+        if user_stop {
+            let marker_path = self.platform.paths().user_stop_marker();
+            if let Some(parent) = marker_path.parent() {
+                let _ = self.platform.create_dir_all(parent).await;
+            }
+            match self
+                .platform
+                .write_file_atomic(&marker_path, b"user-stop\n")
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    // A failure after the rename (the parent-directory sync
+                    // inside write_file_atomic) still published the marker:
+                    // the stop intent IS recorded, so this stop proceeds and
+                    // the sync failure rides along as a warning — claiming
+                    // "not performed" while suppression is active would lie.
+                    if matches!(self.platform.read_file(&marker_path).await, Ok(Some(_))) {
+                        marker_sync_warning = Some(format!(
+                            "user-stop marker recorded but its directory sync failed: {e}"
+                        ));
+                    } else {
+                        ks_warn!(
+                            SERVICE_AREA,
+                            "recording the user stop intent failed; stop not performed: {e}"
+                        );
+                        return Err(err(format!(
+                            "recording the user stop intent failed; the stop was not performed: {e}"
+                        )));
+                    }
+                }
+            }
+            self.user_stop_suppressed.store(true, Ordering::SeqCst);
+        }
+        // An explicit user stop invalidates any judged refresh
+        // artifact on record *first*: even if the platform stop then
+        // fails, a later recovery must never resurrect a core the
+        // user just stopped. The stop itself always proceeds; a
+        // failed invalidation is reported (and kept in status)
+        // instead of silently claiming a clean stop.
+        let clear_result = self.invalidate_judged_record().await;
+        {
+            let mut blocked = self.os_proxy_blocked.lock().await;
+            *blocked = true;
+            // A stopped core must never leave the OS pointed at a dead port.
+            if let Err(e) = self.platform.clear_os_proxy().await {
+                ks_warn!(SERVICE_AREA, "OS proxy clear on stop failed: {e}");
+                self.os_proxy_valid.store(false, Ordering::SeqCst);
+            } else {
+                self.os_proxy_valid.store(true, Ordering::SeqCst);
+            }
+        }
+        let stop_result = self
+            .platform
+            .stop_data_path(StopDataPath::default())
+            .await
+            .map_err(|e| err(e.to_string()));
+        // The stop was attempted: no runtime launch config (which
+        // may hold a control secret) outlives it, success or not.
+        // A still-running core already loaded its config, so
+        // unlinking the path cannot disturb it.
+        self.remove_runtime_configs().await;
+        let result = match (clear_result, stop_result) {
+            (Ok(()), Ok(())) => {
+                // Only once the data path is down: drop the running-config
+                // baseline and clear the stale-assets flag.
+                self.note_data_path_stopped();
+                self.release_startup_proof_gate();
+                self.assets_stale.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            (Err(clear_err), Ok(())) => {
+                self.note_data_path_stopped();
+                self.release_startup_proof_gate();
+                self.assets_stale.store(false, Ordering::SeqCst);
+                Err(clear_err)
+            }
+            (Ok(()), Err(stop_err)) => Err(stop_err),
+            (Err(clear_err), Err(stop_err)) => {
+                Err(err(format!("{clear_err}; stop also failed: {stop_err}")))
+            }
+        };
+        if let Some(warning) = marker_sync_warning {
+            ks_warn!(SERVICE_AREA, "{warning}");
+            let mut slot = self.judged_invalidation_error.lock().unwrap();
+            match &*slot {
+                Some(existing) => *slot = Some(format!("{existing}; {warning}")),
+                None => *slot = Some(warning),
+            }
+        }
+        result
     }
 
     /// Tear down whatever runs and bring `built` up: clear the OS proxy,
@@ -494,7 +643,7 @@ impl Service {
     /// down instead of leaving its own chosen member effective. Returns
     /// whether the OS proxy apply landed; publishing the baseline happens
     /// under the OS-proxy lock either way, as before.
-    async fn bring_up(
+    pub(super) async fn bring_up(
         &self,
         built: CoreConfig,
         root: ActiveTarget,
@@ -504,7 +653,11 @@ impl Service {
         let (launch_config, control) = match launch {
             Some(materialized) => (
                 Some(materialized.config),
-                Some((materialized.control, materialized.groups)),
+                Some((
+                    materialized.control,
+                    materialized.groups,
+                    materialized.health_groups,
+                )),
             ),
             None => (None, None),
         };
@@ -572,7 +725,7 @@ impl Service {
         // core starts from it via the plan, and it is removed when this
         // run ends, fails, or is replaced.
         let mut launch_plan = built.plan.clone();
-        if let (Some(config), Some((running_control, _))) = (&launch_config, &control) {
+        if let (Some(config), Some((running_control, ..))) = (&launch_config, &control) {
             let text = serde_json::to_string_pretty(config).map_err(|e| err(e.to_string()))?;
             let runtime_path = running_control.runtime_path().to_path_buf();
             // `run_dir` exists on every real shell (boot init creates it);
@@ -648,7 +801,7 @@ impl Service {
         // else in bring_up. The proof gate was raised before the platform
         // start; it releases only after proof + verdict reset on success,
         // or after a confirmed teardown on failure.
-        if let Some((running_control, groups)) = &control {
+        if let Some((running_control, groups, _)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
             // window, so the secret's permissions are owner-only for the
@@ -724,19 +877,64 @@ impl Service {
             // probe starting during the wait must attribute to the group
             // actually running, not fall back to a saved profile.
             let (control, groups) = match control {
-                Some((control, groups)) => {
+                Some((control, manual_groups, health_groups)) => {
                     let revision = self.last_reconciled_revision.load(Ordering::SeqCst);
-                    (
-                        Some(std::sync::Arc::new(control)),
-                        groups
-                            .iter()
-                            .map(|group| LiveGroupState::from_launch(group, revision))
-                            .collect(),
-                    )
+                    let mut entries: Vec<LiveGroupState> = manual_groups
+                        .iter()
+                        .map(|group| LiveGroupState::from_launch(group, revision))
+                        .collect();
+                    // Auto groups publish health entries beside the proven
+                    // Manual ones; a Manual group already in the list keeps
+                    // its switch-managed entry.
+                    for group in &health_groups {
+                        if group.mode == kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+                            && !entries.iter().any(|e| e.group_id == group.group_id)
+                        {
+                            entries.push(LiveGroupState::from_health_launch(group, revision));
+                        }
+                    }
+                    (Some(std::sync::Arc::new(control)), entries)
                 }
                 None => (None, Vec::new()),
             };
             self.note_data_path_started(built, root, control, groups);
+            // The start landed: any recorded user-stop intent is spent. A
+            // removal failure is not fatal to the start, but it is honest
+            // suppression state: surface it in its own status slot (never
+            // overwriting or cleared by the judged-record warning) for as
+            // long as the marker survives, and let the next authorized
+            // start retry the removal. The parent directory is synced after
+            // a successful unlink (and after NotFound, so a previously
+            // unsynced deletion is retried) — an unsynced deletion could
+            // resurrect the marker after a crash and suppress the next
+            // process's boot recovery.
+            let marker_path = self.platform.paths().user_stop_marker();
+            let removal = self.platform.remove_file(&marker_path).await;
+            let removal_failed = match &removal {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(format!("user-stop marker removal failed: {e}")),
+            };
+            let sync_failed = if removal_failed.is_none()
+                && let Some(parent) = marker_path.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                match self.platform.sync_dir(parent).await {
+                    Ok(()) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(format!("user-stop marker removal failed: {e}")),
+                }
+            } else {
+                None
+            };
+            match removal_failed.or(sync_failed) {
+                Some(msg) => {
+                    ks_warn!(SERVICE_AREA, "{msg}");
+                    *self.user_stop_marker_error.lock().unwrap() = Some(msg);
+                }
+                None => {
+                    self.user_stop_marker_error.lock().unwrap().take();
+                }
+            }
             *self.starting_root.lock().await = None;
             let os_proxy_applied = match self.platform.set_os_proxy(applied_mode, &plan).await {
                 Ok(()) => true,
@@ -766,6 +964,24 @@ impl Service {
         Ok(os_proxy_applied)
     }
 
+    /// Whether the durable user-stop intent marker is present. Any read
+    /// outcome other than a clean NotFound counts as present: on Windows
+    /// the same missing-file condition can surface as a different io
+    /// error kind, and an unreadable marker must fail closed (suppress)
+    /// rather than fail open. Only an authoritative NotFound says absent.
+    pub(super) async fn user_stop_marker_present(&self) -> bool {
+        let path = self.platform.paths().user_stop_marker();
+        marker_read_is_present(self.platform.read_file(&path).await)
+    }
+
+    /// Whether automatic recovery/start paths are suppressed by user stop
+    /// intent right now: the in-memory flag (this process) or the durable
+    /// marker (a previous process whose stop intent was never spent by a
+    /// successful start).
+    pub(super) async fn user_stop_suppressed_now(&self) -> bool {
+        self.user_stop_suppressed.load(Ordering::SeqCst) || self.user_stop_marker_present().await
+    }
+
     /// Invalidate any judged refresh artifact on record (a deliberate user
     /// Stop/Start supersedes it). Success also clears a previously published
     /// recovery error; failure keeps one in status, because a surviving
@@ -778,22 +994,41 @@ impl Service {
                 Ok(())
             }
             Err(e) => {
-                *self.judged_invalidation_error.lock().unwrap() = Some(format!(
+                // Durably suppress automatic recovery of this record: rewrite
+                // it flagged invalidated so no later resume/boot path
+                // resurrects the stopped core from it. The rewrite is
+                // best-effort — the in-memory user-stop suppression is what
+                // actually gates this process's recovery — but its failure
+                // is reported beside the removal failure, never swallowed:
+                // a record that could neither be removed nor flagged is a
+                // resurrection risk a later process must be able to see.
+                let mut message = format!(
                     "judged record removal failed; recovery may resurrect a stopped core: {e}"
-                ));
-                // Durably suppress automatic recovery of this record (best
-                // effort): rewrite it flagged invalidated so no later
-                // resume/boot path resurrects the stopped core from it.
+                );
                 if let Ok(Some(mut record)) =
                     crate::lifecycle::read_judged_record(&*self.platform).await
                     && !record.invalidated
                 {
                     record.invalidated = true;
-                    if let Ok(bytes) = serde_json::to_vec(&record) {
-                        let path = self.platform.paths().judged_refresh_record();
-                        let _ = self.platform.write_file_atomic(&path, &bytes).await;
+                    match serde_json::to_vec(&record) {
+                        Ok(bytes) => {
+                            let path = self.platform.paths().judged_refresh_record();
+                            if let Err(write_err) =
+                                self.platform.write_file_atomic(&path, &bytes).await
+                            {
+                                message.push_str(&format!(
+                                    "; flagging the surviving record also failed: {write_err}"
+                                ));
+                            }
+                        }
+                        Err(ser_err) => {
+                            message.push_str(&format!(
+                                "; flagging the surviving record also failed: {ser_err}"
+                            ));
+                        }
                     }
                 }
+                *self.judged_invalidation_error.lock().unwrap() = Some(message);
                 Err(e)
             }
         }
@@ -816,7 +1051,18 @@ impl Service {
     pub(super) async fn install_judged_artifact(
         &self,
         artifact: &crate::lifecycle::JudgedArtifact,
+        recovery_install: bool,
     ) -> Result<(), CommandError> {
+        // An automatic judged install never overrides a recorded user
+        // stop, and never spends it: only an explicit Start clears the
+        // marker (in bring_up, after its own successful start). This gate
+        // is what stands between a subscription refresh and a core the
+        // user already stopped.
+        if self.user_stop_marker_present().await {
+            return Err(err(
+                "a recorded user stop suppresses automatic judged installs until an explicit start",
+            ));
+        }
         #[cfg(test)]
         self.pause_before_judged_install(artifact.revision).await;
         let hash = artifact.config_hash()?;
@@ -856,10 +1102,33 @@ impl Service {
             artifact.config.engine(),
             &artifact.config.config,
             &artifact.control_groups,
+            &artifact.health_groups,
             &runtime_path,
             &reserved_ports,
         )
         .await?;
+        // Recovery-budget admission lives here, immediately before the
+        // teardown inside bring_up and after every preparatory failure
+        // above (revision guards, record write, materialization): those
+        // spend no cap and no cooldown, while any outcome from bring_up
+        // onward has spent exactly one attempt. Subscription-refresh
+        // installs pass recovery_install=false and are never charged.
+        // Callers hold the serializer, so no concurrent recovery can
+        // overrun the claim.
+        if recovery_install {
+            let generation = self
+                .running_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|running| running.generation)
+                .unwrap_or(0);
+            if !self.claim_recovery_budget(generation) {
+                return Err(err(
+                    "automatic judged reinstall refused: the recovery budget is exhausted",
+                ));
+            }
+        }
         let os_proxy_applied = self
             .bring_up(
                 artifact.config.clone(),
@@ -952,7 +1221,13 @@ impl Service {
     /// the recorded artifact — no subscription fetch, no snapshot rebuild;
     /// a saved revision past the record fails closed and drops the stale
     /// record instead of selecting the newest saved build.
-    pub(super) async fn recover_judged_refresh(&self) -> Result<JudgedRecovery, CommandError> {
+    pub(super) async fn recover_judged_refresh(
+        &self,
+        origin: RecoveryOrigin,
+    ) -> Result<JudgedRecovery, CommandError> {
+        if self.user_stop_marker_present().await {
+            return Ok(JudgedRecovery::Nothing);
+        }
         let Some(record) = crate::lifecycle::read_judged_record(&*self.platform).await? else {
             return Ok(JudgedRecovery::Nothing);
         };
@@ -1032,12 +1307,13 @@ impl Service {
             &record,
         )
         .await?;
-        self.install_judged_artifact(&artifact).await?;
+        self.install_judged_artifact(&artifact, matches!(origin, RecoveryOrigin::ControlSession))
+            .await?;
         self.judged_recovery_error.lock().unwrap().take();
         Ok(JudgedRecovery::Installed)
     }
 
-    async fn data_path_up(&self) -> bool {
+    pub(super) async fn data_path_up(&self) -> bool {
         self.platform
             .service_state()
             .await
@@ -1065,6 +1341,15 @@ impl Service {
         self.pending_restart.store(false, Ordering::SeqCst);
         self.assets_stale.store(false, Ordering::SeqCst);
         *self.judged_recovery_error.lock().unwrap() = None;
+        // A published baseline is an authorized start: any earlier user
+        // Stop intent is spent, and a dead-poll streak collected against a
+        // previous run counts for nothing in this one.
+        self.user_stop_suppressed.store(false, Ordering::SeqCst);
+        {
+            let mut health = self.group_health.lock().unwrap();
+            health.consecutive_dead_polls = 0;
+            health.dead_streak_generation = generation;
+        }
     }
 
     /// Remove both engines' per-run launch configs. The files may hold a
@@ -1107,13 +1392,20 @@ impl Service {
         *self.running_config.lock().unwrap() = None;
         // The old core's verdict (and its latency) says nothing about the next one.
         self.reset_connectivity();
+        self.reset_orphan_dead_streak();
         self.pending_restart.store(false, Ordering::SeqCst);
+        // A stopped run's dead polls are not evidence about the next one.
+        {
+            let mut health = self.group_health.lock().unwrap();
+            health.consecutive_dead_polls = 0;
+            health.dead_streak_generation = 0;
+        }
     }
 
     /// Re-diff the fresh baseline against the saved state. The start built its
     /// config from the state it read up front; an edit that landed after that read
     /// (while the baseline was empty, so it flagged nothing) is still unapplied.
-    async fn settle_pending_restart(&self) {
+    pub(super) async fn settle_pending_restart(&self) {
         // The reconcile lock is taken before `state_write`, matching the
         // order the apply path below it uses, so deciding one generation
         // stays atomic without inverting lock order anywhere. Both locks
@@ -1303,10 +1595,14 @@ impl Service {
         let (member_switches, member_state_changed) = if !running.groups.is_empty() {
             match kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root) {
                 Ok(Some(plan)) => {
+                    // Structural divergence is a Manual live-switch boundary;
+                    // an Auto entry carries no selection to switch, so its
+                    // rename/remap does not demand a restart here.
                     diverged = running.groups.iter().any(|entry| {
-                        plan.groups
-                            .by_id(&entry.group_id)
-                            .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+                        entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                            && plan.groups.by_id(&entry.group_id).is_some_and(|compiled| {
+                                group_structurally_diverged(compiled, entry)
+                            })
                     });
                     self.member_switch_plans(
                         &plan,
@@ -1363,19 +1659,18 @@ impl Service {
         }
     }
 
-    /// Whether any tracked group is in a state a member-switch apply
-    /// should look at: superseded (its last attempt never published a
-    /// verified outcome), unknown, or desired != effective. Cheap lock-only
-    /// check so reconciles with nothing to converge skip the apply path.
     pub(super) fn member_attention_needed(&self) -> bool {
         let running = self.running_config.lock().unwrap();
         let Some(running) = running.as_ref() else {
             return false;
         };
+        // Only Manual entries converge by switching; an Auto entry's
+        // unknown effective member is health knowledge, not switch work.
         running.groups.iter().any(|entry| {
-            entry.superseded
-                || !entry.effective_known
-                || entry.effective_member_key != entry.desired_member_key
+            entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                && (entry.superseded
+                    || !entry.effective_known
+                    || entry.effective_member_key != entry.desired_member_key)
         })
     }
 
@@ -1419,6 +1714,59 @@ impl Service {
             let Some(compiled) = plan.groups.by_id(&entry.group_id) else {
                 continue;
             };
+            // A mode flip (Manual saved as Auto or the reverse) is a
+            // structural edit: the running entry keeps its launch-mode
+            // projection untouched and the restart semantics own the
+            // change. Key remapping below is only ever within one mode.
+            if entry.mode != compiled.mode {
+                continue;
+            }
+            if compiled.mode == ProxyGroupMode::AutoLatency {
+                // An Auto group has no selection to switch, but a key-only
+                // remap (same profiles in the same order, same tags — the
+                // semantic build carries neither keys nor names for Auto)
+                // must still follow: re-point the entry's key mapping at
+                // the new keys instead of reporting the stale authoring
+                // forever. Health verdicts stay index-aligned; the
+                // effective key follows its profile.
+                let same_shape = compiled.tag == entry.config_tag
+                    && compiled.members.len() == entry.launch_members.len()
+                    && entry.members.len() == entry.launch_members.len()
+                    && compiled
+                        .members
+                        .iter()
+                        .zip(entry.launch_members.iter())
+                        .all(|(member, (_, profile_id))| member.profile_id == *profile_id);
+                if same_shape {
+                    let keys_changed = compiled
+                        .members
+                        .iter()
+                        .zip(entry.launch_members.iter())
+                        .any(|(member, (old_key, _))| member.key != *old_key);
+                    if keys_changed {
+                        if entry.effective_known
+                            && let Some(old_key) = &entry.effective_member_key
+                            && let Some(index) = entry
+                                .launch_members
+                                .iter()
+                                .position(|(key, _)| key == old_key)
+                        {
+                            entry.effective_member_key = Some(compiled.members[index].key.clone());
+                        }
+                        for (member, slot) in compiled.members.iter().zip(entry.members.iter_mut())
+                        {
+                            slot.0 = member.key.clone();
+                        }
+                        entry.launch_members = compiled
+                            .members
+                            .iter()
+                            .map(|member| (member.key.clone(), member.profile_id.clone()))
+                            .collect();
+                        changed = true;
+                    }
+                }
+                continue;
+            }
             if compiled.mode != ProxyGroupMode::Manual || compiled.tag != entry.config_tag {
                 // The running shape no longer matches this plan (a target
                 // move the unchanged-build check already vetted): leave
@@ -1546,9 +1894,11 @@ impl Service {
         let plan = kasumi_core::core_config::compiled_routing_plan_for_root(state, &desired_root)
             .ok()??;
         if running.groups.iter().any(|entry| {
-            plan.groups
-                .by_id(&entry.group_id)
-                .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
+            entry.mode == kasumi_core::proxy_group::ProxyGroupMode::Manual
+                && plan
+                    .groups
+                    .by_id(&entry.group_id)
+                    .is_some_and(|compiled| group_structurally_diverged(compiled, entry))
         }) {
             return None;
         }
@@ -2068,8 +2418,8 @@ impl LifecycleControl for Service {
             .await
             .map_err(|e| e.message)
     }
-    async fn stop(&self) -> Result<(), String> {
-        self.run_lifecycle(LifecycleCmd::Stop)
+    async fn teardown(&self) -> Result<(), String> {
+        self.run_lifecycle(LifecycleCmd::Teardown)
             .await
             .map_err(|e| e.message)
     }
@@ -2097,7 +2447,7 @@ impl LifecycleControl for Service {
         &self,
         artifact: crate::lifecycle::JudgedArtifact,
     ) -> Result<(), String> {
-        self.install_judged_artifact(&artifact)
+        self.install_judged_artifact(&artifact, false)
             .await
             .map_err(|e| e.message)
     }
@@ -2108,5 +2458,37 @@ impl LifecycleControl for Service {
     }
     async fn reconcile_committed(&self, committed: &crate::state::CommittedState) {
         self.reconcile_committed(committed).await;
+    }
+}
+
+#[cfg(test)]
+mod marker_read_tests {
+    use super::marker_read_is_present;
+
+    #[test]
+    fn only_not_found_says_the_marker_is_absent() {
+        assert!(marker_read_is_present(Ok(Some(b"user-stop\n".to_vec()))));
+        assert!(!marker_read_is_present(Ok(None)));
+        assert!(
+            !marker_read_is_present(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "gone"
+            ))),
+            "NotFound is the one authoritative absence"
+        );
+        // Platform-neutral: every other kind suppresses, on Windows
+        // included (where a missing file need not surface as NotFound).
+        for kind in [
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                marker_read_is_present(Err(std::io::Error::new(kind, "boom"))),
+                "{kind:?} must fail closed"
+            );
+        }
     }
 }

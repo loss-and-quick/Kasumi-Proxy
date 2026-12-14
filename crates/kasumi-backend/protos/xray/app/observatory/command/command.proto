@@ -1,0 +1,36 @@
+// Vendored excerpt of the Xray-core observatory command API, pinned to the
+// core version in scripts/binary-versions.sh (v26.11.9 at the time of
+// vendoring). Source: app/observatory/command/command.proto in
+// XTLS/Xray-core, with the ObservationResult/OutboundStatus messages from
+// app/observatory/config.proto inlined as the wire codec in group_control.rs
+// reads them. Field numbers are normative; protoc is not part of the build
+// toolchain (Android cross-builds included), so no code is generated from
+// this file at build time.
+
+syntax = "proto3";
+
+package xray.core.app.observatory.command;
+
+message ObservationResult {
+  repeated OutboundStatus status = 1;
+}
+
+message OutboundStatus {
+  bool alive = 1;
+  int64 delay = 2;
+  string last_error_reason = 3;
+  string outbound_tag = 4;
+  int64 last_seen_time = 5;
+  int64 last_try_time = 6;
+}
+
+message GetOutboundStatusRequest {}
+
+message GetOutboundStatusResponse {
+  ObservationResult status = 1;
+}
+
+service ObservatoryService {
+  rpc GetOutboundStatus(GetOutboundStatusRequest)
+      returns (GetOutboundStatusResponse) {}
+}

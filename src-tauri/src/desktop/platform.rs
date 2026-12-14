@@ -677,6 +677,10 @@ impl Platform for DesktopPlatform {
         self.read_state().await.and_then(|s| s.profile_id)
     }
 
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        self.read_state().await.and_then(|s| s.active_target)
+    }
+
     async fn service_state(&self) -> anyhow::Result<ServiceState> {
         // The recorded document is authoritative for the base state; the Service's
         // connectivity probe later refines a running Connecting → Connected / NoInternet.

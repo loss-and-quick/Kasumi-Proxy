@@ -255,6 +255,7 @@ impl DataPathPlan {
             force_port: self.ports.force,
             force_tun: self.external().is_some_and(|e| e.force_tun),
             profile_id: self.profile_id.clone(),
+            active_target: self.active_target.clone(),
             ..Default::default()
         }
     }

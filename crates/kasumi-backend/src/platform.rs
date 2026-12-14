@@ -171,6 +171,15 @@ impl BackendPaths {
         self.data_dir.join("judged-refresh-config.json")
     }
 
+    /// The durable user-stop intent marker: written before any teardown of
+    /// an explicit Stop, removed only by a successful start. Its presence
+    /// suppresses every automatic start/recovery path across processes —
+    /// a failed Stop (record removal, flagging, or teardown all failing)
+    /// must not let the next process resurrect what the user stopped.
+    pub fn user_stop_marker(&self) -> PathBuf {
+        self.data_dir.join("user-stop")
+    }
+
     /// The random Happ HWID used when the device yields none; see [`crate::identity`].
     pub fn happ_device_id(&self) -> PathBuf {
         self.data_dir.join("happ-device-id")
@@ -344,6 +353,15 @@ pub trait Platform: Send + Sync {
     /// predates the field, so an older document reads as "unknown", never as the
     /// saved selection. Default: no record to read.
     async fn running_profile_id(&self) -> Option<String> {
+        None
+    }
+
+    /// The typed root the recorded data path was started with, for a process
+    /// that did not start it. A proxy-group root names no profile, so
+    /// `running_profile_id` cannot express it; the typed projection is what
+    /// tells a later process the running core dials a group. `None` when the
+    /// record is absent or predates the projection. Default: no record.
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
         None
     }
 

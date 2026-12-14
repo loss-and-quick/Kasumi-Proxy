@@ -21,7 +21,7 @@ use crate::{asset_update, sub_update, updater};
 
 use super::Service;
 use super::lifecycle::{JudgedRecovery, LifecycleCmd};
-use super::status::{Connectivity, ProbeOrigin};
+use super::status::{Connectivity, GROUP_HEALTH_INTERVAL, ProbeOrigin};
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a healthy connection is re-checked over the network. The local
@@ -106,6 +106,15 @@ impl Service {
     /// published in status, and the newest saved build is never started as a
     /// fallback under the record's name.
     pub(super) async fn recover_then_auto_start(&self) {
+        // A recorded user stop from a previous process suppresses every
+        // automatic start path until an explicit Start spends it.
+        if self.user_stop_marker_present().await {
+            ks_debug!(
+                SERVICE_AREA,
+                "boot recovery and auto-start suppressed by a recorded user stop"
+            );
+            return;
+        }
         // Boot recovery must not launch a core the user opted out of at boot:
         // with autoStart off, leave the retry record untouched for a later
         // explicit/resume recovery instead of treating the skipped launch as
@@ -120,7 +129,10 @@ impl Service {
             );
             return;
         }
-        match self.recover_judged_refresh().await {
+        match self
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+        {
             Ok(_) => {
                 self.maybe_auto_start().await;
             }
@@ -155,6 +167,9 @@ impl Service {
                     Some(format!("judged refresh recovery failed: {e}"));
                 return;
             }
+        }
+        if self.user_stop_marker_present().await {
+            return;
         }
         if self.auto_started.swap(true, Ordering::SeqCst) {
             return;
@@ -221,6 +236,11 @@ impl Service {
     /// safety restart from saved state); ordinary uplink changes pass false
     /// and never authorize a deferred candidate.
     pub(super) async fn restart_if_up_locked(&self, authorize_deferred: bool) -> bool {
+        // A recorded user stop is not overridden by network/resume events:
+        // report handled so no fallthrough auto-start sneaks past it.
+        if self.user_stop_marker_present().await {
+            return true;
+        }
         if !authorize_deferred
             && !self.data_path_up_or_coming().await
             && matches!(self.cached_state_shell().await, Ok(Some(state)) if !state.settings.auto_start)
@@ -241,7 +261,10 @@ impl Service {
         // authorization. A failed recovery fails closed and reports handled,
         // so the caller does not fall through to the boot auto-start past it
         // either.
-        match self.recover_judged_refresh().await {
+        match self
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+        {
             Ok(JudgedRecovery::Installed) => return true,
             Ok(JudgedRecovery::Deferred) => {
                 if !authorize_deferred {
@@ -418,6 +441,8 @@ impl Service {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut last_probe = None;
+            let mut last_group_poll: Option<Instant> = None;
+            let mut group_poll_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut last_offload_bypass = false;
             // One warn per outage, not one per tick: a corrupt document would otherwise
             // repeat the same line every 5 s for as long as it stays broken.
@@ -438,10 +463,42 @@ impl Service {
                     continue;
                 }
                 if !up {
+                    this.reset_orphan_dead_streak();
                     if this.reset_connectivity() {
                         this.emit_status().await;
                     }
                     continue;
+                }
+                // Proxy-group health rides this same watchdog on its own
+                // bounded cadence, independent of the connectivity-check
+                // setting below: one collection task in flight at a time,
+                // its result published into the run it started against. A
+                // core this process did not start (no baseline) dialing a
+                // recorded group has no verified control session here, so
+                // the bounded orphan recovery gets the same cadence.
+                let group_due = last_group_poll
+                    .is_none_or(|t: Instant| t.elapsed() >= GROUP_HEALTH_INTERVAL)
+                    && group_poll_handle.as_ref().is_none_or(|h| h.is_finished());
+                if group_due && this.group_health_generation().is_some() {
+                    last_group_poll = Some(Instant::now());
+                    let poll = Arc::clone(&this);
+                    group_poll_handle = Some(tokio::spawn(async move {
+                        if poll.poll_group_health().await {
+                            poll.emit_status().await;
+                        }
+                    }));
+                } else if group_due && this.orphaned_group_root().await.is_some() {
+                    last_group_poll = Some(Instant::now());
+                    let recover = Arc::clone(&this);
+                    group_poll_handle = Some(tokio::spawn(async move {
+                        if recover.recover_orphaned_group_session().await {
+                            recover.emit_status().await;
+                        }
+                    }));
+                } else if group_due {
+                    // No orphaned core is being observed this tick: any
+                    // streak counted against a previous one is void.
+                    this.reset_orphan_dead_streak();
                 }
                 // Process is up: probe end-to-end connectivity (outside the lifecycle
                 // lock — it can take seconds) and re-emit only when the verdict changes.

@@ -171,6 +171,21 @@ pub struct Service {
     /// could still resurrect that artifact. Cleared only by a successful
     /// invalidation.
     judged_invalidation_error: StdMutex<Option<String>>,
+    /// Non-secret control endpoint addresses captured from a previous
+    /// process's runtime launch configs at construction, before those
+    /// files were deleted: the surviving run's coordinates, used to verify
+    /// endpoint loss before any orphan reinstall.
+    orphan_control_addrs: std::sync::Mutex<Vec<(kasumi_core::enums::CoreEngine, String)>>,
+    /// Consecutive refused probes of the orphaned core's control endpoint:
+    /// orphan reinstalls wait for the same dead-poll streak the owned
+    /// session path requires, so one transient refusal never restarts a
+    /// surviving core. Reset on any listening/inconclusive probe.
+    orphan_dead_streak: std::sync::Mutex<u32>,
+    /// Why clearing the durable user-stop marker failed at the last start,
+    /// when it did. Tracked apart from the judged-record invalidation
+    /// error: a surviving marker suppresses automatic recovery, so its
+    /// warning must outlive (and never overwrite) the record warning.
+    user_stop_marker_error: StdMutex<Option<String>>,
     /// Why the latest subscription refresh's restart onto the refreshed
     /// build failed, when it did. The refresh still commits and returns its
     /// snapshot; this keeps the failure observable in status until a later
@@ -195,6 +210,38 @@ pub struct Service {
     /// The last validated shell projection, keyed by the exact document bytes
     /// it came from, so unchanged status ticks skip the full re-parse.
     shell_cache: Mutex<Option<CachedShell>>,
+    /// Proxy-group health collection and control-session recovery budget:
+    /// consecutive dead-endpoint polls and recovery attempts since the last
+    /// successful collection. Bounds session recovery so a core whose
+    /// endpoint never comes back is restarted a bounded number of times,
+    /// never in a loop.
+    group_health: StdMutex<GroupHealthRuntime>,
+    /// A user Stop was requested and no explicit Start has succeeded since.
+    /// Set before the stop is even attempted, so a failed stop (which may
+    /// leave the core running) still suppresses control-session recovery:
+    /// the user asked for this data path to be down, and no automatic
+    /// restart may second-guess that. Cleared by the next successful start
+    /// (any path that publishes a running baseline); a fresh process starts
+    /// clear, where the absence of a baseline itself blocks recovery.
+    user_stop_suppressed: AtomicBool,
+}
+
+/// The bounded-recovery ledger for proxy-group control sessions.
+#[derive(Default)]
+pub(super) struct GroupHealthRuntime {
+    /// Consecutive health polls that found the endpoint not listening
+    /// while the core itself is up.
+    consecutive_dead_polls: u32,
+    /// The run generation the dead-poll streak belongs to. A streak
+    /// collected against a replaced run counts for nothing in the new one.
+    dead_streak_generation: u64,
+    /// Recovery restarts attempted since the last successful collection.
+    recovery_attempts_since_success: u32,
+    /// When the last recovery restart was attempted.
+    last_recovery_at: Option<std::time::Instant>,
+    /// The run generation the last recovery was attempted for (0 for a
+    /// cross-process orphan with no in-memory run).
+    last_recovery_generation: u64,
 }
 
 impl Service {
@@ -205,6 +252,22 @@ impl Service {
             .await
             .map(|c| c.cores)
             .unwrap_or_default();
+        // Capture the surviving run's non-secret control endpoint
+        // coordinates before deleting the stale runtime launch files
+        // below: orphan recovery needs them to verify endpoint loss.
+        let mut orphan_control_addrs: Vec<(kasumi_core::enums::CoreEngine, String)> = Vec::new();
+        for engine in [
+            kasumi_core::enums::CoreEngine::SingBox,
+            kasumi_core::enums::CoreEngine::Xray,
+        ] {
+            let path = platform.paths().runtime_config(engine);
+            if let Ok(Some(bytes)) = platform.read_file(&path).await
+                && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(addr) = status::runtime_endpoint_addr(engine, &cfg)
+            {
+                orphan_control_addrs.push((engine, addr));
+            }
+        }
         // A runtime launch config is per-run material (control port and,
         // on sing-box, its secret): a previous process's file must not
         // survive into this boot, whatever state that process left.
@@ -264,12 +327,17 @@ impl Service {
             judged_pause_after_check: std::sync::Mutex::new(None),
             judged_recovery_error: StdMutex::new(None),
             judged_invalidation_error: StdMutex::new(None),
+            orphan_control_addrs: std::sync::Mutex::new(orphan_control_addrs),
+            orphan_dead_streak: std::sync::Mutex::new(0),
+            user_stop_marker_error: StdMutex::new(None),
             refresh_restart_error: StdMutex::new(None),
             sub_cookies: Arc::default(),
             state_error_reported: AtomicBool::new(false),
             startup_selection_timeout: std::time::Duration::from_secs(10),
             startup_proof_pending: AtomicBool::new(false),
             shell_cache: Mutex::new(None),
+            group_health: StdMutex::new(GroupHealthRuntime::default()),
+            user_stop_suppressed: AtomicBool::new(false),
         })
     }
 

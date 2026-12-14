@@ -267,10 +267,11 @@ pub struct ServiceStatus {
     /// both as `activeId: null`.
     #[serde(default)]
     pub state_error: Option<StateReadError>,
-    /// The Manual proxy groups the running core materialized (as its root or
+    /// The proxy groups the running core materialized (as its root or
     /// through a routing rule) and their desired/effective members. Empty
-    /// while nothing runs or the run materialized no Manual group: an Auto
-    /// group has no desired member and reports no effective member here.
+    /// while nothing runs or the run materialized no group. An Auto group
+    /// has no desired member; its effective member is the core's own
+    /// choice, reported from the core's health surface.
     #[serde(default)]
     pub proxy_groups: Vec<ProxyGroupRuntimeStatus>,
 }
@@ -303,6 +304,40 @@ pub struct ProxyGroupRuntimeStatus {
     /// divergence is never silent.
     #[serde(default)]
     pub error: Option<String>,
+    /// Per-member core-reported health (delay history / observatory), in
+    /// launch member order. Observation only: these verdicts describe the
+    /// running core's members, never a saved profile tested on its own.
+    #[serde(default)]
+    pub members: Vec<ProxyGroupMemberHealthStatus>,
+    /// Why the latest health collection failed, when it did. Apart from
+    /// `error`: a failed collection switches nothing and restarts nothing,
+    /// it only makes the member verdicts below stale.
+    #[serde(default)]
+    pub health_error: Option<String>,
+    /// Whether the health verdicts are stale: no successful collection
+    /// landed recently, so `members` may no longer describe the core.
+    /// Stale is reported, never acted on with a fallback member.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// One member's health verdict as the running core last reported it.
+/// `alive`/`delay_ms` are `None` while the core has reported no probe
+/// result for the member yet; `last_error` carries the core's own failure
+/// reason for a member it could not reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGroupMemberHealthStatus {
+    pub member_key: String,
+    #[serde(default)]
+    pub alive: Option<bool>,
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Whether this verdict is stale (no fresh collection behind it).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Reply to the on-demand connectivity probe. It names the profile whose core
@@ -496,6 +531,15 @@ mod tests {
                 effective_member_key: Some("ka".into()),
                 effective_known: true,
                 error: Some("switch failed".into()),
+                members: vec![ProxyGroupMemberHealthStatus {
+                    member_key: "ka".into(),
+                    alive: Some(true),
+                    delay_ms: Some(42),
+                    last_error: None,
+                    stale: false,
+                }],
+                health_error: None,
+                stale: false,
             }],
         };
         let v: serde_json::Value = serde_json::to_value(&status).unwrap();
@@ -558,6 +602,37 @@ mod tests {
         assert!(status.latency_ms.is_none());
         assert!(status.running_id.is_none());
         assert!(status.state_error.is_none());
+        // Frames from senders predating health fields parse with empty,
+        // stale-free defaults rather than failing.
+        assert!(status.proxy_groups.is_empty());
+    }
+
+    #[test]
+    fn group_status_without_health_fields_defaults_empty_and_stale_free() {
+        let v = serde_json::json!({
+            "state": "connected",
+            "uploadBytes": 0,
+            "downloadBytes": 0,
+            "uptimeSec": 0,
+            "engine": "xray",
+            "activeId": null,
+            "core": "",
+            "proxyGroups": [{
+                "groupId": "pg1",
+                "mode": "autoLatency",
+                "desiredMemberKey": null,
+                "effectiveMemberKey": "kb",
+                "effectiveKnown": true,
+                "error": null,
+            }],
+        });
+        let status = serde_json::from_value::<ServiceStatus>(v).unwrap();
+        let group = &status.proxy_groups[0];
+        assert_eq!(group.mode, ProxyGroupMode::AutoLatency);
+        assert!(group.desired_member_key.is_none());
+        assert!(group.members.is_empty());
+        assert!(group.health_error.is_none());
+        assert!(!group.stale);
     }
 
     #[test]

@@ -52,6 +52,9 @@ struct RecordingPlatform {
     core_dead: AtomicBool,
     /// The profile the recorded data path names, as a fresh process would read it.
     recorded_profile: StdMutex<Option<String>>,
+    /// The typed root the recorded data path names, as a fresh process
+    /// would read it cross-process.
+    recorded_root: StdMutex<Option<kasumi_core::proxy_group::ActiveTarget>>,
     /// When set, `start_data_path` fails with this typed cause instead of starting.
     start_state_error: StdMutex<Option<kasumi_core::state::StateReadError>>,
     /// When set, `set_os_proxy` fails after recording the attempt.
@@ -128,8 +131,10 @@ impl RecordingPlatform {
                 };
                 let mut selectors = std::collections::HashMap::new();
                 for outbound in outbounds {
-                    if outbound.get("type").and_then(|t| t.as_str()) == Some("selector")
-                        && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
+                    if matches!(
+                        outbound.get("type").and_then(|t| t.as_str()),
+                        Some("selector") | Some("urltest")
+                    ) && let Some(tag) = outbound.get("tag").and_then(|t| t.as_str())
                         && let Some(members) = outbound.get("outbounds").and_then(|m| m.as_array())
                     {
                         selectors.insert(
@@ -223,6 +228,7 @@ impl RecordingPlatform {
                 fail_stop: AtomicBool::new(false),
                 fail_finalize_stop: AtomicBool::new(false),
                 recorded_profile: StdMutex::new(None),
+                recorded_root: StdMutex::new(None),
                 core_dead: AtomicBool::new(false),
                 start_state_error: StdMutex::new(None),
                 fail_os_proxy: AtomicBool::new(false),
@@ -368,6 +374,7 @@ impl Platform for RecordingPlatform {
             return Err(anyhow::anyhow!("config missing: {}", cfg_path.display()));
         }
         self.running.store(true, Ordering::SeqCst);
+        *self.recorded_root.lock().unwrap() = plan.active_target.clone();
         self.spawn_control_fake(plan).await;
         Ok(())
     }
@@ -407,6 +414,9 @@ impl Platform for RecordingPlatform {
     }
     async fn running_profile_id(&self) -> Option<String> {
         self.recorded_profile.lock().unwrap().clone()
+    }
+    async fn running_root(&self) -> Option<kasumi_core::proxy_group::ActiveTarget> {
+        self.recorded_root.lock().unwrap().clone()
     }
     async fn data_path_healthy(&self) -> Option<bool> {
         self.core_dead.load(Ordering::SeqCst).then_some(false)
@@ -3223,10 +3233,13 @@ async fn manual_selection_on_an_auto_group_is_rejected_without_persisting() {
         .unwrap();
     assert_eq!(after.revision, before.revision, "nothing was committed");
     assert_eq!(after.state.proxy_groups[0].selected_member_key, None);
-    assert!(
-        svc.current_status().await.unwrap().proxy_groups.is_empty(),
-        "an Auto group materializes no Manual runtime state"
-    );
+    // The Auto group reports runtime health state, but no Manual
+    // selection state: no desire, nothing a switch could have applied.
+    let groups = svc.current_status().await.unwrap().proxy_groups;
+    assert_eq!(groups.len(), 1, "the Auto group is materialized for health");
+    assert_eq!(groups[0].mode, ProxyGroupMode::AutoLatency);
+    assert_eq!(groups[0].desired_member_key, None);
+    assert_eq!(groups[0].error, None);
 }
 
 /// A root Manual group (`pg1`) plus a second Manual group (`pg2`) reached
@@ -5139,7 +5152,7 @@ async fn judged_install_starts_the_exact_artifact_and_clears_the_record() {
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     let expected_hash = artifact.config_hash().unwrap();
 
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
 
     // The canonical config is byte-for-byte the judged artifact's text, the
     // baseline is that build, and no retry record survives a landed install.
@@ -5195,7 +5208,7 @@ async fn judged_install_aborts_when_the_saved_revision_advances_in_the_gap() {
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -5285,7 +5298,10 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
     let expected_hash = artifact.config_hash().unwrap();
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
 
-    let err = svc.install_judged_artifact(&artifact).await.unwrap_err();
+    let err = svc
+        .install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         err.message.contains("OS proxy"),
         "OS proxy failure must be explicit: {err}"
@@ -5304,7 +5320,10 @@ async fn os_proxy_failure_keeps_the_judged_record_for_recovery_after_a_process_r
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Installed);
     assert!(
@@ -5357,7 +5376,9 @@ async fn recovery_fails_closed_when_saved_revision_moved_past_the_record() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Stale);
     assert!(
@@ -5404,7 +5425,8 @@ async fn recovery_fails_closed_when_the_staged_config_was_tampered() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
     };
     assert!(outcome.is_err(), "tampered artifact must fail closed");
     assert!(
@@ -5434,7 +5456,7 @@ async fn recovery_of_an_already_running_artifact_only_clears_the_record() {
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
     // Simulate a crash between the successful install and clearing its record.
     crate::lifecycle::write_judged_record(&*platform, &artifact)
         .await
@@ -5443,7 +5465,9 @@ async fn recovery_of_an_already_running_artifact_only_clears_the_record() {
 
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::AlreadyRunning);
     assert!(
@@ -5574,7 +5598,9 @@ async fn user_stop_invalidates_the_judged_record_even_when_platform_stop_fails()
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
-    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    svc.install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         crate::lifecycle::read_judged_record(&*platform)
             .await
@@ -5601,7 +5627,10 @@ async fn user_stop_invalidates_the_judged_record_even_when_platform_stop_fails()
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
 }
@@ -5616,7 +5645,9 @@ async fn manual_start_supersedes_a_recorded_judged_artifact() {
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
     platform.fail_os_proxy.store(true, Ordering::SeqCst);
-    svc.install_judged_artifact(&artifact).await.unwrap_err();
+    svc.install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         crate::lifecycle::read_judged_record(&*platform)
             .await
@@ -5711,7 +5742,7 @@ async fn an_edit_after_the_final_revision_check_never_starts_unjudged() {
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -5807,7 +5838,10 @@ async fn a_canonical_write_failure_finalizes_stopped_and_resume_recovers_the_jud
     std::fs::create_dir(&cfg_path).unwrap();
     platform.calls.lock().unwrap().clear();
 
-    let err = svc.install_judged_artifact(&artifact).await.unwrap_err();
+    let err = svc
+        .install_judged_artifact(&artifact, false)
+        .await
+        .unwrap_err();
     assert!(
         err.message.contains("writing the core config failed"),
         "{err}"
@@ -6056,7 +6090,7 @@ async fn a_cleanup_failure_after_install_still_settles_and_reports_separately() 
     let task = {
         let svc = Arc::clone(&svc);
         let artifact = artifact.clone();
-        tokio::spawn(async move { svc.install_judged_artifact(&artifact).await })
+        tokio::spawn(async move { svc.install_judged_artifact(&artifact, false).await })
     };
     tokio::time::timeout(Duration::from_secs(5), reached_rx)
         .await
@@ -6202,7 +6236,7 @@ async fn an_already_running_recovery_does_not_suppress_the_resume_repin() {
         .await
         .unwrap();
     let (artifact, _before) = judged_artifact_at_port(&platform, 9443).await;
-    svc.install_judged_artifact(&artifact).await.unwrap();
+    svc.install_judged_artifact(&artifact, false).await.unwrap();
     // Crash-before-clear simulation: the record is back, the artifact runs.
     crate::lifecycle::write_judged_record(&*platform, &artifact)
         .await
@@ -6240,7 +6274,9 @@ async fn recovery_reconstructs_a_missing_stage_only_on_exact_match() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Installed);
     assert_eq!(
@@ -6278,7 +6314,8 @@ async fn recovery_reconstruction_fails_closed_on_hash_mismatch() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
     };
     assert!(
         outcome.is_err(),
@@ -6308,7 +6345,9 @@ async fn process_restart_recovery_of_a_deferred_record_starts_nothing() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
     {
@@ -6381,7 +6420,10 @@ async fn stop_suppresses_a_deferred_record_without_resurrection() {
     let restarted = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = restarted.serialize.lock().await;
-        restarted.recover_judged_refresh().await.unwrap()
+        restarted
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Nothing);
 }
@@ -6455,7 +6497,9 @@ async fn a_deferred_record_survives_an_unrelated_revision_advance() {
     let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
     let outcome = {
         let _g = svc.serialize.lock().await;
-        svc.recover_judged_refresh().await.unwrap()
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::Ordinary)
+            .await
+            .unwrap()
     };
     assert_eq!(outcome, super::lifecycle::JudgedRecovery::Deferred);
     {
@@ -6580,5 +6624,1899 @@ async fn an_uplink_retry_respects_auto_start_off_for_a_stopped_core() {
             .unwrap()
             .is_some(),
         "the retry record is preserved when startup is disabled"
+    );
+}
+
+fn auto_group_state(engine: CoreEngine) -> kasumi_core::state::AppState {
+    let mut state = group_active_state();
+    let group = &mut state.proxy_groups[0];
+    group.engine = engine;
+    group.mode = kasumi_core::proxy_group::ProxyGroupMode::AutoLatency;
+    group.selected_member_key = None;
+    group.probe_url = Some("https://www.gstatic.com/generate_204".into());
+    group.probe_interval_secs = Some(120);
+    state
+}
+
+fn kill_control_fakes(platform: &RecordingPlatform) {
+    for handle in platform.control_handles.lock().unwrap().drain(..) {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn singbox_auto_group_reports_the_core_choice_and_member_health() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::SingBox))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Before any collection the Auto group has no desire and no known
+    // effective member; its verdicts are unknown and stale.
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        group.mode,
+        kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+    );
+    assert_eq!(group.desired_member_key, None);
+    assert_eq!(group.effective_member_key, None);
+    assert!(!group.effective_known);
+    assert!(group.stale);
+    assert_eq!(group.members.len(), 2);
+    assert!(group.members.iter().all(|m| m.alive.is_none() && m.stale));
+
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    let group_tag = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    {
+        let clash = platform.clash_state().expect("sing-box fake");
+        let mut st = clash.lock().unwrap();
+        st.histories.insert(tag_a.clone(), vec![0]);
+        st.histories.insert(tag_b.clone(), vec![120]);
+        st.current.insert(group_tag.clone(), tag_b.clone());
+    }
+    assert!(
+        svc.poll_group_health().await,
+        "the first collection publishes new verdicts"
+    );
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("kb"),
+        "the core's own urltest choice is the effective member"
+    );
+    assert!(group.effective_known);
+    assert!(!group.stale);
+    let ka = group.members.iter().find(|m| m.member_key == "ka").unwrap();
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(ka.alive, Some(false));
+    assert_eq!(ka.delay_ms, None);
+    assert_eq!(kb.alive, Some(true));
+    assert_eq!(kb.delay_ms, Some(120));
+    // A group verdict is never attributed to a saved profile: the run's
+    // latency stays the connectivity probe's, and no profile is named.
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(status.running_id, None);
+
+    // The core moves its choice; the next collection follows it.
+    {
+        let clash = platform.clash_state().unwrap();
+        let mut st = clash.lock().unwrap();
+        st.histories.insert(tag_a.clone(), vec![55]);
+        st.current.insert(group_tag, tag_a);
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+    assert!(
+        !svc.poll_group_health().await,
+        "an identical repeat collection publishes nothing"
+    );
+}
+
+#[tokio::test]
+async fn xray_auto_group_effective_member_comes_from_observatory_verdicts() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(
+        svc.running_config
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .control
+            .is_some(),
+        "an Auto-only launch materializes a control endpoint for polling"
+    );
+
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().expect("xray fake");
+        let mut st = xray.lock().unwrap();
+        st.set_observation(&tag_a, (false, 0, "connection refused".into()));
+        st.set_observation(&tag_b, (true, 87, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.desired_member_key, None, "Auto has no desired member");
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("kb"),
+        "the only alive member in the core's verdicts is effective"
+    );
+    let ka = group.members.iter().find(|m| m.member_key == "ka").unwrap();
+    assert_eq!(ka.alive, Some(false));
+    assert_eq!(ka.last_error.as_deref(), Some("connection refused"));
+    assert_eq!(ka.delay_ms, None);
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(kb.alive, Some(true));
+    assert_eq!(kb.delay_ms, Some(87));
+
+    // A lower-delay alive verdict moves the core's leastPing choice.
+    {
+        let xray = platform.xray_state().unwrap();
+        let mut st = xray.lock().unwrap();
+        st.set_observation(&tag_a, (true, 40, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+    // An identical repeat collection publishes nothing new.
+    assert!(
+        !svc.poll_group_health().await,
+        "unchanged verdicts must not emit a fresh status frame"
+    );
+}
+
+#[tokio::test]
+async fn manual_group_health_poll_never_switches_or_restarts() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // The undesired member looks healthier: polling must still only
+    // observe, never select it.
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().unwrap();
+        let mut st = xray.lock().unwrap();
+        st.seen.clear();
+        st.set_observation(&tag_b, (true, 10, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(group.desired_member_key.as_deref(), Some("ka"));
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("ka"),
+        "health alone never moves a Manual group's effective member"
+    );
+    let kb = group.members.iter().find(|m| m.member_key == "kb").unwrap();
+    assert_eq!(kb.alive, Some(true), "the verdict is still reported");
+    assert!(
+        !platform
+            .xray_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .any(|line| line.contains("OverrideBalancerTarget")),
+        "no selection RPC rode the health collection"
+    );
+    assert_eq!(platform.start_count(), starts, "no restart rode it either");
+}
+
+#[tokio::test]
+async fn failed_health_collection_surfaces_stale_and_error_without_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // One failed collection: error visible, verdicts stale by age, and
+    // no restart — a transient failure is not a lost session.
+    kill_control_fakes(&platform);
+    assert!(
+        svc.poll_group_health().await,
+        "the failure itself publishes"
+    );
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(
+        group.health_error.is_some(),
+        "the collection failure is named"
+    );
+    {
+        let mut running = svc.running_config.lock().unwrap();
+        let entry = &mut running.as_mut().unwrap().groups[0];
+        entry.health_checked_at = Some(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(31))
+                .unwrap_or_else(std::time::Instant::now),
+        );
+        // A wall clock stepped far into the future must not make the
+        // aged verdicts fresh again: freshness is monotonic.
+        entry.health_checked_at_ms = Some(u64::MAX / 2);
+    }
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(group.stale, "aged verdicts read stale, never fresh");
+    assert!(group.members.iter().all(|m| m.stale));
+    {
+        // And a wall clock stepped backwards must not age fresh verdicts.
+        let mut running = svc.running_config.lock().unwrap();
+        let entry = &mut running.as_mut().unwrap().groups[0];
+        entry.health_checked_at = Some(std::time::Instant::now());
+        entry.health_checked_at_ms = Some(0);
+    }
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(
+        !group.stale,
+        "fresh verdicts stay fresh under a backwards wall clock"
+    );
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "a transient health failure never restarts the core"
+    );
+}
+
+#[tokio::test]
+async fn lost_control_session_recovers_once_and_stays_bounded() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 1);
+
+    // Endpoint gone, core up: the recovery bound is three dead polls,
+    // then exactly one restart of the running baseline.
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "session loss restarted the baseline exactly once"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the recovered run is the new baseline"
+    );
+
+    // Boundedness with the endpoint dying again before any collection
+    // ever succeeds in between: exactly one more recovery restart is
+    // allowed (two attempts since the last success), and the third loss
+    // is refused — the baseline from the second recovery stays put.
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "a second consecutive loss earns the second budgeted restart"
+    );
+    assert!(svc.running_config.lock().unwrap().is_some());
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "no third restart attempt without an intervening success"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the refused recovery leaves the running baseline untouched"
+    );
+}
+
+#[tokio::test]
+async fn deferred_judged_record_and_user_stop_suppress_session_recovery() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let starts = platform.start_count();
+
+    // A deferred judged record on file owns the next start: recovery
+    // must not restart past it.
+    let state = group_active_state();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        1,
+    )
+    .unwrap();
+    let mut record = crate::lifecycle::JudgedRecord::of(&artifact).unwrap();
+    record.deferred_ports = true;
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "a deferred record suppresses control-session recovery"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the authorized run keeps running untouched"
+    );
+
+    // Suppressed attempts must not spend the recovery budget: once the
+    // deferral clears, the very next dead poll recovers — with two
+    // suppressed attempts behind it, a budget spent on suppression
+    // would have refused this.
+    platform
+        .remove_file(&platform.paths.judged_refresh_record())
+        .await
+        .unwrap();
+    svc.poll_group_health().await;
+    assert_eq!(
+        platform.start_count(),
+        starts + 1,
+        "the first eligible loss recovers; suppression spent nothing"
+    );
+    let starts = platform.start_count();
+
+    // A user Stop suppresses recovery outright: nothing is running, so
+    // polling is a no-op and never resurrects the core.
+    svc.dispatch(Command::Stop).await.unwrap();
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "Stop is never recovered past"
+    );
+}
+
+#[tokio::test]
+async fn health_collection_finishing_after_replacement_never_stamps_the_new_run() {
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = group_active_state();
+    state.proxy_groups[0].engine = CoreEngine::SingBox;
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A slow collection starts against run one; the run is replaced
+    // while it is in flight.
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    {
+        let clash = platform.clash_state().unwrap();
+        let mut st = clash.lock().unwrap();
+        st.health_delay = Duration::from_millis(500);
+        st.histories.insert(tag_a, vec![77]);
+    }
+    let polling = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.poll_group_health().await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    let _ = polling.await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // The replaced run starts clean: the stale collection neither
+    // stamped its health nor its error.
+    let group = runtime_group(&svc, "pg1").await;
+    assert!(
+        group.members.iter().all(|m| m.alive.is_none()),
+        "a superseded collection never publishes into the replacement run"
+    );
+    assert_eq!(group.health_error, None);
+}
+
+#[tokio::test]
+async fn orphaned_group_core_recovers_its_session_cross_process() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    // A core from a previous process is up dialing the group; this
+    // process has no baseline and no control session for it. Pending
+    // edits have since landed in the saved state.
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    let mut pending = group_active_state();
+    pending.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &pending)
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(svc.running_config.lock().unwrap().is_none());
+
+    // Without a judged record there is no verified artifact to install:
+    // building one from the current saved state would restart the core
+    // onto unjudged pending edits. The orphan is left exactly as found.
+    assert!(
+        !svc.recover_orphaned_group_session().await,
+        "no judged record, no verified artifact, no recovery"
+    );
+    assert_eq!(
+        platform.start_count(),
+        0,
+        "pending edits never ride an automatic orphan restart"
+    );
+
+    // With a judged record on file (hash-bound to the saved revision),
+    // recovery installs exactly that artifact.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    // Without verifiable endpoint coordinates the surviving core is left
+    // alone: a missing local handle is not endpoint loss.
+    assert!(
+        !svc.recover_orphaned_group_session().await,
+        "no verifiable endpoint loss, no orphan reinstall"
+    );
+    assert_eq!(platform.start_count(), 0);
+    // Point the recorded runtime endpoint at a dead port (bind-then-drop):
+    // the refused probe verifies the loss, and recovery proceeds.
+    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let runtime_path = platform.paths.runtime_config(artifact.config.engine());
+    std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &runtime_path,
+        serde_json::json!({
+            "inbounds": [{
+                "tag": "api",
+                "listen": "127.0.0.1",
+                "port": dead_port,
+                "protocol": "dokodemo-door",
+                "settings": { "address": "127.0.0.1" }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // A fresh process captures the coordinates at construction (before
+    // its lifetime cleanup deletes the runtime file). Recovery still
+    // requires the full dead-poll streak: one or two refusals restart
+    // nothing.
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} of 3 restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 2);
+    // A watchdog observation gap (data path down / no orphaned root this
+    // tick) resets the streak through the same helper the watchdog calls.
+    svc.reset_orphan_dead_streak();
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 0);
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} after the gap restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
+    assert_eq!(*svc.orphan_dead_streak.lock().unwrap(), 2);
+    // The orphan disappears: the streak resets with it, so the next
+    // orphaned core needs its own three refusals.
+    *platform.recorded_root.lock().unwrap() = None;
+    assert!(!svc.recover_orphaned_group_session().await);
+    assert_eq!(
+        *svc.orphan_dead_streak.lock().unwrap(),
+        0,
+        "no orphan observed, no carried-over streak"
+    );
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    for poll in 1..3 {
+        assert!(
+            !svc.recover_orphaned_group_session().await,
+            "refused poll {poll} of the new orphan's own streak restarts nothing"
+        );
+        assert_eq!(platform.start_count(), 0);
+    }
+    assert!(
+        svc.recover_orphaned_group_session().await,
+        "the orphaned group session is recovered once via its judged record"
+    );
+    assert_eq!(
+        *svc.orphan_dead_streak.lock().unwrap(),
+        0,
+        "a completed recovery clears the streak"
+    );
+    let running = svc.running_config.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        running.root,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1")
+    );
+    assert_eq!(platform.start_count(), 1);
+    assert!(
+        !svc.recover_orphaned_group_session().await,
+        "with a baseline published there is no orphan left to recover"
+    );
+    assert_eq!(platform.start_count(), 1);
+}
+
+#[tokio::test]
+async fn orphaned_group_core_recovery_respects_a_deferred_record() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    // Even the orphan recovery path must not install past a deferral.
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &group_active_state(),
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        1,
+    )
+    .unwrap();
+    let mut record = crate::lifecycle::JudgedRecord::of(&artifact).unwrap();
+    record.deferred_ports = true;
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    assert!(!svc.recover_orphaned_group_session().await);
+    assert_eq!(
+        platform.start_count(),
+        0,
+        "nothing was started past the deferral"
+    );
+    assert!(svc.running_config.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn session_recovery_reproves_the_verified_member_never_the_failed_desire() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let ka_tag = running_group_tag(&svc, "pg1", "ka");
+    let kb_tag = running_group_tag(&svc, "pg1", "kb");
+
+    // The ka -> kb live switch fails: kb is desired, ka stays proven
+    // effective, and the failure is the tracked last attempt.
+    platform.set_control_mode(crate::group_control::fake::Mode::RejectSelect);
+    select_group_member(&svc, "pg1", "kb").await.unwrap();
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.error.is_some());
+    platform.set_control_mode(crate::group_control::fake::Mode::Normal);
+
+    // The control session dies. Recovery restarts the baseline proving
+    // the last verified member (ka) — replaying the failed kb desire
+    // through the restart proof would resurrect a rejected member.
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(platform.start_count(), 2, "exactly one recovery restart");
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(ka_tag.as_str()),
+        "the recovery proof re-selected the verified member, not kb"
+    );
+    assert_ne!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(kb_tag.as_str())
+    );
+    // The failed desire survives recovery as visible divergence: desired
+    // kb beside proven-effective ka, its error retained, and the settle
+    // reconciliation must not replay the failed switch on its own.
+    let pg = runtime_group(&svc, "pg1").await;
+    assert_eq!(pg.desired_member_key.as_deref(), Some("kb"));
+    assert_eq!(pg.effective_member_key.as_deref(), Some("ka"));
+    assert!(pg.effective_known);
+    assert!(
+        pg.error.is_some(),
+        "the failed switch stays explained: {pg:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_stop_suppresses_session_recovery_until_an_explicit_start() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 1);
+
+    // The stop itself fails; the core may still be running, but the user
+    // asked for it to be down. No record-side suppression is involved:
+    // the in-memory stop intent is what blocks recovery now.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    assert!(
+        svc.user_stop_suppressed.load(Ordering::SeqCst),
+        "stop intent is recorded before the attempt"
+    );
+    assert!(
+        svc.running_config.lock().unwrap().is_some(),
+        "the failed stop leaves the baseline (and possibly the core) in place"
+    );
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        1,
+        "a failed Stop still suppresses control-session recovery"
+    );
+
+    // An explicit successful Start spends the suppression.
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!svc.user_stop_suppressed.load(Ordering::SeqCst));
+    assert_eq!(platform.start_count(), 2);
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "after the explicit start, a later loss recovers again"
+    );
+}
+
+#[tokio::test]
+async fn stop_marker_write_failure_fails_closed_without_touching_anything() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // A valid judged record on file, and the marker path occupied by a
+    // directory so recording the stop intent must fail on any platform,
+    // privilege or not (path-specific, not permission-based).
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    let record = crate::lifecycle::JudgedRecord::of(&artifact).unwrap();
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    let marker = platform.paths.user_stop_marker();
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let calls_before = platform.calls.lock().unwrap().len();
+
+    let err = svc.dispatch(Command::Stop).await.unwrap_err();
+    assert!(
+        err.message
+            .contains("recording the user stop intent failed"),
+        "{err:?}"
+    );
+    // Fail closed means fail before touching anything: the record was not
+    // invalidated or removed, the platform stop never ran, the in-memory
+    // suppression was never set, and the baseline is untouched.
+    let surviving = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .expect("the record survives a markerless stop untouched");
+    assert!(!surviving.invalidated);
+    assert!(
+        platform.calls.lock().unwrap()[calls_before..]
+            .iter()
+            .all(|c| !c.starts_with("stop:")),
+        "no teardown ran behind the failed marker write"
+    );
+    assert!(!svc.user_stop_suppressed.load(Ordering::SeqCst));
+    assert!(svc.running_config.lock().unwrap().is_some());
+
+    // Recovery remains in its previous authorized state: the lost
+    // endpoint still runs the recovery path (first the on-file judged
+    // record's AlreadyRunning cleanup, then the bare-baseline restart).
+    // The obstructing directory itself reads as a present marker (any
+    // non-NotFound read fails closed), so remove it — the failed write
+    // never recorded a marker to speak of.
+    std::fs::remove_dir(&marker).unwrap();
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        1,
+        "the judged cleanup alone restarts nothing"
+    );
+    svc.poll_group_health().await;
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "a stop that could not record its intent changed no recovery state"
+    );
+}
+
+#[tokio::test]
+async fn dead_poll_streak_does_not_cross_a_run_replacement() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Two dead polls against run one.
+    kill_control_fakes(&platform);
+    for _ in 0..2 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(platform.start_count(), 1);
+
+    // The run is replaced. One dead poll against the new run must not
+    // complete the old run's streak.
+    svc.dispatch(Command::Restart { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 2);
+    kill_control_fakes(&platform);
+    svc.poll_group_health().await;
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "two dead polls from the previous run plus one from this one is not a loss"
+    );
+
+    // Two more against this run complete its own streak and recover.
+    for _ in 0..2 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "the new run's own streak recovers"
+    );
+}
+
+#[tokio::test]
+async fn listening_endpoint_failures_never_count_toward_session_loss() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Replace the fake endpoint with a blackhole listener: TCP connects
+    // succeed, the protocol never answers. Collection fails by timeout —
+    // inconclusive evidence that must not grow the dead-poll streak.
+    let control = svc
+        .running_config
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .control
+        .clone()
+        .unwrap();
+    let generation = svc
+        .running_config
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .generation;
+    let port: u16 = control
+        .endpoint_addr()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("endpoint port");
+    kill_control_fakes(&platform);
+    let listener = {
+        let mut bound = None;
+        for _ in 0..50 {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => {
+                    bound = Some(listener);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        bound.expect("rebind the endpoint port with a blackhole listener")
+    };
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+        }
+    });
+    {
+        let mut runtime = svc.group_health.lock().unwrap();
+        runtime.consecutive_dead_polls = 2;
+        runtime.dead_streak_generation = generation;
+    }
+
+    svc.poll_group_health().await;
+
+    assert_eq!(
+        platform.start_count(),
+        1,
+        "a listening-but-silent endpoint is not a lost session"
+    );
+    let runtime = svc.group_health.lock().unwrap();
+    assert_eq!(
+        runtime.consecutive_dead_polls, 0,
+        "an inconclusive/listening poll breaks the confirmed-refusal streak"
+    );
+}
+
+#[tokio::test]
+async fn xray_leastping_tie_keeps_observatory_response_order() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // Equal delays: the member the core listed first in its response
+    // (kb here) wins the tie, exactly as its own leastPing order would.
+    let tag_a = running_group_tag(&svc, "pg1", "ka");
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    let generation = svc
+        .running_config
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .generation;
+    let obs = |delay| crate::group_control::MemberHealthObs {
+        alive: Some(true),
+        delay_ms: Some(delay),
+        last_error: None,
+    };
+    let health = crate::group_control::ControlHealth {
+        members: vec![(tag_b.clone(), obs(50)), (tag_a.clone(), obs(50))],
+        current: Default::default(),
+    };
+    assert_eq!(svc.publish_group_health(generation, &health), Some(true));
+    let group = runtime_group(&svc, "pg1").await;
+    assert_eq!(
+        group.effective_member_key.as_deref(),
+        Some("kb"),
+        "the response-order-first member wins an equal-delay tie"
+    );
+}
+
+#[tokio::test]
+async fn auto_group_key_only_remap_updates_health_projection_without_restart() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().unwrap();
+        xray.lock()
+            .unwrap()
+            .set_observation(&tag_b, (true, 87, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    assert_eq!(
+        runtime_group(&svc, "pg1")
+            .await
+            .effective_member_key
+            .as_deref(),
+        Some("kb")
+    );
+    let starts = platform.start_count();
+
+    // Same profiles, same order, same tags — only the member keys were
+    // re-authored. The semantic build is untouched, so nothing restarts;
+    // the health projection follows the new keys instead of reporting
+    // the stale authoring forever.
+    let mut remapped = auto_group_state(CoreEngine::Xray);
+    remapped.proxy_groups[0].members[0].key = "ka2".into();
+    remapped.proxy_groups[0].members[1].key = "kb2".into();
+    crate::state::seed_app_state(&*platform, &remapped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "a key-only remap never restarts"
+    );
+    let status = svc.current_status().await.unwrap();
+    assert!(!status.pending_restart);
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("the Auto group is in status");
+    let keys: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.member_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["ka2", "kb2"], "status follows the remapped keys");
+    assert_eq!(group.effective_member_key.as_deref(), Some("kb2"));
+    let kb2 = group
+        .members
+        .iter()
+        .find(|m| m.member_key == "kb2")
+        .unwrap();
+    assert_eq!(kb2.delay_ms, Some(87), "the verdict follows its profile");
+}
+
+#[tokio::test]
+async fn group_root_suppresses_saved_profile_attribution() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    // A previous process left a group core running; the saved/recorded
+    // profile id still names a profile the group core does not dial.
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_profile.lock().unwrap() = Some("savedp".into());
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.running_id, None,
+        "a typed group root suppresses the recorded profile fallback"
+    );
+
+    // Same with this process's own group baseline published.
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.current_status().await.unwrap().running_id,
+        None,
+        "an in-memory group baseline names no running profile either"
+    );
+}
+
+#[tokio::test]
+async fn legacy_auto_judged_artifact_without_health_projection_still_installs() {
+    let (platform, _d) = RecordingPlatform::new();
+    let state = auto_group_state(CoreEngine::Xray);
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    assert_eq!(artifact.health_groups.len(), 1);
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+
+    // A pre-health record: same artifact, health projection stripped
+    // (the shape an older build left on disk).
+    let mut record = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    record.health_groups.clear();
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // The honest rebuild adopts the health projection.
+    let adopted =
+        crate::lifecycle::load_or_reconstruct_judged_artifact(&*platform, &snapshot.state, &record)
+            .await
+            .unwrap();
+    assert_eq!(
+        adopted.health_groups.len(),
+        1,
+        "health adopted when the hash reproduces"
+    );
+
+    // A rebuild that no longer reproduces the recorded hash must not
+    // reject an artifact that was installable before health existed:
+    // it installs with an empty health projection instead.
+    let record = crate::lifecycle::read_judged_record(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut record = record;
+    record.health_groups.clear();
+    platform
+        .write_file_atomic(
+            &platform.paths.judged_refresh_record(),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut drifted = snapshot.state.clone();
+    drifted.proxy_groups[0].probe_interval_secs = Some(130);
+    let loaded =
+        crate::lifecycle::load_or_reconstruct_judged_artifact(&*platform, &drifted, &record)
+            .await
+            .expect("a pre-health artifact stays installable when health cannot be rebuilt");
+    assert!(
+        loaded.health_groups.is_empty(),
+        "health is optional: absent, never a fabricated projection"
+    );
+    assert!(
+        loaded.control_groups.is_empty(),
+        "an Auto artifact carries no Manual projection either way"
+    );
+}
+
+#[tokio::test]
+async fn manual_to_auto_mode_flip_never_rewrites_the_running_manual_projection() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let balancer = svc.running_config.lock().unwrap().clone().unwrap().groups[0]
+        .config_tag
+        .clone();
+    let starts = platform.start_count();
+
+    // The saved group flips Manual -> Auto with re-authored member keys:
+    // a structural edit. The running Manual projection (keys, desire,
+    // proven effective) must survive untouched until a restart, and no
+    // live switch may ride the flip.
+    let mut flipped = auto_group_state(CoreEngine::Xray);
+    flipped.proxy_groups[0].members[0].key = "ka2".into();
+    flipped.proxy_groups[0].members[1].key = "kb2".into();
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+
+    let status = svc.current_status().await.unwrap();
+    assert!(status.pending_restart, "a mode flip is a structural edit");
+    assert_eq!(platform.start_count(), starts, "nothing restarted");
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("the running group is still reported");
+    assert_eq!(group.mode, kasumi_core::proxy_group::ProxyGroupMode::Manual);
+    let keys: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.member_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["ka", "kb"], "the launch keys were not rewritten");
+    assert_eq!(group.desired_member_key.as_deref(), Some("ka"));
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+    assert_eq!(
+        xray_override(&platform, &balancer).as_deref(),
+        Some(running_group_tag(&svc, "pg1", "ka").as_str()),
+        "no live switch rode the mode flip"
+    );
+
+    // Reverting the saved edit restores the exact running build: no
+    // pending restart, projection still the original Manual one.
+    crate::state::seed_app_state(&*platform, &group_active_state())
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    let status = svc.current_status().await.unwrap();
+    assert!(
+        !status.pending_restart,
+        "the revert matches the running build again"
+    );
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("still running");
+    assert_eq!(group.mode, kasumi_core::proxy_group::ProxyGroupMode::Manual);
+    assert_eq!(group.effective_member_key.as_deref(), Some("ka"));
+}
+
+#[tokio::test]
+async fn auto_to_manual_mode_flip_never_rewrites_the_running_auto_projection() {
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let tag_b = running_group_tag(&svc, "pg1", "kb");
+    {
+        let xray = platform.xray_state().unwrap();
+        xray.lock()
+            .unwrap()
+            .set_observation(&tag_b, (true, 64, String::new()));
+    }
+    assert!(svc.poll_group_health().await);
+    assert_eq!(
+        runtime_group(&svc, "pg1")
+            .await
+            .effective_member_key
+            .as_deref(),
+        Some("kb")
+    );
+    let starts = platform.start_count();
+
+    // Saved flips Auto -> Manual with re-authored keys and a selection:
+    // structural. The running Auto projection and its core-reported
+    // effective member stay exactly as they are; no Manual switch is
+    // planned against a urltest/leastPing core.
+    let mut flipped = group_active_state();
+    flipped.proxy_groups[0].members[0].key = "ka2".into();
+    flipped.proxy_groups[0].members[1].key = "kb2".into();
+    flipped.proxy_groups[0].selected_member_key = Some("kb2".into());
+    crate::state::seed_app_state(&*platform, &flipped)
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+
+    let status = svc.current_status().await.unwrap();
+    assert!(status.pending_restart, "a mode flip is a structural edit");
+    assert_eq!(platform.start_count(), starts);
+    let group = status
+        .proxy_groups
+        .iter()
+        .find(|g| g.group_id == "pg1")
+        .expect("the running group is still reported");
+    assert_eq!(
+        group.mode,
+        kasumi_core::proxy_group::ProxyGroupMode::AutoLatency
+    );
+    assert_eq!(group.desired_member_key, None);
+    assert_eq!(group.effective_member_key.as_deref(), Some("kb"));
+    let keys: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.member_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["ka", "kb"], "the launch keys were not rewritten");
+
+    // Reverting restores the running build exactly.
+    crate::state::seed_app_state(&*platform, &auto_group_state(CoreEngine::Xray))
+        .await
+        .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    set_settings(&svc, |s| s.fragment = false).await;
+    let status = svc.current_status().await.unwrap();
+    assert!(!status.pending_restart);
+    assert_eq!(
+        status
+            .proxy_groups
+            .iter()
+            .find(|g| g.group_id == "pg1")
+            .expect("still running")
+            .effective_member_key
+            .as_deref(),
+        Some("kb")
+    );
+}
+
+#[tokio::test]
+async fn reattached_group_core_leaves_connecting_on_its_anonymous_verdict() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    // A previous process left a group core up; the saved selection names
+    // a plain profile, and this process has no baseline for the run.
+    platform.running.store(true, Ordering::SeqCst);
+    *platform.recorded_root.lock().unwrap() =
+        Some(kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"));
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(svc.running_config.lock().unwrap().is_none());
+
+    // The connectivity probe through that core landed anonymous (a group
+    // names no profile) and reachable.
+    {
+        let mut verdict = svc.connectivity.lock().unwrap();
+        *verdict = super::status::ProbeVerdict {
+            profile_id: None,
+            connectivity: super::status::Connectivity::Reachable {
+                latency_ms: 42,
+                checked_at_ms: crate::updater::now_ms() as u64,
+            },
+        };
+    }
+    let status = svc.current_status().await.unwrap();
+    assert_eq!(
+        status.service.state,
+        RunState::Connected,
+        "the typed group root lets the anonymous verdict promote the reattached core"
+    );
+    assert_eq!(
+        status.latency_ms, None,
+        "the group verdict is never attributed to the saved profile"
+    );
+    assert_eq!(status.running_id, None);
+}
+
+#[tokio::test]
+async fn judged_cleanup_outcomes_spend_no_recovery_budget() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert_eq!(platform.start_count(), 1);
+
+    // A leftover judged record for exactly the running artifact: its
+    // recovery outcome is AlreadyRunning cleanup, not a restart.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        1,
+        "the AlreadyRunning cleanup restarts nothing"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "cleanup outcomes spend no recovery budget"
+    );
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "the leftover record was cleaned up"
+    );
+
+    // Two real losses after the cleanup both recover: had the cleanup
+    // spent budget, the second would already be refused.
+    svc.poll_group_health().await;
+    assert_eq!(platform.start_count(), 2, "first real recovery");
+    kill_control_fakes(&platform);
+    for _ in 0..3 {
+        svc.poll_group_health().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        3,
+        "second real recovery still fits the budget"
+    );
+}
+
+#[tokio::test]
+async fn recorded_user_stop_suppresses_the_next_process_until_an_explicit_start() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+
+    // The stop is attempted and the platform teardown fails: the core may
+    // still be up, the durable marker is on disk, and this process's
+    // in-memory flag is set.
+    platform.fail_stop.store(true, Ordering::SeqCst);
+    assert!(svc.dispatch(Command::Stop).await.is_err());
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the durable stop marker was recorded"
+    );
+
+    // A fresh process over the same platform: no in-memory flag, no
+    // baseline, a judged record on file, core still recorded up dialing
+    // the group. Every automatic path must stand down.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    platform.fail_stop.store(false, Ordering::SeqCst);
+    let starts = platform.start_count();
+    let svc2 = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    assert!(!svc2.user_stop_suppressed.load(Ordering::SeqCst));
+    assert!(svc2.running_config.lock().unwrap().is_none());
+    assert!(
+        !svc2.recover_orphaned_group_session().await,
+        "the recorded stop suppresses orphan recovery in the next process"
+    );
+    {
+        let _g = svc2.serialize.lock().await;
+        svc2.recover_then_auto_start().await;
+    }
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "boot recovery and auto-start stand down behind the marker"
+    );
+    assert!(svc2.running_config.lock().unwrap().is_none());
+
+    // An explicit Start spends the marker and runs.
+    svc2.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc2.running_config.lock().unwrap().is_some());
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(None)),
+        "a successful start removes the marker"
+    );
+}
+
+#[tokio::test]
+async fn failed_start_leaves_the_stop_marker_and_suppression_in_place() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+    let marker = platform.paths.user_stop_marker();
+    assert!(matches!(platform.read_file(&marker).await, Ok(Some(_))));
+
+    // The next start cannot prove its selection (nothing serves the
+    // control endpoint): it fails, and the marker must survive it.
+    *platform.control_mode.lock().unwrap() = None;
+    assert!(
+        svc.dispatch(Command::Start { profile_id: None })
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "a failed start never spends the stop marker"
+    );
+    assert!(svc.user_stop_suppressed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn judged_reinstall_budget_is_claimed_at_the_install_boundary() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    // Every reinstall gets the core up but fails the OS-proxy apply, so
+    // the artifact stays recorded for retry — the loop admission must
+    // bound, not the watchdog's polling cadence.
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+
+    for attempt in 1..=2 {
+        let _g = svc.serialize.lock().await;
+        let result = svc
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await;
+        assert!(
+            result.is_err(),
+            "install attempt {attempt} reaches the OS-proxy failure"
+        );
+        assert_eq!(
+            platform.start_count(),
+            attempt,
+            "attempt {attempt} actually brought the core up"
+        );
+        assert_eq!(
+            svc.group_health
+                .lock()
+                .unwrap()
+                .recovery_attempts_since_success,
+            attempt as u32,
+            "an actual install attempt spends exactly one budget unit"
+        );
+    }
+    // Third recovery: budget exhausted at the install boundary — no new
+    // start, no further spend.
+    {
+        let _g = svc.serialize.lock().await;
+        let result = svc
+            .recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await;
+        assert!(
+            result.is_err(),
+            "the budget refusal is an error, not a silent skip"
+        );
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "no third reinstall was attempted"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        2,
+        "a refused admission spends nothing"
+    );
+
+    // Cleanup stays free even at exhausted budget: advance the saved
+    // revision past the record and the stale drop still lands.
+    set_settings(&svc, |s| s.fragment = true).await;
+    let outcome = {
+        let _g = svc.serialize.lock().await;
+        svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+            .await
+            .unwrap()
+    };
+    assert_eq!(outcome, super::lifecycle::JudgedRecovery::Stale);
+    assert!(
+        crate::lifecycle::read_judged_record(&*platform)
+            .await
+            .unwrap()
+            .is_none(),
+        "the stale record was dropped at exhausted budget"
+    );
+    assert_eq!(platform.start_count(), 2, "cleanup restarted nothing");
+}
+
+#[tokio::test]
+async fn automatic_judged_install_never_overrides_or_spends_a_recorded_user_stop() {
+    use crate::updater::LifecycleControl as _;
+
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+    let marker = platform.paths.user_stop_marker();
+    assert!(matches!(platform.read_file(&marker).await, Ok(Some(_))));
+    let starts = platform.start_count();
+
+    // A subscription refresh judged a changed artifact and tries to
+    // install it automatically: the recorded stop wins, the marker
+    // survives, and nothing starts.
+    let mut changed = group_active_state();
+    changed.proxy_groups[0].selected_member_key = Some("kb".into());
+    crate::state::seed_app_state(&*platform, &changed)
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    let err = svc.install_judged(artifact).await.unwrap_err();
+    assert!(err.contains("user stop"), "{err}");
+    assert_eq!(
+        platform.start_count(),
+        starts,
+        "no automatic install started"
+    );
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the marker is neither spent nor removed by an automatic install"
+    );
+}
+
+#[tokio::test]
+async fn internal_teardown_stops_without_recording_user_stop_intent() {
+    use crate::updater::LifecycleControl as _;
+
+    let (platform, _d) = RecordingPlatform::new();
+    seed_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc.running_config.lock().unwrap().is_some());
+
+    // The refresh-removed-profile teardown: core stops, no marker, no
+    // suppression — boot auto-start stays authorized in a fresh process.
+    svc.teardown().await.unwrap();
+    assert!(svc.running_config.lock().unwrap().is_none());
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(None)),
+        "an internal teardown never creates a user-stop marker"
+    );
+    assert!(!svc.user_stop_suppressed.load(Ordering::SeqCst));
+
+    let svc2 = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    {
+        let _g = svc2.serialize.lock().await;
+        svc2.recover_then_auto_start().await;
+    }
+    assert!(
+        svc2.running_config.lock().unwrap().is_some(),
+        "auto-start proceeds after an internal teardown"
+    );
+}
+
+#[tokio::test]
+async fn marker_sync_failure_after_rename_still_performs_the_stop_with_a_warning() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1"),
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+
+    // Every directory sync fails from here: the marker's rename publishes
+    // it, then its parent sync reports the failure.
+    platform.fail_sync_dir.store(true, Ordering::SeqCst);
+    let result = svc.dispatch(Command::Stop).await;
+    platform.fail_sync_dir.store(false, Ordering::SeqCst);
+
+    if let Err(e) = &result {
+        assert!(
+            !e.message.contains("was not performed"),
+            "a published marker must never be reported as not performed: {e:?}"
+        );
+    }
+    let marker = platform.paths.user_stop_marker();
+    assert!(
+        matches!(platform.read_file(&marker).await, Ok(Some(_))),
+        "the marker is visible despite the sync failure"
+    );
+    assert!(
+        svc.user_stop_suppressed_now().await,
+        "suppression is honestly active"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("stop:")),
+        "the stop itself proceeded"
+    );
+    let invalidation = svc
+        .judged_invalidation_error
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sync warning is kept in status");
+    assert!(
+        invalidation.contains("user-stop marker recorded but its directory sync failed"),
+        "{invalidation}"
+    );
+}
+
+#[tokio::test]
+async fn start_marker_removal_failure_surfaces_and_the_next_start_retries() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    svc.dispatch(Command::Stop).await.unwrap();
+
+    // The marker path is occupied by a directory: the start succeeds but
+    // removing the marker fails, and that failure must be visible, with
+    // suppression honestly still in effect.
+    let marker = platform.paths.user_stop_marker();
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(svc.running_config.lock().unwrap().is_some());
+    let slot = svc
+        .user_stop_marker_error
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the removal failure is surfaced, not only logged");
+    assert!(slot.contains("user-stop marker removal failed"), "{slot}");
+    assert!(
+        svc.user_stop_suppressed_now().await,
+        "while the marker remains, suppression stays honest"
+    );
+
+    // Clearing the obstruction and starting again retries the removal
+    // and clears the surfaced failure.
+    std::fs::remove_dir(&marker).unwrap();
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    let slot = svc.user_stop_marker_error.lock().unwrap().clone();
+    assert!(
+        slot.as_deref()
+            .is_none_or(|s| !s.contains("user-stop marker removal failed")),
+        "a successful retry clears the marker-removal failure: {slot:?}"
+    );
+    assert!(!svc.user_stop_suppressed_now().await);
+}
+
+#[tokio::test]
+async fn judged_install_budget_ignores_pre_start_failures() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let root = kasumi_core::proxy_group::ActiveTarget::proxy_group("pg1");
+
+    // Pre-start failure one: the saved revision advances past the
+    // artifact before its install ever reaches bring_up.
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root.clone(),
+        snapshot.revision,
+    )
+    .unwrap();
+    set_settings(&svc, |s| s.fragment = true).await;
+    let err = svc
+        .install_judged_artifact(&stale_artifact, true)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("advanced to revision"), "{err:?}");
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "a revision-mismatch failure spends no recovery budget"
+    );
+
+    // Pre-start failure two: materialization refuses the launch copy.
+    platform.inject_clash_api.store(true, Ordering::SeqCst);
+    let mut singbox_state = group_active_state();
+    singbox_state.proxy_groups[0].engine = CoreEngine::SingBox;
+    crate::state::seed_app_state(&*platform, &singbox_state)
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused_artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root.clone(),
+        snapshot.revision,
+    )
+    .unwrap();
+    let err = svc
+        .install_judged_artifact(&refused_artifact, true)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("clash_api"), "{err:?}");
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        0,
+        "a materialization failure spends no recovery budget"
+    );
+    platform.inject_clash_api.store(false, Ordering::SeqCst);
+    assert_eq!(
+        platform.start_count(),
+        0,
+        "neither failure reached bring_up"
+    );
+
+    // An eligible record now installs for real — and fails only at the
+    // OS-proxy apply, past the admission point. Two such actual
+    // failures fit the budget; the third recovery is refused.
+    crate::state::seed_app_state(&*platform, &group_active_state())
+        .await
+        .unwrap();
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact = crate::lifecycle::build_judged_candidate(
+        &*platform,
+        &snapshot.state,
+        root,
+        snapshot.revision,
+    )
+    .unwrap();
+    crate::lifecycle::write_judged_record(&*platform, &artifact)
+        .await
+        .unwrap();
+    platform.fail_os_proxy.store(true, Ordering::SeqCst);
+    for attempt in 1..=2 {
+        let _g = svc.serialize.lock().await;
+        assert!(
+            svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+                .await
+                .is_err(),
+            "actual install attempt {attempt} reaches the OS-proxy failure"
+        );
+        assert_eq!(platform.start_count(), attempt);
+        assert_eq!(
+            svc.group_health
+                .lock()
+                .unwrap()
+                .recovery_attempts_since_success,
+            attempt as u32,
+            "each actual install spends exactly one attempt"
+        );
+    }
+    {
+        let _g = svc.serialize.lock().await;
+        assert!(
+            svc.recover_judged_refresh(super::lifecycle::RecoveryOrigin::ControlSession)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        platform.start_count(),
+        2,
+        "the budget refuses the third actual install"
+    );
+    assert_eq!(
+        svc.group_health
+            .lock()
+            .unwrap()
+            .recovery_attempts_since_success,
+        2,
+        "the refusal itself spends nothing"
     );
 }

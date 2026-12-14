@@ -274,6 +274,66 @@ describe("dispatch-bridge status stream", () => {
     expect(parseServiceStatus({ state: "connected", stateError: "oops" }).stateError).toBeNull();
   });
 
+  it("carries proxy-group health through the status parser", () => {
+    // Generated bridge compatibility: per-member verdicts, the group
+    // health error and staleness ride the same frame; malformed member
+    // entries drop individually instead of failing the frame.
+    const status = parseServiceStatus({
+      state: "connected",
+      proxyGroups: [
+        {
+          groupId: "pg1",
+          mode: "autoLatency",
+          desiredMemberKey: null,
+          effectiveMemberKey: "kb",
+          effectiveKnown: true,
+          error: null,
+          healthError: null,
+          stale: false,
+          members: [
+            { memberKey: "ka", alive: false, delayMs: null, lastError: "refused", stale: false },
+            { memberKey: "kb", alive: true, delayMs: 87, lastError: null, stale: false },
+            { nope: true },
+          ],
+        },
+        { nope: true },
+      ],
+    });
+    expect(status.proxyGroups).toEqual([
+      {
+        groupId: "pg1",
+        mode: "autoLatency",
+        desiredMemberKey: null,
+        effectiveMemberKey: "kb",
+        effectiveKnown: true,
+        error: null,
+        healthError: null,
+        stale: false,
+        members: [
+          { memberKey: "ka", alive: false, delayMs: null, lastError: "refused", stale: false },
+          { memberKey: "kb", alive: true, delayMs: 87, lastError: null, stale: false },
+        ],
+      },
+    ]);
+    // A pre-health sender's frame parses with empty member detail.
+    const legacy = parseServiceStatus({
+      state: "connected",
+      proxyGroups: [
+        {
+          groupId: "pg1",
+          mode: "manual",
+          desiredMemberKey: "ka",
+          effectiveMemberKey: "ka",
+          effectiveKnown: true,
+          error: null,
+        },
+      ],
+    });
+    expect(legacy.proxyGroups?.[0]?.members).toEqual([]);
+    expect(legacy.proxyGroups?.[0]?.healthError).toBeNull();
+    expect(legacy.proxyGroups?.[0]?.stale).toBe(false);
+  });
+
   it("keeps reading the whole status from the reply when a push agrees", async () => {
     const { push, deliver } = pushStreams();
     deliver(statusFrame({ pendingRestart: true, tetherOffloadBypass: true }));

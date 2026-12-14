@@ -2347,6 +2347,16 @@ export const ProxyGroupMemberSchema = z.union([ProxyGroupMember_DeserializeSchem
 export type ProxyGroupMember = z.infer<typeof ProxyGroupMemberSchema>;
 
 
+export const ProxyGroupMemberHealthStatusSchema = z.object({
+	memberKey: z.string(),
+	alive: z.boolean().nullable().optional(),
+	delayMs: z.number().nullable().optional(),
+	lastError: z.string().nullable().optional(),
+	stale: z.boolean().optional(),
+});
+export type ProxyGroupMemberHealthStatus = z.infer<typeof ProxyGroupMemberHealthStatusSchema>;
+
+
 export const ProxyGroupMembershipSchema = z.union([ProxyGroupMembership_DeserializeSchema, ProxyGroupMembership_SerializeSchema]);
 export type ProxyGroupMembership = z.infer<typeof ProxyGroupMembershipSchema>;
 
@@ -2362,6 +2372,9 @@ export const ProxyGroupRuntimeStatusSchema = z.object({
 	effectiveMemberKey: z.string().nullable(),
 	effectiveKnown: z.boolean(),
 	error: z.string().nullable().optional(),
+	members: z.array(ProxyGroupMemberHealthStatusSchema).optional(),
+	healthError: z.string().nullable().optional(),
+	stale: z.boolean().optional(),
 });
 export type ProxyGroupRuntimeStatus = z.infer<typeof ProxyGroupRuntimeStatusSchema>;
 

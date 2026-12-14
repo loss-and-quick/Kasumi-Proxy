@@ -1690,6 +1690,21 @@ export type ProxyGroup = ProxyGroup_Serialize | ProxyGroup_Deserialize;
 /**  One member of a proxy group. */
 export type ProxyGroupMember = ProxyGroupMember_Serialize | ProxyGroupMember_Deserialize;
 
+/**
+ *  One member's health verdict as the running core last reported it.
+ *  `alive`/`delay_ms` are `None` while the core has reported no probe
+ *  result for the member yet; `last_error` carries the core's own failure
+ *  reason for a member it could not reach.
+ */
+export type ProxyGroupMemberHealthStatus = {
+	memberKey: string,
+	alive?: boolean | null,
+	delayMs?: number | null,
+	lastError?: string | null,
+	/**  Whether this verdict is stale (no fresh collection behind it). */
+	stale?: boolean,
+};
+
 /**  One member of a proxy group. */
 export type ProxyGroupMember_Deserialize = {
 	/**
@@ -1817,6 +1832,24 @@ export type ProxyGroupRuntimeStatus = {
 	 *  divergence is never silent.
 	 */
 	error?: string | null,
+	/**
+	 *  Per-member core-reported health (delay history / observatory), in
+	 *  launch member order. Observation only: these verdicts describe the
+	 *  running core's members, never a saved profile tested on its own.
+	 */
+	members?: ProxyGroupMemberHealthStatus[],
+	/**
+	 *  Why the latest health collection failed, when it did. Apart from
+	 *  `error`: a failed collection switches nothing and restarts nothing,
+	 *  it only makes the member verdicts below stale.
+	 */
+	healthError?: string | null,
+	/**
+	 *  Whether the health verdicts are stale: no successful collection
+	 *  landed recently, so `members` may no longer describe the core.
+	 *  Stale is reported, never acted on with a fallback member.
+	 */
+	stale?: boolean,
 };
 
 /**  A native proxy group bound to one engine. */
@@ -2412,10 +2445,11 @@ export type ServiceStatus_Deserialize = {
 	 */
 	stateError?: StateReadError | null,
 	/**
-	 *  The Manual proxy groups the running core materialized (as its root or
+	 *  The proxy groups the running core materialized (as its root or
 	 *  through a routing rule) and their desired/effective members. Empty
-	 *  while nothing runs or the run materialized no Manual group: an Auto
-	 *  group has no desired member and reports no effective member here.
+	 *  while nothing runs or the run materialized no group. An Auto group
+	 *  has no desired member; its effective member is the core's own
+	 *  choice, reported from the core's health surface.
 	 */
 	proxyGroups?: ProxyGroupRuntimeStatus[],
 } & ServiceState_Deserialize;
@@ -2464,10 +2498,11 @@ export type ServiceStatus_Serialize = {
 	 */
 	stateError: StateReadError | null,
 	/**
-	 *  The Manual proxy groups the running core materialized (as its root or
+	 *  The proxy groups the running core materialized (as its root or
 	 *  through a routing rule) and their desired/effective members. Empty
-	 *  while nothing runs or the run materialized no Manual group: an Auto
-	 *  group has no desired member and reports no effective member here.
+	 *  while nothing runs or the run materialized no group. An Auto group
+	 *  has no desired member; its effective member is the core's own
+	 *  choice, reported from the core's health surface.
 	 */
 	proxyGroups: ProxyGroupRuntimeStatus[],
 } & ServiceState_Serialize;
