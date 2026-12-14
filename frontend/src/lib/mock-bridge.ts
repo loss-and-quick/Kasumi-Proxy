@@ -208,7 +208,9 @@ async function buildGroupRuntimeStatuses(
     // still resolves against the launched configuration.
     const desired =
       group.mode === "manual"
-        ? (opts.desiredByGroup?.get(groupId) ?? group.selectedMemberKey ?? firstKey)
+        ? opts.desiredByGroup?.has(groupId)
+          ? (opts.desiredByGroup.get(groupId) ?? firstKey)
+          : (group.selectedMemberKey ?? firstKey)
         : null;
     let effective = prev?.effectiveMemberKey ?? null;
     let effectiveKnown = prev?.effectiveKnown ?? false;
@@ -340,7 +342,25 @@ async function simStart(
     runningTarget: { kind: "profile", id: profileId },
   };
   await new Promise((r) => setTimeout(r, 600));
-  launchedSnapshot = snapshot();
+  const launched = snapshot();
+  let statuses: ProxyGroupRuntimeStatus[];
+  try {
+    // A profile root whose active route reaches a broken group fails the
+    // launch exactly like a group root does — never a silent connected core
+    // with no groups materialized.
+    statuses = await buildGroupRuntimeStatuses(launched, [], undefined, { strictPlan: true });
+  } catch (e) {
+    launchedSnapshot = null;
+    serviceState = {
+      ...serviceState,
+      state: "stopped",
+      runningId: null,
+      runningTarget: null,
+      proxyGroups: [],
+    };
+    throw e;
+  }
+  launchedSnapshot = launched;
   serviceState = {
     ...serviceState,
     state: "connected",
@@ -349,7 +369,7 @@ async function simStart(
     downloadBytes: Math.floor(Math.random() * 2000000),
     uptimeSec: 0,
     latencyMs: simPing(),
-    proxyGroups: await buildGroupRuntimeStatuses(launchedSnapshot, []),
+    proxyGroups: statuses,
   };
   uptimeTimer = setInterval(() => {
     serviceState.uptimeSec++;
@@ -608,15 +628,22 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
         // comes from the just-committed state. A group the launch did not
         // materialize is untouched.
         if (launchedSnapshot) {
+          // Every manual group's desire comes from the committed state, not
+          // just the switched one's: an earlier live switch of a sibling
+          // group must survive this rebuild instead of reverting to its
+          // launched desire.
+          const desiredByGroup = new Map<string, string | null>(
+            (state.proxyGroups ?? [])
+              .filter((g) => g.mode === "manual")
+              .map((g) => [g.id, g.selectedMemberKey ?? null]),
+          );
           serviceState = {
             ...serviceState,
             proxyGroups: await buildGroupRuntimeStatuses(
               launchedSnapshot,
               serviceState.proxyGroups ?? [],
               requested.groupId,
-              {
-                desiredByGroup: new Map([[requested.groupId, requested.memberKey]]),
-              },
+              { desiredByGroup },
             ),
           };
         }

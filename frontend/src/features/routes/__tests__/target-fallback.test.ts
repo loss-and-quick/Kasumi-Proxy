@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { CoreResolution } from "../../../generated/bindings";
 import { translate } from "../../../i18n";
-import { targetFallback, targetFallbackText, targetIgnored, targetIgnoredText } from "../labels";
+import {
+  targetFallback,
+  targetFallbackForEngine,
+  targetFallbackText,
+  targetIgnored,
+  targetIgnoredForEngine,
+  targetIgnoredText,
+} from "../labels";
 
 const resolutions: Record<string, CoreResolution> = {
   active: { resolved: "xray", forced: null },
@@ -80,5 +87,26 @@ describe("targetIgnored", () => {
     expect(targetIgnored("kcp", "active", onXray as typeof withIgnored)).toEqual([]);
     expect(targetIgnored("active", "active", withIgnored)).toEqual([]);
     expect(targetIgnored("kcp", null, withIgnored)).toEqual([]);
+  });
+});
+
+describe("engine-based warnings under an active proxy group", () => {
+  it("still reports fallback and ignored settings when no profile is active", () => {
+    // Active group on xray (activeId null): profile destinations keep their
+    // warnings, keyed by the group's engine rather than a profile resolution.
+    expect(targetFallbackForEngine("tuic", "group:pg1", "xray", resolutions)).toEqual({
+      core: "xray",
+      fallback: { kind: "singBoxOnly" },
+    });
+    expect(targetFallbackForEngine("group:pg1", "group:pg1", "xray", resolutions)).toBeNull();
+    expect(targetFallbackForEngine("tuic", "group:pg1", null, resolutions)).toBeNull();
+
+    // Active group on sing-box: xray-only settings of profile destinations
+    // are reported without an active profile.
+    const withIgnored: Record<string, CoreResolution> = {
+      kcp: { resolved: "xray", forced: "xray", xrayOnlySettings: ["kcp"] },
+    };
+    expect(targetIgnoredForEngine("kcp", "group:pg1", "sing-box", withIgnored)).toEqual(["kcp"]);
+    expect(targetIgnoredForEngine("group:pg1", "group:pg1", "sing-box", withIgnored)).toEqual([]);
   });
 });

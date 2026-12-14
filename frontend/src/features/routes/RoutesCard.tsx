@@ -34,7 +34,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { profileRefText, useProfileLabels } from "../profiles/labels";
 import { proxyGroupIdFromTag } from "../proxy-groups/labels";
 import { TargetPickerSheet } from "../proxy-groups/TargetPickerSheet";
-import { routeName, scopeSummary, useTargetFallbackText } from "./labels";
+import { routeName, routeTargetLabel, scopeSummary, useTargetFallbackText } from "./labels";
 import { useRoutesView } from "./viewState";
 
 const RuleBlockSheet = lazy(() =>
@@ -127,20 +127,7 @@ export function RoutesCard() {
   // predates the typed field (the backend materializes the typed form for
   // group targets, so a group final always arrives typed).
   const finalTarget: RouteTarget = route.finalTarget ?? routeTargetFromLegacy(routeFinal(route));
-  const finalLabel = (() => {
-    switch (finalTarget.kind) {
-      case "active":
-        return t("routes.out.proxy");
-      case "direct":
-        return t("routes.out.direct");
-      case "block":
-        return t("routes.out.block");
-      case "proxyGroup":
-        return proxyGroups.find((g) => g.id === finalTarget.id)?.name ?? t("routes.out.deleted");
-      case "profile":
-        return profileRefText(labels, finalTarget.id, t("routes.out.deleted"));
-    }
-  })();
+  const finalLabel = routeTargetLabel(finalTarget, t, labels, proxyGroups);
   const finalDeleted =
     (finalTarget.kind === "proxyGroup" && !proxyGroups.some((g) => g.id === finalTarget.id)) ||
     (finalTarget.kind === "profile" && !labels.has(finalTarget.id));

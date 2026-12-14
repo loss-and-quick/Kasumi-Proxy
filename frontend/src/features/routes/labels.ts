@@ -17,6 +17,7 @@ import { coreConflictText } from "../../lib/core-conflict";
 import { isDefaultRoute, routeGroups, routeProfiles } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { type ProfileLabels, profileLabelText } from "../profiles/labels";
+import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 
 type T = ReturnType<typeof useT>;
 type Formatters = ReturnType<typeof useFormatters>;
@@ -132,20 +133,36 @@ export function scopeSummary(
 }
 
 /**
- * Why the active profile's core can't send a rule's traffic to the profile
- * `tag`, so the config builders send it through the active proxy: the
+ * Why the core running the active target can't send a rule's traffic to the
+ * profile `tag`, so the config builders send it through the active proxy: the
  * backend's `ruleTargetFallback`. Null for the built-in outbounds, a deleted
- * profile (named as such already) and the active profile, which is the proxy.
+ * profile (named as such already) and the active target itself, which is the
+ * proxy. The engine comes from the active target — a profile's resolved core
+ * or a proxy group's bound engine — so the warning also fires while a group
+ * is active (when `activeId` is null).
  */
+export function targetFallbackForEngine(
+  tag: string,
+  selfTag: string | null,
+  core: CoreEngine | null,
+  resolutions: Readonly<Record<string, CoreResolution>>,
+): { core: CoreEngine; fallback: TargetFallback } | null {
+  if (!core || tag === selfTag) return null;
+  const fallback = resolutions[tag]?.ruleTargetFallback?.[core];
+  return fallback ? { core, fallback } : null;
+}
+
 export function targetFallback(
   tag: string,
   activeId: string | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): { core: CoreEngine; fallback: TargetFallback } | null {
-  if (!activeId || tag === activeId) return null;
-  const core = resolutions[activeId]?.resolved;
-  const fallback = core && resolutions[tag]?.ruleTargetFallback?.[core];
-  return core && fallback ? { core, fallback } : null;
+  return targetFallbackForEngine(
+    tag,
+    activeId,
+    activeId ? (resolutions[activeId]?.resolved ?? null) : null,
+    resolutions,
+  );
 }
 
 export function targetFallbackText(
@@ -168,14 +185,27 @@ export function targetFallbackText(
  * on sing-box and so builds it. Empty on any other core, where the target is
  * built by xray or falls back (see {@link targetFallback}).
  */
+export function targetIgnoredForEngine(
+  tag: string,
+  selfTag: string | null,
+  core: CoreEngine | null,
+  resolutions: Readonly<Record<string, CoreResolution>>,
+): XrayOnlySetting[] {
+  if (!core || core !== "sing-box" || tag === selfTag) return [];
+  return resolutions[tag]?.xrayOnlySettings ?? [];
+}
+
 export function targetIgnored(
   tag: string,
   activeId: string | null,
   resolutions: Readonly<Record<string, CoreResolution>>,
 ): XrayOnlySetting[] {
-  if (!activeId || tag === activeId) return [];
-  if (resolutions[activeId]?.resolved !== "sing-box") return [];
-  return resolutions[tag]?.xrayOnlySettings ?? [];
+  return targetIgnoredForEngine(
+    tag,
+    activeId,
+    activeId ? (resolutions[activeId]?.resolved ?? null) : null,
+    resolutions,
+  );
 }
 
 function ignoredSettingName(t: Translate, setting: XrayOnlySetting): string {
@@ -205,16 +235,28 @@ export function targetIgnoredText(
   });
 }
 
-/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a rule target under the current active profile. */
+/** {@link targetFallbackText}, else {@link targetIgnoredText}, for a rule target under the current active target (profile or proxy group). */
 export function useTargetFallbackText(): (tag: string) => string | null {
   const t = useT();
   const formatters = useFormatters();
   const activeId = useAppStore((s) => s.activeId);
+  const activeTarget = useAppStore((s) => s.activeTarget);
+  const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const resolutions = useAppStore((s) => s.coreResolutions);
+  const serviceEngine = useAppStore((s) => s.service.engine);
+  const core = resolveActiveEngine({
+    activeId,
+    activeTarget,
+    proxyGroups,
+    resolutions,
+    serviceEngine,
+  });
+  const selfTag =
+    activeId ?? (activeTarget?.kind === "proxyGroup" ? `group:${activeTarget.id}` : null);
   return (tag) => {
-    const why = targetFallback(tag, activeId, resolutions);
+    const why = targetFallbackForEngine(tag, selfTag, core, resolutions);
     if (why) return targetFallbackText(t, why);
-    const ignored = targetIgnored(tag, activeId, resolutions);
+    const ignored = targetIgnoredForEngine(tag, selfTag, core, resolutions);
     return ignored.length ? targetIgnoredText(t, formatters, ignored) : null;
   };
 }

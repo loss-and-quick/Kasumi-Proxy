@@ -1433,4 +1433,153 @@ describe("mockBridge proxy groups", () => {
       });
     }
   });
+
+  const twoGroupSetup = async (
+    before: Awaited<ReturnType<typeof mockBridge.readState>>["state"],
+  ) => {
+    const [pa, pb] = before.profiles;
+    if (!pa || !pb) throw new Error("seed profiles missing");
+    const member = (key: string, p: typeof pa) => ({
+      key,
+      profileId: p.meta.id,
+      identity: identityOf(p),
+      sourceTag: null,
+    });
+    const manualGroup = (id: string) => ({
+      id,
+      name: id,
+      engine: "xray" as const,
+      origin: { kind: "user" as const },
+      mode: "manual" as const,
+      membership: { kind: "explicit" as const },
+      members: [member("k-a", pa), member("k-b", pb)],
+      selectedMemberKey: "k-a",
+      probeUrl: null,
+      probeIntervalSecs: null,
+    });
+    const blockFor = (id: string, groupId: string) => ({
+      id,
+      name: id,
+      sourceSubId: null,
+      rules: [
+        {
+          id: `${id}-rule`,
+          remarks: id,
+          enabled: true,
+          outboundTag: "",
+          target: { kind: "proxyGroup", id: groupId } as const,
+          domain: [`${id}.example`],
+        },
+      ],
+    });
+    await mutateState({
+      kind: "setSettings",
+      settings: { ...before.settings, routingMode: "rules" },
+    });
+    await mutateState({ kind: "upsertProxyGroup", group: manualGroup("pg-one") });
+    await mutateState({ kind: "upsertProxyGroup", group: manualGroup("pg-two") });
+    await mutateState({ kind: "upsertRuleBlock", block: blockFor("b-one", "pg-one") });
+    await mutateState({ kind: "upsertRuleBlock", block: blockFor("b-two", "pg-two") });
+    const defaultRoute = before.routes[0];
+    if (!defaultRoute) throw new Error("seed route missing");
+    await mutateState({
+      kind: "upsertRoute",
+      route: {
+        ...defaultRoute,
+        blocks: [
+          { blockId: "b-one", enabled: true },
+          { blockId: "b-two", enabled: true },
+        ],
+      },
+    });
+    await mutateState({
+      kind: "setActiveTarget",
+      target: { kind: "profile", id: pa.meta.id },
+    });
+    return { pa, pb };
+  };
+
+  it("preserves an untouched group's live-switched desire across a sibling switch", async () => {
+    const before = (await mockBridge.readState()).state;
+    try {
+      const { pa } = await twoGroupSetup(before);
+      const started = await mockBridge.start(pa.meta.id);
+      expect(started.proxyGroups?.map((g) => g.groupId).sort()).toEqual(["pg-one", "pg-two"]);
+
+      await mutateState({
+        kind: "setProxyGroupMemberSelection",
+        groupId: "pg-one",
+        memberKey: "k-b",
+      });
+      await mutateState({
+        kind: "setProxyGroupMemberSelection",
+        groupId: "pg-two",
+        memberKey: "k-b",
+      });
+      const status = await mockBridge.status();
+      const one = status.proxyGroups?.find((g) => g.groupId === "pg-one");
+      const two = status.proxyGroups?.find((g) => g.groupId === "pg-two");
+      expect(one).toMatchObject({
+        desiredMemberKey: "k-b",
+        effectiveMemberKey: "k-b",
+        effectiveKnown: true,
+      });
+      expect(two).toMatchObject({
+        desiredMemberKey: "k-b",
+        effectiveMemberKey: "k-b",
+        effectiveKnown: true,
+      });
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("rejects a profile-root start whose active route reaches an unbuildable group", async () => {
+    const before = (await mockBridge.readState()).state;
+    try {
+      const { pa } = await twoGroupSetup(before);
+      // Break pg-one the way a restore can: a saved member whose profile no
+      // longer exists and whose identity matches nothing (upsert validation
+      // would reject the bogus id outright).
+      const current = (await mockBridge.readState()).state;
+      await mutateState({
+        kind: "replaceState",
+        state: {
+          ...current,
+          proxyGroups: (current.proxyGroups ?? []).map((g) =>
+            g.id === "pg-one"
+              ? {
+                  ...g,
+                  members: g.members.map((m) =>
+                    m.key === "k-b"
+                      ? {
+                          ...m,
+                          profileId: null,
+                          identity: { ...m.identity, address: "nowhere.example", remarks: "Gone" },
+                        }
+                      : m,
+                  ),
+                }
+              : g,
+          ),
+          schemaVersion: 0,
+        } as AppState_Serialize,
+      });
+      await expect(mockBridge.start(pa.meta.id)).rejects.toThrow();
+      const settled = await mockBridge.status();
+      expect(settled.state).toBe("stopped");
+      expect(settled.runningTarget).toBeNull();
+      expect(settled.proxyGroups).toEqual([]);
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
 });
