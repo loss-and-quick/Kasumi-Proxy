@@ -205,12 +205,14 @@ async function buildGroupRuntimeStatuses(
     // Auto has no desired member — the core's effective choice is the only
     // truth, and it is named only when a resolved member can be it. A live
     // switch's desire comes from the just-committed state, while membership
-    // still resolves against the launched configuration.
+    // still resolves against the launched configuration. Groups whose saved
+    // mode no longer matches the launched one keep the previous runtime
+    // desire until restart.
     const desired =
       group.mode === "manual"
         ? opts.desiredByGroup?.has(groupId)
           ? (opts.desiredByGroup.get(groupId) ?? firstKey)
-          : (group.selectedMemberKey ?? firstKey)
+          : (prev?.desiredMemberKey ?? group.selectedMemberKey ?? firstKey)
         : null;
     let effective = prev?.effectiveMemberKey ?? null;
     let effectiveKnown = prev?.effectiveKnown ?? false;
@@ -630,35 +632,54 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
         "setRoutingRuleTarget",
         "setRouteFinalTarget",
       ].includes(requested.kind);
+      // Desires worth publishing for groups whose SAVED mode still matches
+      // the launched mode: a saved mode change applies at restart, so until
+      // then the running projection keeps its previous desire. Every other
+      // manual sibling keeps its committed desire across rebuilds — never
+      // its launch-time one.
+      const committedDesires = (): Map<string, string | null> =>
+        new Map(
+          (state.proxyGroups ?? [])
+            .filter(
+              (g) =>
+                g.mode === "manual" &&
+                launchedSnapshot?.proxyGroups?.find((lg) => lg.id === g.id)?.mode === "manual",
+            )
+            .map((g) => [g.id, g.selectedMemberKey ?? null]),
+        );
       if (up && requested.kind === "setProxyGroupMemberSelection") {
         // Live switching applies to the launched configuration: membership
         // resolves against what the core started with, and only the desire
         // comes from the just-committed state. A group the launch did not
         // materialize is untouched.
         if (launchedSnapshot) {
-          // Every manual group's desire comes from the committed state, not
-          // just the switched one's: an earlier live switch of a sibling
-          // group must survive this rebuild instead of reverting to its
-          // launched desire.
-          const desiredByGroup = new Map<string, string | null>(
-            (state.proxyGroups ?? [])
-              .filter((g) => g.mode === "manual")
-              .map((g) => [g.id, g.selectedMemberKey ?? null]),
-          );
           serviceState = {
             ...serviceState,
             proxyGroups: await buildGroupRuntimeStatuses(
               launchedSnapshot,
               serviceState.proxyGroups ?? [],
               requested.groupId,
-              { desiredByGroup },
+              { desiredByGroup: committedDesires() },
             ),
           };
         }
       } else if (up && structural) {
-        // Structural edits wait for restart: the running core keeps its
-        // launched mode, members and reachability until then.
-        serviceState = { ...serviceState, pendingRestart: true };
+        // Structural edits wait for restart: mode, members and reachability
+        // stay launched, but a Manual selection changed by the edit is the
+        // backend's committed desire — publish it beside the still-effective
+        // launched member (desired != effective until restart).
+        serviceState = {
+          ...serviceState,
+          pendingRestart: true,
+          proxyGroups: launchedSnapshot
+            ? await buildGroupRuntimeStatuses(
+                launchedSnapshot,
+                serviceState.proxyGroups ?? [],
+                undefined,
+                { desiredByGroup: committedDesires() },
+              )
+            : (serviceState.proxyGroups ?? []),
+        };
       }
       return snapshotReply();
     });

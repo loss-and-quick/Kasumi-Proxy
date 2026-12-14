@@ -8,6 +8,7 @@ import {
   groupDraftSaveBlocker,
   groupEngineMismatch,
   isPreservedSelection,
+  isSubscriptionSourced,
   membersForSave,
   memberUnavailableReason,
   proxyGroupIdFromTag,
@@ -265,16 +266,16 @@ describe("membersForSave", () => {
   const stored = [member("k-a", "p-old"), member("k-b", "p-b")];
 
   it("uses the current resolution when it is non-empty", () => {
-    expect(membersForSave(resolved, stored, "subscription")).toEqual(resolved);
-    expect(membersForSave(resolved, stored, "user")).toEqual(resolved);
+    expect(membersForSave(resolved, stored, true)).toEqual(resolved);
+    expect(membersForSave(resolved, stored, false)).toEqual(resolved);
   });
 
-  it("preserves stored snapshots only for subscription-origin groups", () => {
-    expect(membersForSave([], stored, "subscription")).toEqual(stored);
+  it("preserves stored snapshots only when the caller flags a subscription source", () => {
+    expect(membersForSave([], stored, true)).toEqual(stored);
     // A folder group that genuinely lost its last profile saves empty:
     // resubmitting the removed profile's id would resurrect it.
-    expect(membersForSave([], stored, "user")).toEqual([]);
-    expect(membersForSave(null, stored, "user")).toEqual(stored);
+    expect(membersForSave([], stored, false)).toEqual([]);
+    expect(membersForSave(null, stored, false)).toEqual(stored);
   });
 });
 
@@ -283,16 +284,39 @@ describe("displayMembers", () => {
   const resolved = [member("k-a", "p-a")];
 
   it("shows the resolution when present", () => {
-    expect(displayMembers(resolved, stored, "subscription")).toEqual(resolved);
-    expect(displayMembers(resolved, stored, "user")).toEqual(resolved);
+    expect(displayMembers(resolved, stored, true)).toEqual(resolved);
+    expect(displayMembers(resolved, stored, false)).toEqual(resolved);
   });
 
   it("shows retained snapshots as unavailable for an unfetched subscription group", () => {
-    expect(displayMembers([], stored, "subscription")).toEqual(stored);
+    expect(displayMembers([], stored, true)).toEqual(stored);
   });
 
   it("shows genuinely empty for a folder group that resolved empty", () => {
-    expect(displayMembers([], stored, "user")).toEqual([]);
-    expect(displayMembers(null, stored, "user")).toEqual(stored);
+    expect(displayMembers([], stored, false)).toEqual([]);
+    expect(displayMembers(null, stored, false)).toEqual(stored);
+  });
+});
+
+describe("isSubscriptionSourced", () => {
+  it("covers provider-owned groups and user groups reading a subscription", () => {
+    expect(
+      isSubscriptionSourced({
+        origin: { kind: "subscription", subId: "s1" },
+        membership: { kind: "explicit" },
+      }),
+    ).toBe(true);
+    expect(
+      isSubscriptionSourced({
+        origin: { kind: "user" },
+        membership: { kind: "subscription", subId: "s1", filter: null },
+      }),
+    ).toBe(true);
+    expect(
+      isSubscriptionSourced({
+        origin: { kind: "user" },
+        membership: { kind: "folder", folderId: "g-main", filter: null },
+      }),
+    ).toBe(false);
   });
 });

@@ -133,18 +133,29 @@ export function isPreservedSelection(stored: ProxyGroup | undefined, draft: Prox
 /** The members a save persists. The current resolution's re-signed list is
  *  authoritative — including when it is genuinely empty (a folder group whose
  *  last profile left: saving must not resubmit the removed profile). The one
- *  exception is a subscription-origin group whose resolution came back empty
+ *  exception is a subscription-sourced group (by origin or membership) whose resolution came back empty
  *  while stored snapshots remain: on a fresh install the subscription was
  *  never fetched, and erasing those snapshots would lose member keys the
  *  provider's re-offer rebinds to. */
 export function membersForSave(
   currentResolved: readonly ProxyGroupMember[] | null,
   draftMembers: readonly ProxyGroupMember[],
-  originKind: string | undefined,
+  preserveWhenEmpty: boolean,
 ): ProxyGroupMember[] {
   if (currentResolved && currentResolved.length > 0) return [...currentResolved];
-  if (currentResolved && originKind === "subscription") return [...draftMembers];
+  if (currentResolved && preserveWhenEmpty) return [...draftMembers];
   return currentResolved ? [...currentResolved] : [...draftMembers];
+}
+
+/** Whether this group's members come from a subscription — by ownership
+ *  (provider-imported group) or by membership source (a user group reading a
+ *  subscription). An unfetched subscription resolves empty while its stored
+ *  snapshots are retained; a folder that genuinely emptied is just empty. */
+export function isSubscriptionSourced(group: {
+  origin: ProxyGroup["origin"];
+  membership: ProxyGroup["membership"];
+}): boolean {
+  return group.origin?.kind === "subscription" || group.membership?.kind === "subscription";
 }
 
 /** Members to SHOW: the current resolution, except the same unfetched
@@ -154,10 +165,10 @@ export function membersForSave(
 export function displayMembers(
   resolved: readonly ProxyGroupMember[] | null,
   stored: readonly ProxyGroupMember[],
-  originKind: string | undefined,
+  preserveWhenEmpty: boolean,
 ): ProxyGroupMember[] {
   if (resolved && resolved.length > 0) return [...resolved];
-  if (resolved && originKind === "subscription") return [...stored];
+  if (resolved && preserveWhenEmpty) return [...stored];
   return resolved ? [...resolved] : [...stored];
 }
 

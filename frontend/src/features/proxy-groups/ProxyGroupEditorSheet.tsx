@@ -23,6 +23,7 @@ import {
   displayMembers,
   groupDraftSaveBlocker,
   isPreservedSelection,
+  isSubscriptionSourced,
   membersForSave,
 } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
@@ -193,7 +194,7 @@ export function ProxyGroupEditorSheet({
   const shownMembers =
     membershipKind === "explicit"
       ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
-      : displayMembers(resolved?.members ?? null, draft.members, draft.origin.kind);
+      : displayMembers(resolved?.members ?? null, draft.members, isSubscriptionSourced(draft));
 
   // Saving persists the members of the CURRENT domain resolution — for
   // explicit lists too, whose drafted profile ids a subscription refresh may
@@ -233,7 +234,11 @@ export function ProxyGroupEditorSheet({
       // and dynamic keys resigned deterministically, exactly as the domain's
       // own fixup maintains the stored list on write — unless the resolution
       // is empty, which must not erase stored snapshots (see membersForSave).
-      members: membersForSave(resolved?.members ?? null, draft.members, draft.origin.kind),
+      members: membersForSave(
+        resolved?.members ?? null,
+        draft.members,
+        isSubscriptionSourced(draft),
+      ),
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };

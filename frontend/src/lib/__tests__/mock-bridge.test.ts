@@ -1583,6 +1583,77 @@ describe("mockBridge proxy groups", () => {
     }
   });
 
+  it("publishes a structural Manual selection change as desire beside the launched effective member", async () => {
+    const before = (await mockBridge.readState()).state;
+    try {
+      const { pa } = await twoGroupSetup(before);
+      await mockBridge.start(pa.meta.id);
+      const current = (await mockBridge.readState()).state.proxyGroups?.find(
+        (g) => g.id === "pg-one",
+      );
+      if (!current) throw new Error("group missing");
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: { ...current, selectedMemberKey: "k-b" },
+      });
+      const status = await mockBridge.status();
+      expect(status.pendingRestart).toBe(true);
+      expect(status.proxyGroups?.find((g) => g.groupId === "pg-one")).toMatchObject({
+        mode: "manual",
+        desiredMemberKey: "k-b",
+        effectiveMemberKey: "k-a",
+      });
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
+  it("keeps a mode-changed sibling's previous desire across another group's switch", async () => {
+    const before = (await mockBridge.readState()).state;
+    try {
+      const { pa } = await twoGroupSetup(before);
+      await mockBridge.start(pa.meta.id);
+      await mutateState({
+        kind: "setProxyGroupMemberSelection",
+        groupId: "pg-one",
+        memberKey: "k-b",
+      });
+      const current = (await mockBridge.readState()).state.proxyGroups?.find(
+        (g) => g.id === "pg-one",
+      );
+      if (!current) throw new Error("group missing");
+      await mutateState({
+        kind: "upsertProxyGroup",
+        group: { ...current, mode: "autoLatency" as const, selectedMemberKey: null },
+      });
+      await mutateState({
+        kind: "setProxyGroupMemberSelection",
+        groupId: "pg-two",
+        memberKey: "k-b",
+      });
+      const status = await mockBridge.status();
+      expect(status.proxyGroups?.find((g) => g.groupId === "pg-one")).toMatchObject({
+        mode: "manual",
+        desiredMemberKey: "k-b",
+        effectiveMemberKey: "k-b",
+      });
+      expect(status.proxyGroups?.find((g) => g.groupId === "pg-two")).toMatchObject({
+        desiredMemberKey: "k-b",
+        effectiveMemberKey: "k-b",
+      });
+    } finally {
+      await mockBridge.stop();
+      await mutateState({
+        kind: "replaceState",
+        state: { ...before, schemaVersion: 0 } as AppState_Serialize,
+      });
+    }
+  });
+
   it("plans a subscription-refresh restart from the replacement profile, not the saved group target", async () => {
     const before = (await mockBridge.readState()).state;
     try {
