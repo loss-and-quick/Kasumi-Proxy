@@ -575,6 +575,9 @@ struct Outcome {
     warnings: Vec<SubWarning>,
     /// No stored meta matched: this fetch read the URL fragment.
     imported: bool,
+    /// The provider proxy groups this fetch offered. Empty is authoritative
+    /// (the fetch offered none), unlike a missing outcome.
+    provider_groups: Vec<kasumi_core::singbox_import::ImportedProxyGroup>,
 }
 
 /// Fetch and ingest a subscription. Any error leaves its profiles and sub-meta as
@@ -728,6 +731,7 @@ async fn fetch_and_map(
             routing: ingested.routing,
             warnings,
             imported: stored.is_none(),
+            provider_groups: ingested.provider_groups,
         },
     })
 }
@@ -919,6 +923,7 @@ async fn apply(
                 withhold_unavailable: true,
                 allow_provider_configs: cur_sub.allow_provider_configs,
                 dedup_on_update: current.settings.dedup_on_update,
+                provider_groups: outcome_ref.map(|o| o.provider_groups.as_slice()),
             },
             |next, _changed_sub| {
                 if let Some(o) = outcome_ref
@@ -4044,6 +4049,110 @@ mod tests {
                 .outcome
                 .warnings
                 .contains(&SubWarning::UnavailableProtocols { count: 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_and_apply_imports_provider_groups_in_one_commit() {
+        let (p, _d) = TestPlatform::new();
+        let body = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["A", "B"], "default": "B" },
+            { "type": "urltest", "tag": "Auto", "outbounds": ["A"],
+              "url": "https://probe.example/check", "interval": "30s" },
+            { "type": "vless", "tag": "A", "server": "a.example", "server_port": 443,
+              "uuid": "11111111-1111-1111-1111-111111111111" },
+            { "type": "trojan", "tag": "B", "server": "b.example", "server_port": 443,
+              "password": "pw" },
+        ]})
+        .to_string();
+        let (base, _requests) = serve(vec![http_response(200, &[], body.as_bytes())]).await;
+        let stored = sub("s1", &base);
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        seed_app_state(&p, &state).await.unwrap();
+
+        let cookies = jar();
+        let filter = compile_subscription_filter(&stored.filter).unwrap();
+        let fetched = fetch_and_map(
+            &p,
+            &RequestIdentityDefaults::default(),
+            &cookies,
+            &stored,
+            &filter,
+            MergeMode::Full,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(fetched.outcome.provider_groups.len(), 2);
+        assert_eq!(fetched.mapped.len(), 2);
+
+        let lc = RecordingLifecycle::new();
+        let committed = apply(
+            &p,
+            &lc,
+            &StateWriteLock::new(),
+            &stored,
+            fetched.mapped,
+            Some(fetched.outcome),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("apply succeeds")
+        .committed;
+        // Profiles and provider groups land in the same commit: the
+        // committed revision's state is exactly what persisted.
+        assert!(committed.revision >= 1);
+        let persisted = read_app_state_or_skip(&p).await.unwrap();
+        assert_eq!(persisted.profiles.len(), 2);
+        assert_eq!(persisted.proxy_groups.len(), 2);
+        assert!(persisted.proxy_groups.iter().all(|g| {
+            matches!(&g.origin, kasumi_core::proxy_group::ProxyGroupOrigin::Subscription { sub_id, .. } if sub_id == "s1")
+        }));
+        assert_eq!(persisted.profiles.len(), committed.state.profiles.len());
+        assert_eq!(
+            persisted.proxy_groups.len(),
+            committed.state.proxy_groups.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_keeps_profiles_and_provider_groups() {
+        let (p, _d) = TestPlatform::new();
+        // A sing-box body with groups but no importable server: the fetch
+        // fails, so neither profiles nor groups may change.
+        let bad = serde_json::json!({ "outbounds": [
+            { "type": "selector", "tag": "Proxy", "outbounds": ["direct"] },
+            { "type": "direct", "tag": "direct" },
+        ]})
+        .to_string();
+        let (base, _requests) = serve(vec![http_response(200, &[], bad.as_bytes())]).await;
+        let stored = sub("s1", &base);
+        let mut state = default_app_state();
+        state.subscriptions = vec![stored.clone()];
+        let mut kept = sample_vless();
+        kept.meta_mut().sub_id = Some("s1".into());
+        state.profiles = vec![kept];
+        seed_app_state(&p, &state).await.unwrap();
+
+        let cookies = jar();
+        let filter = compile_subscription_filter(&stored.filter).unwrap();
+        let fetched = fetch_and_map(
+            &p,
+            &RequestIdentityDefaults::default(),
+            &cookies,
+            &stored,
+            &filter,
+            MergeMode::Full,
+        )
+        .await;
+        assert!(fetched.is_err(), "empty sing-box body must fail the fetch");
+        let persisted = read_app_state_or_skip(&p).await.unwrap();
+        assert_eq!(persisted.profiles.len(), 1);
+        assert_eq!(persisted.proxy_groups.len(), 0);
+        assert_eq!(
+            persisted.subscriptions[0].last_updated,
+            state.subscriptions[0].last_updated
         );
     }
 
