@@ -2614,6 +2614,7 @@ export type ServiceState_Serialize = z.infer<typeof ServiceState_SerializeSchema
 export const ServiceStatus_SerializeSchema = z.object({
 	activeId: z.string().nullable(),
 	runningId: z.string().nullable(),
+	runningTarget: ActiveTargetSchema.nullable(),
 	core: z.string(),
 	pendingRestart: z.boolean(),
 	latencyMs: z.number().nullable(),
@@ -2784,6 +2785,7 @@ export type ServiceState_Deserialize = z.infer<typeof ServiceState_DeserializeSc
 export const ServiceStatus_DeserializeSchema = z.object({
 	activeId: z.string().nullable(),
 	runningId: z.string().nullable().optional(),
+	runningTarget: ActiveTargetSchema.nullable().optional(),
 	core: z.string(),
 	pendingRestart: z.boolean().optional(),
 	latencyMs: z.number().nullable().optional(),

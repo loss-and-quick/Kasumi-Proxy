@@ -198,35 +198,35 @@ impl Service {
         // was started with. Nothing running means no profile to name, whatever a
         // stale baseline holds, and a document that predates the field leaves it
         // unknown rather than pretending the saved selection is running.
-        let running_id = if service.engine.is_none() {
+        // The typed running root, known wherever the baseline or the typed
+        // data-path record knows it. A group root names no profile — it
+        // suppresses profile attribution below: falling back to a
+        // recorded/saved profile id would name a profile the group core
+        // never dialed as a profile.
+        let baseline_root = self
+            .running_config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|running| running.root.clone());
+        let running_target = if service.engine.is_none() {
             None
         } else {
-            // A group root names no profile — wherever the root knowledge
-            // comes from (this process's baseline, or the typed record a
-            // previous process left), it suppresses profile attribution:
-            // falling back to a recorded/saved profile id would name a
-            // profile the group core never dialed as a profile.
-            let baseline_root = self
-                .running_config
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|running| running.root.clone());
-            let group_root = match &baseline_root {
-                Some(root) => root.is_group(),
-                None => self
-                    .platform
-                    .running_root()
-                    .await
-                    .is_some_and(|root| root.is_group()),
-            };
-            if group_root {
-                None
-            } else {
-                match self.running_profile_id() {
-                    Some(id) => Some(id),
-                    None => self.platform.running_profile_id().await,
-                }
+            match baseline_root {
+                Some(root) => Some(root),
+                None => self.platform.running_root().await,
+            }
+        };
+        let running_id = if service.engine.is_none()
+            || matches!(
+                running_target,
+                Some(kasumi_core::proxy_group::ActiveTarget::ProxyGroup { .. })
+            ) {
+            None
+        } else {
+            match self.running_profile_id() {
+                Some(id) => Some(id),
+                None => self.platform.running_profile_id().await,
             }
         };
         let mut latency_ms = None;
@@ -338,6 +338,7 @@ impl Service {
             service,
             active_id,
             running_id,
+            running_target,
             core,
             pending_restart: self.pending_restart.load(Ordering::SeqCst)
                 || self.assets_stale.load(Ordering::SeqCst),

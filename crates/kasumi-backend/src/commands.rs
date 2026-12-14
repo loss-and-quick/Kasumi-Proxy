@@ -819,6 +819,11 @@ pub async fn dispatch(
             } else {
                 None
             };
+            let running_target = if service.engine.is_some() {
+                platform.running_root().await
+            } else {
+                None
+            };
             // No `Service` here (the one-shot CLI path): the core label, the pending
             // flag and the probe verdict live in the daemon, which answered the `status`
             // itself whenever it is up.
@@ -826,6 +831,7 @@ pub async fn dispatch(
                 service,
                 active_id: state.0.and_then(|s| s.active_id),
                 running_id,
+                running_target,
                 core: String::new(),
                 pending_restart: false,
                 latency_ms: None,
