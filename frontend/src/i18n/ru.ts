@@ -1648,6 +1648,20 @@ const ru = {
   "routes.target.setting.verifyPeerCertName": "имя сертификата для проверки",
   "profiles.label.deleted": "Удалённый профиль",
   "profilePicker.title": "Выберите профиль",
+  "profilePicker.showUnavailable": "Показать недоступные",
+  "profilePicker.unavailable.custom": "Пользовательские профили не могут быть членами группы",
+  "profilePicker.unavailable.wrongEngine": "{name} работает только в {locked}, а не в {engine}",
+  "profilePicker.unavailable.unbuildable": "Не может быть собран в {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "отсутствует промежуточный профиль {name}",
+  "profilePicker.unavailable.cause.chainLoop": "цепочка зациклена",
+  "profilePicker.unavailable.cause.customHop": "пользовательский промежуточный профиль {name}",
+  "profilePicker.unavailable.cause.coreConflict": "конфликт ядра ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "только sing-box",
+  "profilePicker.unavailable.cause.customConfig": "полностью пользовательский профиль",
+  "profilePicker.availabilityPending": "Проверяем, какие профили могут присоединиться…",
+  "profilePicker.availabilityFailed": "Проверка доступности не удалась: {error}",
+  "profilePicker.allHiddenByFilter":
+    "Ничего доступного не совпадает — недоступные профили скрыты фильтром.",
   "routingSheet.outboundDeletedHint":
     "Профиль этого правила удалён, поэтому его трафик идёт через прокси. Выберите другой.",
   "routingSheet.outboundGroupDeletedHint":

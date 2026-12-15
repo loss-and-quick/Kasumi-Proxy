@@ -252,6 +252,7 @@ function createBridgeMock(): BridgeMock {
     resolveProxyGroupMembers: vi.fn<Bridge["resolveProxyGroupMembers"]>(async () => ({
       members: [],
       excluded: [],
+      unavailable: [],
       truncated: false,
     })),
     validateProxyGroups: vi.fn<Bridge["validateProxyGroups"]>(async () => []),

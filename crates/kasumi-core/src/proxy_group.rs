@@ -386,13 +386,89 @@ impl ProxyGroup {
 
 /// The outcome of resolving a group's membership against a profile set:
 /// the members that belong, the candidates excluded as unbuildable on the
-/// group's engine, and whether the deterministic limit truncated the list.
+/// group's engine, every other profile in the state that is likewise
+/// unbuildable as a member (`unavailable`, for pickers that offer any
+/// profile), and whether the deterministic limit truncated the list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedProxyGroupMembers {
     pub members: Vec<ProxyGroupMember>,
     pub excluded: Vec<ExcludedProxyGroupMember>,
+    pub unavailable: Vec<ExcludedProxyGroupMember>,
     pub truncated: bool,
+}
+
+/// The structured cause of an `Unbuildable` member, so pickers can
+/// localize *why* in every locale instead of showing resolver English.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UnbuildableCause {
+    /// A chain hop id named by `via` does not exist in the state.
+    BrokenChain { profile_id: String },
+    /// The chain loops back on itself.
+    ChainLoop,
+    /// A chain hop is a Custom profile, which cannot be a hop.
+    CustomHop { profile_id: String },
+    /// The profile's core conflict (pinned TLS, naive pin, ...).
+    CoreConflict {
+        conflict: crate::contract::CoreConflict,
+    },
+    /// A sing-box-only protocol/transport can never build on this engine.
+    SingBoxOnly,
+    /// A custom whole-config profile as a rule target.
+    CustomConfig,
+}
+
+/// Why a profile cannot be a member of a group on some engine, structured
+/// so frontends localize the display instead of showing resolver English.
+/// `WrongEngine` names the profile that locks the build (the member
+/// itself, or a chain hop); `Unbuildable` names the member and its cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MemberIncompatibility {
+    /// A Custom profile has no outbound a group can route through.
+    Custom { profile_id: String },
+    /// The named profile (or chain hop) runs only on `locked`, not `engine`.
+    WrongEngine {
+        profile_id: String,
+        locked: CoreEngine,
+        engine: CoreEngine,
+    },
+    /// The profile's chain/build cannot be constructed on `engine`;
+    /// `detail` keeps the resolver's cause (broken hop, core conflict)
+    /// for the English diagnostic in `describe`, and `cause` is its
+    /// structured form for localized picker display.
+    Unbuildable {
+        profile_id: String,
+        engine: CoreEngine,
+        detail: String,
+        cause: UnbuildableCause,
+    },
+}
+
+impl MemberIncompatibility {
+    /// The resolver's English sentence (logs and non-UI diagnostics). The
+    /// picker localizes from the structured form instead.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Custom { profile_id } => {
+                format!("custom profile \"{profile_id}\" can't be a proxy group member")
+            }
+            Self::WrongEngine {
+                profile_id,
+                locked,
+                engine,
+            } => format!("profile \"{profile_id}\" runs only on {locked:?}, not on {engine:?}"),
+            Self::Unbuildable {
+                profile_id,
+                engine,
+                detail,
+                ..
+            } => {
+                format!("profile \"{profile_id}\" can't be built on {engine:?}: {detail}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -400,6 +476,10 @@ pub struct ResolvedProxyGroupMembers {
 pub struct ExcludedProxyGroupMember {
     pub profile_id: String,
     pub reason: String,
+    /// Structured form of `reason` for localized display. Absent on rows
+    /// persisted before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<MemberIncompatibility>,
 }
 
 /// Why a profile cannot be a member of a group on `engine`, if it cannot.
@@ -414,78 +494,110 @@ pub fn member_incompatibility_reason(
 
 /// [`member_incompatibility_reason`] over a caller-built profile index, so
 /// resolving/validating many members builds the index once per pass.
-pub(crate) fn member_incompatibility_reason_indexed(
+/// Map a typed chain-walk failure to its structured cause. Identity
+/// travels in the typed error (never parsed out of the English text, whose
+/// remarks are user-controlled).
+fn classify_chain_error(e: &crate::chain::ChainWalkError) -> UnbuildableCause {
+    match e {
+        crate::chain::ChainWalkError::Loop { .. } => UnbuildableCause::ChainLoop,
+        crate::chain::ChainWalkError::Missing { profile_id } => UnbuildableCause::BrokenChain {
+            profile_id: profile_id.clone(),
+        },
+        crate::chain::ChainWalkError::CustomHop { profile_id, .. } => UnbuildableCause::CustomHop {
+            profile_id: profile_id.clone(),
+        },
+    }
+}
+
+pub(crate) fn member_incompatibility_indexed(
     profile: &Profile,
     by_id: &HashMap<&str, &Profile>,
     engine: CoreEngine,
-) -> Option<String> {
+) -> Option<MemberIncompatibility> {
     if matches!(profile, Profile::Custom(_)) {
-        return Some(format!(
-            "custom profile \"{}\" can't be a proxy group member",
-            profile.meta().id
-        ));
+        return Some(MemberIncompatibility::Custom {
+            profile_id: profile.meta().id.clone(),
+        });
     }
     if let Some(locked) = crate::core::locked_core_for(profile.protocol())
         && locked != engine
     {
-        return Some(format!(
-            "profile \"{}\" runs only on {:?}, not on {:?}",
-            profile.meta().id,
+        return Some(MemberIncompatibility::WrongEngine {
+            profile_id: profile.meta().id.clone(),
             locked,
-            engine
-        ));
+            engine,
+        });
     }
     // Every hop of the member's chain becomes an outbound of the same
     // config, so a hop locked to the other engine (or a broken chain) makes
     // the member unbuildable on this engine too.
     match crate::chain::hops_indexed(profile, by_id) {
         Err(e) => {
-            return Some(format!(
-                "profile \"{}\" can't be built on {:?}: {e}",
-                profile.meta().id,
-                engine
-            ));
+            return Some(MemberIncompatibility::Unbuildable {
+                profile_id: profile.meta().id.clone(),
+                engine,
+                detail: crate::chain::chain_walk_diagnostic(profile, &e),
+                cause: classify_chain_error(&e),
+            });
         }
         Ok(hops) => {
             for hop in hops {
                 if let Some(locked) = crate::core::locked_core_for(hop.protocol())
                     && locked != engine
                 {
-                    return Some(format!(
-                        "profile \"{}\" runs only on {:?}, not on {:?}",
-                        hop.meta().id,
+                    return Some(MemberIncompatibility::WrongEngine {
+                        profile_id: hop.meta().id.clone(),
                         locked,
-                        engine
-                    ));
+                        engine,
+                    });
                 }
             }
         }
     }
     match crate::core::chain_forced_core_indexed(profile, by_id) {
         Err(conflict) => {
-            return Some(format!(
-                "profile \"{}\" can't be built on {:?}: {conflict}",
-                profile.meta().id,
-                engine
-            ));
+            return Some(MemberIncompatibility::Unbuildable {
+                profile_id: profile.meta().id.clone(),
+                engine,
+                detail: conflict.to_string(),
+                cause: UnbuildableCause::CoreConflict { conflict },
+            });
         }
         Ok(Some((forced, _))) if forced != engine => {
-            return Some(format!(
-                "profile \"{}\" is forced to {:?}, not {:?}",
-                profile.meta().id,
-                forced,
-                engine
-            ));
+            return Some(MemberIncompatibility::WrongEngine {
+                profile_id: profile.meta().id.clone(),
+                locked: forced,
+                engine,
+            });
         }
         _ => {}
     }
     rule_target_fallback_indexed(profile, engine, by_id).map(|fallback| {
-        format!(
-            "profile \"{}\" can't be built on {:?}: {fallback:?}",
-            profile.meta().id,
-            engine
-        )
+        MemberIncompatibility::Unbuildable {
+            profile_id: profile.meta().id.clone(),
+            engine,
+            detail: format!("{fallback:?}"),
+            cause: match &fallback {
+                crate::contract::TargetFallback::CustomConfig => UnbuildableCause::CustomConfig,
+                crate::contract::TargetFallback::SingBoxOnly => UnbuildableCause::SingBoxOnly,
+                crate::contract::TargetFallback::CantStart { conflict } => {
+                    UnbuildableCause::CoreConflict {
+                        conflict: conflict.clone(),
+                    }
+                }
+            },
+        }
     })
+}
+
+/// The resolver's English sentence for a profile's incompatibility, if any:
+/// logs and non-UI diagnostics keep the composed text.
+pub(crate) fn member_incompatibility_reason_indexed(
+    profile: &Profile,
+    by_id: &HashMap<&str, &Profile>,
+    engine: CoreEngine,
+) -> Option<String> {
+    member_incompatibility_indexed(profile, by_id, engine).map(|reason| reason.describe())
 }
 
 /// Compile a membership filter, rejecting a non-empty pattern that does not
@@ -501,8 +613,20 @@ pub fn resolve_proxy_group_members(
     state: &AppState,
     group: &ProxyGroup,
 ) -> Result<ResolvedProxyGroupMembers, String> {
+    resolve_proxy_group_members_inner(state, group, true)
+}
+
+/// Member-only resolution for write fixups: identical `members`, but the
+/// picker-facing `unavailable` projection (a full compatibility scan over
+/// every profile) is skipped — fixups only consume `members`, and the
+/// projection is built on demand for pickers/builds instead.
+pub(crate) fn resolve_proxy_group_members_inner(
+    state: &AppState,
+    group: &ProxyGroup,
+    include_unavailable: bool,
+) -> Result<ResolvedProxyGroupMembers, String> {
     match &group.membership {
-        ProxyGroupMembership::Explicit => Ok(resolve_explicit(state, group)),
+        ProxyGroupMembership::Explicit => Ok(resolve_explicit(state, group, include_unavailable)),
         ProxyGroupMembership::Folder { folder_id, filter } => {
             if !state.groups.iter().any(|g| g.id == *folder_id) {
                 return Err(format!("folder not found: {folder_id}"));
@@ -512,7 +636,13 @@ pub fn resolve_proxy_group_members(
                 .iter()
                 .filter(|p| p.meta().group_id == *folder_id)
                 .collect();
-            resolve_dynamic(state, group, candidates, filter.as_deref())
+            resolve_dynamic(
+                state,
+                group,
+                candidates,
+                filter.as_deref(),
+                include_unavailable,
+            )
         }
         ProxyGroupMembership::Subscription { sub_id, filter } => {
             if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
@@ -523,12 +653,22 @@ pub fn resolve_proxy_group_members(
                 .iter()
                 .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
                 .collect();
-            resolve_dynamic(state, group, candidates, filter.as_deref())
+            resolve_dynamic(
+                state,
+                group,
+                candidates,
+                filter.as_deref(),
+                include_unavailable,
+            )
         }
     }
 }
 
-fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupMembers {
+fn resolve_explicit(
+    state: &AppState,
+    group: &ProxyGroup,
+    include_unavailable: bool,
+) -> ResolvedProxyGroupMembers {
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut members = Vec::with_capacity(group.members.len());
     let mut excluded = Vec::new();
@@ -538,12 +678,12 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
             Some(profile) => {
                 member.profile_id = Some(profile.meta().id.clone());
                 member.identity = ProfileIdentity::from_profile(profile);
-                if let Some(reason) =
-                    member_incompatibility_reason_indexed(profile, &by_id, group.engine)
+                if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine)
                 {
                     excluded.push(ExcludedProxyGroupMember {
                         profile_id: profile.meta().id.clone(),
-                        reason,
+                        reason: reason.describe(),
+                        structured: Some(reason),
                     });
                 }
                 // An explicitly authored member stays listed even when it
@@ -560,10 +700,38 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
         }
     }
     ResolvedProxyGroupMembers {
+        unavailable: if include_unavailable {
+            unavailable_profiles(state, group.engine, &by_id)
+        } else {
+            Vec::new()
+        },
         members,
         excluded,
         truncated: false,
     }
+}
+
+/// Every profile in the state that cannot be a member of a group on
+/// `engine`, with why — the same judgement the membership candidates get,
+/// projected over profiles no membership source has nominated.
+fn unavailable_profiles(
+    state: &AppState,
+    engine: CoreEngine,
+    by_id: &HashMap<&str, &Profile>,
+) -> Vec<ExcludedProxyGroupMember> {
+    state
+        .profiles
+        .iter()
+        .filter_map(|p| {
+            member_incompatibility_indexed(p, by_id, engine).map(|reason| {
+                ExcludedProxyGroupMember {
+                    profile_id: p.meta().id.clone(),
+                    reason: reason.describe(),
+                    structured: Some(reason),
+                }
+            })
+        })
+        .collect()
 }
 
 fn resolve_dynamic(
@@ -571,6 +739,7 @@ fn resolve_dynamic(
     group: &ProxyGroup,
     mut candidates: Vec<&Profile>,
     filter: Option<&str>,
+    include_unavailable: bool,
 ) -> Result<ResolvedProxyGroupMembers, String> {
     let compiled = match filter {
         Some(f) if !f.trim().is_empty() => Some(
@@ -612,10 +781,11 @@ fn resolve_dynamic(
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<String> = HashSet::new();
     for profile in candidates.into_iter().take(MAX_PROXY_GROUP_MEMBERS) {
-        if let Some(reason) = member_incompatibility_reason_indexed(profile, &by_id, group.engine) {
+        if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine) {
             excluded.push(ExcludedProxyGroupMember {
                 profile_id: profile.meta().id.clone(),
-                reason,
+                reason: reason.describe(),
+                structured: Some(reason),
             });
             continue;
         }
@@ -659,6 +829,11 @@ fn resolve_dynamic(
         });
     }
     Ok(ResolvedProxyGroupMembers {
+        unavailable: if include_unavailable {
+            unavailable_profiles(state, group.engine, &by_id)
+        } else {
+            Vec::new()
+        },
         members,
         excluded,
         truncated,
@@ -1301,7 +1476,7 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
             group.origin = ProxyGroupOrigin::User;
         }
         {
-            match resolve_proxy_group_members(state, &group) {
+            match resolve_proxy_group_members_inner(state, &group, false) {
                 Ok(outcome) => {
                     // A subscription source with no profiles in state yet (a
                     // fresh restore before its first refresh) must not wipe
@@ -1335,7 +1510,7 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
                     // Explicit members still re-resolve by identity even when a
                     // dynamic source is missing; stored members stay otherwise.
                     if matches!(group.membership, ProxyGroupMembership::Explicit) {
-                        group.members = resolve_explicit(state, &group).members;
+                        group.members = resolve_explicit(state, &group, false).members;
                     }
                 }
             }
@@ -1941,6 +2116,48 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_lists_every_profile_unbuildable_on_the_group_engine() {
+        // The projection a member picker filters by: every profile the
+        // group's engine cannot build as a member, nominated or not.
+        let mut state = default_app_state();
+        let custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "C", "groupId": "g-main" },
+            "raw": "{}",
+            "origin": "user",
+        }))
+        .unwrap();
+        let a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        let h = profile("h", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        state.profiles = vec![a, custom, h];
+
+        let xray = resolve_proxy_group_members(&state, &explicit_group(vec![])).unwrap();
+        let unavailable: Vec<&str> = xray
+            .unavailable
+            .iter()
+            .map(|e| e.profile_id.as_str())
+            .collect();
+        assert_eq!(unavailable, ["c1", "h"], "{:?}", xray.unavailable);
+        assert!(
+            xray.unavailable
+                .iter()
+                .any(|e| e.profile_id == "h" && e.reason.contains("runs only on")),
+            "{:?}",
+            xray.unavailable
+        );
+
+        let mut singbox = explicit_group(vec![]);
+        singbox.engine = CoreEngine::SingBox;
+        let outcome = resolve_proxy_group_members(&state, &singbox).unwrap();
+        let unavailable: Vec<&str> = outcome
+            .unavailable
+            .iter()
+            .map(|e| e.profile_id.as_str())
+            .collect();
+        assert_eq!(unavailable, ["c1"], "{:?}", outcome.unavailable);
+    }
+
+    #[test]
     fn cross_engine_member_is_rejected() {
         // Hysteria2 is sing-box only; an xray group cannot contain it.
         let mut state = default_app_state();
@@ -2111,6 +2328,44 @@ mod tests {
         // Read-side normalization must not drop it either.
         crate::normalize::normalize_app_state(&mut state);
         assert_eq!(state.proxy_groups[0].members.len(), 1);
+    }
+
+    #[test]
+    fn chain_classification_ignores_user_controlled_remarks() {
+        // A head whose remarks contain "loops back to" but whose hop is a
+        // Custom profile must classify as CustomHop (with the hop's real
+        // id), not ChainLoop — classification comes from the typed walk
+        // error, never from parsing the diagnostic text.
+        let mut head = profile("a", "vless://u@a.example:443?type=tcp#loops back to work");
+        head.meta_mut().via = Some("c1".into());
+        let custom: crate::profile::Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "Office", "groupId": "g-main" }
+        }))
+        .unwrap();
+        let state = {
+            let mut st = default_app_state();
+            st.profiles = vec![head.clone(), custom];
+            st
+        };
+        let by_id = crate::chain::index_profiles(state.profiles.iter());
+        let reason = member_incompatibility_indexed(&head, &by_id, CoreEngine::Xray)
+            .expect("custom hop is incompatible");
+        match reason {
+            MemberIncompatibility::Unbuildable { cause, detail, .. } => {
+                assert_eq!(
+                    cause,
+                    UnbuildableCause::CustomHop {
+                        profile_id: "c1".to_string()
+                    }
+                );
+                assert!(
+                    detail.contains("loops back to work"),
+                    "the English diagnostic still names the head: {detail}"
+                );
+            }
+            other => panic!("expected Unbuildable, got {other:?}"),
+        }
     }
 
     #[test]

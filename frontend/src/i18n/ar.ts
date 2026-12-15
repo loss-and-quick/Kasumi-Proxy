@@ -1742,6 +1742,20 @@ const ar = {
   "routes.target.setting.verifyPeerCertName": "اسم الشهادة المراد التحقق منه",
   "profiles.label.deleted": "ملف محذوف",
   "profilePicker.title": "اختر ملفًا",
+  "profilePicker.showUnavailable": "إظهار غير المتاح",
+  "profilePicker.unavailable.custom": "لا يمكن أن تكون الملفات المخصصة أعضاء في مجموعة",
+  "profilePicker.unavailable.wrongEngine": "{name} يعمل فقط على {locked} وليس على {engine}",
+  "profilePicker.unavailable.unbuildable": "لا يمكن بناؤه على {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "قفزة مفقودة {name}",
+  "profilePicker.unavailable.cause.chainLoop": "السلسلة تدور",
+  "profilePicker.unavailable.cause.customHop": "قفزة مخصصة {name}",
+  "profilePicker.unavailable.cause.coreConflict": "تعارض النواة ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "لـ sing-box فقط",
+  "profilePicker.unavailable.cause.customConfig": "ملف مخصص كامل التكوين",
+  "profilePicker.availabilityPending": "جارٍ التحقق من الملفات التي يمكنها الانضمام…",
+  "profilePicker.availabilityFailed": "فشل التحقق من التوفر: {error}",
+  "profilePicker.allHiddenByFilter":
+    "لا شيء متاح يطابق — الملفات غير المتاحة مخفية بواسطة عامل التصفية.",
   "routingSheet.outboundDeletedHint":
     "حُذف الملف الذي تشير إليه هذه القاعدة، لذا تمر حركتها عبر الوكيل. اختر ملفًا آخر.",
   "routingSheet.outboundGroupDeletedHint":

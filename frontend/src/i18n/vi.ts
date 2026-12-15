@@ -1439,6 +1439,20 @@ const vi = {
   "routes.target.setting.verifyPeerCertName": "tên chứng chỉ cần xác minh",
   "profiles.label.deleted": "Hồ sơ đã xóa",
   "profilePicker.title": "Chọn hồ sơ",
+  "profilePicker.showUnavailable": "Hiển thị không khả dụng",
+  "profilePicker.unavailable.custom": "Hồ sơ tùy chỉnh không thể là thành viên nhóm",
+  "profilePicker.unavailable.wrongEngine": "{name} chỉ chạy trên {locked}, không phải {engine}",
+  "profilePicker.unavailable.unbuildable": "Không thể dựng trên {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "thiếu bước nhảy {name}",
+  "profilePicker.unavailable.cause.chainLoop": "chuỗi lặp lại",
+  "profilePicker.unavailable.cause.customHop": "bước nhảy tùy chỉnh {name}",
+  "profilePicker.unavailable.cause.coreConflict": "xung đột lõi ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "chỉ sing-box",
+  "profilePicker.unavailable.cause.customConfig": "hồ sơ tùy chỉnh toàn bộ cấu hình",
+  "profilePicker.availabilityPending": "Đang kiểm tra hồ sơ nào có thể tham gia…",
+  "profilePicker.availabilityFailed": "Kiểm tra khả dụng thất bại: {error}",
+  "profilePicker.allHiddenByFilter":
+    "Không có hồ sơ khả dụng nào khớp — các hồ sơ không khả dụng bị bộ lọc ẩn.",
   "routingSheet.outboundDeletedHint":
     "Hồ sơ của quy tắc này đã bị xóa nên lưu lượng của nó đi qua proxy. Hãy chọn hồ sơ khác.",
   "routingSheet.outboundGroupDeletedHint":

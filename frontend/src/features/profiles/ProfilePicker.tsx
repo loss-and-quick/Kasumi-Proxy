@@ -6,7 +6,16 @@
 // ============================================================
 
 import { type ReactNode, useDeferredValue, useMemo, useRef, useState } from "react";
-import { BesideSheet, Icon, MiddleEllipsis, Ping, SectionLabel, Sheet } from "../../components";
+import {
+  BesideSheet,
+  Btn,
+  Icon,
+  MiddleEllipsis,
+  Ping,
+  SectionLabel,
+  Sheet,
+  Switch,
+} from "../../components";
 import type { Group, Profile } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { fuzzyFilterSort, fuzzyScore, NO_MATCH } from "../../lib/fuzzy";
@@ -32,12 +41,39 @@ export function pickerSections(
   return groupSections(found, groups);
 }
 
+/** The profiles a picker may offer for picking: with the availability
+ *  filter on (the default), the ones the caller's `blocked` map does not
+ *  name; with it off, every candidate. Which profiles are blocked is the
+ *  caller's judgement (the backend resolver's), never derived here. */
+export function applyAvailabilityFilter(
+  profiles: readonly Profile[],
+  blocked: ReadonlyMap<string, string> | undefined,
+  showUnavailable: boolean,
+): Profile[] {
+  if (!blocked || showUnavailable) return [...profiles];
+  return profiles.filter((p) => !blocked.has(p.meta.id));
+}
+
+/** Profiles a search matched that the availability filter hid — the empty
+ *  state offers to show them only when the filter, not the search, is what
+ *  left the list empty. */
+export function hiddenByAvailability(
+  matched: readonly Profile[],
+  blocked: ReadonlyMap<string, string> | undefined,
+  showUnavailable: boolean,
+): number {
+  if (!blocked || showUnavailable) return 0;
+  return matched.filter((p) => blocked.has(p.meta.id)).length;
+}
+
 export function ProfilePickerList({
   sections,
   choices,
   value,
   tests,
   blocked,
+  availabilityKnown = true,
+  emptyState,
   onPick,
 }: {
   sections: PickerSection[];
@@ -46,6 +82,10 @@ export function ProfilePickerList({
   tests: Record<string, Pick<ProfileTest, "ping">>;
   /** Profiles shown but not pickable, each with why. */
   blocked?: ReadonlyMap<string, string>;
+  /** False while availability is unknown: every row then reads blocked. */
+  availabilityKnown?: boolean;
+  /** Replaces the no-matches line when nothing is listed. */
+  emptyState?: ReactNode;
   onPick: (value: string) => void;
 }) {
   const t = useT();
@@ -69,7 +109,9 @@ export function ProfilePickerList({
           {profiles.map((p) => {
             const selected = p.meta.id === value;
             const ping = tests[p.meta.id]?.ping;
-            const why = selected ? undefined : blocked?.get(p.meta.id);
+            const why = selected
+              ? undefined
+              : (blocked?.get(p.meta.id) ?? (availabilityKnown ? undefined : ""));
             return (
               <PickerRow
                 key={p.meta.id}
@@ -91,7 +133,7 @@ export function ProfilePickerList({
         </div>
       ))}
       {sections.length === 0 && choices.length === 0 && (
-        <div className="select-empty">{t("common.noMatches")}</div>
+        <div className="select-empty">{emptyState ?? t("common.noMatches")}</div>
       )}
     </div>
   );
@@ -129,6 +171,9 @@ export function ProfilePickerSheet({
   choices = [],
   only,
   blocked,
+  availabilityBlocked,
+  availabilityKnown = true,
+  availabilityStatus,
   onPick,
   onClose,
 }: {
@@ -139,6 +184,18 @@ export function ProfilePickerSheet({
   only?: ReadonlySet<string>;
   /** Profiles shown but not pickable, each with why (e.g. a core conflict). */
   blocked?: ReadonlyMap<string, string>;
+  /** Profiles the domain deems unavailable in this context (e.g. unbuildable
+   *  as a proxy group member on the group's engine), each with why. Hidden by
+   *  default behind a "show unavailable" switch; shown, they render in the
+   *  `blocked` form — listed, disabled, with their reason. Absent from the
+   *  map means the domain deems the profile available. */
+  availabilityBlocked?: ReadonlyMap<string, string>;
+  /** False while the caller's availability judgement is pending/failed:
+   *  every profile then reads as blocked (availability unknown), instead
+   *  of appearing pickable on a guess. */
+  availabilityKnown?: boolean;
+  /** Why availability is unknown (pending/failed text), shown above the rows. */
+  availabilityStatus?: string;
   onPick: (value: string) => void;
   onClose: () => void;
 }) {
@@ -148,13 +205,33 @@ export function ProfilePickerSheet({
   const groups = useAppStore((s) => s.groups);
   const tests = useAppStore((s) => s.testResults);
   const [query, setQuery] = useState("");
+  const [showUnavailable, setShowUnavailable] = useState(false);
   // Typing stays responsive while a long list filters behind it.
   const deferred = useDeferredValue(query);
-  const sections = useMemo(
-    () =>
-      pickerSections(only ? ordered.filter((p) => only.has(p.meta.id)) : ordered, groups, deferred),
-    [ordered, only, groups, deferred],
+  const pool = useMemo(
+    () => (only ? ordered.filter((p) => only.has(p.meta.id)) : ordered),
+    [ordered, only],
   );
+  const effectiveAvailabilityBlocked = availabilityKnown ? availabilityBlocked : undefined;
+  const shown = useMemo(
+    () => applyAvailabilityFilter(pool, effectiveAvailabilityBlocked, showUnavailable),
+    [pool, effectiveAvailabilityBlocked, showUnavailable],
+  );
+  const sections = useMemo(
+    () => pickerSections(shown, groups, deferred),
+    [shown, groups, deferred],
+  );
+  const matched = useMemo(() => {
+    const found = deferred.trim() ? fuzzyFilterSort(pool, deferred, profileSearchText) : pool;
+    return found;
+  }, [pool, deferred]);
+  const hiddenCount = hiddenByAvailability(matched, effectiveAvailabilityBlocked, showUnavailable);
+  const shownBlocked = useMemo(() => {
+    if (!availabilityKnown) return blocked;
+    if (!availabilityBlocked || !showUnavailable) return blocked;
+    if (!blocked) return availabilityBlocked;
+    return new Map([...availabilityBlocked, ...blocked]);
+  }, [blocked, availabilityBlocked, showUnavailable, availabilityKnown]);
   const shownChoices = deferred.trim()
     ? choices.filter((c) => fuzzyScore(c.label, deferred) > NO_MATCH)
     : choices;
@@ -190,13 +267,41 @@ export function ProfilePickerSheet({
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
+        <div role="status">
+          {availabilityStatus && (
+            <div className="hint warn" style={{ marginBottom: 8 }}>
+              {availabilityStatus}
+            </div>
+          )}
+        </div>
+        {availabilityBlocked && (
+          <div className="picker-availability">
+            <span>{t("profilePicker.showUnavailable")}</span>
+            <Switch
+              on={showUnavailable}
+              onChange={setShowUnavailable}
+              label={t("profilePicker.showUnavailable")}
+            />
+          </div>
+        )}
         <div ref={onListMounted}>
           <ProfilePickerList
             sections={sections}
             choices={shownChoices}
             value={value}
             tests={tests}
-            blocked={blocked}
+            blocked={shownBlocked}
+            availabilityKnown={availabilityKnown}
+            emptyState={
+              hiddenCount > 0 ? (
+                <span className="picker-availability-empty">
+                  {t("profilePicker.allHiddenByFilter")}
+                  <Btn variant="tonal" sm onClick={() => setShowUnavailable(true)}>
+                    {t("profilePicker.showUnavailable")}
+                  </Btn>
+                </span>
+              ) : undefined
+            }
             onPick={(next) => {
               onPick(next);
               onClose();
