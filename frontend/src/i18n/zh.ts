@@ -1385,7 +1385,7 @@ const zh = {
   "profilePicker.unavailable.custom": "自定义配置文件不能成为组成员",
   "profilePicker.unavailable.wrongEngine": "{name} 仅适用于 {locked}，不适用于 {engine}",
   "profilePicker.unavailable.unbuildable": "无法在 {engine} 上构建",
-    "profilePicker.allHiddenByFilter": "没有可用配置匹配——不可用配置已被筛选器隐藏。",
+  "profilePicker.allHiddenByFilter": "没有可用配置匹配——不可用配置已被筛选器隐藏。",
   "routingSheet.outboundDeletedHint": "此规则指向的配置已删除，其流量改走代理。请另选一个。",
   "routes.block.add": "添加规则块",
   "routingSheet.outboundGroupDeletedHint":

@@ -1749,7 +1749,7 @@ const ar = {
   "profilePicker.unavailable.custom": "لا يمكن أن تكون الملفات المخصصة أعضاء في مجموعة",
   "profilePicker.unavailable.wrongEngine": "{name} يعمل فقط على {locked} وليس على {engine}",
   "profilePicker.unavailable.unbuildable": "لا يمكن بناؤه على {engine}",
-    "profilePicker.allHiddenByFilter":
+  "profilePicker.allHiddenByFilter":
     "لا شيء متاح يطابق — الملفات غير المتاحة مخفية بواسطة عامل التصفية.",
   "routingSheet.outboundDeletedHint":
     "حُذف الملف الذي تشير إليه هذه القاعدة، لذا تمر حركتها عبر الوكيل. اختر ملفًا آخر.",

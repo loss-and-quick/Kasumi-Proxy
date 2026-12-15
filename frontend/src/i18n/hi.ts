@@ -1430,7 +1430,7 @@ const hi = {
   "profilePicker.unavailable.custom": "कस्टम प्रोफ़ाइल समूह सदस्य नहीं हो सकती",
   "profilePicker.unavailable.wrongEngine": "{name} केवल {locked} पर चलता है, {engine} पर नहीं",
   "profilePicker.unavailable.unbuildable": "{engine} पर बनाया नहीं जा सकता",
-    "profilePicker.allHiddenByFilter":
+  "profilePicker.allHiddenByFilter":
     "कोई उपलब्ध प्रोफ़ाइल मेल नहीं खाती — अनुपलब्ध प्रोफ़ाइल फ़िल्टर से छिपी हैं।",
   "routingSheet.outboundDeletedHint":
     "इस नियम की प्रोफ़ाइल हटा दी गई है, इसलिए इसका ट्रैफ़िक प्रॉक्सी से जाता है। कोई दूसरी चुनें।",

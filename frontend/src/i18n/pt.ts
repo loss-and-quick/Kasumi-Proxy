@@ -1493,7 +1493,7 @@ const pt = {
   "profilePicker.unavailable.custom": "Perfis personalizados não podem ser membros de grupo",
   "profilePicker.unavailable.wrongEngine": "{name} funciona apenas em {locked}, não em {engine}",
   "profilePicker.unavailable.unbuildable": "Não pode ser construído em {engine}",
-    "profilePicker.allHiddenByFilter":
+  "profilePicker.allHiddenByFilter":
     "Nada disponível corresponde — os perfis indisponíveis estão ocultos pelo filtro.",
   "routingSheet.outboundDeletedHint":
     "O perfil desta regra foi excluído, então o tráfego dela passa pelo proxy. Escolha outro.",

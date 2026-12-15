@@ -367,22 +367,22 @@ describe("isSubscriptionSourced", () => {
         {
           profileId: "p1",
           reason: "profile \"p1\" runs only on Xray, not on SingBox",
-          structured: { kind: "wrongEngine", profile_id: "p1", locked: "xray", engine: "singbox" },
-        } as never,
+          structured: { kind: "wrongEngine", profile_id: "p1", locked: "xray", engine: "sing-box" },
+        },
         t,
         name,
       ),
-    ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|singbox");
+    ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|sing-box");
     expect(
       unavailableReasonText(
-        { profileId: "p2", reason: "english fallback", structured: { kind: "custom" } } as never,
+        { profileId: "p2", reason: "english fallback", structured: { kind: "custom" } },
         t,
         name,
       ),
     ).toBe("profilePicker.unavailable.custom");
     expect(
       unavailableReasonText(
-        { profileId: "p3", reason: "legacy english" } as never,
+        { profileId: "p3", reason: "legacy english" },
         t,
         name,
       ),
