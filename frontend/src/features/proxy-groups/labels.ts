@@ -104,7 +104,7 @@ export function unavailableReasonText(
       return t("profilePicker.unavailable.custom");
     case "wrongEngine":
       return t("profilePicker.unavailable.wrongEngine", {
-        name: profileName(e.structured.profileId),
+        name: profileName(e.structured.profile_id),
         locked: e.structured.locked,
         engine: e.structured.engine,
       });
