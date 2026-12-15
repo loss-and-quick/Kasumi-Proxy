@@ -1427,6 +1427,12 @@ const hi = {
   "profilePicker.unavailable.custom": "कस्टम प्रोफ़ाइल समूह सदस्य नहीं हो सकती",
   "profilePicker.unavailable.wrongEngine": "{name} केवल {locked} पर चलता है, {engine} पर नहीं",
   "profilePicker.unavailable.unbuildable": "{engine} पर बनाया नहीं जा सकता",
+  "profilePicker.unavailable.cause.brokenChain": "गायब हॉप {name}",
+  "profilePicker.unavailable.cause.chainLoop": "श्रृंखला घूमती है",
+  "profilePicker.unavailable.cause.customHop": "कस्टम हॉप {name}",
+  "profilePicker.unavailable.cause.coreConflict": "कोर टकराव ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "केवल sing-box",
+  "profilePicker.unavailable.cause.customConfig": "पूरा-कॉन्फ़िग कस्टम प्रोफ़ाइल",
   "profilePicker.availabilityPending": "जाँच रहे हैं कि कौन से प्रोफ़ाइल शामिल हो सकते हैं…",
   "profilePicker.availabilityFailed": "उपलब्धता जाँच विफल: {error}",
   "profilePicker.allHiddenByFilter":

@@ -1498,6 +1498,12 @@ const es = {
     "Los perfiles personalizados no pueden ser miembros de un grupo",
   "profilePicker.unavailable.wrongEngine": "{name} solo funciona en {locked}, no en {engine}",
   "profilePicker.unavailable.unbuildable": "No se puede construir en {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "salto ausente {name}",
+  "profilePicker.unavailable.cause.chainLoop": "la cadena se repite",
+  "profilePicker.unavailable.cause.customHop": "salto personalizado {name}",
+  "profilePicker.unavailable.cause.coreConflict": "conflicto del núcleo ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "solo sing-box",
+  "profilePicker.unavailable.cause.customConfig": "perfil personalizado completo",
   "profilePicker.availabilityPending": "Comprobando qué perfiles pueden unirse…",
   "profilePicker.availabilityFailed": "La comprobación de disponibilidad falló: {error}",
   "profilePicker.allHiddenByFilter":

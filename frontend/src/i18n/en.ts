@@ -1473,6 +1473,12 @@ const en = {
   "profilePicker.unavailable.custom": "Custom profiles can't be group members",
   "profilePicker.unavailable.wrongEngine": "{name} runs only on {locked}, not on {engine}",
   "profilePicker.unavailable.unbuildable": "Can't be built on {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "missing hop {name}",
+  "profilePicker.unavailable.cause.chainLoop": "chain loops",
+  "profilePicker.unavailable.cause.customHop": "custom hop {name}",
+  "profilePicker.unavailable.cause.coreConflict": "core conflict ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "sing-box only",
+  "profilePicker.unavailable.cause.customConfig": "whole-config custom profile",
   "profilePicker.availabilityPending": "Checking which profiles can join…",
   "profilePicker.availabilityFailed": "Availability check failed: {error}",
   "profilePicker.allHiddenByFilter":

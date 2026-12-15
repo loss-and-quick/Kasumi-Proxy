@@ -1746,6 +1746,12 @@ const ar = {
   "profilePicker.unavailable.custom": "لا يمكن أن تكون الملفات المخصصة أعضاء في مجموعة",
   "profilePicker.unavailable.wrongEngine": "{name} يعمل فقط على {locked} وليس على {engine}",
   "profilePicker.unavailable.unbuildable": "لا يمكن بناؤه على {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "قفزة مفقودة {name}",
+  "profilePicker.unavailable.cause.chainLoop": "السلسلة تدور",
+  "profilePicker.unavailable.cause.customHop": "قفزة مخصصة {name}",
+  "profilePicker.unavailable.cause.coreConflict": "تعارض النواة ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "لـ sing-box فقط",
+  "profilePicker.unavailable.cause.customConfig": "ملف مخصص كامل التكوين",
   "profilePicker.availabilityPending": "جارٍ التحقق من الملفات التي يمكنها الانضمام…",
   "profilePicker.availabilityFailed": "فشل التحقق من التوفر: {error}",
   "profilePicker.allHiddenByFilter":

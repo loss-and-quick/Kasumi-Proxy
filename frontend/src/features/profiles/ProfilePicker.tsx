@@ -111,7 +111,7 @@ export function ProfilePickerList({
             const ping = tests[p.meta.id]?.ping;
             const why = selected
               ? undefined
-              : blocked?.get(p.meta.id) ?? (availabilityKnown ? undefined : "");
+              : (blocked?.get(p.meta.id) ?? (availabilityKnown ? undefined : ""));
             return (
               <PickerRow
                 key={p.meta.id}
@@ -267,11 +267,13 @@ export function ProfilePickerSheet({
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-        {availabilityStatus && (
-          <div className="hint warn" style={{ marginBottom: 8 }}>
-            {availabilityStatus}
-          </div>
-        )}
+        <div role="status">
+          {availabilityStatus && (
+            <div className="hint warn" style={{ marginBottom: 8 }}>
+              {availabilityStatus}
+            </div>
+          )}
+        </div>
         {availabilityBlocked && (
           <div className="picker-availability">
             <span>{t("profilePicker.showUnavailable")}</span>

@@ -1490,6 +1490,12 @@ const pt = {
   "profilePicker.unavailable.custom": "Perfis personalizados não podem ser membros de grupo",
   "profilePicker.unavailable.wrongEngine": "{name} funciona apenas em {locked}, não em {engine}",
   "profilePicker.unavailable.unbuildable": "Não pode ser construído em {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "salto ausente {name}",
+  "profilePicker.unavailable.cause.chainLoop": "a cadeia faz loop",
+  "profilePicker.unavailable.cause.customHop": "salto personalizado {name}",
+  "profilePicker.unavailable.cause.coreConflict": "conflito do núcleo ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "somente sing-box",
+  "profilePicker.unavailable.cause.customConfig": "perfil personalizado completo",
   "profilePicker.availabilityPending": "Verificando quais perfis podem entrar…",
   "profilePicker.availabilityFailed": "A verificação de disponibilidade falhou: {error}",
   "profilePicker.allHiddenByFilter":

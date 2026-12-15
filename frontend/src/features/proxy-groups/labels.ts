@@ -8,8 +8,8 @@
 // ============================================================
 
 import type { CoreEngine, ExcludedProxyGroupMember } from "../../generated/bindings";
-import type { DictKey } from "../../i18n/types";
 import type { Vars } from "../../i18n/runtime";
+import type { DictKey } from "../../i18n/types";
 import type {
   ActiveTarget,
   ProxyGroup,
@@ -108,8 +108,29 @@ export function unavailableReasonText(
         locked: e.structured.locked,
         engine: e.structured.engine,
       });
-    case "unbuildable":
-      return t("profilePicker.unavailable.unbuildable", { engine: e.structured.engine });
+    case "unbuildable": {
+      const base = t("profilePicker.unavailable.unbuildable", { engine: e.structured.engine });
+      const cause = e.structured.cause;
+      const causeText =
+        cause.kind === "brokenChain"
+          ? t("profilePicker.unavailable.cause.brokenChain", {
+              name: profileName(cause.profile_id),
+            })
+          : cause.kind === "chainLoop"
+            ? t("profilePicker.unavailable.cause.chainLoop")
+            : cause.kind === "customHop"
+              ? t("profilePicker.unavailable.cause.customHop", {
+                  name: profileName(cause.profile_id),
+                })
+              : cause.kind === "coreConflict"
+                ? t("profilePicker.unavailable.cause.coreConflict", {
+                    conflict: cause.conflict.kind,
+                  })
+                : cause.kind === "singBoxOnly"
+                  ? t("profilePicker.unavailable.cause.singBoxOnly")
+                  : t("profilePicker.unavailable.cause.customConfig");
+      return `${base}: ${causeText}`;
+    }
     default:
       return e.reason;
   }
