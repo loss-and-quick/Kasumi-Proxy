@@ -398,11 +398,52 @@ pub struct ResolvedProxyGroupMembers {
     pub truncated: bool,
 }
 
+/// Why a profile cannot be a member of a group on some engine, structured
+/// so frontends localize the display instead of showing resolver English.
+/// `Custom`/`Unbuildable` carry no parameters; `WrongEngine` names the
+/// profile that locks the build (the member itself, or a chain hop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MemberIncompatibility {
+    /// A Custom profile has no outbound a group can route through.
+    Custom,
+    /// The named profile (or chain hop) runs only on `locked`, not `engine`.
+    WrongEngine {
+        profile_id: String,
+        locked: CoreEngine,
+        engine: CoreEngine,
+    },
+    /// The profile's chain/build cannot be constructed on `engine`.
+    Unbuildable { engine: CoreEngine },
+}
+
+impl MemberIncompatibility {
+    /// The resolver's English sentence (logs and non-UI diagnostics). The
+    /// picker localizes from the structured form instead.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Custom => "custom profiles can't be proxy group members".to_string(),
+            Self::WrongEngine {
+                profile_id,
+                locked,
+                engine,
+            } => format!("profile \"{profile_id}\" runs only on {locked:?}, not on {engine:?}"),
+            Self::Unbuildable { engine } => {
+                format!("profile can't be built on {engine:?}")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcludedProxyGroupMember {
     pub profile_id: String,
     pub reason: String,
+    /// Structured form of `reason` for localized display. Absent on rows
+    /// persisted before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<MemberIncompatibility>,
 }
 
 /// Why a profile cannot be a member of a group on `engine`, if it cannot.
@@ -417,78 +458,69 @@ pub fn member_incompatibility_reason(
 
 /// [`member_incompatibility_reason`] over a caller-built profile index, so
 /// resolving/validating many members builds the index once per pass.
-pub(crate) fn member_incompatibility_reason_indexed(
+pub(crate) fn member_incompatibility_indexed(
     profile: &Profile,
     by_id: &HashMap<&str, &Profile>,
     engine: CoreEngine,
-) -> Option<String> {
+) -> Option<MemberIncompatibility> {
     if matches!(profile, Profile::Custom(_)) {
-        return Some(format!(
-            "custom profile \"{}\" can't be a proxy group member",
-            profile.meta().id
-        ));
+        return Some(MemberIncompatibility::Custom);
     }
     if let Some(locked) = crate::core::locked_core_for(profile.protocol())
         && locked != engine
     {
-        return Some(format!(
-            "profile \"{}\" runs only on {:?}, not on {:?}",
-            profile.meta().id,
+        return Some(MemberIncompatibility::WrongEngine {
+            profile_id: profile.meta().id.clone(),
             locked,
-            engine
-        ));
+            engine,
+        });
     }
     // Every hop of the member's chain becomes an outbound of the same
     // config, so a hop locked to the other engine (or a broken chain) makes
     // the member unbuildable on this engine too.
     match crate::chain::hops_indexed(profile, by_id) {
-        Err(e) => {
-            return Some(format!(
-                "profile \"{}\" can't be built on {:?}: {e}",
-                profile.meta().id,
-                engine
-            ));
+        Err(_e) => {
+            return Some(MemberIncompatibility::Unbuildable { engine });
         }
         Ok(hops) => {
             for hop in hops {
                 if let Some(locked) = crate::core::locked_core_for(hop.protocol())
                     && locked != engine
                 {
-                    return Some(format!(
-                        "profile \"{}\" runs only on {:?}, not on {:?}",
-                        hop.meta().id,
+                    return Some(MemberIncompatibility::WrongEngine {
+                        profile_id: hop.meta().id.clone(),
                         locked,
-                        engine
-                    ));
+                        engine,
+                    });
                 }
             }
         }
     }
     match crate::core::chain_forced_core_indexed(profile, by_id) {
-        Err(conflict) => {
-            return Some(format!(
-                "profile \"{}\" can't be built on {:?}: {conflict}",
-                profile.meta().id,
-                engine
-            ));
+        Err(_conflict) => {
+            return Some(MemberIncompatibility::Unbuildable { engine });
         }
         Ok(Some((forced, _))) if forced != engine => {
-            return Some(format!(
-                "profile \"{}\" is forced to {:?}, not {:?}",
-                profile.meta().id,
-                forced,
-                engine
-            ));
+            return Some(MemberIncompatibility::WrongEngine {
+                profile_id: profile.meta().id.clone(),
+                locked: forced,
+                engine,
+            });
         }
         _ => {}
     }
-    rule_target_fallback_indexed(profile, engine, by_id).map(|fallback| {
-        format!(
-            "profile \"{}\" can't be built on {:?}: {fallback:?}",
-            profile.meta().id,
-            engine
-        )
-    })
+    rule_target_fallback_indexed(profile, engine, by_id)
+        .map(|_fallback| MemberIncompatibility::Unbuildable { engine })
+}
+
+/// The resolver's English sentence for a profile's incompatibility, if any:
+/// logs and non-UI diagnostics keep the composed text.
+pub(crate) fn member_incompatibility_reason_indexed(
+    profile: &Profile,
+    by_id: &HashMap<&str, &Profile>,
+    engine: CoreEngine,
+) -> Option<String> {
+    member_incompatibility_indexed(profile, by_id, engine).map(|reason| reason.describe())
 }
 
 /// Compile a membership filter, rejecting a non-empty pattern that does not
@@ -541,12 +573,12 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
             Some(profile) => {
                 member.profile_id = Some(profile.meta().id.clone());
                 member.identity = ProfileIdentity::from_profile(profile);
-                if let Some(reason) =
-                    member_incompatibility_reason_indexed(profile, &by_id, group.engine)
+                if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine)
                 {
                     excluded.push(ExcludedProxyGroupMember {
                         profile_id: profile.meta().id.clone(),
-                        reason,
+                        reason: reason.describe(),
+                        structured: Some(reason),
                     });
                 }
                 // An explicitly authored member stays listed even when it
@@ -582,10 +614,11 @@ fn unavailable_profiles(
         .profiles
         .iter()
         .filter_map(|p| {
-            member_incompatibility_reason_indexed(p, by_id, engine).map(|reason| {
+            member_incompatibility_indexed(p, by_id, engine).map(|reason| {
                 ExcludedProxyGroupMember {
                     profile_id: p.meta().id.clone(),
-                    reason,
+                    reason: reason.describe(),
+                    structured: Some(reason),
                 }
             })
         })
@@ -638,10 +671,11 @@ fn resolve_dynamic(
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut seen_keys: HashSet<String> = HashSet::new();
     for profile in candidates.into_iter().take(MAX_PROXY_GROUP_MEMBERS) {
-        if let Some(reason) = member_incompatibility_reason_indexed(profile, &by_id, group.engine) {
+        if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine) {
             excluded.push(ExcludedProxyGroupMember {
                 profile_id: profile.meta().id.clone(),
-                reason,
+                reason: reason.describe(),
+                structured: Some(reason),
             });
             continue;
         }
