@@ -367,7 +367,9 @@ export default function Profiles({
       />
 
       {proxyGroupsActive ? (
-        <div style={{ padding: "0 16px 16px" }}>
+        // Same scrolling container (and FAB clearance) as the profiles list:
+        // a plain padded div would clip overflowing rows behind the FAB.
+        <div className="scroll with-fab" style={{ paddingTop: 0 }}>
           <Suspense fallback={null}>
             <ProxyGroupsManager createSignal={proxyGroupCreateSignal} active={proxyGroupsActive} />
           </Suspense>
