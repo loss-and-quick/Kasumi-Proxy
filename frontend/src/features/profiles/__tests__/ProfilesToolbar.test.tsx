@@ -62,6 +62,10 @@ describe("ProfilesToolbar group navigation", () => {
     expect(inProfiles).not.toContain('aria-label="New proxy group"');
     // Ordinary group chip is the pressed one.
     expect(inProfiles).toContain('aria-pressed="true"');
+    // Profile controls are present in the profiles half.
+    expect(inProfiles).toContain('aria-label="Search"');
+    expect(inProfiles).toContain('aria-label="Ping all"');
+    expect(inProfiles).toContain('aria-label="Bulk"');
 
     const inProxyGroups = renderToolbar(true);
     expect(inProxyGroups).toContain('aria-label="New proxy group"');
@@ -69,5 +73,11 @@ describe("ProfilesToolbar group navigation", () => {
     expect(inProxyGroups).toContain('aria-pressed="true"');
     // Sort chips are not offered for proxy groups.
     expect(inProxyGroups).not.toContain("Name");
+    // Neither are the other profile controls: they would act on the ordinary
+    // group picked underneath the proxy-groups section.
+    expect(inProxyGroups).not.toContain('aria-label="Search"');
+    expect(inProxyGroups).not.toContain('aria-label="Ping all"');
+    expect(inProxyGroups).not.toContain('aria-label="Bulk"');
+    expect(inProxyGroups).not.toContain("Search name or address");
   });
 });

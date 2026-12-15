@@ -78,21 +78,27 @@ export function ProfilesToolbar({
         subtitle={t("profiles.subtitle", { servers: profileCount, groups: groupCount })}
         actions={
           <>
-            <IconBtn
-              name={searchOpen ? "search_off" : "search"}
-              title={t("profiles.search")}
-              onClick={onToggleSearch}
-            />
-            <IconBtn name="speed" title={t("profiles.pingAll")} onClick={onOpenPingSheet} />
+            {/* Profile-only controls stay out of the proxy-groups section:
+                they would act on the ordinary group picked underneath. */}
+            {!proxyGroupsActive && (
+              <>
+                <IconBtn
+                  name={searchOpen ? "search_off" : "search"}
+                  title={t("profiles.search")}
+                  onClick={onToggleSearch}
+                />
+                <IconBtn name="speed" title={t("profiles.pingAll")} onClick={onOpenPingSheet} />
+                <IconBtn
+                  name={bulkMode ? "close" : "select_all"}
+                  title={bulkMode ? t("profiles.closeBulk") : t("profiles.bulk")}
+                  onClick={onToggleBulk}
+                />
+              </>
+            )}
             <IconBtn
               name="folder_managed"
               title={t("profiles.manageGroups")}
               onClick={onManageGroups}
-            />
-            <IconBtn
-              name={bulkMode ? "close" : "select_all"}
-              title={bulkMode ? t("profiles.closeBulk") : t("profiles.bulk")}
-              onClick={onToggleBulk}
             />
             <IconBtn
               name="add"
@@ -103,40 +109,42 @@ export function ProfilesToolbar({
         }
       />
 
-      {/* Always mounted so it can expand/collapse smoothly (see .search-row). */}
-      <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
-        <div className="search-row-inner">
-          <div style={{ position: "relative" }}>
-            <Icon
-              name="search"
-              style={{
-                position: "absolute",
-                left: 12,
-                top: 13,
-                fontSize: 20,
-                color: "var(--on-surface-faint)",
-              }}
-            />
-            <input
-              className="input"
-              placeholder={t("profiles.searchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                // Enter/Escape collapse the field (the query stays applied).
-                if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
-              }}
-              tabIndex={searchOpen ? undefined : -1}
-              style={{
-                paddingLeft: 40,
-                fontFamily: "var(--font-ui)",
-                borderRadius: 12,
-                borderBottom: "2px solid var(--primary)",
-              }}
-            />
+      {/* Always mounted (in the profiles half) so it can expand/collapse smoothly (see .search-row). */}
+      {!proxyGroupsActive && (
+        <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
+          <div className="search-row-inner">
+            <div style={{ position: "relative" }}>
+              <Icon
+                name="search"
+                style={{
+                  position: "absolute",
+                  left: 12,
+                  top: 13,
+                  fontSize: 20,
+                  color: "var(--on-surface-faint)",
+                }}
+              />
+              <input
+                className="input"
+                placeholder={t("profiles.searchPlaceholder")}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter/Escape collapse the field (the query stays applied).
+                  if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
+                }}
+                tabIndex={searchOpen ? undefined : -1}
+                style={{
+                  paddingLeft: 40,
+                  fontFamily: "var(--font-ui)",
+                  borderRadius: 12,
+                  borderBottom: "2px solid var(--primary)",
+                }}
+              />
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Sort row (profiles only; proxy groups keep their own order) */}
       {!proxyGroupsActive && (
@@ -212,7 +220,7 @@ export function ProfilesToolbar({
         </nav>
       </div>
 
-      {bulkMode && (
+      {bulkMode && !proxyGroupsActive && (
         <div style={{ padding: "0 16px 10px" }}>
           <Card className="flat" style={{ padding: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>

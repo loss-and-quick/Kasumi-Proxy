@@ -73,11 +73,31 @@ describe("planLocateActive", () => {
 
   it("keeps the picked group if the active profile's group does not exist in groups", () => {
     const p = mockProfile({ id: "p-1", groupId: "deleted-g" });
+    // Regression: the fallback used to be emitted as a "change" even when it
+    // equals the picked group, so the caller re-applied it forever and locate
+    // never scrolled or cleared. No change may be planned here.
     const plan = planLocateActive({
       activeProfile: p,
       currentGroupFilter: "g-2",
       currentQuery: "",
       groups: mockGroups,
+    });
+    expect(plan).toEqual({
+      targetId: "p-1",
+      nextGroupFilter: undefined,
+      nextQuery: undefined,
+      reason: undefined,
+    });
+  });
+
+  it("still leaves the proxy-groups section for an orphan profile, on the picked group", () => {
+    const p = mockProfile({ id: "p-1", groupId: "deleted-g" });
+    const plan = planLocateActive({
+      activeProfile: p,
+      currentGroupFilter: "g-2",
+      currentQuery: "",
+      groups: mockGroups,
+      inProxyGroups: true,
     });
     expect(plan).toEqual({
       targetId: "p-1",

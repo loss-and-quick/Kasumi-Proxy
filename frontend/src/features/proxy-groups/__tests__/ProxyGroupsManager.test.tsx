@@ -47,6 +47,18 @@ import { useAppStore } from "../../../store/useAppStore";
 
 const state = (useAppStore as unknown as { __state: MockState }).__state;
 
+// Validation must stay behind the active guard; the mock records any call.
+// (SSR renders run no effects, so this pins the wiring, not the effect.)
+const { validateProxyGroups } = vi.hoisted(() => ({
+  validateProxyGroups: vi.fn(async () => [] as string[]),
+}));
+vi.mock("../../../lib/bridge-provider", () => ({
+  bridge: {
+    validateProxyGroups,
+    resolveProxyGroupMembers: async () => null,
+  },
+}));
+
 const group = (patch: Partial<ProxyGroup> = {}): ProxyGroup =>
   ({
     id: "pg1",
@@ -84,5 +96,17 @@ describe("ProxyGroupsManager", () => {
     const html = render();
     expect(html).toContain("No proxy groups yet.");
     expect(html).not.toContain("New proxy group");
+  });
+
+  it("does not validate proxy groups while inactive", () => {
+    state.proxyGroups = [group()];
+    validateProxyGroups.mockClear();
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupsManager active={false} />
+      </I18nProvider>,
+    );
+    expect(html).toContain("Fast lane");
+    expect(validateProxyGroups).not.toHaveBeenCalled();
   });
 });

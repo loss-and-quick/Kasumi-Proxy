@@ -369,7 +369,7 @@ export default function Profiles({
       {proxyGroupsActive ? (
         <div style={{ padding: "0 16px 16px" }}>
           <Suspense fallback={null}>
-            <ProxyGroupsManager createSignal={proxyGroupCreateSignal} />
+            <ProxyGroupsManager createSignal={proxyGroupCreateSignal} active={proxyGroupsActive} />
           </Suspense>
         </div>
       ) : (

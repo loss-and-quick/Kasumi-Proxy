@@ -42,9 +42,17 @@ import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
  * The proxy-group list with its detail, editor and clone sheets. Shown
  * inline as its own section of the Profiles screen; creating a group is
  * the screen's contextual "+" button, signalled here by `createSignal`
- * (bumped per press, so repeated presses reopen the editor).
+ * (bumped per press, so repeated presses reopen the editor). Validation
+ * runs only while `active` (the section is showing), never behind the
+ * ordinary profile groups.
  */
-export function ProxyGroupsManager({ createSignal = 0 }: { createSignal?: number }) {
+export function ProxyGroupsManager({
+  createSignal = 0,
+  active = true,
+}: {
+  createSignal?: number;
+  active?: boolean;
+}) {
   const t = useT();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeTarget = useAppStore((s) => s.activeTarget);
@@ -64,6 +72,7 @@ export function ProxyGroupsManager({ createSignal = 0 }: { createSignal?: number
   // letting a group look healthy until it is started. The snapshot identity
   // is stable until a slice changes, so this runs once per real change.
   useEffect(() => {
+    if (!active) return;
     let alive = true;
     bridge
       .validateProxyGroups(snapshot)
@@ -72,7 +81,7 @@ export function ProxyGroupsManager({ createSignal = 0 }: { createSignal?: number
     return () => {
       alive = false;
     };
-  }, [snapshot]);
+  }, [active, snapshot]);
 
   useEffect(() => {
     if (createSignal > 0) setCreating(true);

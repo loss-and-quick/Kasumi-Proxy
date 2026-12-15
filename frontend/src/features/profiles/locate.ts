@@ -44,8 +44,16 @@ export function planLocateActive({
   if (inProxyGroups || currentGroupFilter !== targetGroup) {
     // Reveal the active profile by showing the profiles half on its group;
     // a group that no longer exists falls back to the one already picked.
+    // A fallback equal to the picked group is no change at all: emitting it
+    // would re-apply the same filter forever (the caller re-runs on every
+    // apply) and locate would never scroll or clear. The one exception is
+    // leaving the proxy-groups section, where re-applying the picked group
+    // is exactly the switch back to the profiles half.
     const groupExists = groups.some((g) => g.id === targetGroup);
-    nextGroupFilter = groupExists ? targetGroup : currentGroupFilter;
+    const candidate = groupExists ? targetGroup : currentGroupFilter;
+    if (candidate !== currentGroupFilter || inProxyGroups) {
+      nextGroupFilter = candidate;
+    }
   }
 
   let nextQuery: string | undefined;
