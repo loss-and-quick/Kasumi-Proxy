@@ -375,7 +375,7 @@ describe("isSubscriptionSourced", () => {
     ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|sing-box");
     expect(
       unavailableReasonText(
-        { profileId: "p2", reason: "english fallback", structured: { kind: "custom" } },
+        { profileId: "p2", reason: "english fallback", structured: { kind: "custom", profile_id: "p2" } },
         t,
         name,
       ),
