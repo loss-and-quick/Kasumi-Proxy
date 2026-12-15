@@ -746,9 +746,6 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
 .mid-ellipsis { display: flex; min-width: 0; }
 .mid-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .mid-tail { flex: none; white-space: pre; }
-/* A leading emoji sits on the emoji font's baseline, above the text's; drop it
-   back onto the text line. */
-.emoji-lead { vertical-align: -0.02em; }
 
 .dialog { position: absolute; left: 0; right: 0; margin-inline: auto; width: min(calc(100% - 48px), 360px); top: 50%; transform: translateY(-50%); background: var(--sc-high); border-radius: 28px; z-index: 41; padding: 24px; animation: pop var(--dur-base) var(--ease-enter); max-height: calc(100% - 48px); overflow-y: auto; }
 @keyframes pop { from { transform: translateY(-50%) scale(0.9); opacity: 0; } }
