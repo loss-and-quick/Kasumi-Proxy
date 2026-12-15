@@ -2331,7 +2331,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn chain_classification_ignores_user_controlled_remarks() {
         // A head whose remarks contain "loops back to" but whose hop is a
         // Custom profile must classify as CustomHop (with the hop's real
