@@ -84,9 +84,6 @@ export function ProfilePickerList({
   blocked?: ReadonlyMap<string, string>;
   /** False while availability is unknown: every row then reads blocked. */
   availabilityKnown?: boolean;
-  /** Why availability is unknown (pending/failed text), shown in the picker
-   *  while every row reads blocked. */
-  availabilityStatus?: string;
   /** Replaces the no-matches line when nothing is listed. */
   emptyState?: ReactNode;
   onPick: (value: string) => void;
@@ -197,6 +194,8 @@ export function ProfilePickerSheet({
    *  every profile then reads as blocked (availability unknown), instead
    *  of appearing pickable on a guess. */
   availabilityKnown?: boolean;
+  /** Why availability is unknown (pending/failed text), shown above the rows. */
+  availabilityStatus?: string;
   onPick: (value: string) => void;
   onClose: () => void;
 }) {
