@@ -164,7 +164,6 @@ const ar = {
   "profiles.closeBulk": "إغلاق الوضع الجماعي",
   "profiles.newProfile": "جديد",
   "profiles.searchPlaceholder": "ابحث بالاسم أو العنوان",
-  "profiles.filterAll": "الكل",
   "profiles.sortName": "الاسم",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "المجموعة",
@@ -458,8 +457,6 @@ const ar = {
   "confirm.unreachable.body":
     "هذه الملفات فشل آخر اختبار ping لها. سيُحذف أيضًا خادم تعطل للحظة فقط.",
   "confirm.dedup.title": "إزالة المكررات؟",
-  "confirm.dedup.bodyAll":
-    "تُختصر الملفات ذات الخادم وبيانات الاعتماد نفسها إلى ملف واحد في كل المجموعات. يُحتفظ دائمًا بالملف النشط.",
   "confirm.dedup.bodyGroup":
     "تُختصر الملفات ذات الخادم وبيانات الاعتماد نفسها في هذه المجموعة إلى ملف واحد. يُحتفظ دائمًا بالملف النشط.",
   "confirm.dedup.action": "إزالة",

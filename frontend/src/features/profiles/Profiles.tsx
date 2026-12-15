@@ -4,7 +4,7 @@
 // delete, share, import pasted links, and basic bulk actions.
 // ============================================================
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Btn, Card, confirm, Icon } from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -15,6 +15,12 @@ import { profileSearchText } from "../../lib/profile-utils";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import type { NewProfile } from "../editor/Editor";
+import {
+  consumeCreate,
+  initialCreateSignalState,
+  pendingCreateSignal,
+  requestCreate,
+} from "../proxy-groups/createSignal";
 import { copyText } from "./clipboard";
 import { askRemoveUnreachable } from "./confirmations";
 import { planLocateActive } from "./locate";
@@ -39,9 +45,9 @@ const QrCodeSheet = lazy(() =>
 const ManageGroupsSheet = lazy(() =>
   import("./ManageGroupsSheet").then((module) => ({ default: module.ManageGroupsSheet })),
 );
-const ProxyGroupsSheet = lazy(() =>
+const ProxyGroupsManager = lazy(() =>
   import("../proxy-groups/ProxyGroupsSheet").then((module) => ({
-    default: module.ProxyGroupsSheet,
+    default: module.ProxyGroupsManager,
   })),
 );
 
@@ -71,6 +77,7 @@ export default function Profiles({
   const t = useT();
 
   const [pingSheetOpen, setPingSheetOpen] = useState(false);
+  const [proxyGroupSheetOpen, setProxyGroupSheetOpen] = useState(false);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const targetRowRef = useRef<HTMLDivElement | null>(null);
@@ -85,15 +92,19 @@ export default function Profiles({
     sort,
     setSort,
     setGroupFilter,
+    setSection,
     setFilters,
     locateTargetId,
     clearLocate,
   } = view;
-  // A remembered group that has since been deleted falls back to all of them.
-  const groupFilter =
-    view.groupFilter !== "all" && groups.some((g) => g.id === view.groupFilter)
-      ? view.groupFilter
-      : "all";
+  // No "all" view: profiles are browsed per ordinary group. A remembered
+  // group that has since been deleted falls back to the base group (or the
+  // first one). The proxy-groups section is a separate half of the screen
+  // and leaves this group picked underneath it.
+  const groupFilter = groups.some((g) => g.id === view.groupFilter)
+    ? view.groupFilter
+    : (groups.find((g) => g.id === BASE_GROUP_ID)?.id ?? groups[0]?.id ?? BASE_GROUP_ID);
+  const proxyGroupsActive = view.section === "proxyGroups";
   // A search kept from the last visit stays visible, not applied out of sight.
   useEffect(() => {
     const kept = useProfilesView.getState();
@@ -116,6 +127,7 @@ export default function Profiles({
       currentGroupFilter: groupFilter,
       currentQuery: query,
       groups,
+      inProxyGroups: proxyGroupsActive,
     });
 
     if (plan && (plan.nextGroupFilter !== undefined || plan.nextQuery !== undefined)) {
@@ -159,7 +171,16 @@ export default function Profiles({
     }, 60);
 
     return () => clearTimeout(timer);
-  }, [locateTargetId, profiles, groupFilter, query, groups, clearLocate, setFilters]);
+  }, [
+    locateTargetId,
+    profiles,
+    groupFilter,
+    query,
+    groups,
+    clearLocate,
+    setFilters,
+    proxyGroupsActive,
+  ]);
 
   useEffect(() => {
     if (!highlightId) return;
@@ -169,10 +190,7 @@ export default function Profiles({
   const [sheetProfile, setSheetProfile] = useState<Profile | null>(null);
   const [confirmDel, setConfirmDel] = useState<Profile | null>(null);
   const [addOpen, setAddOpen] = useState(false);
-  const addDefaultGroup = useMemo<GroupChoice>(
-    () => ({ id: groupFilter !== "all" ? groupFilter : BASE_GROUP_ID }),
-    [groupFilter],
-  );
+  const addDefaultGroup = useMemo<GroupChoice>(() => ({ id: groupFilter }), [groupFilter]);
   const [bulkMode, setBulkMode] = useState(false);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [moveGroup, setMoveGroup] = useState<GroupChoice>({ id: BASE_GROUP_ID });
@@ -181,7 +199,21 @@ export default function Profiles({
     null,
   );
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
-  const [proxyGroupsOpen, setProxyGroupsOpen] = useState(false);
+  // The contextual "+" in the proxy-groups section records a create
+  // request here; the manager acknowledges the signal it opened the editor
+  // for, and only then is it consumed (see proxy-groups/createSignal.ts).
+  // Keeping the state in the parent is what lets a request stay pending
+  // across the manager's lazy load yet never reopen on a later remount.
+  const [proxyGroupCreate, setProxyGroupCreate] = useState(initialCreateSignalState);
+  const consumeProxyGroupCreate = useCallback((signal: number) => {
+    setProxyGroupCreate((state) => consumeCreate(state, signal));
+  }, []);
+  // The one "+" button means different things per section: a new profile in
+  // an ordinary group, a new proxy group in the proxy-groups section.
+  const pressAdd = () => {
+    if (proxyGroupsActive) setProxyGroupCreate((state) => requestCreate(state));
+    else setAddOpen(true);
+  };
 
   const toggleSelected = (id: string) =>
     setSelected((current) => ({ ...current, [id]: !current[id] }));
@@ -200,8 +232,7 @@ export default function Profiles({
     [selected],
   );
 
-  let list = profiles;
-  if (groupFilter !== "all") list = list.filter((profile) => profile.meta.groupId === groupFilter);
+  let list = profiles.filter((profile) => profile.meta.groupId === groupFilter);
   if (query.trim()) {
     // While searching, rank by fuzzy relevance instead of the chosen sort.
     list = fuzzyFilterSort(list, query, profileSearchText);
@@ -212,7 +243,7 @@ export default function Profiles({
   const sections = groupSections(list, groups);
   const byGroup = Object.fromEntries(sections.map((s) => [s.group.id, s.profiles]));
   const orderedGroups = sections.map((s) => s.group);
-  // "All" means what the group filter and the search leave on screen.
+  // What the group filter and the search leave on screen.
   const visibleIds = list.map((profile) => profile.meta.id);
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected[id]);
 
@@ -303,7 +334,7 @@ export default function Profiles({
     const ok = await confirm({
       icon: "content_cut",
       title: t("confirm.dedup.title"),
-      body: groupFilter === "all" ? t("confirm.dedup.bodyAll") : t("confirm.dedup.bodyGroup"),
+      body: t("confirm.dedup.bodyGroup"),
       confirmLabel: t("confirm.dedup.action"),
     });
     if (ok) await removeDuplicates(groupFilter);
@@ -326,9 +357,13 @@ export default function Profiles({
         onOpenPingSheet={() => setPingSheetOpen(true)}
         bulkMode={bulkMode}
         onToggleBulk={toggleBulkMode}
-        onOpenAdd={() => setAddOpen(true)}
+        onOpenAdd={pressAdd}
         onManageGroups={() => setManageGroupsOpen(true)}
-        onManageProxyGroups={() => setProxyGroupsOpen(true)}
+        proxyGroupsActive={proxyGroupsActive}
+        onSelectProxyGroups={() => setSection("proxyGroups")}
+        sectionDisabled={
+          pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen
+        }
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}
@@ -347,53 +382,74 @@ export default function Profiles({
         onBulkDedup={() => void doBulkDedup()}
       />
 
-      <ProfilesList
-        scrollRef={listScrollRef}
-        targetRowRef={targetRowRef}
-        targetId={locateTargetId ?? highlightId ?? activeId}
-        highlightId={highlightId}
-        groups={orderedGroups}
-        byGroup={byGroup}
-        activeId={activeId}
-        bulkMode={bulkMode}
-        selected={selected}
-        emptyText={t("profiles.noResults")}
-        empty={
-          // First run: "no matching profiles" would read as a failed search.
-          profiles.length === 0 ? (
-            <Card
-              className="flat"
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: 10,
-                padding: "28px 16px",
-                textAlign: "center",
-                marginTop: 4,
-              }}
-            >
-              <Icon name="dns" style={{ fontSize: 32, color: "var(--on-surface-variant)" }} />
-              <div style={{ fontSize: 15, fontWeight: 600 }}>{t("profiles.emptyTitle")}</div>
-              <div style={{ fontSize: 13, color: "var(--on-surface-variant)", maxWidth: 300 }}>
-                {t("profiles.emptyBody")}
-              </div>
-              <Btn variant="filled" icon="add" onClick={() => setAddOpen(true)}>
-                {t("add.submit")}
-              </Btn>
-            </Card>
-          ) : undefined
-        }
-        onToggleSelected={toggleSelected}
-        onToggleGroup={(ids, on) => setSelectedMany(ids, on)}
-        onUse={(id) => void setActive(id)}
-        onEdit={onOpenEditor}
-        onMore={setSheetProfile}
-        onShowTestLog={(profile, kind) => setTestLogTarget({ profile, kind })}
-      />
+      {proxyGroupsActive ? (
+        // Same scrolling container (and FAB clearance) as the profiles list:
+        // a plain padded div would clip overflowing rows behind the FAB.
+        <div className="scroll with-fab" style={{ paddingTop: 0 }}>
+          <Suspense fallback={null}>
+            <ProxyGroupsManager
+              createSignal={pendingCreateSignal(proxyGroupCreate)}
+              onCreateConsumed={consumeProxyGroupCreate}
+              onSheetOpenChange={setProxyGroupSheetOpen}
+              active={proxyGroupsActive}
+            />
+          </Suspense>
+        </div>
+      ) : (
+        <ProfilesList
+          scrollRef={listScrollRef}
+          targetRowRef={targetRowRef}
+          targetId={locateTargetId ?? highlightId ?? activeId}
+          highlightId={highlightId}
+          groups={orderedGroups}
+          byGroup={byGroup}
+          activeId={activeId}
+          bulkMode={bulkMode}
+          selected={selected}
+          emptyText={t("profiles.noResults")}
+          empty={
+            // First run: "no matching profiles" would read as a failed search.
+            profiles.length === 0 ? (
+              <Card
+                className="flat"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: "28px 16px",
+                  textAlign: "center",
+                  marginTop: 4,
+                }}
+              >
+                <Icon name="dns" style={{ fontSize: 32, color: "var(--on-surface-variant)" }} />
+                <div style={{ fontSize: 15, fontWeight: 600 }}>{t("profiles.emptyTitle")}</div>
+                <div style={{ fontSize: 13, color: "var(--on-surface-variant)", maxWidth: 300 }}>
+                  {t("profiles.emptyBody")}
+                </div>
+                <Btn variant="filled" icon="add" onClick={() => setAddOpen(true)}>
+                  {t("add.submit")}
+                </Btn>
+              </Card>
+            ) : undefined
+          }
+          onToggleSelected={toggleSelected}
+          onToggleGroup={(ids, on) => setSelectedMany(ids, on)}
+          onUse={(id) => void setActive(id)}
+          onEdit={onOpenEditor}
+          onMore={setSheetProfile}
+          onShowTestLog={(profile, kind) => setTestLogTarget({ profile, kind })}
+        />
+      )}
 
-      <button type="button" className="fab" onClick={() => setAddOpen(true)}>
-        <Icon name="add" /> {t("profiles.fabNew")}
+      <button
+        type="button"
+        className="fab"
+        onClick={pressAdd}
+        aria-label={proxyGroupsActive ? t("proxyGroups.list.newGroup") : t("profiles.fabNew")}
+      >
+        <Icon name="add" />{" "}
+        {proxyGroupsActive ? t("proxyGroups.list.newGroup") : t("profiles.fabNew")}
       </button>
 
       <PingActionsSheet
@@ -472,7 +528,7 @@ export default function Profiles({
         onClose={() => setAddOpen(false)}
         // Pasted profiles land in the group being looked at, if any.
         defaultGroup={addDefaultGroup}
-        inGroup={groupFilter !== "all"}
+        inGroup
         // The sheet stays open beneath the editor: cancelling returns to it, saving
         // completes the add.
         onManualProfile={(draft, group) =>
@@ -492,12 +548,6 @@ export default function Profiles({
       {manageGroupsOpen && (
         <Suspense fallback={null}>
           <ManageGroupsSheet open onClose={() => setManageGroupsOpen(false)} />
-        </Suspense>
-      )}
-
-      {proxyGroupsOpen && (
-        <Suspense fallback={null}>
-          <ProxyGroupsSheet open onClose={() => setProxyGroupsOpen(false)} />
         </Suspense>
       )}
 

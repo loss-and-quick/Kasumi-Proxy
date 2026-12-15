@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { readinessNoticeKind } from "../Overview";
+import { describe, expect, it, vi } from "vitest";
+import { useProfilesView } from "../../profiles/viewState";
+import { openActiveProxyGroup, readinessNoticeKind } from "../Overview";
 
 describe("readinessNoticeKind", () => {
   const base = {
@@ -30,5 +31,17 @@ describe("readinessNoticeKind", () => {
       readinessNoticeKind({ ...base, hasActiveGroup: true, failed: true, busy: true }),
     ).toBeNull();
     expect(readinessNoticeKind({ ...base, hasActiveGroup: true })).toBeNull();
+  });
+});
+
+describe("openActiveProxyGroup", () => {
+  it("selects the proxy-groups section (keeping the picked group) and navigates", () => {
+    useProfilesView.setState({ groupFilter: "g-1", section: "profiles" });
+    const onNavigate = vi.fn();
+    openActiveProxyGroup(onNavigate);
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    const state = useProfilesView.getState();
+    expect(state.section).toBe("proxyGroups");
+    expect(state.groupFilter).toBe("g-1");
   });
 });

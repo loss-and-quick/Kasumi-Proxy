@@ -124,7 +124,6 @@ const hi = {
   "profiles.closeBulk": "बल्क मोड बंद करें",
   "profiles.newProfile": "नई",
   "profiles.searchPlaceholder": "नाम या पते से खोजें",
-  "profiles.filterAll": "सभी",
   "profiles.sortName": "नाम",
   "profiles.sortPing": "पिंग",
   "profiles.filterGroup": "समूह",
@@ -381,8 +380,6 @@ const hi = {
   "confirm.unreachable.body":
     "ये वे प्रोफ़ाइलें हैं जिनका पिछला पिंग विफल रहा। कुछ पल के लिए बंद रहा सर्वर भी हट जाएगा।",
   "confirm.dedup.title": "डुप्लिकेट हटाएँ?",
-  "confirm.dedup.bodyAll":
-    "एक ही सर्वर और क्रेडेंशियल वाली प्रोफ़ाइलें सभी समूहों में एक रह जाएँगी। सक्रिय प्रोफ़ाइल हमेशा रहती है।",
   "confirm.dedup.bodyGroup":
     "इस समूह में एक ही सर्वर और क्रेडेंशियल वाली प्रोफ़ाइलें एक रह जाएँगी। सक्रिय प्रोफ़ाइल हमेशा रहती है।",
   "confirm.dedup.action": "हटाएँ",

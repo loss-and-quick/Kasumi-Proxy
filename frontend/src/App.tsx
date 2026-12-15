@@ -120,7 +120,13 @@ export default function App() {
       go(next: Tab, group: string | null = null) {
         // Sent to a group from another screen: Profiles opens on that group
         // alone, without a search left from before hiding some of it.
-        if (group) useProfilesView.setState({ groupFilter: group, query: "", searchOpen: false });
+        if (group)
+          useProfilesView.setState({
+            groupFilter: group,
+            section: "profiles",
+            query: "",
+            searchOpen: false,
+          });
         setEditorId(null);
         setBackupOpen(false);
         setLogsOpen(false);
