@@ -1,7 +1,3 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
 :root {
   --seed-h: 248;
   --primary:            oklch(0.82 0.11 var(--seed-h));
