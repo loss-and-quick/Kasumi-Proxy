@@ -494,32 +494,18 @@ pub fn member_incompatibility_reason(
 
 /// [`member_incompatibility_reason`] over a caller-built profile index, so
 /// resolving/validating many members builds the index once per pass.
-/// Classify a `hops_indexed` failure into its structured cause by the
-/// shape of the resolver's sentence (the chain walker reports exactly
-/// these three failure kinds).
-fn classify_chain_error(e: &str, by_id: &HashMap<&str, &Profile>) -> UnbuildableCause {
-    if let Some(rest) = e
-        .strip_suffix(" not found")
-        .and_then(|s| s.rsplit(": profile ").next())
-    {
-        return UnbuildableCause::BrokenChain {
-            profile_id: rest.to_string(),
-        };
-    }
-    if e.contains("loops back to") {
-        return UnbuildableCause::ChainLoop;
-    }
-    if let Some(rest) = e
-        .strip_suffix("\" can't be a hop")
-        .and_then(|s| s.rsplit("custom profile \"").next())
-    {
-        let _ = by_id;
-        return UnbuildableCause::CustomHop {
-            profile_id: rest.to_string(),
-        };
-    }
-    UnbuildableCause::BrokenChain {
-        profile_id: String::new(),
+/// Map a typed chain-walk failure to its structured cause. Identity
+/// travels in the typed error (never parsed out of the English text, whose
+/// remarks are user-controlled).
+fn classify_chain_error(e: &crate::chain::ChainWalkError) -> UnbuildableCause {
+    match e {
+        crate::chain::ChainWalkError::Loop { .. } => UnbuildableCause::ChainLoop,
+        crate::chain::ChainWalkError::Missing { profile_id } => UnbuildableCause::BrokenChain {
+            profile_id: profile_id.clone(),
+        },
+        crate::chain::ChainWalkError::CustomHop { profile_id } => UnbuildableCause::CustomHop {
+            profile_id: profile_id.clone(),
+        },
     }
 }
 
@@ -550,8 +536,8 @@ pub(crate) fn member_incompatibility_indexed(
             return Some(MemberIncompatibility::Unbuildable {
                 profile_id: profile.meta().id.clone(),
                 engine,
-                detail: e.to_string(),
-                cause: classify_chain_error(&e, by_id),
+                detail: crate::chain::chain_walk_diagnostic(profile, &e),
+                cause: classify_chain_error(&e),
             });
         }
         Ok(hops) => {
@@ -2345,6 +2331,44 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn chain_classification_ignores_user_controlled_remarks() {
+        // A head whose remarks contain "loops back to" but whose hop is a
+        // Custom profile must classify as CustomHop (with the hop's real
+        // id), not ChainLoop — classification comes from the typed walk
+        // error, never from parsing the diagnostic text.
+        let mut head = profile("a", "vless://u@a.example:443?type=tcp#loops back to work");
+        head.meta_mut().via = Some("c1".into());
+        let custom: crate::profile::Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "Office", "groupId": "g-main" }
+        }))
+        .unwrap();
+        let state = {
+            let mut st = default_app_state();
+            st.profiles = vec![head.clone(), custom];
+            st
+        };
+        let by_id = crate::chain::index_profiles(state.profiles.iter());
+        let reason = member_incompatibility_indexed(&head, &by_id, CoreEngine::Xray)
+            .expect("custom hop is incompatible");
+        match reason {
+            MemberIncompatibility::Unbuildable { cause, detail, .. } => {
+                assert_eq!(
+                    cause,
+                    UnbuildableCause::CustomHop {
+                        profile_id: "c1".to_string()
+                    }
+                );
+                assert!(
+                    detail.contains("loops back to work"),
+                    "the English diagnostic still names the head: {detail}"
+                );
+            }
+            other => panic!("expected Unbuildable, got {other:?}"),
+        }
+    }
+
     fn unresolved_imported_members_stay_visible_when_incompatible() {
         // profile_id=None members whose identity resolves to a custom or
         // cross-engine profile are kept as incompatible entries.
