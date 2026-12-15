@@ -1298,8 +1298,12 @@ export type MemberIncompatibility =
 { kind: "custom" } |
 /**  The named profile (or chain hop) runs only on `locked`, not `engine`. */
 { kind: "wrongEngine"; profile_id: string; locked: CoreEngine; engine: CoreEngine } |
-/**  The profile's chain/build cannot be constructed on `engine`. */
-{ kind: "unbuildable"; engine: CoreEngine };
+/**
+ *  The profile's chain/build cannot be constructed on `engine`;
+ *  `detail` keeps the resolver's cause (broken hop, core conflict)
+ *  for the English diagnostic in `describe`.
+ */
+{ kind: "unbuildable"; engine: CoreEngine; detail: string };
 
 /**  Identity / bookkeeping fields every profile carries (`metaShape`). */
 export type Meta = {

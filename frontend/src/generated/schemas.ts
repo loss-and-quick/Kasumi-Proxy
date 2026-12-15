@@ -2279,6 +2279,7 @@ export const MemberIncompatibilitySchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("unbuildable"),
 	engine: CoreEngineSchema,
+	detail: z.string(),
 }), z.object({
 	kind: z.literal("wrongEngine"),
 	profile_id: z.string(),
