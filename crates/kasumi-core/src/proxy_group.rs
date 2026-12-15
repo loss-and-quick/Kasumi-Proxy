@@ -2368,6 +2368,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn unresolved_imported_members_stay_visible_when_incompatible() {
         // profile_id=None members whose identity resolves to a custom or
         // cross-engine profile are kept as incompatible entries.
