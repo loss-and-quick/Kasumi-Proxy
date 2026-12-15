@@ -77,6 +77,7 @@ export default function Profiles({
   const t = useT();
 
   const [pingSheetOpen, setPingSheetOpen] = useState(false);
+  const [proxyGroupSheetOpen, setProxyGroupSheetOpen] = useState(false);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const targetRowRef = useRef<HTMLDivElement | null>(null);
@@ -360,7 +361,9 @@ export default function Profiles({
         onManageGroups={() => setManageGroupsOpen(true)}
         proxyGroupsActive={proxyGroupsActive}
         onSelectProxyGroups={() => setSection("proxyGroups")}
-        sectionDisabled={pingSheetOpen || addOpen || manageGroupsOpen}
+        sectionDisabled={
+          pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen
+        }
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}
@@ -387,6 +390,7 @@ export default function Profiles({
             <ProxyGroupsManager
               createSignal={pendingCreateSignal(proxyGroupCreate)}
               onCreateConsumed={consumeProxyGroupCreate}
+              onSheetOpenChange={setProxyGroupSheetOpen}
               active={proxyGroupsActive}
             />
           </Suspense>

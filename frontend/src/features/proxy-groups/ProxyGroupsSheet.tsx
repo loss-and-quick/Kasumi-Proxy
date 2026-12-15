@@ -49,10 +49,15 @@ import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 export function ProxyGroupsManager({
   createSignal = 0,
   onCreateConsumed,
+  onSheetOpenChange,
   active = true,
 }: {
   /** A pending "+" request (see createSignal.ts), or 0 for none. */
   createSignal?: number;
+  /** Reports whether any manager sheet (detail, editor, clone) is open,
+   *  so section navigation behind it can be blocked instead of silently
+   *  discarding an unsaved draft on unmount. */
+  onSheetOpenChange?: (open: boolean) => void;
   /** Acknowledges the signal the editor was opened for; the parent then
    *  stops presenting it as pending, so a remount cannot reopen it. */
   onCreateConsumed?: (signal: number) => void;
@@ -71,6 +76,9 @@ export function ProxyGroupsManager({
   const [creating, setCreating] = useState(false);
   const [cloneGroup, setCloneGroup] = useState<ProxyGroup | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  useEffect(() => {
+    onSheetOpenChange?.(detailId != null || editingId != null || creating || cloneGroup != null);
+  }, [detailId, editingId, creating, cloneGroup, onSheetOpenChange]);
 
   // Broken references (a deleted folder source, a missing member profile)
   // are the domain's to word; the list shows them verbatim rather than
