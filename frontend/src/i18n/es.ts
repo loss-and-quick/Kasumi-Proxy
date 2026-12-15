@@ -1498,6 +1498,8 @@ const es = {
     "Los perfiles personalizados no pueden ser miembros de un grupo",
   "profilePicker.unavailable.wrongEngine": "{name} solo funciona en {locked}, no en {engine}",
   "profilePicker.unavailable.unbuildable": "No se puede construir en {engine}",
+  "profilePicker.availabilityPending": "Comprobando qué perfiles pueden unirse…",
+  "profilePicker.availabilityFailed": "La comprobación de disponibilidad falló: {error}",
   "profilePicker.allHiddenByFilter":
     "Nada disponible coincide: el filtro oculta los perfiles no disponibles.",
   "routingSheet.outboundDeletedHint":

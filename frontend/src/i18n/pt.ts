@@ -1490,6 +1490,8 @@ const pt = {
   "profilePicker.unavailable.custom": "Perfis personalizados não podem ser membros de grupo",
   "profilePicker.unavailable.wrongEngine": "{name} funciona apenas em {locked}, não em {engine}",
   "profilePicker.unavailable.unbuildable": "Não pode ser construído em {engine}",
+  "profilePicker.availabilityPending": "Verificando quais perfis podem entrar…",
+  "profilePicker.availabilityFailed": "A verificação de disponibilidade falhou: {error}",
   "profilePicker.allHiddenByFilter":
     "Nada disponível corresponde — os perfis indisponíveis estão ocultos pelo filtro.",
   "routingSheet.outboundDeletedHint":

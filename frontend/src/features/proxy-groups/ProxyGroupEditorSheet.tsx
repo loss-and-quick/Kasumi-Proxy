@@ -526,6 +526,13 @@ export function ProxyGroupEditorSheet({
           value=""
           availabilityBlocked={unavailableReasons}
           availabilityKnown={availabilityKnown}
+          availabilityStatus={
+            resolveError
+              ? t("profilePicker.availabilityFailed", { error: resolveError })
+              : resolving
+                ? t("profilePicker.availabilityPending")
+                : undefined
+          }
           onPick={addMember}
           onClose={() => setPickingMember(false)}
         />

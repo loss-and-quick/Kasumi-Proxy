@@ -1746,6 +1746,8 @@ const ar = {
   "profilePicker.unavailable.custom": "لا يمكن أن تكون الملفات المخصصة أعضاء في مجموعة",
   "profilePicker.unavailable.wrongEngine": "{name} يعمل فقط على {locked} وليس على {engine}",
   "profilePicker.unavailable.unbuildable": "لا يمكن بناؤه على {engine}",
+  "profilePicker.availabilityPending": "جارٍ التحقق من الملفات التي يمكنها الانضمام…",
+  "profilePicker.availabilityFailed": "فشل التحقق من التوفر: {error}",
   "profilePicker.allHiddenByFilter":
     "لا شيء متاح يطابق — الملفات غير المتاحة مخفية بواسطة عامل التصفية.",
   "routingSheet.outboundDeletedHint":

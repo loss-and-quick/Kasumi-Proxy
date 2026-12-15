@@ -1652,6 +1652,8 @@ const ru = {
   "profilePicker.unavailable.custom": "Пользовательские профили не могут быть членами группы",
   "profilePicker.unavailable.wrongEngine": "{name} работает только в {locked}, а не в {engine}",
   "profilePicker.unavailable.unbuildable": "Не может быть собран в {engine}",
+  "profilePicker.availabilityPending": "Проверяем, какие профили могут присоединиться…",
+  "profilePicker.availabilityFailed": "Проверка доступности не удалась: {error}",
   "profilePicker.allHiddenByFilter":
     "Ничего доступного не совпадает — недоступные профили скрыты фильтром.",
   "routingSheet.outboundDeletedHint":

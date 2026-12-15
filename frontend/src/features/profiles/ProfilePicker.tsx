@@ -84,6 +84,9 @@ export function ProfilePickerList({
   blocked?: ReadonlyMap<string, string>;
   /** False while availability is unknown: every row then reads blocked. */
   availabilityKnown?: boolean;
+  /** Why availability is unknown (pending/failed text), shown in the picker
+   *  while every row reads blocked. */
+  availabilityStatus?: string;
   /** Replaces the no-matches line when nothing is listed. */
   emptyState?: ReactNode;
   onPick: (value: string) => void;
@@ -173,6 +176,7 @@ export function ProfilePickerSheet({
   blocked,
   availabilityBlocked,
   availabilityKnown = true,
+  availabilityStatus,
   onPick,
   onClose,
 }: {
@@ -264,6 +268,11 @@ export function ProfilePickerSheet({
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
+        {availabilityStatus && (
+          <div className="hint warn" style={{ marginBottom: 8 }}>
+            {availabilityStatus}
+          </div>
+        )}
         {availabilityBlocked && (
           <div className="picker-availability">
             <span>{t("profilePicker.showUnavailable")}</span>

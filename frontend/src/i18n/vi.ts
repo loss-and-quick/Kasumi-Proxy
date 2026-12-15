@@ -1443,6 +1443,8 @@ const vi = {
   "profilePicker.unavailable.custom": "Hồ sơ tùy chỉnh không thể là thành viên nhóm",
   "profilePicker.unavailable.wrongEngine": "{name} chỉ chạy trên {locked}, không phải {engine}",
   "profilePicker.unavailable.unbuildable": "Không thể dựng trên {engine}",
+  "profilePicker.availabilityPending": "Đang kiểm tra hồ sơ nào có thể tham gia…",
+  "profilePicker.availabilityFailed": "Kiểm tra khả dụng thất bại: {error}",
   "profilePicker.allHiddenByFilter":
     "Không có hồ sơ khả dụng nào khớp — các hồ sơ không khả dụng bị bộ lọc ẩn.",
   "routingSheet.outboundDeletedHint":
