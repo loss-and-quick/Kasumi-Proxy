@@ -503,7 +503,7 @@ fn classify_chain_error(e: &crate::chain::ChainWalkError) -> UnbuildableCause {
         crate::chain::ChainWalkError::Missing { profile_id } => UnbuildableCause::BrokenChain {
             profile_id: profile_id.clone(),
         },
-        crate::chain::ChainWalkError::CustomHop { profile_id } => UnbuildableCause::CustomHop {
+        crate::chain::ChainWalkError::CustomHop { profile_id, .. } => UnbuildableCause::CustomHop {
             profile_id: profile_id.clone(),
         },
     }
