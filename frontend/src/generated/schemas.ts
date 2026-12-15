@@ -2274,12 +2274,34 @@ export const DeviceFactsSchema = z.union([DeviceFacts_DeserializeSchema, DeviceF
 export type DeviceFacts = z.infer<typeof DeviceFactsSchema>;
 
 
+export const UnbuildableCauseSchema = z.union([z.object({
+	kind: z.literal("brokenChain"),
+	profile_id: z.string(),
+}), z.object({
+	kind: z.literal("chainLoop"),
+}), z.object({
+	kind: z.literal("coreConflict"),
+	conflict: CoreConflictSchema,
+}), z.object({
+	kind: z.literal("customConfig"),
+}), z.object({
+	kind: z.literal("customHop"),
+	profile_id: z.string(),
+}), z.object({
+	kind: z.literal("singBoxOnly"),
+})]);
+export type UnbuildableCause = z.infer<typeof UnbuildableCauseSchema>;
+
+
 export const MemberIncompatibilitySchema = z.union([z.object({
 	kind: z.literal("custom"),
+	profile_id: z.string(),
 }), z.object({
 	kind: z.literal("unbuildable"),
+	profile_id: z.string(),
 	engine: CoreEngineSchema,
 	detail: z.string(),
+	cause: UnbuildableCauseSchema,
 }), z.object({
 	kind: z.literal("wrongEngine"),
 	profile_id: z.string(),

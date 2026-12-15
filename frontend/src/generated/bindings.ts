@@ -1290,20 +1290,21 @@ export type LogTarget = "daemon" | "xray" | "singbox" | "tun-engine";
 /**
  *  Why a profile cannot be a member of a group on some engine, structured
  *  so frontends localize the display instead of showing resolver English.
- *  `Custom`/`Unbuildable` carry no parameters; `WrongEngine` names the
- *  profile that locks the build (the member itself, or a chain hop).
+ *  `WrongEngine` names the profile that locks the build (the member
+ *  itself, or a chain hop); `Unbuildable` names the member and its cause.
  */
 export type MemberIncompatibility =
 /**  A Custom profile has no outbound a group can route through. */
-{ kind: "custom" } |
+{ kind: "custom"; profile_id: string } |
 /**  The named profile (or chain hop) runs only on `locked`, not `engine`. */
 { kind: "wrongEngine"; profile_id: string; locked: CoreEngine; engine: CoreEngine } |
 /**
  *  The profile's chain/build cannot be constructed on `engine`;
  *  `detail` keeps the resolver's cause (broken hop, core conflict)
- *  for the English diagnostic in `describe`.
+ *  for the English diagnostic in `describe`, and `cause` is its
+ *  structured form for localized picker display.
  */
-{ kind: "unbuildable"; engine: CoreEngine; detail: string };
+{ kind: "unbuildable"; profile_id: string; engine: CoreEngine; detail: string; cause: UnbuildableCause };
 
 /**  Identity / bookkeeping fields every profile carries (`metaShape`). */
 export type Meta = {
@@ -3290,6 +3291,24 @@ export type Tuic = {
 export type TunEngine = "singbox-tun" | "tun2socks" | "hev";
 
 export type TunnelSetting = { kind: "mux"; on: boolean } | { kind: "fragment"; on: boolean } | { kind: "fragmentPackets"; value: string } | { kind: "fragmentLength"; value: string } | { kind: "fragmentInterval"; value: string } | { kind: "sniffing"; on: boolean };
+
+/**
+ *  The structured cause of an `Unbuildable` member, so pickers can
+ *  localize *why* in every locale instead of showing resolver English.
+ */
+export type UnbuildableCause =
+/**  A chain hop id named by `via` does not exist in the state. */
+{ kind: "brokenChain"; profile_id: string } |
+/**  The chain loops back on itself. */
+{ kind: "chainLoop" } |
+/**  A chain hop is a Custom profile, which cannot be a hop. */
+{ kind: "customHop"; profile_id: string } |
+/**  The profile's core conflict (pinned TLS, naive pin, ...). */
+{ kind: "coreConflict"; conflict: CoreConflict } |
+/**  A sing-box-only protocol/transport can never build on this engine. */
+{ kind: "singBoxOnly" } |
+/**  A custom whole-config profile as a rule target. */
+{ kind: "customConfig" };
 
 /**  Why a link in an import cannot be used. */
 export type UnsupportedInput =

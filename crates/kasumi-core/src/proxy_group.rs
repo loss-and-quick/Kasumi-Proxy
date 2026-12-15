@@ -398,15 +398,36 @@ pub struct ResolvedProxyGroupMembers {
     pub truncated: bool,
 }
 
+/// The structured cause of an `Unbuildable` member, so pickers can
+/// localize *why* in every locale instead of showing resolver English.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UnbuildableCause {
+    /// A chain hop id named by `via` does not exist in the state.
+    BrokenChain { profile_id: String },
+    /// The chain loops back on itself.
+    ChainLoop,
+    /// A chain hop is a Custom profile, which cannot be a hop.
+    CustomHop { profile_id: String },
+    /// The profile's core conflict (pinned TLS, naive pin, ...).
+    CoreConflict {
+        conflict: crate::contract::CoreConflict,
+    },
+    /// A sing-box-only protocol/transport can never build on this engine.
+    SingBoxOnly,
+    /// A custom whole-config profile as a rule target.
+    CustomConfig,
+}
+
 /// Why a profile cannot be a member of a group on some engine, structured
 /// so frontends localize the display instead of showing resolver English.
-/// `Custom`/`Unbuildable` carry no parameters; `WrongEngine` names the
-/// profile that locks the build (the member itself, or a chain hop).
+/// `WrongEngine` names the profile that locks the build (the member
+/// itself, or a chain hop); `Unbuildable` names the member and its cause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MemberIncompatibility {
     /// A Custom profile has no outbound a group can route through.
-    Custom,
+    Custom { profile_id: String },
     /// The named profile (or chain hop) runs only on `locked`, not `engine`.
     WrongEngine {
         profile_id: String,
@@ -415,8 +436,14 @@ pub enum MemberIncompatibility {
     },
     /// The profile's chain/build cannot be constructed on `engine`;
     /// `detail` keeps the resolver's cause (broken hop, core conflict)
-    /// for the English diagnostic in `describe`.
-    Unbuildable { engine: CoreEngine, detail: String },
+    /// for the English diagnostic in `describe`, and `cause` is its
+    /// structured form for localized picker display.
+    Unbuildable {
+        profile_id: String,
+        engine: CoreEngine,
+        detail: String,
+        cause: UnbuildableCause,
+    },
 }
 
 impl MemberIncompatibility {
@@ -424,14 +451,21 @@ impl MemberIncompatibility {
     /// picker localizes from the structured form instead.
     pub fn describe(&self) -> String {
         match self {
-            Self::Custom => "custom profiles can't be proxy group members".to_string(),
+            Self::Custom { profile_id } => {
+                format!("custom profile \"{profile_id}\" can't be a proxy group member")
+            }
             Self::WrongEngine {
                 profile_id,
                 locked,
                 engine,
             } => format!("profile \"{profile_id}\" runs only on {locked:?}, not on {engine:?}"),
-            Self::Unbuildable { engine, detail } => {
-                format!("profile can't be built on {engine:?}: {detail}")
+            Self::Unbuildable {
+                profile_id,
+                engine,
+                detail,
+                ..
+            } => {
+                format!("profile \"{profile_id}\" can't be built on {engine:?}: {detail}")
             }
         }
     }
@@ -460,13 +494,44 @@ pub fn member_incompatibility_reason(
 
 /// [`member_incompatibility_reason`] over a caller-built profile index, so
 /// resolving/validating many members builds the index once per pass.
+/// Classify a `hops_indexed` failure into its structured cause by the
+/// shape of the resolver's sentence (the chain walker reports exactly
+/// these three failure kinds).
+fn classify_chain_error(e: &str, by_id: &HashMap<&str, &Profile>) -> UnbuildableCause {
+    if let Some(rest) = e
+        .strip_suffix(" not found")
+        .and_then(|s| s.rsplit(": profile ").next())
+    {
+        return UnbuildableCause::BrokenChain {
+            profile_id: rest.to_string(),
+        };
+    }
+    if e.contains("loops back to") {
+        return UnbuildableCause::ChainLoop;
+    }
+    if let Some(rest) = e
+        .strip_suffix("\" can't be a hop")
+        .and_then(|s| s.rsplit("custom profile \"").next())
+    {
+        let _ = by_id;
+        return UnbuildableCause::CustomHop {
+            profile_id: rest.to_string(),
+        };
+    }
+    UnbuildableCause::BrokenChain {
+        profile_id: String::new(),
+    }
+}
+
 pub(crate) fn member_incompatibility_indexed(
     profile: &Profile,
     by_id: &HashMap<&str, &Profile>,
     engine: CoreEngine,
 ) -> Option<MemberIncompatibility> {
     if matches!(profile, Profile::Custom(_)) {
-        return Some(MemberIncompatibility::Custom);
+        return Some(MemberIncompatibility::Custom {
+            profile_id: profile.meta().id.clone(),
+        });
     }
     if let Some(locked) = crate::core::locked_core_for(profile.protocol())
         && locked != engine
@@ -483,8 +548,10 @@ pub(crate) fn member_incompatibility_indexed(
     match crate::chain::hops_indexed(profile, by_id) {
         Err(e) => {
             return Some(MemberIncompatibility::Unbuildable {
+                profile_id: profile.meta().id.clone(),
                 engine,
                 detail: e.to_string(),
+                cause: classify_chain_error(&e, by_id),
             });
         }
         Ok(hops) => {
@@ -504,8 +571,10 @@ pub(crate) fn member_incompatibility_indexed(
     match crate::core::chain_forced_core_indexed(profile, by_id) {
         Err(conflict) => {
             return Some(MemberIncompatibility::Unbuildable {
+                profile_id: profile.meta().id.clone(),
                 engine,
                 detail: conflict.to_string(),
+                cause: UnbuildableCause::CoreConflict { conflict },
             });
         }
         Ok(Some((forced, _))) if forced != engine => {
@@ -519,8 +588,18 @@ pub(crate) fn member_incompatibility_indexed(
     }
     rule_target_fallback_indexed(profile, engine, by_id).map(|fallback| {
         MemberIncompatibility::Unbuildable {
+            profile_id: profile.meta().id.clone(),
             engine,
             detail: format!("{fallback:?}"),
+            cause: match &fallback {
+                crate::contract::TargetFallback::CustomConfig => UnbuildableCause::CustomConfig,
+                crate::contract::TargetFallback::SingBoxOnly => UnbuildableCause::SingBoxOnly,
+                crate::contract::TargetFallback::CantStart { conflict } => {
+                    UnbuildableCause::CoreConflict {
+                        conflict: conflict.clone(),
+                    }
+                }
+            },
         }
     })
 }
