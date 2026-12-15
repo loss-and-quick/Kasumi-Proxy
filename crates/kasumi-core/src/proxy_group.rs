@@ -413,8 +413,10 @@ pub enum MemberIncompatibility {
         locked: CoreEngine,
         engine: CoreEngine,
     },
-    /// The profile's chain/build cannot be constructed on `engine`.
-    Unbuildable { engine: CoreEngine },
+    /// The profile's chain/build cannot be constructed on `engine`;
+    /// `detail` keeps the resolver's cause (broken hop, core conflict)
+    /// for the English diagnostic in `describe`.
+    Unbuildable { engine: CoreEngine, detail: String },
 }
 
 impl MemberIncompatibility {
@@ -428,8 +430,8 @@ impl MemberIncompatibility {
                 locked,
                 engine,
             } => format!("profile \"{profile_id}\" runs only on {locked:?}, not on {engine:?}"),
-            Self::Unbuildable { engine } => {
-                format!("profile can't be built on {engine:?}")
+            Self::Unbuildable { engine, detail } => {
+                format!("profile can't be built on {engine:?}: {detail}")
             }
         }
     }
@@ -479,8 +481,11 @@ pub(crate) fn member_incompatibility_indexed(
     // config, so a hop locked to the other engine (or a broken chain) makes
     // the member unbuildable on this engine too.
     match crate::chain::hops_indexed(profile, by_id) {
-        Err(_e) => {
-            return Some(MemberIncompatibility::Unbuildable { engine });
+        Err(e) => {
+            return Some(MemberIncompatibility::Unbuildable {
+                engine,
+                detail: e.to_string(),
+            });
         }
         Ok(hops) => {
             for hop in hops {
@@ -497,8 +502,11 @@ pub(crate) fn member_incompatibility_indexed(
         }
     }
     match crate::core::chain_forced_core_indexed(profile, by_id) {
-        Err(_conflict) => {
-            return Some(MemberIncompatibility::Unbuildable { engine });
+        Err(conflict) => {
+            return Some(MemberIncompatibility::Unbuildable {
+                engine,
+                detail: conflict.to_string(),
+            });
         }
         Ok(Some((forced, _))) if forced != engine => {
             return Some(MemberIncompatibility::WrongEngine {
@@ -509,8 +517,12 @@ pub(crate) fn member_incompatibility_indexed(
         }
         _ => {}
     }
-    rule_target_fallback_indexed(profile, engine, by_id)
-        .map(|_fallback| MemberIncompatibility::Unbuildable { engine })
+    rule_target_fallback_indexed(profile, engine, by_id).map(|fallback| {
+        MemberIncompatibility::Unbuildable {
+            engine,
+            detail: format!("{fallback:?}"),
+        }
+    })
 }
 
 /// The resolver's English sentence for a profile's incompatibility, if any:
