@@ -1496,6 +1496,9 @@ const es = {
   "routes.target.setting.verifyPeerCertName": "nombre del certificado a verificar",
   "profiles.label.deleted": "Perfil eliminado",
   "profilePicker.title": "Elige un perfil",
+  "profilePicker.showUnavailable": "Mostrar no disponibles",
+  "profilePicker.allHiddenByFilter":
+    "Nada disponible coincide: el filtro oculta los perfiles no disponibles.",
   "routingSheet.outboundDeletedHint":
     "El perfil de esta regla se eliminó, así que su tráfico va por el proxy. Elige otro.",
   "routingSheet.outboundGroupDeletedHint":

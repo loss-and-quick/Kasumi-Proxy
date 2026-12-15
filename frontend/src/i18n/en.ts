@@ -1472,6 +1472,9 @@ const en = {
   "routes.target.setting.verifyPeerCertName": "certificate name to verify",
   "profiles.label.deleted": "Deleted profile",
   "profilePicker.title": "Choose a profile",
+  "profilePicker.showUnavailable": "Show unavailable",
+  "profilePicker.allHiddenByFilter":
+    "Nothing available matches — unavailable profiles are hidden by the filter.",
   "routingSheet.outboundDeletedHint":
     "The profile this rule pointed at was deleted, so its traffic goes through the proxy. Pick another one.",
   "routingSheet.outboundGroupDeletedHint":

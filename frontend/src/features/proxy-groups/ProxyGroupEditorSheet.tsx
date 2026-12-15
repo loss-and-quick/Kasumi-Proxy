@@ -25,6 +25,7 @@ import {
   isPreservedSelection,
   isSubscriptionSourced,
   membersForSave,
+  memberUnavailableReasons,
 } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
@@ -147,7 +148,16 @@ export function ProxyGroupEditorSheet({
     });
   };
 
+  // The resolver's member-availability judgement for the CURRENT draft
+  // (fingerprint-guarded above): the picker hides these by default and
+  // disables them when shown, and adding one is refused here too so a
+  // pick racing a resolution reload cannot sneak in. Members already in
+  // the list are untouched — they stay visible above whatever the filter
+  // says, for removal and diagnosis.
+  const unavailableReasons = resolved ? memberUnavailableReasons(resolved.unavailable) : undefined;
+
   const addMember = (profileId: string) => {
+    if (unavailableReasons?.has(profileId)) return;
     const profile = profiles.find((p) => p.meta.id === profileId);
     if (!profile || draft.members.some((m) => m.profileId === profileId)) return;
     // The identity snapshot is copied from the profile the user picked; the
@@ -500,6 +510,7 @@ export function ProxyGroupEditorSheet({
         <ProfilePickerSheet
           title={t("proxyGroups.editor.addMember")}
           value=""
+          availabilityBlocked={unavailableReasons}
           onPick={addMember}
           onClose={() => setPickingMember(false)}
         />

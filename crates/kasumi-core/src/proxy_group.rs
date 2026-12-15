@@ -386,12 +386,15 @@ impl ProxyGroup {
 
 /// The outcome of resolving a group's membership against a profile set:
 /// the members that belong, the candidates excluded as unbuildable on the
-/// group's engine, and whether the deterministic limit truncated the list.
+/// group's engine, every other profile in the state that is likewise
+/// unbuildable as a member (`unavailable`, for pickers that offer any
+/// profile), and whether the deterministic limit truncated the list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedProxyGroupMembers {
     pub members: Vec<ProxyGroupMember>,
     pub excluded: Vec<ExcludedProxyGroupMember>,
+    pub unavailable: Vec<ExcludedProxyGroupMember>,
     pub truncated: bool,
 }
 
@@ -560,10 +563,33 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
         }
     }
     ResolvedProxyGroupMembers {
+        unavailable: unavailable_profiles(state, group.engine, &by_id),
         members,
         excluded,
         truncated: false,
     }
+}
+
+/// Every profile in the state that cannot be a member of a group on
+/// `engine`, with why — the same judgement the membership candidates get,
+/// projected over profiles no membership source has nominated.
+fn unavailable_profiles(
+    state: &AppState,
+    engine: CoreEngine,
+    by_id: &HashMap<&str, &Profile>,
+) -> Vec<ExcludedProxyGroupMember> {
+    state
+        .profiles
+        .iter()
+        .filter_map(|p| {
+            member_incompatibility_reason_indexed(p, by_id, engine).map(|reason| {
+                ExcludedProxyGroupMember {
+                    profile_id: p.meta().id.clone(),
+                    reason,
+                }
+            })
+        })
+        .collect()
 }
 
 fn resolve_dynamic(
@@ -659,6 +685,7 @@ fn resolve_dynamic(
         });
     }
     Ok(ResolvedProxyGroupMembers {
+        unavailable: unavailable_profiles(state, group.engine, &by_id),
         members,
         excluded,
         truncated,
@@ -1938,6 +1965,48 @@ mod tests {
         state.proxy_groups = vec![group];
         fixup_proxy_groups(&mut state);
         assert_eq!(state.proxy_groups[0].selected_member_key, None);
+    }
+
+    #[test]
+    fn unavailable_lists_every_profile_unbuildable_on_the_group_engine() {
+        // The projection a member picker filters by: every profile the
+        // group's engine cannot build as a member, nominated or not.
+        let mut state = default_app_state();
+        let custom: Profile = serde_json::from_value(serde_json::json!({
+            "protocol": "custom",
+            "meta": { "id": "c1", "remarks": "C", "groupId": "g-main" },
+            "raw": "{}",
+            "origin": "user",
+        }))
+        .unwrap();
+        let a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        let h = profile("h", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        state.profiles = vec![a, custom, h];
+
+        let xray = resolve_proxy_group_members(&state, &explicit_group(vec![])).unwrap();
+        let unavailable: Vec<&str> = xray
+            .unavailable
+            .iter()
+            .map(|e| e.profile_id.as_str())
+            .collect();
+        assert_eq!(unavailable, ["c1", "h"], "{:?}", xray.unavailable);
+        assert!(
+            xray.unavailable
+                .iter()
+                .any(|e| e.profile_id == "h" && e.reason.contains("runs only on")),
+            "{:?}",
+            xray.unavailable
+        );
+
+        let mut singbox = explicit_group(vec![]);
+        singbox.engine = CoreEngine::SingBox;
+        let outcome = resolve_proxy_group_members(&state, &singbox).unwrap();
+        let unavailable: Vec<&str> = outcome
+            .unavailable
+            .iter()
+            .map(|e| e.profile_id.as_str())
+            .collect();
+        assert_eq!(unavailable, ["c1"], "{:?}", outcome.unavailable);
     }
 
     #[test]

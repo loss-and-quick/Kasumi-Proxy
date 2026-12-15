@@ -1442,6 +1442,9 @@ const vi = {
   "routes.target.setting.verifyPeerCertName": "tên chứng chỉ cần xác minh",
   "profiles.label.deleted": "Hồ sơ đã xóa",
   "profilePicker.title": "Chọn hồ sơ",
+  "profilePicker.showUnavailable": "Hiển thị không khả dụng",
+  "profilePicker.allHiddenByFilter":
+    "Không có hồ sơ khả dụng nào khớp — các hồ sơ không khả dụng bị bộ lọc ẩn.",
   "routingSheet.outboundDeletedHint":
     "Hồ sơ của quy tắc này đã bị xóa nên lưu lượng của nó đi qua proxy. Hãy chọn hồ sơ khác.",
   "routingSheet.outboundGroupDeletedHint":

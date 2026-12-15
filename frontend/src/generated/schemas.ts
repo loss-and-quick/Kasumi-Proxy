@@ -2527,6 +2527,7 @@ export type ResolvedImport = z.infer<typeof ResolvedImportSchema>;
 export const ResolvedProxyGroupMembers_SerializeSchema = z.object({
 	members: z.array(ProxyGroupMember_SerializeSchema),
 	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	unavailable: z.array(ExcludedProxyGroupMemberSchema),
 	truncated: z.boolean(),
 });
 export type ResolvedProxyGroupMembers_Serialize = z.infer<typeof ResolvedProxyGroupMembers_SerializeSchema>;
@@ -2535,6 +2536,7 @@ export type ResolvedProxyGroupMembers_Serialize = z.infer<typeof ResolvedProxyGr
 export const ResolvedProxyGroupMembers_DeserializeSchema = z.object({
 	members: z.array(ProxyGroupMember_DeserializeSchema),
 	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	unavailable: z.array(ExcludedProxyGroupMemberSchema),
 	truncated: z.boolean(),
 });
 export type ResolvedProxyGroupMembers_Deserialize = z.infer<typeof ResolvedProxyGroupMembers_DeserializeSchema>;

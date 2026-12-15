@@ -1651,6 +1651,9 @@ const ru = {
   "routes.target.setting.verifyPeerCertName": "имя сертификата для проверки",
   "profiles.label.deleted": "Удалённый профиль",
   "profilePicker.title": "Выберите профиль",
+  "profilePicker.showUnavailable": "Показать недоступные",
+  "profilePicker.allHiddenByFilter":
+    "Ничего доступного не совпадает — недоступные профили скрыты фильтром.",
   "routingSheet.outboundDeletedHint":
     "Профиль этого правила удалён, поэтому его трафик идёт через прокси. Выберите другой.",
   "routingSheet.outboundGroupDeletedHint":

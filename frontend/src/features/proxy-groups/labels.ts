@@ -7,7 +7,7 @@
 // the state already says.
 // ============================================================
 
-import type { CoreEngine } from "../../generated/bindings";
+import type { CoreEngine, ExcludedProxyGroupMember } from "../../generated/bindings";
 import type {
   ActiveTarget,
   ProxyGroup,
@@ -77,6 +77,16 @@ export function runtimeMismatch(runtime: ProxyGroupRuntimeStatus): boolean {
   if (runtime.mode !== "manual") return false;
   if (runtime.error) return true;
   return runtime.desiredMemberKey !== runtime.effectiveMemberKey;
+}
+
+/** The resolver's member-availability judgement as a picker blocklist:
+ *  profile id -> why it cannot join the group. A profile absent from the
+ *  map is one the resolver deems available — the judgement is the domain's
+ *  (engine, chain hops, conflicts), never re-derived here. */
+export function memberUnavailableReasons(
+  unavailable: readonly ExcludedProxyGroupMember[],
+): ReadonlyMap<string, string> {
+  return new Map(unavailable.map((e) => [e.profileId, e.reason]));
 }
 
 /** Why a member row reads as unavailable: no resolved profile, or the

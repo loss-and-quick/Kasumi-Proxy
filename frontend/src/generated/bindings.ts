@@ -2157,29 +2157,37 @@ export type ResolvedImport_Serialize = {
 /**
  *  The outcome of resolving a group's membership against a profile set:
  *  the members that belong, the candidates excluded as unbuildable on the
- *  group's engine, and whether the deterministic limit truncated the list.
+ *  group's engine, every other profile in the state that is likewise
+ *  unbuildable as a member (`unavailable`, for pickers that offer any
+ *  profile), and whether the deterministic limit truncated the list.
  */
 export type ResolvedProxyGroupMembers = ResolvedProxyGroupMembers_Serialize | ResolvedProxyGroupMembers_Deserialize;
 
 /**
  *  The outcome of resolving a group's membership against a profile set:
  *  the members that belong, the candidates excluded as unbuildable on the
- *  group's engine, and whether the deterministic limit truncated the list.
+ *  group's engine, every other profile in the state that is likewise
+ *  unbuildable as a member (`unavailable`, for pickers that offer any
+ *  profile), and whether the deterministic limit truncated the list.
  */
 export type ResolvedProxyGroupMembers_Deserialize = {
 	members: ProxyGroupMember_Deserialize[],
 	excluded: ExcludedProxyGroupMember[],
+	unavailable: ExcludedProxyGroupMember[],
 	truncated: boolean,
 };
 
 /**
  *  The outcome of resolving a group's membership against a profile set:
  *  the members that belong, the candidates excluded as unbuildable on the
- *  group's engine, and whether the deterministic limit truncated the list.
+ *  group's engine, every other profile in the state that is likewise
+ *  unbuildable as a member (`unavailable`, for pickers that offer any
+ *  profile), and whether the deterministic limit truncated the list.
  */
 export type ResolvedProxyGroupMembers_Serialize = {
 	members: ProxyGroupMember_Serialize[],
 	excluded: ExcludedProxyGroupMember[],
+	unavailable: ExcludedProxyGroupMember[],
 	truncated: boolean,
 };
 

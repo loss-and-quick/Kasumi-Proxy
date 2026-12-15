@@ -1426,6 +1426,9 @@ const hi = {
   "routes.target.setting.verifyPeerCertName": "सत्यापित किया जाने वाला प्रमाणपत्र नाम",
   "profiles.label.deleted": "हटाई गई प्रोफ़ाइल",
   "profilePicker.title": "प्रोफ़ाइल चुनें",
+  "profilePicker.showUnavailable": "अनुपलब्ध दिखाएं",
+  "profilePicker.allHiddenByFilter":
+    "कोई उपलब्ध प्रोफ़ाइल मेल नहीं खाती — अनुपलब्ध प्रोफ़ाइल फ़िल्टर से छिपी हैं।",
   "routingSheet.outboundDeletedHint":
     "इस नियम की प्रोफ़ाइल हटा दी गई है, इसलिए इसका ट्रैफ़िक प्रॉक्सी से जाता है। कोई दूसरी चुनें।",
   "routingSheet.outboundGroupDeletedHint":

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroup, ProxyGroupRuntimeStatus, Route, RuleBlock } from "../../../lib/bridge";
-import { resolutionFingerprint } from "../hooks";
+import { draftResolutionKey, resolutionFingerprint } from "../hooks";
 import {
   activeEngine,
   desiredMemberKey,
@@ -11,6 +11,7 @@ import {
   isSubscriptionSourced,
   membersForSave,
   memberUnavailableReason,
+  memberUnavailableReasons,
   proxyGroupIdFromTag,
   proxyGroupReferences,
   runtimeMismatch,
@@ -241,6 +242,41 @@ describe("resolutionFingerprint", () => {
     expect(resolutionFingerprint(7, "pg1", "draft-b")).not.toBe(
       resolutionFingerprint(7, "pg1", "draft-a"),
     );
+  });
+
+  it("changes when the draft engine changes, so no stale availability survives it", () => {
+    // The draft key carries the engine: switching the group engine re-keys
+    // the fingerprint and the hook discards the previous resolution (and
+    // its unavailable projection) instead of filtering by it.
+    const base = group();
+    expect(draftResolutionKey({ ...base, engine: "sing-box" })).not.toBe(draftResolutionKey(base));
+    expect(draftResolutionKey({ ...base, mode: "autoLatency" })).not.toBe(draftResolutionKey(base));
+  });
+});
+
+describe("memberUnavailableReasons", () => {
+  it("maps the resolver's unavailable projection by profile id", () => {
+    const reasons = memberUnavailableReasons([
+      { profileId: "c1", reason: 'custom profile "c1" can\'t be a proxy group member' },
+      { profileId: "h", reason: 'profile "h" runs only on SingBox, not on Xray' },
+    ]);
+    expect(reasons.get("c1")).toContain("custom profile");
+    expect(reasons.get("h")).toContain("runs only on");
+    // A profile the resolver did not name — a compatible custom included —
+    // is available as far as the picker is concerned.
+    expect(reasons.has("cu-compatible")).toBe(false);
+    expect(memberUnavailableReasons([]).size).toBe(0);
+  });
+
+  it("does not affect which already-authored members are shown", () => {
+    // The picker filter gates only NEW picks: members already in the list
+    // (even ones the resolver now deems unavailable) stay listed for
+    // removal/diagnosis, resolution entries included.
+    const resolved = [member("k-a", "p-a"), member("k-b", "p-b")];
+    expect(displayMembers(resolved, [], false).map((m) => m.key)).toEqual(["k-a", "k-b"]);
+    expect(
+      memberUnavailableReasons([{ profileId: "p-b", reason: "runs only on SingBox" }]).has("p-b"),
+    ).toBe(true);
   });
 });
 
