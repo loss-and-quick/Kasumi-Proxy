@@ -999,9 +999,26 @@ export type Endpoint = {
 	port: number,
 };
 
-export type ExcludedProxyGroupMember = {
+export type ExcludedProxyGroupMember = ExcludedProxyGroupMember_Serialize | ExcludedProxyGroupMember_Deserialize;
+
+export type ExcludedProxyGroupMember_Deserialize = {
 	profileId: string,
 	reason: string,
+	/**
+	 *  Structured form of `reason` for localized display. Absent on rows
+	 *  persisted before this field existed.
+	 */
+	structured?: MemberIncompatibility | null,
+};
+
+export type ExcludedProxyGroupMember_Serialize = {
+	profileId: string,
+	reason: string,
+	/**
+	 *  Structured form of `reason` for localized display. Absent on rows
+	 *  persisted before this field existed.
+	 */
+	structured?: MemberIncompatibility | null,
 };
 
 /**
@@ -1269,6 +1286,20 @@ export type LogLevel = "debug" | "info" | "warning" | "error" | "none";
 
 /**  Canonical log-file identifiers (backend log paths ↔ UI log picker). */
 export type LogTarget = "daemon" | "xray" | "singbox" | "tun-engine";
+
+/**
+ *  Why a profile cannot be a member of a group on some engine, structured
+ *  so frontends localize the display instead of showing resolver English.
+ *  `Custom`/`Unbuildable` carry no parameters; `WrongEngine` names the
+ *  profile that locks the build (the member itself, or a chain hop).
+ */
+export type MemberIncompatibility =
+/**  A Custom profile has no outbound a group can route through. */
+{ kind: "custom" } |
+/**  The named profile (or chain hop) runs only on `locked`, not `engine`. */
+{ kind: "wrongEngine"; profile_id: string; locked: CoreEngine; engine: CoreEngine } |
+/**  The profile's chain/build cannot be constructed on `engine`. */
+{ kind: "unbuildable"; engine: CoreEngine };
 
 /**  Identity / bookkeeping fields every profile carries (`metaShape`). */
 export type Meta = {
@@ -2172,8 +2203,8 @@ export type ResolvedProxyGroupMembers = ResolvedProxyGroupMembers_Serialize | Re
  */
 export type ResolvedProxyGroupMembers_Deserialize = {
 	members: ProxyGroupMember_Deserialize[],
-	excluded: ExcludedProxyGroupMember[],
-	unavailable: ExcludedProxyGroupMember[],
+	excluded: ExcludedProxyGroupMember_Deserialize[],
+	unavailable: ExcludedProxyGroupMember_Deserialize[],
 	truncated: boolean,
 };
 
@@ -2186,8 +2217,8 @@ export type ResolvedProxyGroupMembers_Deserialize = {
  */
 export type ResolvedProxyGroupMembers_Serialize = {
 	members: ProxyGroupMember_Serialize[],
-	excluded: ExcludedProxyGroupMember[],
-	unavailable: ExcludedProxyGroupMember[],
+	excluded: ExcludedProxyGroupMember_Serialize[],
+	unavailable: ExcludedProxyGroupMember_Serialize[],
 	truncated: boolean,
 };
 

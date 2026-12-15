@@ -8,6 +8,8 @@
 // ============================================================
 
 import type { CoreEngine, ExcludedProxyGroupMember } from "../../generated/bindings";
+import type { DictKey } from "../../i18n/types";
+import type { Vars } from "../../i18n/runtime";
 import type {
   ActiveTarget,
   ProxyGroup,
@@ -85,7 +87,7 @@ export function runtimeMismatch(runtime: ProxyGroupRuntimeStatus): boolean {
  *  (engine, chain hops, conflicts), never re-derived here. */
 export function memberUnavailableReasons(
   unavailable: readonly ExcludedProxyGroupMember[],
-  format: (e: ExcludedProxyGroupMember) => string,
+  format: (e: ExcludedProxyGroupMember) => string = (e) => e.reason,
 ): ReadonlyMap<string, string> {
   return new Map(unavailable.map((e) => [e.profileId, format(e)]));
 }
@@ -94,7 +96,7 @@ export function memberUnavailableReasons(
  *  without the structured form keep the resolver's sentence. */
 export function unavailableReasonText(
   e: ExcludedProxyGroupMember,
-  t: (key: string, args?: Record<string, string | number>) => string,
+  t: (key: DictKey, args?: Vars) => string,
   profileName: (profileId: string) => string,
 ): string {
   switch (e.structured?.kind) {

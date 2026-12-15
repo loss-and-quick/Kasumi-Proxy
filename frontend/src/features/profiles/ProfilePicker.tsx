@@ -72,6 +72,7 @@ export function ProfilePickerList({
   value,
   tests,
   blocked,
+  availabilityKnown = true,
   emptyState,
   onPick,
 }: {
@@ -81,6 +82,8 @@ export function ProfilePickerList({
   tests: Record<string, Pick<ProfileTest, "ping">>;
   /** Profiles shown but not pickable, each with why. */
   blocked?: ReadonlyMap<string, string>;
+  /** False while availability is unknown: every row then reads blocked. */
+  availabilityKnown?: boolean;
   /** Replaces the no-matches line when nothing is listed. */
   emptyState?: ReactNode;
   onPick: (value: string) => void;
@@ -206,6 +209,7 @@ export function ProfilePickerSheet({
     () => (only ? ordered.filter((p) => only.has(p.meta.id)) : ordered),
     [ordered, only],
   );
+  const effectiveAvailabilityBlocked = availabilityKnown ? availabilityBlocked : undefined;
   const shown = useMemo(
     () => applyAvailabilityFilter(pool, effectiveAvailabilityBlocked, showUnavailable),
     [pool, effectiveAvailabilityBlocked, showUnavailable],
@@ -225,7 +229,6 @@ export function ProfilePickerSheet({
     if (!blocked) return availabilityBlocked;
     return new Map([...availabilityBlocked, ...blocked]);
   }, [blocked, availabilityBlocked, showUnavailable, availabilityKnown]);
-  const effectiveAvailabilityBlocked = availabilityKnown ? availabilityBlocked : undefined;
   const shownChoices = deferred.trim()
     ? choices.filter((c) => fuzzyScore(c.label, deferred) > NO_MATCH)
     : choices;
@@ -278,6 +281,7 @@ export function ProfilePickerSheet({
             value={value}
             tests={tests}
             blocked={shownBlocked}
+            availabilityKnown={availabilityKnown}
             emptyState={
               hiddenCount > 0 ? (
                 <span className="picker-availability-empty">
