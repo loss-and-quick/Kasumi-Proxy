@@ -18,6 +18,7 @@ export function ProfilesToolbar({
   onManageGroups,
   proxyGroupsActive,
   onSelectProxyGroups,
+  sectionDisabled,
   groupFilter,
   setGroupFilter,
   groups,
@@ -49,6 +50,10 @@ export function ProfilesToolbar({
   /** The proxy-groups section (instead of an ordinary group's profiles) is showing. */
   proxyGroupsActive: boolean;
   onSelectProxyGroups: () => void;
+  /** A sheet opened from this screen is covering the toolbar and has no
+   *  focus trap: the section chips are really disabled (not just dimmed)
+   *  so keyboard focus cannot land behind the sheet either. */
+  sectionDisabled: boolean;
   groupFilter: string;
   setGroupFilter: (value: string) => void;
   groups: Group[];
@@ -203,6 +208,7 @@ export function ProfilesToolbar({
             active={proxyGroupsActive}
             ariaPressed={proxyGroupsActive}
             icon="hub"
+            disabled={sectionDisabled}
             onClick={onSelectProxyGroups}
           >
             {t("proxyGroups.title")}
@@ -212,6 +218,7 @@ export function ProfilesToolbar({
               key={group.id}
               active={!proxyGroupsActive && groupFilter === group.id}
               ariaPressed={!proxyGroupsActive && groupFilter === group.id}
+              disabled={sectionDisabled}
               onClick={() => setGroupFilter(group.id)}
             >
               {group.name}

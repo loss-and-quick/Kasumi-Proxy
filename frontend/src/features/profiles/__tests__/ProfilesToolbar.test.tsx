@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../../../i18n";
 import { ProfilesToolbar } from "../ProfilesToolbar";
 
-function renderToolbar(proxyGroupsActive: boolean) {
+function renderToolbar(proxyGroupsActive: boolean, sectionDisabled = false) {
   return renderToStaticMarkup(
     <I18nProvider>
       <ProfilesToolbar
@@ -20,6 +20,7 @@ function renderToolbar(proxyGroupsActive: boolean) {
         onManageGroups={() => {}}
         proxyGroupsActive={proxyGroupsActive}
         onSelectProxyGroups={() => {}}
+        sectionDisabled={sectionDisabled}
         groupFilter="g-1"
         setGroupFilter={() => {}}
         groups={[
@@ -79,5 +80,16 @@ describe("ProfilesToolbar group navigation", () => {
     expect(inProxyGroups).not.toContain('aria-label="Ping all"');
     expect(inProxyGroups).not.toContain('aria-label="Bulk"');
     expect(inProxyGroups).not.toContain("Search name or address");
+  });
+
+  it("really disables the section chips while a sheet covers the toolbar", () => {
+    const enabled = renderToolbar(false, false);
+    expect(enabled).not.toContain("disabled");
+
+    const disabled = renderToolbar(false, true);
+    // Proxy-groups chip plus both group chips carry the attribute, and a
+    // disabled button leaves the tab order — unlike aria-only dimming.
+    expect(disabled.match(/disabled=""/g) ?? []).toHaveLength(3);
+    expect(disabled).toContain("Proxy groups");
   });
 });

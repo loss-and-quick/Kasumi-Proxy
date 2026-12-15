@@ -10,7 +10,7 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -48,9 +48,14 @@ import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
  */
 export function ProxyGroupsManager({
   createSignal = 0,
+  onCreateConsumed,
   active = true,
 }: {
+  /** A pending "+" request (see createSignal.ts), or 0 for none. */
   createSignal?: number;
+  /** Acknowledges the signal the editor was opened for; the parent then
+   *  stops presenting it as pending, so a remount cannot reopen it. */
+  onCreateConsumed?: (signal: number) => void;
   active?: boolean;
 }) {
   const t = useT();
@@ -83,9 +88,17 @@ export function ProxyGroupsManager({
     };
   }, [active, snapshot]);
 
+  // Open the editor once per pending signal, then acknowledge it so the
+  // parent stops presenting it — a remount after cancel/save must not
+  // reopen the editor without a fresh "+".
+  const handledCreateSignal = useRef(0);
   useEffect(() => {
-    if (createSignal > 0) setCreating(true);
-  }, [createSignal]);
+    if (createSignal > 0 && createSignal !== handledCreateSignal.current) {
+      handledCreateSignal.current = createSignal;
+      setCreating(true);
+      onCreateConsumed?.(createSignal);
+    }
+  }, [createSignal, onCreateConsumed]);
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;

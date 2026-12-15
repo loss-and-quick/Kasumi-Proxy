@@ -4,7 +4,7 @@
 // delete, share, import pasted links, and basic bulk actions.
 // ============================================================
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Btn, Card, confirm, Icon } from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
@@ -15,6 +15,12 @@ import { profileSearchText } from "../../lib/profile-utils";
 import { useAppStore } from "../../store/useAppStore";
 import { AddSheet } from "../add/AddSheet";
 import type { NewProfile } from "../editor/Editor";
+import {
+  consumeCreate,
+  initialCreateSignalState,
+  pendingCreateSignal,
+  requestCreate,
+} from "../proxy-groups/createSignal";
 import { copyText } from "./clipboard";
 import { askRemoveUnreachable } from "./confirmations";
 import { planLocateActive } from "./locate";
@@ -192,13 +198,19 @@ export default function Profiles({
     null,
   );
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
-  // Bumped by the contextual "+" while the proxy-groups section is showing;
-  // the manager opens its create editor on each bump.
-  const [proxyGroupCreateSignal, setProxyGroupCreateSignal] = useState(0);
+  // The contextual "+" in the proxy-groups section records a create
+  // request here; the manager acknowledges the signal it opened the editor
+  // for, and only then is it consumed (see proxy-groups/createSignal.ts).
+  // Keeping the state in the parent is what lets a request stay pending
+  // across the manager's lazy load yet never reopen on a later remount.
+  const [proxyGroupCreate, setProxyGroupCreate] = useState(initialCreateSignalState);
+  const consumeProxyGroupCreate = useCallback((signal: number) => {
+    setProxyGroupCreate((state) => consumeCreate(state, signal));
+  }, []);
   // The one "+" button means different things per section: a new profile in
   // an ordinary group, a new proxy group in the proxy-groups section.
   const pressAdd = () => {
-    if (proxyGroupsActive) setProxyGroupCreateSignal((n) => n + 1);
+    if (proxyGroupsActive) setProxyGroupCreate((state) => requestCreate(state));
     else setAddOpen(true);
   };
 
@@ -348,6 +360,7 @@ export default function Profiles({
         onManageGroups={() => setManageGroupsOpen(true)}
         proxyGroupsActive={proxyGroupsActive}
         onSelectProxyGroups={() => setSection("proxyGroups")}
+        sectionDisabled={pingSheetOpen || addOpen || manageGroupsOpen}
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}
@@ -371,7 +384,11 @@ export default function Profiles({
         // a plain padded div would clip overflowing rows behind the FAB.
         <div className="scroll with-fab" style={{ paddingTop: 0 }}>
           <Suspense fallback={null}>
-            <ProxyGroupsManager createSignal={proxyGroupCreateSignal} active={proxyGroupsActive} />
+            <ProxyGroupsManager
+              createSignal={pendingCreateSignal(proxyGroupCreate)}
+              onCreateConsumed={consumeProxyGroupCreate}
+              active={proxyGroupsActive}
+            />
           </Suspense>
         </div>
       ) : (
