@@ -536,8 +536,20 @@ pub fn resolve_proxy_group_members(
     state: &AppState,
     group: &ProxyGroup,
 ) -> Result<ResolvedProxyGroupMembers, String> {
+    resolve_proxy_group_members_inner(state, group, true)
+}
+
+/// Member-only resolution for write fixups: identical `members`, but the
+/// picker-facing `unavailable` projection (a full compatibility scan over
+/// every profile) is skipped — fixups only consume `members`, and the
+/// projection is built on demand for pickers/builds instead.
+pub(crate) fn resolve_proxy_group_members_inner(
+    state: &AppState,
+    group: &ProxyGroup,
+    include_unavailable: bool,
+) -> Result<ResolvedProxyGroupMembers, String> {
     match &group.membership {
-        ProxyGroupMembership::Explicit => Ok(resolve_explicit(state, group)),
+        ProxyGroupMembership::Explicit => Ok(resolve_explicit(state, group, include_unavailable)),
         ProxyGroupMembership::Folder { folder_id, filter } => {
             if !state.groups.iter().any(|g| g.id == *folder_id) {
                 return Err(format!("folder not found: {folder_id}"));
@@ -547,7 +559,13 @@ pub fn resolve_proxy_group_members(
                 .iter()
                 .filter(|p| p.meta().group_id == *folder_id)
                 .collect();
-            resolve_dynamic(state, group, candidates, filter.as_deref())
+            resolve_dynamic(
+                state,
+                group,
+                candidates,
+                filter.as_deref(),
+                include_unavailable,
+            )
         }
         ProxyGroupMembership::Subscription { sub_id, filter } => {
             if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
@@ -558,12 +576,22 @@ pub fn resolve_proxy_group_members(
                 .iter()
                 .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
                 .collect();
-            resolve_dynamic(state, group, candidates, filter.as_deref())
+            resolve_dynamic(
+                state,
+                group,
+                candidates,
+                filter.as_deref(),
+                include_unavailable,
+            )
         }
     }
 }
 
-fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupMembers {
+fn resolve_explicit(
+    state: &AppState,
+    group: &ProxyGroup,
+    include_unavailable: bool,
+) -> ResolvedProxyGroupMembers {
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     let mut members = Vec::with_capacity(group.members.len());
     let mut excluded = Vec::new();
@@ -595,7 +623,11 @@ fn resolve_explicit(state: &AppState, group: &ProxyGroup) -> ResolvedProxyGroupM
         }
     }
     ResolvedProxyGroupMembers {
-        unavailable: unavailable_profiles(state, group.engine, &by_id),
+        unavailable: if include_unavailable {
+            unavailable_profiles(state, group.engine, &by_id)
+        } else {
+            Vec::new()
+        },
         members,
         excluded,
         truncated: false,
@@ -630,6 +662,7 @@ fn resolve_dynamic(
     group: &ProxyGroup,
     mut candidates: Vec<&Profile>,
     filter: Option<&str>,
+    include_unavailable: bool,
 ) -> Result<ResolvedProxyGroupMembers, String> {
     let compiled = match filter {
         Some(f) if !f.trim().is_empty() => Some(
@@ -719,7 +752,11 @@ fn resolve_dynamic(
         });
     }
     Ok(ResolvedProxyGroupMembers {
-        unavailable: unavailable_profiles(state, group.engine, &by_id),
+        unavailable: if include_unavailable {
+            unavailable_profiles(state, group.engine, &by_id)
+        } else {
+            Vec::new()
+        },
         members,
         excluded,
         truncated,
@@ -1362,7 +1399,7 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
             group.origin = ProxyGroupOrigin::User;
         }
         {
-            match resolve_proxy_group_members(state, &group) {
+            match resolve_proxy_group_members_inner(state, &group, false) {
                 Ok(outcome) => {
                     // A subscription source with no profiles in state yet (a
                     // fresh restore before its first refresh) must not wipe
@@ -1396,7 +1433,7 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
                     // Explicit members still re-resolve by identity even when a
                     // dynamic source is missing; stored members stay otherwise.
                     if matches!(group.membership, ProxyGroupMembership::Explicit) {
-                        group.members = resolve_explicit(state, &group).members;
+                        group.members = resolve_explicit(state, &group, false).members;
                     }
                 }
             }
