@@ -36,9 +36,18 @@ pub(crate) fn index_profiles<'a>(
 /// English diagnostic (whose remarks are user-controlled text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChainWalkError {
-    Loop { profile_id: String },
-    Missing { profile_id: String },
-    CustomHop { profile_id: String },
+    Loop {
+        profile_id: String,
+    },
+    Missing {
+        profile_id: String,
+    },
+    CustomHop {
+        profile_id: String,
+        /// The hop's remarks for the English diagnostic only — identity
+        /// classification uses `profile_id`, never this user text.
+        remarks: String,
+    },
 }
 
 impl std::fmt::Display for ChainWalkError {
@@ -48,8 +57,8 @@ impl std::fmt::Display for ChainWalkError {
         match self {
             Self::Loop { profile_id } => write!(f, "loops back to {profile_id}"),
             Self::Missing { profile_id } => write!(f, "profile {profile_id} not found"),
-            Self::CustomHop { profile_id } => {
-                write!(f, "custom profile \"{profile_id}\" can't be a hop")
+            Self::CustomHop { remarks, .. } => {
+                write!(f, "custom profile \"{remarks}\" can't be a hop")
             }
         }
     }
@@ -77,6 +86,7 @@ pub(crate) fn hops_indexed<'a>(
         if matches!(hop, Profile::Custom(_)) {
             return Err(ChainWalkError::CustomHop {
                 profile_id: hop.meta().id.clone(),
+                remarks: hop.meta().remarks.clone(),
             });
         }
         seen.push(id);
@@ -93,13 +103,11 @@ pub(crate) fn chain_walk_diagnostic(p: &Profile, e: &ChainWalkError) -> String {
         ChainWalkError::Loop { .. } | ChainWalkError::Missing { .. } => {
             format!("proxy chain of \"{}\": {}", p.meta().remarks, e)
         }
-        ChainWalkError::CustomHop { profile_id } => {
-            // The diagnostic names the hop by remarks (as before); the
-            // typed id travels separately for structured classification.
+        ChainWalkError::CustomHop { remarks, .. } => {
             format!(
                 "proxy chain of \"{}\": custom profile \"{}\" can't be a hop",
                 p.meta().remarks,
-                profile_id
+                remarks
             )
         }
     }
