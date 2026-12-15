@@ -128,7 +128,6 @@ const pt = {
   "profiles.closeBulk": "Fechar modo em lote",
   "profiles.newProfile": "Novo",
   "profiles.searchPlaceholder": "Pesquisar por nome ou endereço",
-  "profiles.filterAll": "Todos",
   "profiles.sortName": "Nome",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "Grupo",
@@ -393,8 +392,6 @@ const pt = {
   "confirm.unreachable.body":
     "São os perfis cujo último ping falhou. Um servidor que ficou fora só por um momento também sai.",
   "confirm.dedup.title": "Remover duplicados?",
-  "confirm.dedup.bodyAll":
-    "Perfis com o mesmo servidor e credenciais ficam reduzidos a um, em todos os grupos. O perfil ativo é sempre mantido.",
   "confirm.dedup.bodyGroup":
     "Perfis com o mesmo servidor e credenciais neste grupo ficam reduzidos a um. O perfil ativo é sempre mantido.",
   "confirm.dedup.action": "Remover",

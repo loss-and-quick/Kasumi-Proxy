@@ -125,7 +125,6 @@ const vi = {
   "profiles.closeBulk": "Đóng chế độ hàng loạt",
   "profiles.newProfile": "Mới",
   "profiles.searchPlaceholder": "Tìm theo tên hoặc địa chỉ",
-  "profiles.filterAll": "Tất cả",
   "profiles.sortName": "Tên",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "Nhóm",
@@ -384,8 +383,6 @@ const vi = {
   "confirm.unreachable.body":
     "Đây là các hồ sơ có lần ping gần nhất thất bại. Máy chủ chỉ tạm ngắt một lúc cũng sẽ bị xóa.",
   "confirm.dedup.title": "Xóa trùng lặp?",
-  "confirm.dedup.bodyAll":
-    "Các hồ sơ cùng máy chủ và thông tin đăng nhập được gộp còn một, trong mọi nhóm. Hồ sơ đang dùng luôn được giữ.",
   "confirm.dedup.bodyGroup":
     "Các hồ sơ cùng máy chủ và thông tin đăng nhập trong nhóm này được gộp còn một. Hồ sơ đang dùng luôn được giữ.",
   "confirm.dedup.action": "Xóa",

@@ -129,7 +129,6 @@ const en = {
   "profiles.closeBulk": "Close bulk",
   "profiles.newProfile": "New",
   "profiles.searchPlaceholder": "Search name or address",
-  "profiles.filterAll": "All",
   "profiles.sortName": "Name",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "Group",
@@ -398,8 +397,6 @@ const en = {
   "confirm.unreachable.body":
     "These are the profiles whose last ping failed. A server that was only down for a moment goes too.",
   "confirm.dedup.title": "Remove duplicates?",
-  "confirm.dedup.bodyAll":
-    "Profiles with the same server and credentials are reduced to one, in every group. The active profile is always kept.",
   "confirm.dedup.bodyGroup":
     "Profiles with the same server and credentials in this group are reduced to one. The active profile is always kept.",
   "confirm.dedup.action": "Remove",
