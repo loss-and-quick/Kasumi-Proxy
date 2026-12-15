@@ -1497,7 +1497,10 @@ const es = {
   "profiles.label.deleted": "Perfil eliminado",
   "profilePicker.title": "Elige un perfil",
   "profilePicker.showUnavailable": "Mostrar no disponibles",
-  "profilePicker.allHiddenByFilter":
+  "profilePicker.unavailable.custom": "Los perfiles personalizados no pueden ser miembros de un grupo",
+  "profilePicker.unavailable.wrongEngine": "{name} solo funciona en {locked}, no en {engine}",
+  "profilePicker.unavailable.unbuildable": "No se puede construir en {engine}",
+    "profilePicker.allHiddenByFilter":
     "Nada disponible coincide: el filtro oculta los perfiles no disponibles.",
   "routingSheet.outboundDeletedHint":
     "El perfil de esta regla se eliminó, así que su tráfico va por el proxy. Elige otro.",

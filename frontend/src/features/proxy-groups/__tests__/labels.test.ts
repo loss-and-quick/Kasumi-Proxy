@@ -12,6 +12,7 @@ import {
   membersForSave,
   memberUnavailableReason,
   memberUnavailableReasons,
+  unavailableReasonText,
   proxyGroupIdFromTag,
   proxyGroupReferences,
   runtimeMismatch,
@@ -356,3 +357,34 @@ describe("isSubscriptionSourced", () => {
     ).toBe(false);
   });
 });
+
+  it("localizes structured unavailable reasons instead of resolver English", () => {
+    const t = (key: string, args?: Record<string, string | number>) =>
+      args ? `${key}:${Object.values(args).join("|")}` : key;
+    const name = (id: string) => (id === "p1" ? "Alpha" : id);
+    expect(
+      unavailableReasonText(
+        {
+          profileId: "p1",
+          reason: "profile \"p1\" runs only on Xray, not on SingBox",
+          structured: { kind: "wrongEngine", profileId: "p1", locked: "xray", engine: "singbox" },
+        } as never,
+        t,
+        name,
+      ),
+    ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|singbox");
+    expect(
+      unavailableReasonText(
+        { profileId: "p2", reason: "english fallback", structured: { kind: "custom" } } as never,
+        t,
+        name,
+      ),
+    ).toBe("profilePicker.unavailable.custom");
+    expect(
+      unavailableReasonText(
+        { profileId: "p3", reason: "legacy english" } as never,
+        t,
+        name,
+      ),
+    ).toBe("legacy english");
+  });

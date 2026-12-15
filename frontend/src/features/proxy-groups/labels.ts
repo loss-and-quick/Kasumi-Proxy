@@ -85,8 +85,32 @@ export function runtimeMismatch(runtime: ProxyGroupRuntimeStatus): boolean {
  *  (engine, chain hops, conflicts), never re-derived here. */
 export function memberUnavailableReasons(
   unavailable: readonly ExcludedProxyGroupMember[],
+  format: (e: ExcludedProxyGroupMember) => string,
 ): ReadonlyMap<string, string> {
-  return new Map(unavailable.map((e) => [e.profileId, e.reason]));
+  return new Map(unavailable.map((e) => [e.profileId, format(e)]));
+}
+
+/** Localized picker text for one structured incompatibility; legacy rows
+ *  without the structured form keep the resolver's sentence. */
+export function unavailableReasonText(
+  e: ExcludedProxyGroupMember,
+  t: (key: string, args?: Record<string, string | number>) => string,
+  profileName: (profileId: string) => string,
+): string {
+  switch (e.structured?.kind) {
+    case "custom":
+      return t("profilePicker.unavailable.custom");
+    case "wrongEngine":
+      return t("profilePicker.unavailable.wrongEngine", {
+        name: profileName(e.structured.profileId),
+        locked: e.structured.locked,
+        engine: e.structured.engine,
+      });
+    case "unbuildable":
+      return t("profilePicker.unavailable.unbuildable", { engine: e.structured.engine });
+    default:
+      return e.reason;
+  }
 }
 
 /** Why a member row reads as unavailable: no resolved profile, or the

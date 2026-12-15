@@ -1473,6 +1473,9 @@ const en = {
   "profiles.label.deleted": "Deleted profile",
   "profilePicker.title": "Choose a profile",
   "profilePicker.showUnavailable": "Show unavailable",
+  "profilePicker.unavailable.custom": "Custom profiles can't be group members",
+  "profilePicker.unavailable.wrongEngine": "{name} runs only on {locked}, not on {engine}",
+  "profilePicker.unavailable.unbuildable": "Can't be built on {engine}",
   "profilePicker.allHiddenByFilter":
     "Nothing available matches — unavailable profiles are hidden by the filter.",
   "routingSheet.outboundDeletedHint":

@@ -106,7 +106,9 @@ export function ProfilePickerList({
           {profiles.map((p) => {
             const selected = p.meta.id === value;
             const ping = tests[p.meta.id]?.ping;
-            const why = selected ? undefined : blocked?.get(p.meta.id);
+            const why = selected
+              ? undefined
+              : blocked?.get(p.meta.id) ?? (availabilityKnown ? undefined : "");
             return (
               <PickerRow
                 key={p.meta.id}
@@ -167,6 +169,7 @@ export function ProfilePickerSheet({
   only,
   blocked,
   availabilityBlocked,
+  availabilityKnown = true,
   onPick,
   onClose,
 }: {
@@ -183,6 +186,10 @@ export function ProfilePickerSheet({
    *  `blocked` form — listed, disabled, with their reason. Absent from the
    *  map means the domain deems the profile available. */
   availabilityBlocked?: ReadonlyMap<string, string>;
+  /** False while the caller's availability judgement is pending/failed:
+   *  every profile then reads as blocked (availability unknown), instead
+   *  of appearing pickable on a guess. */
+  availabilityKnown?: boolean;
   onPick: (value: string) => void;
   onClose: () => void;
 }) {
@@ -200,8 +207,8 @@ export function ProfilePickerSheet({
     [ordered, only],
   );
   const shown = useMemo(
-    () => applyAvailabilityFilter(pool, availabilityBlocked, showUnavailable),
-    [pool, availabilityBlocked, showUnavailable],
+    () => applyAvailabilityFilter(pool, effectiveAvailabilityBlocked, showUnavailable),
+    [pool, effectiveAvailabilityBlocked, showUnavailable],
   );
   const sections = useMemo(
     () => pickerSections(shown, groups, deferred),
@@ -211,12 +218,14 @@ export function ProfilePickerSheet({
     const found = deferred.trim() ? fuzzyFilterSort(pool, deferred, profileSearchText) : pool;
     return found;
   }, [pool, deferred]);
-  const hiddenCount = hiddenByAvailability(matched, availabilityBlocked, showUnavailable);
+  const hiddenCount = hiddenByAvailability(matched, effectiveAvailabilityBlocked, showUnavailable);
   const shownBlocked = useMemo(() => {
+    if (!availabilityKnown) return blocked;
     if (!availabilityBlocked || !showUnavailable) return blocked;
     if (!blocked) return availabilityBlocked;
     return new Map([...availabilityBlocked, ...blocked]);
-  }, [blocked, availabilityBlocked, showUnavailable]);
+  }, [blocked, availabilityBlocked, showUnavailable, availabilityKnown]);
+  const effectiveAvailabilityBlocked = availabilityKnown ? availabilityBlocked : undefined;
   const shownChoices = deferred.trim()
     ? choices.filter((c) => fuzzyScore(c.label, deferred) > NO_MATCH)
     : choices;
