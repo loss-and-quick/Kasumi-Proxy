@@ -367,7 +367,7 @@ describe("isSubscriptionSourced", () => {
         {
           profileId: "p1",
           reason: "profile \"p1\" runs only on Xray, not on SingBox",
-          structured: { kind: "wrongEngine", profileId: "p1", locked: "xray", engine: "singbox" },
+          structured: { kind: "wrongEngine", profile_id: "p1", locked: "xray", engine: "singbox" },
         } as never,
         t,
         name,
