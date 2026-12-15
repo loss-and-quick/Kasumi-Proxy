@@ -76,6 +76,18 @@ export function ProxyGroupsManager({
   const [creating, setCreating] = useState(false);
   const [cloneGroup, setCloneGroup] = useState<ProxyGroup | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  // A background refresh can remove the group a detail/editor sheet is
+  // showing: the sheet renders nothing then, so its target must clear —
+  // otherwise the reported open flag (and disabled navigation) outlives
+  // the sheet that no longer exists.
+  useEffect(() => {
+    if (detailId != null && !groups.some((g) => g.id === detailId)) {
+      setDetailId(null);
+    }
+    if (editingId != null && !groups.some((g) => g.id === editingId)) {
+      setEditingId(null);
+    }
+  }, [detailId, editingId, groups]);
   useEffect(() => {
     onSheetOpenChange?.(detailId != null || editingId != null || creating || cloneGroup != null);
   }, [detailId, editingId, creating, cloneGroup, onSheetOpenChange]);
