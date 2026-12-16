@@ -329,10 +329,13 @@ fn config_display_name(config: &Value, title: &str, index: usize) -> String {
         })
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| {
-            format!("{title} #{}", index + 1)
-                .chars()
-                .take(CONFIG_NAME_MAX)
-                .collect()
+            // Reserve room for the position suffix: truncating the whole
+            // string would strip "#1" and "#2" from a long title and give
+            // different configs the same name. Only the title is truncated.
+            let suffix = format!(" #{}", index + 1);
+            let budget = CONFIG_NAME_MAX.saturating_sub(suffix.chars().count());
+            let truncated: String = title.chars().take(budget).collect();
+            format!("{truncated}{suffix}")
         })
 }
 
@@ -1260,6 +1263,13 @@ pub(crate) mod tests {
             })
             .expect("RejectedConfigs detail");
         assert_eq!(detail.name.chars().count(), CONFIG_NAME_MAX);
+        // The position suffix survives truncation: the second config is
+        // still distinguishable from the first by its name.
+        assert!(
+            detail.name.ends_with(" #2"),
+            "position suffix kept: {}",
+            detail.name
+        );
         assert!(!detail.reason.contains('\n'));
         assert!(!detail.reason.contains('\u{202e}'));
     }
