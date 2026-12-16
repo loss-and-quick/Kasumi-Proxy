@@ -44,13 +44,24 @@ export const Chip = ({
   icon,
   children,
   onClick,
+  ariaPressed,
+  disabled,
 }: {
   active?: boolean;
   icon?: string;
   children: ReactNode;
   onClick?: () => void;
+  /** Rendered as aria-pressed when set (toggle-style chips only). */
+  ariaPressed?: boolean;
+  disabled?: boolean;
 }) => (
-  <button type="button" className={`chip${active ? " active" : ""}`} onClick={onClick}>
+  <button
+    type="button"
+    className={`chip${active ? " active" : ""}`}
+    onClick={onClick}
+    aria-pressed={ariaPressed}
+    disabled={disabled}
+  >
     {icon && <Icon name={icon} />}
     {children}
   </button>

@@ -128,7 +128,6 @@ const pt = {
   "profiles.closeBulk": "Fechar modo em lote",
   "profiles.newProfile": "Novo",
   "profiles.searchPlaceholder": "Pesquisar por nome ou endereço",
-  "profiles.filterAll": "Todos",
   "profiles.sortName": "Nome",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "Grupo",
@@ -393,8 +392,6 @@ const pt = {
   "confirm.unreachable.body":
     "São os perfis cujo último ping falhou. Um servidor que ficou fora só por um momento também sai.",
   "confirm.dedup.title": "Remover duplicados?",
-  "confirm.dedup.bodyAll":
-    "Perfis com o mesmo servidor e credenciais ficam reduzidos a um, em todos os grupos. O perfil ativo é sempre mantido.",
   "confirm.dedup.bodyGroup":
     "Perfis com o mesmo servidor e credenciais neste grupo ficam reduzidos a um. O perfil ativo é sempre mantido.",
   "confirm.dedup.action": "Remover",
@@ -1489,6 +1486,20 @@ const pt = {
   "routes.target.setting.verifyPeerCertName": "nome do certificado a verificar",
   "profiles.label.deleted": "Perfil excluído",
   "profilePicker.title": "Escolha um perfil",
+  "profilePicker.showUnavailable": "Mostrar indisponíveis",
+  "profilePicker.unavailable.custom": "Perfis personalizados não podem ser membros de grupo",
+  "profilePicker.unavailable.wrongEngine": "{name} funciona apenas em {locked}, não em {engine}",
+  "profilePicker.unavailable.unbuildable": "Não pode ser construído em {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "salto ausente {name}",
+  "profilePicker.unavailable.cause.chainLoop": "a cadeia faz loop",
+  "profilePicker.unavailable.cause.customHop": "salto personalizado {name}",
+  "profilePicker.unavailable.cause.coreConflict": "conflito do núcleo ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "somente sing-box",
+  "profilePicker.unavailable.cause.customConfig": "perfil personalizado completo",
+  "profilePicker.availabilityPending": "Verificando quais perfis podem entrar…",
+  "profilePicker.availabilityFailed": "A verificação de disponibilidade falhou: {error}",
+  "profilePicker.allHiddenByFilter":
+    "Nada disponível corresponde — os perfis indisponíveis estão ocultos pelo filtro.",
   "routingSheet.outboundDeletedHint":
     "O perfil desta regra foi excluído, então o tráfego dela passa pelo proxy. Escolha outro.",
   "routingSheet.outboundGroupDeletedHint":

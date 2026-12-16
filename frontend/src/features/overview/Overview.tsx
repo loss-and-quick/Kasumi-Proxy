@@ -35,6 +35,14 @@ const PORT_LABEL = {
   force: "settings.portForce",
 } as const;
 
+/** Tapping the active proxy group opens Profiles on its proxy-groups
+ *  section (the picked ordinary group underneath is kept), not just on
+ *  whatever section was showing last. */
+export function openActiveProxyGroup(onNavigate: () => void) {
+  useProfilesView.getState().setSection("proxyGroups");
+  onNavigate();
+}
+
 /** Which readiness notice (if any) the header shows: the checking/failed
  *  affordances belong to whatever target is saved — a profile or a proxy
  *  group — while the core is down and no action is in flight. */
@@ -283,7 +291,11 @@ export default function Overview({
               </button>
             ) : null}
             {!active && activeGroup && (
-              <button type="button" className="btn-reset" onClick={() => onNavigate("profiles")}>
+              <button
+                type="button"
+                className="btn-reset"
+                onClick={() => openActiveProxyGroup(() => onNavigate("profiles"))}
+              >
                 <div style={{ fontSize: 22, fontWeight: 600, lineHeight: 1.2 }}>
                   {activeGroup.name}
                 </div>

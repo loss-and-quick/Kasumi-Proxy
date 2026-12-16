@@ -16,7 +16,7 @@ use crate::state::AppState;
 /// silently shorter chain: dropping a link would connect straight to a server the
 /// user chose to reach only through another one.
 pub fn chain_hops<'a>(p: &Profile, profiles: &'a [Profile]) -> Result<Vec<&'a Profile>, String> {
-    hops_indexed(p, &index_profiles(profiles.iter()))
+    hops_indexed(p, &index_profiles(profiles.iter())).map_err(|e| chain_walk_diagnostic(p, &e))
 }
 
 /// Index profiles by id, first occurrence winning — the same pick a linear
@@ -32,38 +32,85 @@ pub(crate) fn index_profiles<'a>(
     by_id
 }
 
+/// Why a chain walk failed, typed so callers classify without parsing the
+/// English diagnostic (whose remarks are user-controlled text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainWalkError {
+    Loop {
+        profile_id: String,
+    },
+    Missing {
+        profile_id: String,
+    },
+    CustomHop {
+        profile_id: String,
+        /// The hop's remarks for the English diagnostic only — identity
+        /// classification uses `profile_id`, never this user text.
+        remarks: String,
+    },
+}
+
+impl std::fmt::Display for ChainWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The chain head's remarks prefix every arm in the composed
+        // diagnostic; `describe` for the String form is built by the walk.
+        match self {
+            Self::Loop { profile_id } => write!(f, "loops back to {profile_id}"),
+            Self::Missing { profile_id } => write!(f, "profile {profile_id} not found"),
+            Self::CustomHop { remarks, .. } => {
+                write!(f, "custom profile \"{remarks}\" can't be a hop")
+            }
+        }
+    }
+}
+
 pub(crate) fn hops_indexed<'a>(
     p: &Profile,
     by_id: &HashMap<&str, &'a Profile>,
-) -> Result<Vec<&'a Profile>, String> {
+) -> Result<Vec<&'a Profile>, ChainWalkError> {
     let mut hops: Vec<&Profile> = Vec::new();
     let mut seen = vec![p.meta().id.as_str()];
     let mut next = p.meta().via.as_deref();
     while let Some(id) = next {
         if seen.contains(&id) {
-            return Err(format!(
-                "proxy chain of \"{}\" loops back to {id}",
-                p.meta().remarks
-            ));
+            return Err(ChainWalkError::Loop {
+                profile_id: id.to_string(),
+            });
         }
-        let hop = by_id.get(id).copied().ok_or_else(|| {
-            format!(
-                "proxy chain of \"{}\": profile {id} not found",
-                p.meta().remarks
-            )
-        })?;
+        let hop = by_id
+            .get(id)
+            .copied()
+            .ok_or_else(|| ChainWalkError::Missing {
+                profile_id: id.to_string(),
+            })?;
         if matches!(hop, Profile::Custom(_)) {
-            return Err(format!(
-                "proxy chain of \"{}\": custom profile \"{}\" can't be a hop",
-                p.meta().remarks,
-                hop.meta().remarks
-            ));
+            return Err(ChainWalkError::CustomHop {
+                profile_id: hop.meta().id.clone(),
+                remarks: hop.meta().remarks.clone(),
+            });
         }
         seen.push(id);
         hops.push(hop);
         next = hop.meta().via.as_deref();
     }
     Ok(hops)
+}
+
+/// The walk's English diagnostic for an existing `hops_indexed` failure
+/// shape: `proxy chain of "<head remarks>": <cause>`.
+pub(crate) fn chain_walk_diagnostic(p: &Profile, e: &ChainWalkError) -> String {
+    match e {
+        ChainWalkError::Loop { .. } | ChainWalkError::Missing { .. } => {
+            format!("proxy chain of \"{}\": {}", p.meta().remarks, e)
+        }
+        ChainWalkError::CustomHop { remarks, .. } => {
+            format!(
+                "proxy chain of \"{}\": custom profile \"{}\" can't be a hop",
+                p.meta().remarks,
+                remarks
+            )
+        }
+    }
 }
 
 /// Ids of the profiles `p` could dial through: every profile that, set as

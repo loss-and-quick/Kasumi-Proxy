@@ -1,7 +1,3 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
 :root {
   --seed-h: 248;
   --primary:            oklch(0.82 0.11 var(--seed-h));
@@ -721,6 +717,11 @@ textarea.input { resize: vertical; min-height: 60px; line-height: 1.5; }
   margin: -4px -20px 0; padding: 4px 20px 8px; background: var(--sc-low); color: var(--on-surface-faint);
 }
 .picker-search .input { flex: 1; min-width: 0; font-family: var(--font-ui); }
+.picker-availability {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 2px 4px 8px; font-size: 13.5px; color: var(--on-surface-variant);
+}
+.picker-availability-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 .picker-row {
   display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box; margin-top: 6px;
   padding: 10px 12px; border-radius: 14px; background: var(--sc-lowest); border: 1px solid oklch(1 0 0 / 0.04);

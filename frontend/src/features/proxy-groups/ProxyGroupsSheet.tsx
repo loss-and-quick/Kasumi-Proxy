@@ -1,6 +1,7 @@
 // ============================================================
 // ProxyGroupsSheet.tsx
-// The proxy-group manager: the group list (reorderable, provider-owned
+// The proxy-group manager, shown inline on the Profiles screen: the group
+// list (reorderable, provider-owned
 // groups marked as such), a detail view with desired/effective member,
 // core health and live Manual switching, and the entry points to the
 // editor and clone-as-editable. Switching waits for the running core's
@@ -9,7 +10,7 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BesideSheet,
   Btn,
@@ -39,7 +40,31 @@ import {
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
-export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+/**
+ * The proxy-group list with its detail, editor and clone sheets. Shown
+ * inline as its own section of the Profiles screen; creating a group is
+ * the screen's contextual "+" button, signalled here by `createSignal`
+ * (bumped per press, so repeated presses reopen the editor). Validation
+ * runs only while `active` (the section is showing), never behind the
+ * ordinary profile groups.
+ */
+export function ProxyGroupsManager({
+  createSignal = 0,
+  onCreateConsumed,
+  onSheetOpenChange,
+  active = true,
+}: {
+  /** A pending "+" request (see createSignal.ts), or 0 for none. */
+  createSignal?: number;
+  /** Reports whether any manager sheet (detail, editor, clone) is open,
+   *  so section navigation behind it can be blocked instead of silently
+   *  discarding an unsaved draft on unmount. */
+  onSheetOpenChange?: (open: boolean) => void;
+  /** Acknowledges the signal the editor was opened for; the parent then
+   *  stops presenting it as pending, so a remount cannot reopen it. */
+  onCreateConsumed?: (signal: number) => void;
+  active?: boolean;
+}) {
   const t = useT();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeTarget = useAppStore((s) => s.activeTarget);
@@ -53,13 +78,28 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
   const [creating, setCreating] = useState(false);
   const [cloneGroup, setCloneGroup] = useState<ProxyGroup | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  // A background refresh can remove the group a detail/editor sheet is
+  // showing: the sheet renders nothing then, so its target must clear —
+  // otherwise the reported open flag (and disabled navigation) outlives
+  // the sheet that no longer exists.
+  useEffect(() => {
+    if (detailId != null && !groups.some((g) => g.id === detailId)) {
+      setDetailId(null);
+    }
+    if (editingId != null && !groups.some((g) => g.id === editingId)) {
+      setEditingId(null);
+    }
+  }, [detailId, editingId, groups]);
+  useEffect(() => {
+    onSheetOpenChange?.(detailId != null || editingId != null || creating || cloneGroup != null);
+  }, [detailId, editingId, creating, cloneGroup, onSheetOpenChange]);
 
   // Broken references (a deleted folder source, a missing member profile)
   // are the domain's to word; the list shows them verbatim rather than
   // letting a group look healthy until it is started. The snapshot identity
   // is stable until a slice changes, so this runs once per real change.
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     let alive = true;
     bridge
       .validateProxyGroups(snapshot)
@@ -68,7 +108,19 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
     return () => {
       alive = false;
     };
-  }, [open, snapshot]);
+  }, [active, snapshot]);
+
+  // Open the editor once per pending signal, then acknowledge it so the
+  // parent stops presenting it — a remount after cancel/save must not
+  // reopen the editor without a fresh "+".
+  const handledCreateSignal = useRef(0);
+  useEffect(() => {
+    if (createSignal > 0 && createSignal !== handledCreateSignal.current) {
+      handledCreateSignal.current = createSignal;
+      setCreating(true);
+      onCreateConsumed?.(createSignal);
+    }
+  }, [createSignal, onCreateConsumed]);
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
@@ -151,7 +203,7 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
   };
 
   return (
-    <Sheet open={open} title={t("proxyGroups.title")} onClose={onClose}>
+    <>
       <div className="hint" style={{ marginBottom: 10 }}>
         {t("proxyGroups.list.hint")}
       </div>
@@ -174,10 +226,6 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
           {t("proxyGroups.list.empty")}
         </div>
       )}
-      <Btn variant="filled" icon="add" onClick={() => setCreating(true)} style={{ marginTop: 12 }}>
-        {t("proxyGroups.list.newGroup")}
-      </Btn>
-
       {detailId && (
         <BesideSheet>
           <ProxyGroupDetailSheet
@@ -213,7 +261,7 @@ export function ProxyGroupsSheet({ open, onClose }: { open: boolean; onClose: ()
           />
         </BesideSheet>
       )}
-    </Sheet>
+    </>
   );
 }
 

@@ -652,9 +652,7 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
               )
               .map(async (g): Promise<[string, string | null]> => {
                 if (g.selectedMemberKey) return [g.id, g.selectedMemberKey];
-                const resolved = await wasm
-                  .resolveProxyGroupMembers(state, g.id)
-                  .catch(() => null);
+                const resolved = await wasm.resolveProxyGroupMembers(state, g.id).catch(() => null);
                 const first = (resolved?.members ?? g.members).find(
                   (m) => m.profileId != null && !m.withdrawn,
                 );

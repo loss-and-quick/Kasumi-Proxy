@@ -25,6 +25,8 @@ import {
   isPreservedSelection,
   isSubscriptionSourced,
   membersForSave,
+  memberUnavailableReasons,
+  unavailableReasonText,
 } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
@@ -147,7 +149,29 @@ export function ProxyGroupEditorSheet({
     });
   };
 
+  // The resolver's member-availability judgement for the CURRENT draft
+  // (fingerprint-guarded above): the picker hides these by default and
+  // disables them when shown, and adding one is refused here too so a
+  // pick racing a resolution reload cannot sneak in. Members already in
+  // the list are untouched — they stay visible above whatever the filter
+  // says, for removal and diagnosis.
+  const unavailableReasons = resolved
+    ? memberUnavailableReasons(resolved.unavailable, (e) =>
+        // The named profile may be a chain hop; fall back to its id.
+        unavailableReasonText(
+          e,
+          t,
+          (id) => profiles.find((x) => x.meta.id === id)?.meta.remarks ?? id,
+        ),
+      )
+    : undefined;
+  // Picking is only as good as the current resolution: while it is pending
+  // or failed, availability is unknown, so new picks are refused (existing
+  // authored members stay visible for removal/diagnosis).
+  const availabilityKnown = resolved != null && !resolveError && !resolving;
+
   const addMember = (profileId: string) => {
+    if (!availabilityKnown || unavailableReasons?.has(profileId)) return;
     const profile = profiles.find((p) => p.meta.id === profileId);
     if (!profile || draft.members.some((m) => m.profileId === profileId)) return;
     // The identity snapshot is copied from the profile the user picked; the
@@ -501,6 +525,15 @@ export function ProxyGroupEditorSheet({
         <ProfilePickerSheet
           title={t("proxyGroups.editor.addMember")}
           value=""
+          availabilityBlocked={unavailableReasons}
+          availabilityKnown={availabilityKnown}
+          availabilityStatus={
+            resolveError
+              ? t("profilePicker.availabilityFailed", { error: resolveError })
+              : resolving
+                ? t("profilePicker.availabilityPending")
+                : undefined
+          }
           onPick={addMember}
           onClose={() => setPickingMember(false)}
         />
