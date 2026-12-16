@@ -595,8 +595,10 @@ pub fn resolve_leastload_costs(
 
         for k in c_obj.keys() {
             if !ALLOWED_COST_KEYS.contains(&k.as_str()) {
+                // The field name is the provider's: the entry's position already
+                // locates it, and echoing the name could echo a credential.
                 return Err(SanitizeError::Unrepresentable {
-                    path: format!("{cost_path}.{k}"),
+                    path: cost_path.clone(),
                     reason: "unknown cost rule field",
                 });
             }

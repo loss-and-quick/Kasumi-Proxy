@@ -721,13 +721,121 @@ fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
         &[],
     )
     .unwrap_err();
+    // The unknown key is the provider's own text, so the diagnostic names
+    // the rule's position instead of the key.
     assert_eq!(
         direct_err,
         SanitizeError::Forbidden {
-            path: "routing.rules[0].sourceTag".into(),
+            path: "routing.rules[0]".into(),
             reason: "unsupported rule field",
         }
     );
+}
+
+/// A trust-boundary violation anywhere in the config refuses it, even when an
+/// earlier, merely unrepresentable problem would have stopped validation first.
+#[test]
+fn forbidden_wins_over_an_earlier_unrepresentable_error() {
+    let cfg = json!({
+        "outbounds": [
+            { "tag": "odd", "protocol": "not-a-protocol" },
+            {
+                "tag": "node-a", "protocol": "vless",
+                "settings": { "vnext": [{ "address": "a.example", "port": 443,
+                    "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }] }] },
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": { "certificateFile": "/etc/ssl/cert.pem" }
+                }
+            }
+        ]
+    });
+    assert_eq!(
+        sanitize_provider_xray(&cfg).unwrap_err(),
+        SanitizeError::Forbidden {
+            path: "outbounds[1].streamSettings.certificateFile".into(),
+            reason: "local certificate files are unsupported",
+        }
+    );
+
+    // Same precedence across documents: a rule alias after a bad outbound.
+    let cfg = json!({
+        "outbounds": [{ "tag": "odd", "protocol": "not-a-protocol" }],
+        "routing": { "rules": [{ "type": "field", "Webhook": {}, "outboundTag": "odd" }] }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&cfg).unwrap_err(),
+        SanitizeError::Forbidden {
+            path: "routing.rules[0].webhook".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
+}
+
+/// Diagnostics name structural positions and Xray's own fields, never the
+/// provider's key names or tags: a credential can hide in either.
+#[test]
+fn diagnostics_never_echo_provider_chosen_names() {
+    let secret_key = "subscriptionToken_7e1f9c";
+    let cfg = json!({
+        "outbounds": [
+            { "tag": "node-a", "protocol": "vless",
+              "settings": { "vnext": [{ "address": "a.example", "port": 443 }] } }
+        ],
+        "routing": {
+            "balancers": [{
+                "tag": "lb", "selector": ["node-"],
+                "strategy": { "type": "leastLoad", "settings": { "costs": [
+                    { "match": "node", "value": 1, secret_key: 1 }
+                ] } }
+            }],
+            "rules": [{ "network": "tcp,udp", "balancerTag": "lb" }]
+        },
+        "observatory": {
+            "subjectSelector": ["node-"],
+            "probeURL": "https://example.org/generate_204",
+            "probeInterval": "10s"
+        }
+    });
+    let err = sanitize_provider_xray(&cfg).unwrap_err().to_string();
+    assert!(!err.contains(secret_key), "cost field name leaked: {err}");
+    assert!(
+        err.contains("routing.balancers[0].strategy.settings.costs[0]"),
+        "{err}"
+    );
+
+    // Unknown rule keys are stripped before the fragment, so the rule path is
+    // reached through a direct build.
+    let err = ProviderFragment::build(
+        vec![server("node-a")],
+        Some(
+            &json!({ "rules": [{ "type": "field", secret_key: ["x"], "outboundTag": "node-a" }] }),
+        ),
+        None,
+        None,
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains(secret_key), "rule key name leaked: {err}");
+    assert!(err.starts_with("routing.rules[0]:"), "{err}");
+
+    // A virtual context reaches an ambiguous target: reported by position.
+    let cfg = json!({
+        "outbounds": [
+            { "tag": "entry", "protocol": "loopback", "settings": { "inboundTag": "v+a" } },
+            { "tag": "p-tcp", "protocol": "vless",
+              "settings": { "vnext": [{ "address": "a.example", "port": 443 }] } },
+            { "tag": "p-udp", "protocol": "vless",
+              "settings": { "vnext": [{ "address": "b.example", "port": 443 }] } }
+        ],
+        "routing": { "rules": [
+            { "inboundTag": ["v+a"], "network": "tcp", "outboundTag": "p-tcp" },
+            { "inboundTag": ["v+a"], "network": "udp", "outboundTag": "p-udp" }
+        ] }
+    });
+    let err = sanitize_provider_xray(&cfg).unwrap_err().to_string();
+    assert_eq!(err, "routing.context[0]: ambiguous TCP and UDP targets");
 }
 
 #[test]
@@ -1725,7 +1833,7 @@ fn unknown_cost_fields_and_invalid_field_types_are_rejected() {
     assert_eq!(
         sanitize_provider_xray(&cfg_unknown).unwrap_err(),
         SanitizeError::Unrepresentable {
-            path: "routing.balancers[0].strategy.settings.costs[0].extra".into(),
+            path: "routing.balancers[0].strategy.settings.costs[0]".into(),
             reason: "unknown cost rule field",
         }
     );

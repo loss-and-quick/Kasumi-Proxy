@@ -977,8 +977,10 @@ impl ProviderFragment {
             };
             for k in obj.keys() {
                 if !ALLOWED_OBSERVATORY_KEYS.contains(&k.as_str()) {
+                    // The key name is the provider's: name the section, not it,
+                    // so a credential hidden in a key never reaches a diagnostic.
                     return Err(SanitizeError::Unrepresentable {
-                        path: format!("{path}.{k}"),
+                        path: path.into(),
                         reason: "unsupported observatory key",
                     });
                 }
@@ -1079,7 +1081,7 @@ impl ProviderFragment {
             for k in obj.keys() {
                 if !ALLOWED_BURST_OBSERVATORY_KEYS.contains(&k.as_str()) {
                     return Err(SanitizeError::Unrepresentable {
-                        path: format!("{path}.{k}"),
+                        path: path.into(),
                         reason: "unsupported burstObservatory key",
                     });
                 }
@@ -1094,7 +1096,7 @@ impl ProviderFragment {
             for k in ping_cfg.keys() {
                 if !ALLOWED_PING_CONFIG_KEYS.contains(&k.as_str()) {
                     return Err(SanitizeError::Unrepresentable {
-                        path: format!("{path}.pingConfig.{k}"),
+                        path: format!("{path}.pingConfig"),
                         reason: "unsupported pingConfig key",
                     });
                 }
@@ -1277,8 +1279,11 @@ impl ProviderFragment {
                     let known = RULE_METADATA_KEYS.contains(&k.as_str())
                         || XRAY_RULE_CONDITIONS.contains(&k.as_str());
                     if !known {
+                        // Only a known Xray field is named; any other key is the
+                        // provider's own text and could carry a credential.
+                        let named = UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str());
                         return Err(SanitizeError::Forbidden {
-                            path: format!("{path}.{k}"),
+                            path: if named { format!("{path}.{k}") } else { path },
                             reason: "unsupported rule field",
                         });
                     }
@@ -1405,9 +1410,12 @@ impl ProviderFragment {
             }
         }
 
-        // Context targets
+        // Context targets. Sorted so diagnostics name a stable position and the
+        // built fragment does not depend on hash order.
         let mut fragment_contexts = Vec::new();
-        for vtag in &virtual_tags {
+        let mut sorted_vtags: Vec<&String> = virtual_tags.iter().collect();
+        sorted_vtags.sort();
+        for (ctx_idx, vtag) in sorted_vtags.into_iter().enumerate() {
             let applicable: Vec<&ValidatedRule> = validated_rules
                 .iter()
                 .filter(|r| {
@@ -1443,11 +1451,12 @@ impl ProviderFragment {
                     TargetRef::Balancer(_) => false,
                 };
                 if udp_is_service {
-                    dropped_warnings.push(format!("routing.context[{vtag}].udpPolicy"));
+                    dropped_warnings.push(format!("routing.context[{ctx_idx}].udpPolicy"));
                     tcp_target
                 } else {
+                    // The virtual tag is the provider's: the position locates it.
                     return Err(SanitizeError::Unrepresentable {
-                        path: format!("routing.context[{vtag}]"),
+                        path: format!("routing.context[{ctx_idx}]"),
                         reason: "ambiguous TCP and UDP targets",
                     });
                 }
