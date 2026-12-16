@@ -12,8 +12,10 @@ import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useEffect, useRef, useState } from "react";
 import {
+  BesideSheet,
   Btn,
   confirm,
+  EmojiLead,
   EngineTag,
   Field,
   Icon,
@@ -160,7 +162,7 @@ export function ProxyGroupsManager({
           aria-label={t("proxyGroups.list.open", { name: group.name })}
         >
           <span className="lr-title" dir="auto">
-            {group.name}
+            <EmojiLead text={group.name} />
           </span>
           <span className="lr-sub">
             {t(group.mode === "manual" ? "proxyGroups.mode.manual" : "proxyGroups.mode.auto")}
@@ -225,33 +227,39 @@ export function ProxyGroupsManager({
         </div>
       )}
       {detailId && (
-        <ProxyGroupDetailSheet
-          groupId={detailId}
-          onClose={() => setDetailId(null)}
-          onEdit={(id) => setEditingId(id)}
-          onClone={(group) => setCloneGroup(group)}
-          onDeleted={() => setDetailId(null)}
-        />
+        <BesideSheet>
+          <ProxyGroupDetailSheet
+            groupId={detailId}
+            onClose={() => setDetailId(null)}
+            onEdit={(id) => setEditingId(id)}
+            onClone={(group) => setCloneGroup(group)}
+            onDeleted={() => setDetailId(null)}
+          />
+        </BesideSheet>
       )}
       {(creating || editingId) && (
-        <ProxyGroupEditorSheet
-          groupId={editingId}
-          onClose={() => {
-            setCreating(false);
-            setEditingId(null);
-          }}
-          onCloneAsEditable={(group) => setCloneGroup(group)}
-        />
+        <BesideSheet>
+          <ProxyGroupEditorSheet
+            groupId={editingId}
+            onClose={() => {
+              setCreating(false);
+              setEditingId(null);
+            }}
+            onCloneAsEditable={(group) => setCloneGroup(group)}
+          />
+        </BesideSheet>
       )}
       {cloneGroup && (
-        <CloneProxyGroupSheet
-          group={cloneGroup}
-          onClose={() => setCloneGroup(null)}
-          onCloned={() => {
-            setCloneGroup(null);
-            setEditingId(null);
-          }}
-        />
+        <BesideSheet>
+          <CloneProxyGroupSheet
+            group={cloneGroup}
+            onClose={() => setCloneGroup(null)}
+            onCloned={() => {
+              setCloneGroup(null);
+              setEditingId(null);
+            }}
+          />
+        </BesideSheet>
       )}
     </>
   );

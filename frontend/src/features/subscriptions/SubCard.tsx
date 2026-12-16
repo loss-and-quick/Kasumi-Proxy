@@ -1,4 +1,4 @@
-import { Btn, Card, Icon, IconBtn, Sheet, Switch } from "../../components";
+import { Btn, Card, EmojiLead, Icon, IconBtn, Sheet, Switch } from "../../components";
 import type { SubWarning } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import type { Subscription } from "../../lib/bridge";
@@ -133,7 +133,9 @@ export function SubCard({
         onClick={onOpenGroup}
       >
         <Icon name="folder" style={{ fontSize: 15 }} />
-        <span className="truncate">{groupName}</span>
+        <span className="truncate">
+          <EmojiLead text={groupName} />
+        </span>
       </button>
 
       {provider && (provider.traffic || links) && (

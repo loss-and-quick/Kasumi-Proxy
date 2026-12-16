@@ -81,7 +81,7 @@ export function ProfilesList({
             >
               {group.name}
             </SectionLabel>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="profile-rows">
               {byGroup[group.id].map((profile) => {
                 const isTarget = profile.meta.id === targetId;
                 const isHighlighted = profile.meta.id === highlightId;
