@@ -5,7 +5,7 @@
 // ============================================================
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Btn, Card, confirm, Icon } from "../../components";
+import { Btn, confirm, EmptyState, Icon } from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { bridge } from "../../lib/bridge-provider";
@@ -361,9 +361,7 @@ export default function Profiles({
         onManageGroups={() => setManageGroupsOpen(true)}
         proxyGroupsActive={proxyGroupsActive}
         onSelectProxyGroups={() => setSection("proxyGroups")}
-        sectionDisabled={
-          pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen
-        }
+        sectionDisabled={pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen}
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}
@@ -410,27 +408,16 @@ export default function Profiles({
           empty={
             // First run: "no matching profiles" would read as a failed search.
             profiles.length === 0 ? (
-              <Card
-                className="flat"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "28px 16px",
-                  textAlign: "center",
-                  marginTop: 4,
-                }}
-              >
-                <Icon name="dns" style={{ fontSize: 32, color: "var(--on-surface-variant)" }} />
-                <div style={{ fontSize: 15, fontWeight: 600 }}>{t("profiles.emptyTitle")}</div>
-                <div style={{ fontSize: 13, color: "var(--on-surface-variant)", maxWidth: 300 }}>
-                  {t("profiles.emptyBody")}
-                </div>
-                <Btn variant="filled" icon="add" onClick={() => setAddOpen(true)}>
-                  {t("add.submit")}
-                </Btn>
-              </Card>
+              <EmptyState
+                icon="dns"
+                title={t("profiles.emptyTitle")}
+                body={t("profiles.emptyBody")}
+                action={
+                  <Btn variant="filled" icon="add" onClick={() => setAddOpen(true)}>
+                    {t("add.submit")}
+                  </Btn>
+                }
+              />
             ) : undefined
           }
           onToggleSelected={toggleSelected}

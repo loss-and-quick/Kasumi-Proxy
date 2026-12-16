@@ -345,6 +345,9 @@ interface Store extends AppState {
   // (tcp-ping · real-ping · speed-test) — see the `TestKind` enum shared with Rust.
   testProfile: (id: string, kind: TestKind) => Promise<void>;
   testAll: (kind: TestKind, groupId?: string) => Promise<void>;
+  /** The same diagnostics over an explicit set of profiles (proxy-group
+   *  members, a bulk selection): ids are deduplicated. */
+  testProfiles: (ids: string[], kind: TestKind) => Promise<void>;
   // Re-check the running connection now and refresh the active profile's ping.
   probeActive: () => Promise<void>;
   removeUnreachable: (groupId?: string) => Promise<void>;
@@ -1340,20 +1343,19 @@ export const useAppStore = create<Store>((set, get) => {
       }
     },
 
-    // The same diagnostic across a group (or all). Batch concurrency + port
-    // allocation live inside the bridge (so the on-demand test cores never collide
-    // on a SOCKS port — see ws-bridge realPingAll); each result streams back via the
-    // callback the moment it resolves, so we update that one profile and clear its
-    // spinner progressively instead of waiting for the whole run.
-    async testAll(kind, groupId) {
+    // The same diagnostic across an explicit set of profiles (proxy-group
+    // members, a bulk selection). Batch concurrency + port allocation live
+    // inside the bridge (so the on-demand test cores never collide on a SOCKS
+    // port — see ws-bridge realPingAll); each result streams back via the
+    // callback the moment it resolves, so we update that one profile and clear
+    // its spinner progressively instead of waiting for the whole run.
+    async testProfiles(ids, kind) {
       const speed = kind === "speed";
       if ((speed ? get().speedTesting : get().pinging).size) return;
-      const ids = get()
-        .profiles.filter((p) => !groupId || groupId === "all" || p.meta.groupId === groupId)
-        .map((p) => p.meta.id);
-      if (!ids.length) return;
+      const unique = [...new Set(ids)];
+      if (!unique.length) return;
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
-      set(speed ? { speedTesting: new Set(ids) } : { pinging: new Set(ids) });
+      set(speed ? { speedTesting: new Set(unique) } : { pinging: new Set(unique) });
       const apply = (id: string, value: number) =>
         set((s) => ({
           testResults: withTest(
@@ -1366,9 +1368,9 @@ export const useAppStore = create<Store>((set, get) => {
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
         }));
       try {
-        if (kind === "tcpPing") await bridge.pingAll(ids, apply);
-        else if (kind === "realPing") await bridge.realPingAll(ids, apply);
-        else await bridge.speedTestAll(ids, apply);
+        if (kind === "tcpPing") await bridge.pingAll(unique, apply);
+        else if (kind === "realPing") await bridge.realPingAll(unique, apply);
+        else await bridge.speedTestAll(unique, apply);
       } finally {
         set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
       }
@@ -1376,9 +1378,17 @@ export const useAppStore = create<Store>((set, get) => {
       pushActivity(
         "speed",
         translateCurrent(speed ? "activity.speedTestComplete" : "activity.pingComplete", {
-          count: ids.length,
+          count: unique.length,
         }),
       );
+    },
+
+    // A whole ordinary group (or all profiles).
+    async testAll(kind, groupId) {
+      const ids = get()
+        .profiles.filter((p) => !groupId || groupId === "all" || p.meta.groupId === groupId)
+        .map((p) => p.meta.id);
+      await get().testProfiles(ids, kind);
     },
 
     async removeUnreachable(groupId?: string) {

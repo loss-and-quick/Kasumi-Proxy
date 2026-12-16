@@ -14,12 +14,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   BesideSheet,
   Btn,
-  confirm,
   EmojiLead,
+  EmptyState,
   EngineTag,
   Field,
   Icon,
-  IconBtn,
+  ListRow,
+  RowActions,
   SectionLabel,
   Sheet,
   Sortable,
@@ -30,13 +31,10 @@ import { useFormatters, useT } from "../../i18n";
 import type { ProxyGroup } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
 import { useAppStore } from "../../store/useAppStore";
+import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import {
-  displayMembers,
-  isSubscriptionSourced,
-  proxyGroupReferences,
-  runtimeMismatch,
-} from "./labels";
+import { displayMembers, isSubscriptionSourced, runtimeMismatch } from "./labels";
+import { ProxyGroupActionsSheet } from "./ProxyGroupActionsSheet";
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
@@ -68,13 +66,13 @@ export function ProxyGroupsManager({
   const t = useT();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeTarget = useAppStore((s) => s.activeTarget);
-  const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const reorderProxyGroups = useAppStore((s) => s.reorderProxyGroups);
   const snapshot = useAppStateSnapshot();
   const sensors = useSortableSensors();
 
   const [detailId, setDetailId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [actionsGroupId, setActionsGroupId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [cloneGroup, setCloneGroup] = useState<ProxyGroup | null>(null);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -89,10 +87,19 @@ export function ProxyGroupsManager({
     if (editingId != null && !groups.some((g) => g.id === editingId)) {
       setEditingId(null);
     }
-  }, [detailId, editingId, groups]);
+    if (actionsGroupId != null && !groups.some((g) => g.id === actionsGroupId)) {
+      setActionsGroupId(null);
+    }
+  }, [detailId, editingId, actionsGroupId, groups]);
   useEffect(() => {
-    onSheetOpenChange?.(detailId != null || editingId != null || creating || cloneGroup != null);
-  }, [detailId, editingId, creating, cloneGroup, onSheetOpenChange]);
+    onSheetOpenChange?.(
+      detailId != null ||
+        editingId != null ||
+        actionsGroupId != null ||
+        creating ||
+        cloneGroup != null,
+    );
+  }, [detailId, editingId, actionsGroupId, creating, cloneGroup, onSheetOpenChange]);
 
   // Broken references (a deleted folder source, a missing member profile)
   // are the domain's to word; the list shows them verbatim rather than
@@ -122,6 +129,10 @@ export function ProxyGroupsManager({
     }
   }, [createSignal, onCreateConsumed]);
 
+  const actionsGroup = actionsGroupId
+    ? (groups.find((g) => g.id === actionsGroupId) ?? null)
+    : null;
+
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
     const from = groups.findIndex((g) => g.id === active.id);
@@ -134,37 +145,14 @@ export function ProxyGroupsManager({
     const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === group.id;
     const providerOwned = group.origin.kind === "subscription";
     return (
-      <div
-        className={`list-row${bindings?.isDragging ? " dragging" : ""}`}
-        ref={bindings?.setNodeRef}
-        style={bindings?.style}
-      >
-        {bindings ? (
-          <span
-            className="lr-drag"
-            title={t("proxyGroups.list.reorder")}
-            {...bindings.attributes}
-            {...bindings.listeners}
-          >
-            <Icon name="drag_indicator" />
-          </span>
-        ) : (
-          <span className="lr-drag" aria-hidden="true" />
-        )}
-        <div className="lr-icon">
-          <Icon name="hub" />
-        </div>
-        <button
-          type="button"
-          className="btn-reset lr-main"
-          style={{ textAlign: "left" }}
-          onClick={() => setDetailId(group.id)}
-          aria-label={t("proxyGroups.list.open", { name: group.name })}
-        >
-          <span className="lr-title" dir="auto">
-            <EmojiLead text={group.name} />
-          </span>
-          <span className="lr-sub">
+      <ListRow
+        drag={bindings ? { bindings, label: t("proxyGroups.list.reorder") } : undefined}
+        icon="hub"
+        onClick={() => setDetailId(group.id)}
+        ariaLabel={t("proxyGroups.list.open", { name: group.name })}
+        title={<EmojiLead text={group.name} />}
+        sub={
+          <>
             {t(group.mode === "manual" ? "proxyGroups.mode.manual" : "proxyGroups.mode.auto")}
             {" · "}
             {t(
@@ -177,36 +165,40 @@ export function ProxyGroupsManager({
             {group.membership.kind === "explicit" &&
               ` · ${t("proxyGroups.list.members", { count: group.members.length })}`}
             {providerOwned && ` · ${t("proxyGroups.origin.provider")}`}
-          </span>
-        </button>
-        <EngineTag engine={group.engine} />
-        {isActive ? (
-          <span
-            className="lr-lock"
-            role="img"
-            title={t("proxyGroups.list.active")}
-            aria-label={t("proxyGroups.list.active")}
-          >
-            <Icon name="check_circle" />
-          </span>
-        ) : (
-          <IconBtn
-            name="play_arrow"
-            sm
-            title={t("proxyGroups.list.use")}
-            aria-label={t("proxyGroups.list.use")}
-            onClick={() => void setActiveTarget({ kind: "proxyGroup", id: group.id })}
-          />
-        )}
-      </div>
+          </>
+        }
+        right={
+          <>
+            <EngineTag engine={group.engine} />
+            {isActive && (
+              <span
+                className="lr-lock"
+                role="img"
+                title={t("proxyGroups.list.active")}
+                aria-label={t("proxyGroups.list.active")}
+              >
+                <Icon name="check_circle" />
+              </span>
+            )}
+            <RowActions
+              onEdit={() => setEditingId(group.id)}
+              onMore={() => setActionsGroupId(group.id)}
+              editLabel={t("profiles.row.edit")}
+              moreLabel={t("profiles.row.more")}
+            />
+          </>
+        }
+      />
     );
   };
 
   return (
     <>
-      <div className="hint" style={{ marginBottom: 10 }}>
-        {t("proxyGroups.list.hint")}
-      </div>
+      {groups.length > 0 && (
+        <div className="hint" style={{ marginBottom: 10 }}>
+          {t("proxyGroups.list.hint")}
+        </div>
+      )}
       {validationErrors.map((err) => (
         <div key={err} className="hint warn" style={{ marginBottom: 6 }}>
           <Icon name="warning" /> {err}
@@ -222,9 +214,11 @@ export function ProxyGroupsManager({
         </SortableContext>
       </DndContext>
       {groups.length === 0 && (
-        <div className="hint" style={{ margin: "10px 0" }}>
-          {t("proxyGroups.list.empty")}
-        </div>
+        <EmptyState
+          icon="hub"
+          title={t("proxyGroups.list.empty")}
+          body={t("proxyGroups.list.emptyBody")}
+        />
       )}
       {detailId && (
         <BesideSheet>
@@ -261,6 +255,24 @@ export function ProxyGroupsManager({
           />
         </BesideSheet>
       )}
+      {actionsGroup && (
+        <ProxyGroupActionsSheet
+          group={actionsGroup}
+          onClose={() => setActionsGroupId(null)}
+          onEdit={(group) => {
+            setActionsGroupId(null);
+            setEditingId(group.id);
+          }}
+          onClone={(group) => {
+            setActionsGroupId(null);
+            setCloneGroup(group);
+          }}
+          onDeleted={() => {
+            setActionsGroupId(null);
+            setDetailId(null);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -282,11 +294,8 @@ function ProxyGroupDetailSheet({
   const { formatList } = useFormatters();
   const group = useAppStore((s) => (s.proxyGroups ?? []).find((g) => g.id === groupId));
   const activeTarget = useAppStore((s) => s.activeTarget);
-  const routes = useAppStore((s) => s.routes);
-  const ruleBlocks = useAppStore((s) => s.ruleBlocks);
   const runtime = useAppStore((s) => s.service.proxyGroups?.find((g) => g.groupId === groupId));
   const setActiveTarget = useAppStore((s) => s.setActiveTarget);
-  const removeProxyGroup = useAppStore((s) => s.removeProxyGroup);
   const switchProxyGroupMember = useAppStore((s) => s.switchProxyGroupMember);
   const snapshot = useAppStateSnapshot();
 
@@ -318,32 +327,7 @@ function ProxyGroupDetailSheet({
   };
 
   const askDelete = async () => {
-    const refs = proxyGroupReferences(groupId, activeTarget, routes, ruleBlocks);
-    const lines: string[] = [];
-    if (refs.isActiveTarget) lines.push(t("proxyGroups.detail.refActive"));
-    for (const name of refs.routeFinalNames)
-      lines.push(t("proxyGroups.detail.refRouteFinal", { name }));
-    for (const ref of refs.ruleRefs)
-      lines.push(t("proxyGroups.detail.refRule", { block: ref.blockName, rule: ref.ruleRemarks }));
-    const ok = await confirm({
-      title: t("proxyGroups.detail.deleteTitle", { name: group.name }),
-      body: (
-        <>
-          <div>{t("proxyGroups.detail.deleteBody")}</div>
-          {lines.length > 0 && (
-            <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
-              {lines.map((line) => (
-                <li key={line}>{line}</li>
-              ))}
-            </ul>
-          )}
-        </>
-      ),
-      confirmLabel: t("proxyGroups.detail.delete"),
-    });
-    if (!ok) return;
-    await removeProxyGroup(groupId);
-    onDeleted();
+    if (await confirmDeleteProxyGroup(group, t)) onDeleted();
   };
 
   return (

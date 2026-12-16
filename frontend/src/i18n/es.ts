@@ -693,6 +693,21 @@ const es = {
   "proxyGroups.list.active": "Destino activo",
   "proxyGroups.list.use": "Usar como destino activo",
   "proxyGroups.list.empty": "Aún no hay grupos proxy.",
+  "proxyGroups.list.emptyBody":
+    "Usa + para crear uno o importa una suscripción que los proporcione.",
+  "proxyGroups.ping.title": "Probar miembros",
+  "proxyGroups.ping.action": "Hacer ping a los miembros",
+  "proxyGroups.ping.resolving": "Resolviendo miembros…",
+  "proxyGroups.ping.resolveFailed": "No se pudieron resolver los miembros: {error}",
+  "proxyGroups.ping.noMembers": "No hay miembros disponibles que probar",
+  "proxyGroups.ping.members": plural("count", {
+    one: "# miembro que probar",
+    other: "# miembros que probar",
+  }),
+  "proxyGroups.ping.skipped": plural("count", {
+    one: "# miembro no disponible omitido",
+    other: "# miembros no disponibles omitidos",
+  }),
   "proxyGroups.list.newGroup": "Nuevo grupo proxy",
   "proxyGroups.origin.provider": "De la suscripción",
   "proxyGroups.origin.user": "Tuyo",

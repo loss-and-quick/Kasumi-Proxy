@@ -4251,4 +4251,50 @@ describe("proxy groups", () => {
 
     expect(bridge.stop).toHaveBeenCalledTimes(1);
   });
+
+  it("testProfiles pings each unique member id once, never the remembered ordinary group", async () => {
+    const inGroup = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const elsewhere = makeVless({
+      meta: { id: "p2", groupId: "g-other" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [inGroup, elsewhere],
+      groups: [{ id: "g-main", name: "Main" }],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {},
+      toasts: [],
+    });
+    const pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+      for (const id of ids) apply?.(id, 12);
+      return {};
+    });
+    bridge.pingAll = pingAll;
+
+    await useAppStore.getState().testProfiles(["p2", "p2", "p1"], "tcpPing");
+
+    expect(pingAll).toHaveBeenCalledTimes(1);
+    expect(pingAll.mock.calls[0]?.[0]).toEqual(["p2", "p1"]);
+  });
+
+  it("testAll still pings only the profiles of the chosen ordinary group", async () => {
+    const inGroup = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const elsewhere = makeVless({
+      meta: { id: "p2", groupId: "g-other" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [inGroup, elsewhere],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      toasts: [],
+    });
+    const pingAll = vi.fn(async (_ids: string[]) => ({}));
+    bridge.pingAll = pingAll;
+
+    await useAppStore.getState().testAll("tcpPing", "g-main");
+
+    expect(pingAll.mock.calls[0]?.[0]).toEqual(["p1"]);
+  });
 });

@@ -1,5 +1,15 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import { Card, EmojiLead, EngineTag, Icon, Ping, ProtoTag, Speed, Spinner } from "../../components";
+import {
+  Card,
+  EmojiLead,
+  EngineTag,
+  Icon,
+  Ping,
+  ProtoTag,
+  RowActions,
+  Speed,
+  Spinner,
+} from "../../components";
 import type { Profile, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { coreConflictText } from "../../lib/core-conflict";
@@ -210,37 +220,12 @@ export function ProfileRow({
         </div>
       </div>
       {!bulkMode && (
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            borderLeft: "1px solid oklch(1 0 0 / 0.05)",
-          }}
-        >
-          <button
-            type="button"
-            className="icon-btn sm"
-            style={{ borderRadius: 0, flex: 1, width: 44 }}
-            onClick={onEdit}
-            title={t("profiles.row.edit")}
-          >
-            <Icon name="edit" style={{ fontSize: 19 }} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn sm"
-            style={{
-              borderRadius: 0,
-              flex: 1,
-              width: 44,
-              borderTop: "1px solid oklch(1 0 0 / 0.05)",
-            }}
-            onClick={onMore}
-            title={t("profiles.row.more")}
-          >
-            <Icon name="more_vert" style={{ fontSize: 19 }} />
-          </button>
-        </div>
+        <RowActions
+          onEdit={onEdit}
+          onMore={onMore}
+          editLabel={t("profiles.row.edit")}
+          moreLabel={t("profiles.row.more")}
+        />
       )}
     </Card>
   );
