@@ -17,7 +17,9 @@ use crate::profile::{Custom, CustomOrigin, Profile};
 use crate::share::{meta as share_meta, parse_share_link, parse_share_links};
 use crate::singbox_import::{SingboxImport, import_singbox};
 use crate::sub_changes::host_of;
-pub use crate::sub_meta_types::{ContentHint, PayloadKind, SubErrorKind, SubWarning};
+pub use crate::sub_meta_types::{
+    ContentHint, PayloadKind, RejectedConfig, SubErrorKind, SubWarning,
+};
 
 /// Merge state a subscription carries between fetches. Persisted by the backend in
 /// `sub-meta.json`, never in `AppState`: it is the raw provider map.
@@ -308,6 +310,52 @@ const CONFIG_NAME_MAX: usize = 128;
 const MAX_OMITTED_PATHS: usize = 20;
 /// Maximum length of an omitted path string.
 const MAX_OMITTED_PATH_LEN: usize = 128;
+/// Maximum skipped configs named in a `RejectedConfigs` warning.
+const MAX_REJECTED_DETAILS: usize = 20;
+/// Maximum length of a skipped config's refusal reason.
+const MAX_REJECTED_REASON_LEN: usize = 200;
+
+/// The name a provider config carries for diagnostics: its `remarks`, else
+/// its position in the batch under the subscription title.
+fn config_display_name(config: &Value, title: &str, index: usize) -> String {
+    config
+        .get("remarks")
+        .and_then(Value::as_str)
+        .map(|r| {
+            single_line(&normalize_untrusted_text(r))
+                .chars()
+                .take(CONFIG_NAME_MAX)
+                .collect::<String>()
+        })
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| {
+            // Reserve room for the position suffix: truncating the whole
+            // string would strip "#1" and "#2" from a long title and give
+            // different configs the same name. Only the title is truncated.
+            let suffix = format!(" #{}", index + 1);
+            let budget = CONFIG_NAME_MAX.saturating_sub(suffix.chars().count());
+            let truncated: String = title.chars().take(budget).collect();
+            format!("{truncated}{suffix}")
+        })
+}
+
+fn rejected_reason(e: &SanitizeError) -> String {
+    // A few refusal paths interpolate provider-controlled values (a virtual
+    // inbound tag, an unknown cost field name). Keep only the characters a
+    // fixed path/reason needs so such a value cannot smuggle arbitrary text
+    // into the warning or the backend log.
+    e.to_string()
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | ':' | '_' | '#' | '[' | ']' | '-' | '\'' | '/' | '(' | ')'
+                )
+        })
+        .take(MAX_REJECTED_REASON_LEN)
+        .collect()
+}
 
 fn sanitize_omission_path(p: &str) -> String {
     let base = p.split_once(':').map(|(path, _)| path).unwrap_or(p).trim();
@@ -324,7 +372,8 @@ fn sanitize_omission_path(p: &str) -> String {
 }
 
 /// Each full Xray config, reduced by the sanitiser, as a provider Custom profile.
-/// Configs the sanitiser refuses are counted, not imported.
+/// A `Forbidden` refusal (trust boundary) aborts the whole update; any other
+/// refusal skips just that config, named in the `RejectedConfigs` warning.
 fn xray_configs(
     input: &IngestInput,
     meta: &MetaMap,
@@ -341,6 +390,7 @@ fn xray_configs(
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| host_of(input.url));
     let mut rejected = 0u32;
+    let mut rejected_details = Vec::new();
     let mut omitted_count: u32 = 0;
     let mut omitted_paths = Vec::new();
     let mut profiles = Vec::new();
@@ -348,13 +398,19 @@ fn xray_configs(
     for (i, config) in configs.iter().enumerate() {
         let s = match sanitize_provider_xray(config) {
             Ok(s) => s,
-            Err(SanitizeError::Incompatible { path, reason }) => {
+            Err(SanitizeError::Forbidden { path, reason }) => {
                 return Err(IngestError::IncompatibleProviderConfig {
                     detail: format!("{path}: {reason}"),
                 });
             }
-            Err(_) => {
+            Err(e) => {
                 rejected += 1;
+                if rejected_details.len() < MAX_REJECTED_DETAILS {
+                    rejected_details.push(RejectedConfig {
+                        name: config_display_name(config, &title, i),
+                        reason: rejected_reason(&e),
+                    });
+                }
                 continue;
             }
         };
@@ -369,17 +425,7 @@ fn xray_configs(
             }
         }
 
-        let remarks = s
-            .remarks
-            .as_deref()
-            .map(|r| {
-                single_line(&normalize_untrusted_text(r))
-                    .chars()
-                    .take(CONFIG_NAME_MAX)
-                    .collect::<String>()
-            })
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| format!("{title} #{}", i + 1));
+        let remarks = config_display_name(config, &title, i);
 
         let raw = s.into_provider_json();
         profiles.push(Profile::Custom(Custom {
@@ -396,7 +442,10 @@ fn xray_configs(
         });
     }
     if rejected > 0 {
-        warnings.push(SubWarning::RejectedConfigs { count: rejected });
+        warnings.push(SubWarning::RejectedConfigs {
+            count: rejected,
+            details: rejected_details,
+        });
     }
     if profiles.is_empty() {
         return Err(IngestError::NoProfiles);
@@ -1035,7 +1084,13 @@ pub(crate) mod tests {
                     count: 3,
                     paths: vec!["log".into(), "inbounds".into(), "routing.rules[0]".into()],
                 },
-                SubWarning::RejectedConfigs { count: 1 },
+                SubWarning::RejectedConfigs {
+                    count: 1,
+                    details: vec![RejectedConfig {
+                        name: "Sub #2".into(),
+                        reason: "no proxy outbound".into(),
+                    }],
+                },
             ]
         );
 
@@ -1098,7 +1153,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn incompatible_provider_config_aborts_entire_batch() {
+    fn forbidden_provider_config_aborts_entire_batch() {
         let mut incompatible = xray_config(Some("Bad"), "b.example");
         incompatible["outbounds"][0]["streamSettings"] = serde_json::json!({
             "security": "tls",
@@ -1114,6 +1169,109 @@ pub(crate) mod tests {
             }
             other => panic!("expected IncompatibleProviderConfig, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn field_alias_provider_config_aborts_entire_batch() {
+        // A case-folded field name reads differently to Xray (Go binds keys
+        // case-insensitively) than to this validator, so it stays fatal.
+        let mut alias = xray_config(Some("Alias"), "b.example");
+        let tag = alias["outbounds"][0]["tag"].take();
+        alias["outbounds"][0]["Tag"] = tag;
+        let body = serde_json::json!([xray_config(Some("Good"), "a.example"), alias]).to_string();
+
+        let err = ingest(&allowed(body.as_bytes())).unwrap_err();
+        match err {
+            IngestError::IncompatibleProviderConfig { detail } => {
+                assert!(detail.contains("non-canonical"), "{detail}");
+            }
+            other => panic!("expected IncompatibleProviderConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unrepresentable_config_is_skipped_by_name_without_aborting_batch() {
+        // A balancer whose selector matches nothing and has no fallback to
+        // land on is a dead config, not a hostile one: the rest of the batch
+        // still refreshes, and the warning names the skipped config.
+        let dead = serde_json::json!({
+            "remarks": "Dead Balancer",
+            "outbounds": [
+                { "tag": "proxy", "protocol": "trojan", "settings": { "servers": [{ "address": "g.example", "port": 443, "password": "pw" }] } },
+                { "tag": "direct", "protocol": "freedom" }
+            ],
+            "routing": {
+                "balancers": [{ "tag": "lb", "selector": ["missing-"] }],
+                "rules": [{ "network": "tcp,udp", "balancerTag": "lb" }]
+            }
+        });
+        let body = serde_json::json!([xray_config(Some("Good"), "a.example"), dead]).to_string();
+
+        let ing = ingest(&allowed(body.as_bytes())).unwrap();
+        assert_eq!(ing.profiles.len(), 1);
+        assert_eq!(ing.profiles[0].meta().remarks, "Good");
+        assert!(
+            ing.warnings.iter().any(|w| matches!(
+                w,
+                SubWarning::RejectedConfigs { count: 1, details }
+                if details.len() == 1
+                    && details[0].name == "Dead Balancer"
+                    && details[0].reason.contains("balancer selector matches no outbounds")
+            )),
+            "expected named RejectedConfigs warning: {:?}",
+            ing.warnings
+        );
+    }
+
+    #[test]
+    fn rejected_config_details_cap_fallback_title_and_strip_control_chars() {
+        let long_title = "T".repeat(CONFIG_NAME_MAX + 40);
+        let bad_cost_key = serde_json::json!({
+            "outbounds": [
+                { "tag": "node-1", "protocol": "trojan", "settings": { "servers": [{ "address": "g.example", "port": 443, "password": "pw" }] } }
+            ],
+            "routing": {
+                "balancers": [{
+                    "tag": "lb",
+                    "selector": ["node-"],
+                    "strategy": {
+                        "type": "leastLoad",
+                        "settings": { "costs": [{ "match": "node", "value": 1, "bad\n\u{202e}key": 1 }] }
+                    }
+                }],
+                "rules": [{ "network": "tcp,udp", "balancerTag": "lb" }]
+            },
+            "observatory": {
+                "subjectSelector": ["node-"],
+                "probeURL": "https://example.org/generate_204",
+                "probeInterval": "10s"
+            }
+        });
+        let body =
+            serde_json::json!([xray_config(Some("Good"), "a.example"), bad_cost_key]).to_string();
+        let ing = ingest(&IngestInput {
+            title: &long_title,
+            ..allowed(body.as_bytes())
+        })
+        .unwrap();
+        let detail = ing
+            .warnings
+            .iter()
+            .find_map(|w| match w {
+                SubWarning::RejectedConfigs { details, .. } => details.first(),
+                _ => None,
+            })
+            .expect("RejectedConfigs detail");
+        assert_eq!(detail.name.chars().count(), CONFIG_NAME_MAX);
+        // The position suffix survives truncation: the second config is
+        // still distinguishable from the first by its name.
+        assert!(
+            detail.name.ends_with(" #2"),
+            "position suffix kept: {}",
+            detail.name
+        );
+        assert!(!detail.reason.contains('\n'));
+        assert!(!detail.reason.contains('\u{202e}'));
     }
 
     #[test]
@@ -1141,10 +1299,14 @@ pub(crate) mod tests {
         assert_eq!(ing.profiles.len(), 1);
         assert_eq!(ing.profiles[0].meta().remarks, "Normal Proxy");
         assert!(
-            ing.warnings
-                .iter()
-                .any(|w| matches!(w, SubWarning::RejectedConfigs { count: 1 })),
-            "expected RejectedConfigs warning: {:?}",
+            ing.warnings.iter().any(|w| matches!(
+                w,
+                SubWarning::RejectedConfigs { count: 1, details }
+                if details.len() == 1
+                    && details[0].name == "Split Routing Gaming"
+                    && details[0].reason.contains("default route is not a proxy")
+            )),
+            "expected named RejectedConfigs warning: {:?}",
             ing.warnings
         );
 

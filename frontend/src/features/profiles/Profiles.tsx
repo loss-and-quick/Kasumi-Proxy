@@ -361,9 +361,7 @@ export default function Profiles({
         onManageGroups={() => setManageGroupsOpen(true)}
         proxyGroupsActive={proxyGroupsActive}
         onSelectProxyGroups={() => setSection("proxyGroups")}
-        sectionDisabled={
-          pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen
-        }
+        sectionDisabled={pingSheetOpen || addOpen || manageGroupsOpen || proxyGroupSheetOpen}
         groupFilter={groupFilter}
         setGroupFilter={setGroupFilter}
         groups={groups}

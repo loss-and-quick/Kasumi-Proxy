@@ -12,10 +12,10 @@ import {
   membersForSave,
   memberUnavailableReason,
   memberUnavailableReasons,
-  unavailableReasonText,
   proxyGroupIdFromTag,
   proxyGroupReferences,
   runtimeMismatch,
+  unavailableReasonText,
 } from "../labels";
 
 const member = (key: string, profileId: string | null, withdrawn = false) => ({
@@ -358,33 +358,33 @@ describe("isSubscriptionSourced", () => {
   });
 });
 
-  it("localizes structured unavailable reasons instead of resolver English", () => {
-    const t = (key: string, args?: Record<string, string | number>) =>
-      args ? `${key}:${Object.values(args).join("|")}` : key;
-    const name = (id: string) => (id === "p1" ? "Alpha" : id);
-    expect(
-      unavailableReasonText(
-        {
-          profileId: "p1",
-          reason: "profile \"p1\" runs only on Xray, not on SingBox",
-          structured: { kind: "wrongEngine", profile_id: "p1", locked: "xray", engine: "sing-box" },
-        },
-        t,
-        name,
-      ),
-    ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|sing-box");
-    expect(
-      unavailableReasonText(
-        { profileId: "p2", reason: "english fallback", structured: { kind: "custom", profile_id: "p2" } },
-        t,
-        name,
-      ),
-    ).toBe("profilePicker.unavailable.custom");
-    expect(
-      unavailableReasonText(
-        { profileId: "p3", reason: "legacy english" },
-        t,
-        name,
-      ),
-    ).toBe("legacy english");
-  });
+it("localizes structured unavailable reasons instead of resolver English", () => {
+  const t = (key: string, args?: Record<string, string | number>) =>
+    args ? `${key}:${Object.values(args).join("|")}` : key;
+  const name = (id: string) => (id === "p1" ? "Alpha" : id);
+  expect(
+    unavailableReasonText(
+      {
+        profileId: "p1",
+        reason: 'profile "p1" runs only on Xray, not on SingBox',
+        structured: { kind: "wrongEngine", profile_id: "p1", locked: "xray", engine: "sing-box" },
+      },
+      t,
+      name,
+    ),
+  ).toBe("profilePicker.unavailable.wrongEngine:Alpha|xray|sing-box");
+  expect(
+    unavailableReasonText(
+      {
+        profileId: "p2",
+        reason: "english fallback",
+        structured: { kind: "custom", profile_id: "p2" },
+      },
+      t,
+      name,
+    ),
+  ).toBe("profilePicker.unavailable.custom");
+  expect(unavailableReasonText({ profileId: "p3", reason: "legacy english" }, t, name)).toBe(
+    "legacy english",
+  );
+});

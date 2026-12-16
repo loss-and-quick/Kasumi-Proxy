@@ -336,6 +336,13 @@ export const AppInfoSchema = z.union([AppInfo_DeserializeSchema, AppInfo_Seriali
 export type AppInfo = z.infer<typeof AppInfoSchema>;
 
 
+export const RejectedConfigSchema = z.object({
+	name: z.string(),
+	reason: z.string(),
+});
+export type RejectedConfig = z.infer<typeof RejectedConfigSchema>;
+
+
 export const SubWarningSchema = z.union([z.object({
 	kind: z.literal("invalidFragment"),
 }), z.object({
@@ -350,6 +357,7 @@ export const SubWarningSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("rejectedConfigs"),
 	count: z.number(),
+	details: z.array(RejectedConfigSchema).optional(),
 }), z.object({
 	kind: z.literal("skippedLines"),
 	count: z.number(),

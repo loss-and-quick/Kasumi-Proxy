@@ -104,6 +104,14 @@ impl SanitizedXray {
 }
 
 /// Why a provider config can't be used at all.
+///
+/// The variant decides the blast radius at ingest: a `Forbidden` config
+/// refuses the whole subscription update, because it reaches for the host or
+/// the core's trust boundary (local certificate/key files, field aliases that
+/// would hide a graph edge from this validator while Xray reads them
+/// case-insensitively, a `webhook` rule field). Every other refusal says only
+/// that this one config cannot be represented as a Kasumi exit fragment, so
+/// ingest skips it by name and keeps the rest of the batch fresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SanitizeError {
     NotObject,
@@ -111,7 +119,8 @@ pub enum SanitizeError {
     NoProxyOutbound,
     NoProxyEntry,
     TooLarge,
-    Incompatible { path: String, reason: &'static str },
+    Forbidden { path: String, reason: &'static str },
+    Unrepresentable { path: String, reason: &'static str },
 }
 
 impl fmt::Display for SanitizeError {
@@ -124,7 +133,8 @@ impl fmt::Display for SanitizeError {
                 f.write_str("the profile's default route is not a proxy")
             }
             SanitizeError::TooLarge => f.write_str("too large"),
-            SanitizeError::Incompatible { path, reason } => write!(f, "{path}: {reason}"),
+            SanitizeError::Forbidden { path, reason }
+            | SanitizeError::Unrepresentable { path, reason } => write!(f, "{path}: {reason}"),
         }
     }
 }
@@ -225,12 +235,137 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
     tags
 }
 
+/// Go binds `proxySettings` keys case-insensitively, so an alias would dial like
+/// the canonical field while staying invisible to graph extraction. The
+/// diagnostic names the canonical field the alias folds to, never the alias.
+fn check_proxy_settings_aliases(obj: &Map<String, Value>, path: &str) -> Result<(), SanitizeError> {
+    let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let known = ["tag", "transportLayer"];
+    for key in keys.keys() {
+        if let Some(canon) = known.iter().find(|c| eq_ignore_simple_case(c, key))
+            && !known.contains(&key.as_str())
+        {
+            return Err(SanitizeError::Forbidden {
+                path: format!("{path}.proxySettings.{canon}"),
+                reason: "non-canonical schema field alias",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The trust-boundary checks alone, over the whole document.
+///
+/// A `Forbidden` config refuses the subscription update, so it must win over
+/// any merely unrepresentable problem wherever it sits: validating in place
+/// would report the first error of the first outbound and let a later
+/// certificate path, field alias or `webhook` rule slip by as a skipped config.
+/// The detailed passes still repeat these checks for direct callers.
+fn scan_forbidden(top: &Map<String, Value>) -> Result<(), SanitizeError> {
+    if let Some(outbounds) = top.get("outbounds").and_then(Value::as_array) {
+        for (i, ob) in outbounds.iter().enumerate() {
+            let Some(obj) = ob.as_object() else {
+                continue;
+            };
+            let path = format!("outbounds[{i}]");
+            for k in obj.keys() {
+                if let Some(&canon) = OUTBOUND_KEYS.iter().find(|c| eq_ignore_simple_case(c, k))
+                    && k != canon
+                {
+                    return Err(SanitizeError::Forbidden {
+                        path: format!("{path}.{canon}"),
+                        reason: "non-canonical schema field alias",
+                    });
+                }
+            }
+            check_proxy_settings_aliases(obj, &path)?;
+            if let Some(stream) = obj.get("streamSettings") {
+                validate_stream_security(stream, &format!("{path}.streamSettings"))?;
+            }
+        }
+    }
+    if let Some(routing) = top.get("routing").and_then(Value::as_object) {
+        reject_non_canonical_keys(routing, &["rules", "balancers"], "routing")?;
+        if let Some(balancers) = routing.get("balancers").and_then(Value::as_array) {
+            for (i, b) in balancers.iter().enumerate() {
+                let Some(b_obj) = b.as_object() else {
+                    continue;
+                };
+                let b_path = format!("routing.balancers[{i}]");
+                reject_non_canonical_keys(b_obj, &BALANCER_KEYS, &b_path)?;
+                if let Some(strategy) = b_obj.get("strategy").and_then(Value::as_object) {
+                    reject_non_canonical_keys(
+                        strategy,
+                        &["type", "settings"],
+                        &format!("{b_path}.strategy"),
+                    )?;
+                    if let Some(settings) = strategy.get("settings").and_then(Value::as_object) {
+                        reject_non_canonical_keys(
+                            settings,
+                            &["costs"],
+                            &format!("{b_path}.strategy.settings"),
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(rules) = routing.get("rules").and_then(Value::as_array) {
+            for (i, rule) in rules.iter().enumerate() {
+                let Some(rule_obj) = rule.as_object() else {
+                    continue;
+                };
+                let rule_path = format!("routing.rules[{i}]");
+                for k in rule_obj.keys() {
+                    let is_exact = RULE_METADATA_KEYS.contains(&k.as_str())
+                        || XRAY_RULE_CONDITIONS.contains(&k.as_str())
+                        || UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str());
+                    if !is_exact
+                        && let Some(&canon) = RULE_METADATA_KEYS
+                            .iter()
+                            .chain(XRAY_RULE_CONDITIONS.iter())
+                            .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
+                            .find(|c| eq_ignore_simple_case(c, k))
+                    {
+                        return Err(SanitizeError::Forbidden {
+                            path: format!("{rule_path}.{canon}"),
+                            reason: "non-canonical schema field alias",
+                        });
+                    }
+                    if UNSUPPORTED_XRAY_RULE_KEYS.contains(&k.as_str()) {
+                        return Err(SanitizeError::Forbidden {
+                            path: format!("{rule_path}.{k}"),
+                            reason: "unsupported rule field",
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(obj) = top.get("observatory").and_then(Value::as_object) {
+        reject_non_canonical_keys(obj, &ALLOWED_OBSERVATORY_KEYS, "observatory")?;
+    }
+    if let Some(obj) = top.get("burstObservatory").and_then(Value::as_object) {
+        reject_non_canonical_keys(obj, &ALLOWED_BURST_OBSERVATORY_KEYS, "burstObservatory")?;
+        if let Some(pc) = obj.get("pingConfig").and_then(Value::as_object) {
+            reject_non_canonical_keys(
+                pc,
+                &ALLOWED_PING_CONFIG_KEYS,
+                "burstObservatory.pingConfig",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Keep only the allowlisted parts of a provider's Xray config.
 pub fn sanitize_provider_xray(v: &Value) -> Result<SanitizedXray, SanitizeError> {
     if exceeds(v, limits().max_body_bytes) {
         return Err(SanitizeError::TooLarge);
     }
     let top = v.as_object().ok_or(SanitizeError::NotObject)?;
+    scan_forbidden(top)?;
     let mut dropped: Vec<String> = top
         .keys()
         .filter(|k| {
@@ -455,7 +590,7 @@ fn reject_non_canonical_keys(
         if !canonical_keys.contains(&k.as_str())
             && let Some(&canon) = canonical_keys.iter().find(|c| eq_ignore_simple_case(c, k))
         {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Forbidden {
                 path: format!("{base_path}.{canon}"),
                 reason: "non-canonical schema field alias",
             });
@@ -519,7 +654,7 @@ fn sanitize_routing(
                         .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
                         .find(|c| eq_ignore_simple_case(c, k))
                 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{rule_path}.{canon}"),
                         reason: "non-canonical schema field alias",
                     });
@@ -676,7 +811,7 @@ fn sanitize_outbound(
     };
     let protocol = obj.get("protocol").and_then(Value::as_str).unwrap_or("");
     if !PROTOCOLS.contains(&protocol) {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{path}.protocol"),
             reason: "unsupported outbound protocol",
         });
@@ -686,28 +821,14 @@ fn sanitize_outbound(
         validate_stream_security(stream, &format!("{path}.streamSettings"))?;
     }
 
-    // Go's JSON decoder binds field names case-insensitively, so a `Tag` inside
-    // `proxySettings` dials like `tag` while staying invisible to graph
-    // extraction. Keep every alias out of the graph.
-    if let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) {
-        for key in keys.keys() {
-            let known = ["tag", "transportLayer"];
-            if known.iter().any(|c| eq_ignore_simple_case(c, key)) && !known.contains(&key.as_str())
-            {
-                return Err(SanitizeError::Incompatible {
-                    path: format!("{path}.proxySettings.{key}"),
-                    reason: "non-canonical schema field alias",
-                });
-            }
-        }
-    }
+    check_proxy_settings_aliases(obj, &path)?;
 
     let mut out = Map::new();
     for (k, val) in obj {
         let canonical = OUTBOUND_KEYS.iter().find(|c| eq_ignore_simple_case(c, k));
         if let Some(&canon) = canonical {
             if k != canon {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Forbidden {
                     path: format!("{path}.{canon}"),
                     reason: "non-canonical schema field alias",
                 });

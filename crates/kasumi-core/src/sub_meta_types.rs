@@ -59,6 +59,16 @@ pub enum NoticeColor {
     Default,
 }
 
+/// One provider config skipped at ingest: what it called itself and why the
+/// sanitiser refused it. `reason` is a display string built from fixed paths
+/// and reasons, never from credential-bearing config values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedConfig {
+    pub name: String,
+    pub reason: String,
+}
+
 /// Something skipped while ingesting; the rest of the body was used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -79,9 +89,12 @@ pub enum SubWarning {
     UsedFallback {
         host: String,
     },
-    /// Provider Xray configs the sanitiser could not use.
+    /// Provider Xray configs the sanitiser could not use, by name.
     RejectedConfigs {
         count: u32,
+        /// Defaulted for warnings persisted before details existed.
+        #[serde(default)]
+        details: Vec<RejectedConfig>,
     },
     /// sing-box outbounds Kasumi can't import: an unknown or unsupported type, or a
     /// server it can't read. Routing outbounds (`direct`, groups) are not counted.
@@ -316,4 +329,24 @@ pub enum AuditOutcome {
     Accepted,
     Rejected,
     Ignored,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_configs_warnings_persisted_before_details_still_read() {
+        // Warnings saved by older builds carry only kind+count; the whole
+        // persisted state must stay readable after `details` was added.
+        let old: SubWarning =
+            serde_json::from_str(r#"{"kind":"rejectedConfigs","count":2}"#).unwrap();
+        assert_eq!(
+            old,
+            SubWarning::RejectedConfigs {
+                count: 2,
+                details: Vec::new(),
+            }
+        );
+    }
 }
