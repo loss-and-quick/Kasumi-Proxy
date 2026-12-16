@@ -703,6 +703,7 @@ const zh = {
   "proxyGroups.member.unavailable": "不可用",
   "proxyGroups.member.select": "选择 {name}",
   "proxyGroups.member.stale": "已过期",
+  "proxyGroups.member.testResult": "测试结果",
   "proxyGroups.member.dead": "不可达",
   "proxyGroups.member.switchFailed": "切换未生效：{error}",
   "proxyGroups.member.switch": "切换",

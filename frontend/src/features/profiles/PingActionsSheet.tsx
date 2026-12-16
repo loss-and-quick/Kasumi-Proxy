@@ -9,6 +9,7 @@ export function PingActionsSheet({
   onTestAll,
   onDeleteUnreachable,
   onSelectBest,
+  blockedReason,
   pinging,
   speedTesting,
 }: {
@@ -21,6 +22,9 @@ export function PingActionsSheet({
    *  profiles, which proxy groups have no equivalent of. */
   onDeleteUnreachable?: () => void;
   onSelectBest?: () => void;
+  /** Why every test action is currently unavailable (a stale resolution, no
+   *  targets): shown in the sheet instead of silently doing nothing. */
+  blockedReason?: string;
   pinging: boolean;
   speedTesting: boolean;
 }) {
@@ -28,6 +32,7 @@ export function PingActionsSheet({
   // Any test in progress spins up a core and contends for the exec channel, so
   // block every test action while one runs — not just the matching category.
   const busy = pinging || speedTesting;
+  const testDisabled = busy || blockedReason != null;
 
   const items: SheetActionItem[] = [
     {
@@ -36,7 +41,7 @@ export function PingActionsSheet({
       label: t("profiles.pingSheet.tcping"),
       sub: t("profiles.pingSheet.tcpingSub"),
       onClick: () => onTestAll("tcpPing"),
-      disabled: busy,
+      disabled: testDisabled,
     },
     {
       key: "realPing",
@@ -44,7 +49,7 @@ export function PingActionsSheet({
       label: t("profiles.pingSheet.realping"),
       sub: t("profiles.pingSheet.realpingSub"),
       onClick: () => onTestAll("realPing"),
-      disabled: busy,
+      disabled: testDisabled,
     },
     {
       key: "speed",
@@ -52,7 +57,7 @@ export function PingActionsSheet({
       label: t("profiles.pingSheet.speedtest"),
       sub: t("profiles.pingSheet.speedtestSub"),
       onClick: () => onTestAll("speed"),
-      disabled: busy,
+      disabled: testDisabled,
     },
   ];
   if (onDeleteUnreachable) {
@@ -81,6 +86,7 @@ export function PingActionsSheet({
       title={title ?? t("profiles.pingSheet.title")}
       onClose={onClose}
       items={items}
+      notice={blockedReason}
     />
   );
 }

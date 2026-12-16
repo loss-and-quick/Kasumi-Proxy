@@ -733,6 +733,7 @@ const vi = {
   "proxyGroups.member.unavailable": "Không khả dụng",
   "proxyGroups.member.select": "Chọn {name}",
   "proxyGroups.member.stale": "đã cũ",
+  "proxyGroups.member.testResult": "Kết quả kiểm tra",
   "proxyGroups.member.dead": "Không truy cập được",
   "proxyGroups.member.switchFailed": "Chuyển đổi chưa áp dụng: {error}",
   "proxyGroups.member.switch": "Chuyển",

@@ -1,10 +1,38 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ProxyGroupRuntimeStatus } from "../../../generated/bindings";
+import { I18nProvider } from "../../../i18n";
 import type { ProxyGroupMember } from "../../../lib/bridge";
 import { emptyProfile } from "../../../lib/profile-utils";
-import { useAppStore } from "../../../store/useAppStore";
+import { type ProfileTest, useAppStore } from "../../../store/useAppStore";
 import { ProxyGroupMemberRow } from "../ProxyGroupMemberRow";
+
+// A mutable stand-in store: SSR snapshots of the real zustand store are frozen
+// at creation, so seeded test results would never reach the render.
+vi.mock("../../../store/useAppStore", () => {
+  const state: Record<string, unknown> = {
+    profiles: [],
+    groups: [],
+    pinging: new Set<string>(),
+    speedTesting: new Set<string>(),
+    testResults: {},
+  };
+  const useAppStore = (selector: (s: typeof state) => unknown) => selector(state);
+  (useAppStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState = (
+    patch,
+  ) => Object.assign(state, patch);
+  return { useAppStore };
+});
+
+const testResult = (patch: Partial<ProfileTest> = {}): ProfileTest => ({
+  ping: null,
+  speed: null,
+  pingMeasuredAt: null,
+  speedMeasuredAt: null,
+  pingRestored: false,
+  speedRestored: false,
+  ...patch,
+});
 
 function profile(id: string, remarks: string) {
   const p = emptyProfile("trojan");
@@ -86,5 +114,78 @@ describe("ProxyGroupMemberRow", () => {
     );
     expect(html).toContain("proxyGroups.member.unavailable");
     expect(html).toContain("disabled");
+  });
+
+  it("shows the member's test result apart from the core's runtime health", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { "p-b": testResult({ ping: 42 }) },
+    });
+    const healthRuntime: ProxyGroupRuntimeStatus = {
+      ...runtime,
+      members: [{ memberKey: "k-b", alive: true, delayMs: 99, lastError: null, stale: false }],
+    };
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} runtime={healthRuntime} />
+      </I18nProvider>,
+    );
+    expect(html).toContain("Test result");
+    expect(html).toContain("42 ms");
+    // The health line keeps its own value: the two are not merged.
+    expect(html).toContain("99 ms");
+  });
+
+  it("shows a stored test result even when the group has no runtime", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { "p-b": testResult({ ping: 42 }) },
+    });
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} />
+      </I18nProvider>,
+    );
+    expect(html).toContain("Test result");
+    expect(html).toContain("42 ms");
+  });
+
+  it("shows a failed test as err, not as core health", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { "p-b": testResult({ ping: -1 }) },
+    });
+    const html = renderToStaticMarkup(<ProxyGroupMemberRow member={member({})} />);
+    expect(html).toContain("ping-bad");
+    expect(html).toContain(">err<");
+  });
+
+  it("shows a speed result and a running test spinner", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(["p-b"]),
+      speedTesting: new Set(),
+      testResults: { "p-b": testResult({ speed: 1_500_000 }) },
+    });
+    const html = renderToStaticMarkup(<ProxyGroupMemberRow member={member({})} />);
+    expect(html).toContain("1.5 MB/s");
+    expect(html).toContain("spin");
+  });
+
+  it("adds no test-result line before anything was tested", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {},
+    });
+    const html = renderToStaticMarkup(<ProxyGroupMemberRow member={member({})} />);
+    expect(html).not.toContain("Test result");
   });
 });

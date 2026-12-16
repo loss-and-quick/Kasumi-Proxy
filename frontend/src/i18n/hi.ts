@@ -719,6 +719,7 @@ const hi = {
   "proxyGroups.member.unavailable": "उपलब्ध नहीं",
   "proxyGroups.member.select": "{name} चुनें",
   "proxyGroups.member.stale": "पुराना",
+  "proxyGroups.member.testResult": "परीक्षण परिणाम",
   "proxyGroups.member.dead": "पहुंच से बाहर",
   "proxyGroups.member.switchFailed": "स्विच लागू नहीं हुआ: {error}",
   "proxyGroups.member.switch": "बदलें",

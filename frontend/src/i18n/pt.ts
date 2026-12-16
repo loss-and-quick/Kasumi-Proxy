@@ -752,6 +752,7 @@ const pt = {
   "proxyGroups.member.unavailable": "Indisponível",
   "proxyGroups.member.select": "Selecionar {name}",
   "proxyGroups.member.stale": "desatualizado",
+  "proxyGroups.member.testResult": "Resultado do teste",
   "proxyGroups.member.dead": "Inacessível",
   "proxyGroups.member.switchFailed": "A troca não foi aplicada: {error}",
   "proxyGroups.member.switch": "Trocar",

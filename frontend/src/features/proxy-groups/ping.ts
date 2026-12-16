@@ -29,3 +29,25 @@ export function proxyGroupPingPlan(
   }
   return { ids, unavailable };
 }
+
+/** Why a proxy-group ping can or cannot run right now. */
+export type ProxyGroupPingStatus = "resolving" | "failed" | "empty" | "ready";
+
+/**
+ * The availability of a proxy-group ping. A committed-state revision advance
+ * invalidates the previous resolution (the hook reports loading again), so an
+ * already-open ping sheet turns back into `resolving` instead of keeping the
+ * old member ids: test actions must be blocked until a current resolution
+ * yields at least one target.
+ */
+export function proxyGroupPingStatus(args: {
+  resolved: boolean;
+  loading: boolean;
+  error: string | null;
+  ids: number;
+}): ProxyGroupPingStatus {
+  if (args.error) return "failed";
+  if (args.loading || !args.resolved) return "resolving";
+  if (args.ids === 0) return "empty";
+  return "ready";
+}

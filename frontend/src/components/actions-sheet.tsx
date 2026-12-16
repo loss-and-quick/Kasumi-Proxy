@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 import { SheetAction } from "./layout";
 import { Sheet } from "./overlays";
 
@@ -24,14 +24,22 @@ export function ActionsSheet({
   title,
   onClose,
   items,
+  notice,
 }: {
   open: boolean;
   title?: string;
   onClose: () => void;
   items: SheetActionItem[];
+  /** A line above the actions explaining why some of them are disabled. */
+  notice?: ReactNode;
 }) {
   return (
     <Sheet open={open} title={title} onClose={onClose}>
+      {notice && (
+        <div className="hint warn" style={{ marginBottom: 8 }}>
+          {notice}
+        </div>
+      )}
       <div style={{ display: "flex", flexDirection: "column" }}>
         {items.map((item) => (
           <Fragment key={item.key}>

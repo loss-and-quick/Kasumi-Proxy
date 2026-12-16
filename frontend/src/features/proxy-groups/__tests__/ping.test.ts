@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroupMember } from "../../../lib/bridge";
-import { proxyGroupPingPlan } from "../ping";
+import { proxyGroupPingPlan, proxyGroupPingStatus } from "../ping";
 
 const member = (patch: Partial<ProxyGroupMember>): ProxyGroupMember =>
   ({
@@ -34,5 +34,23 @@ describe("proxyGroupPingPlan", () => {
   it("has nothing to test when the resolution is empty or unknown", () => {
     expect(proxyGroupPingPlan([])).toEqual({ ids: [], unavailable: 0 });
     expect(proxyGroupPingPlan(null)).toEqual({ ids: [], unavailable: 0 });
+  });
+});
+
+describe("proxyGroupPingStatus", () => {
+  const ready = { resolved: true, loading: false, error: null, ids: 2 };
+
+  it("is ready only for a current resolution with targets", () => {
+    expect(proxyGroupPingStatus(ready)).toBe("ready");
+    expect(proxyGroupPingStatus({ ...ready, ids: 0 })).toBe("empty");
+    expect(proxyGroupPingStatus({ ...ready, error: "boom" })).toBe("failed");
+  });
+
+  it("turns back to resolving when a revision advance invalidates the plan", () => {
+    expect(proxyGroupPingStatus(ready)).toBe("ready");
+    // The hook reports a stale outcome as loading and no resolved members.
+    expect(proxyGroupPingStatus({ resolved: false, loading: true, error: null, ids: 0 })).toBe(
+      "resolving",
+    );
   });
 });

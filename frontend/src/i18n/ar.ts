@@ -841,6 +841,7 @@ const ar = {
   "proxyGroups.member.unavailable": "غير متاح",
   "proxyGroups.member.select": "اختيار {name}",
   "proxyGroups.member.stale": "قديم",
+  "proxyGroups.member.testResult": "نتيجة الاختبار",
   "proxyGroups.member.dead": "لا يمكن الوصول",
   "proxyGroups.member.switchFailed": "لم يتم التبديل: {error}",
   "proxyGroups.member.switch": "تبديل",

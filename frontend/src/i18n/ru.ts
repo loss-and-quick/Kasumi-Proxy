@@ -819,6 +819,7 @@ const ru = {
   "proxyGroups.member.unavailable": "Недоступен",
   "proxyGroups.member.select": "Выбрать «{name}»",
   "proxyGroups.member.stale": "устарело",
+  "proxyGroups.member.testResult": "Результат теста",
   "proxyGroups.member.dead": "Недостижим",
   "proxyGroups.member.switchFailed": "Переключение не применилось: {error}",
   "proxyGroups.member.switch": "Переключить",

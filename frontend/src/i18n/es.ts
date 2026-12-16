@@ -753,6 +753,7 @@ const es = {
   "proxyGroups.member.unavailable": "No disponible",
   "proxyGroups.member.select": "Seleccionar {name}",
   "proxyGroups.member.stale": "obsoleto",
+  "proxyGroups.member.testResult": "Resultado de la prueba",
   "proxyGroups.member.dead": "Inaccesible",
   "proxyGroups.member.switchFailed": "El cambio no se aplicó: {error}",
   "proxyGroups.member.switch": "Cambiar",

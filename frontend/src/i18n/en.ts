@@ -751,6 +751,7 @@ const en = {
   "proxyGroups.member.unavailable": "Unavailable",
   "proxyGroups.member.select": "Select {name}",
   "proxyGroups.member.stale": "stale",
+  "proxyGroups.member.testResult": "Test result",
   "proxyGroups.member.dead": "Not reachable",
   "proxyGroups.member.switchFailed": "Switch did not land: {error}",
   "proxyGroups.member.switch": "Switch",

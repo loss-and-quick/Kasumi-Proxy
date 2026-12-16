@@ -6,7 +6,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { proxyGroupPingPlan } from "./ping";
+import { proxyGroupPingPlan, proxyGroupPingStatus } from "./ping";
 
 /**
  * The overflow sheet of one proxy-group row: the same action list a profile
@@ -42,18 +42,28 @@ export function ProxyGroupActionsSheet({
   // Ping tests what the domain currently resolves for this group: stored
   // snapshots of an unfetched subscription are not pingable profiles.
   const plan = proxyGroupPingPlan(resolved?.members ?? null);
+  const pingStatus = proxyGroupPingStatus({
+    resolved: resolved != null,
+    loading,
+    error,
+    ids: plan.ids.length,
+  });
 
   let pingSub: string;
-  if (error) pingSub = t("proxyGroups.ping.resolveFailed", { error });
-  else if (loading || !resolved) pingSub = t("proxyGroups.ping.resolving");
-  else if (!plan.ids.length) pingSub = t("proxyGroups.ping.noMembers");
+  if (pingStatus === "failed")
+    pingSub = t("proxyGroups.ping.resolveFailed", { error: error ?? "" });
+  else if (pingStatus === "resolving") pingSub = t("proxyGroups.ping.resolving");
+  else if (pingStatus === "empty") pingSub = t("proxyGroups.ping.noMembers");
   else {
     pingSub = t("proxyGroups.ping.members", { count: plan.ids.length });
     if (plan.unavailable) {
       pingSub += ` · ${t("proxyGroups.ping.skipped", { count: plan.unavailable })}`;
     }
   }
-  const canPing = !error && !loading && resolved != null && plan.ids.length > 0 && !busy;
+  // The same reason blocks the ping action and every action of the nested
+  // sheet: after a revision advance the member ids above are no longer current.
+  const pingBlockedReason = pingStatus === "ready" ? undefined : pingSub;
+  const canPing = pingBlockedReason == null && !busy;
 
   const items: SheetActionItem[] = [];
   if (!isActive) {
@@ -113,9 +123,13 @@ export function ProxyGroupActionsSheet({
             open
             title={t("proxyGroups.ping.title")}
             onClose={() => setPingOpen(false)}
+            blockedReason={pingBlockedReason}
             pinging={pinging}
             speedTesting={speedTesting}
             onTestAll={(kind) => {
+              // A no-op must not close the sheet silently: keep it open with
+              // the reason while the plan is stale or empty.
+              if (pingBlockedReason != null || plan.ids.length === 0) return;
               void testProfiles(plan.ids, kind);
               setPingOpen(false);
               onClose();
