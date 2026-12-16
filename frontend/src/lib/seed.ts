@@ -314,7 +314,18 @@ export const SUBS_SEED: Subscription[] = [
     insecureByProvider: false,
     // Full Xray configs, allowed: each became a sanitised Custom profile.
     allowProviderConfigs: true,
-    warnings: [{ kind: "rejectedConfigs", count: 1 }],
+    warnings: [
+      {
+        kind: "rejectedConfigs",
+        count: 1,
+        details: [
+          {
+            name: "Split Routing Gaming",
+            reason: "the profile's default route is not a proxy",
+          },
+        ],
+      },
+    ],
   },
   {
     id: "s-polar",

@@ -104,6 +104,14 @@ impl SanitizedXray {
 }
 
 /// Why a provider config can't be used at all.
+///
+/// The variant decides the blast radius at ingest: a `Forbidden` config
+/// refuses the whole subscription update, because it reaches for the host or
+/// the core's trust boundary (local certificate/key files, field aliases that
+/// would hide a graph edge from this validator while Xray reads them
+/// case-insensitively, a `webhook` rule field). Every other refusal says only
+/// that this one config cannot be represented as a Kasumi exit fragment, so
+/// ingest skips it by name and keeps the rest of the batch fresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SanitizeError {
     NotObject,
@@ -111,7 +119,8 @@ pub enum SanitizeError {
     NoProxyOutbound,
     NoProxyEntry,
     TooLarge,
-    Incompatible { path: String, reason: &'static str },
+    Forbidden { path: String, reason: &'static str },
+    Unrepresentable { path: String, reason: &'static str },
 }
 
 impl fmt::Display for SanitizeError {
@@ -124,7 +133,8 @@ impl fmt::Display for SanitizeError {
                 f.write_str("the profile's default route is not a proxy")
             }
             SanitizeError::TooLarge => f.write_str("too large"),
-            SanitizeError::Incompatible { path, reason } => write!(f, "{path}: {reason}"),
+            SanitizeError::Forbidden { path, reason }
+            | SanitizeError::Unrepresentable { path, reason } => write!(f, "{path}: {reason}"),
         }
     }
 }
@@ -455,7 +465,7 @@ fn reject_non_canonical_keys(
         if !canonical_keys.contains(&k.as_str())
             && let Some(&canon) = canonical_keys.iter().find(|c| eq_ignore_simple_case(c, k))
         {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Forbidden {
                 path: format!("{base_path}.{canon}"),
                 reason: "non-canonical schema field alias",
             });
@@ -519,7 +529,7 @@ fn sanitize_routing(
                         .chain(UNSUPPORTED_XRAY_RULE_KEYS.iter())
                         .find(|c| eq_ignore_simple_case(c, k))
                 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{rule_path}.{canon}"),
                         reason: "non-canonical schema field alias",
                     });
@@ -676,7 +686,7 @@ fn sanitize_outbound(
     };
     let protocol = obj.get("protocol").and_then(Value::as_str).unwrap_or("");
     if !PROTOCOLS.contains(&protocol) {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{path}.protocol"),
             reason: "unsupported outbound protocol",
         });
@@ -694,7 +704,7 @@ fn sanitize_outbound(
             let known = ["tag", "transportLayer"];
             if known.iter().any(|c| eq_ignore_simple_case(c, key)) && !known.contains(&key.as_str())
             {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Forbidden {
                     path: format!("{path}.proxySettings.{key}"),
                     reason: "non-canonical schema field alias",
                 });
@@ -707,7 +717,7 @@ fn sanitize_outbound(
         let canonical = OUTBOUND_KEYS.iter().find(|c| eq_ignore_simple_case(c, k));
         if let Some(&canon) = canonical {
             if k != canon {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Forbidden {
                     path: format!("{path}.{canon}"),
                     reason: "non-canonical schema field alias",
                 });

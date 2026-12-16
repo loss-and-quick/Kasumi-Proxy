@@ -189,7 +189,7 @@ fn balancer_selector_matching_nothing_without_a_pick_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&unmatched).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches no outbounds",
         }
@@ -204,7 +204,7 @@ fn balancer_selector_matching_nothing_without_a_pick_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&empty).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches no outbounds",
         }
@@ -234,7 +234,7 @@ fn balancer_selector_matching_nothing_without_a_pick_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&service_fallback).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches service outbound",
         }
@@ -392,7 +392,7 @@ fn cycle_through_implicit_default_rejected() {
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "routing graph contains a cycle"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "routing graph contains a cycle"),
         "expected cycle rejection through implicit default, got: {err:?}"
     );
 }
@@ -426,7 +426,7 @@ fn service_entry_rejected() {
     });
     let err = sanitize_provider_xray(&all_service_balancer).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { .. }),
+        matches!(err, SanitizeError::Unrepresentable { .. }),
         "expected rejection of service balancer, got: {err:?}"
     );
 }
@@ -445,7 +445,7 @@ fn udp_only_rule_provides_udp_target_while_tcp_uses_default_different_proxy_reje
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "ambiguous TCP and UDP targets"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "ambiguous TCP and UDP targets"),
         "expected ambiguous targets error, got: {err:?}"
     );
 }
@@ -542,7 +542,7 @@ fn context_with_conditional_scoped_rule_rejected() {
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "context-scoped conditional rules are not supported"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "context-scoped conditional rules are not supported"),
         "expected rejection of context conditional rule, got: {err:?}"
     );
 }
@@ -630,7 +630,7 @@ fn context_scoped_source_condition_rules_are_rejected() {
             .err()
             .unwrap_or_else(|| panic!("expected rejection of context-scoped {key} rule"));
         assert!(
-            matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "context-scoped conditional rules are not supported"),
+            matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "context-scoped conditional rules are not supported"),
             "expected rejection of context-scoped {key} rule, got: {err:?}"
         );
     }
@@ -671,7 +671,7 @@ fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
     let err = sanitize_provider_xray(&webhook_cfg).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "routing.rules[0].webhook".into(),
             reason: "unsupported rule field",
         }
@@ -702,7 +702,7 @@ fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert_eq!(
             err,
-            SanitizeError::Incompatible {
+            SanitizeError::Forbidden {
                 path: format!("routing.rules[0].{expected_canon}"),
                 reason: "non-canonical schema field alias",
             },
@@ -723,7 +723,7 @@ fn unsupported_xray_rule_fields_and_non_canonical_aliases_are_rejected() {
     .unwrap_err();
     assert_eq!(
         direct_err,
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "routing.rules[0].sourceTag".into(),
             reason: "unsupported rule field",
         }
@@ -868,7 +868,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&bad_obs).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "observatory.subjectSelector".into(),
             reason: "non-canonical schema field alias",
         }
@@ -888,7 +888,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&bad_ping).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "burstObservatory.pingConfig.destination".into(),
             reason: "non-canonical schema field alias",
         }
@@ -905,7 +905,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&conflicting_obs).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "observatory.probeUrl".into(),
             reason: "conflicting probeURL and probeUrl fields",
         }
@@ -923,7 +923,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&unicode_obs).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "observatory.subjectSelector".into(),
             reason: "non-canonical schema field alias",
         }
@@ -941,7 +941,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&unicode_balancer).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "routing.balancers[0].selector".into(),
             reason: "non-canonical schema field alias",
         }
@@ -959,7 +959,7 @@ fn inert_observatory_and_burst_observatory_keys_are_stripped_and_aliases_rejecte
     });
     assert_eq!(
         sanitize_provider_xray(&unicode_stream).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Forbidden {
             path: "outbounds[0].streamSettings.sockopt".into(),
             reason: "non-canonical schema field alias",
         }
@@ -1025,7 +1025,7 @@ fn chain_field_aliases_cannot_silently_remove_required_hops() {
         outbound["streamSettings"]["sockopt"][key] = "entry".into();
         assert!(matches!(
             sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] })),
-            Err(SanitizeError::Incompatible { .. })
+            Err(SanitizeError::Forbidden { .. })
         ));
     }
     for key in ["SockOpt", "SOCKOPT", "sockopt"] {
@@ -1046,7 +1046,7 @@ fn chain_field_aliases_cannot_silently_remove_required_hops() {
         } else {
             assert!(matches!(
                 sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] })),
-                Err(SanitizeError::Incompatible { .. })
+                Err(SanitizeError::Forbidden { .. })
             ));
         }
     }
@@ -1055,7 +1055,7 @@ fn chain_field_aliases_cannot_silently_remove_required_hops() {
         outbound[wrapper]["tag"] = "entry".into();
         assert!(matches!(
             sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] })),
-            Err(SanitizeError::Incompatible { .. })
+            Err(SanitizeError::Forbidden { .. })
         ));
     }
     for key in ["Tag", "TAG"] {
@@ -1063,7 +1063,7 @@ fn chain_field_aliases_cannot_silently_remove_required_hops() {
         outbound["proxySettings"][key] = "entry".into();
         assert!(matches!(
             sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] })),
-            Err(SanitizeError::Incompatible { .. })
+            Err(SanitizeError::Forbidden { .. })
         ));
     }
     let mut outbound = server("exit");
@@ -1103,7 +1103,7 @@ fn declared_terminals_count_toward_the_graph_node_budget() {
         .collect();
     assert!(matches!(
         sanitize_provider_xray(&json!({ "outbounds": outbounds })),
-        Err(SanitizeError::Incompatible {
+        Err(SanitizeError::Unrepresentable {
             reason: "routing graph exceeds node limit",
             ..
         })
@@ -1125,7 +1125,7 @@ fn long_chains_exceed_the_depth_budget_independently_of_traversal_order() {
     for _ in 0..8 {
         let res = sanitize_provider_xray(&json!({ "outbounds": outbounds }));
         match res {
-            Err(SanitizeError::Incompatible {
+            Err(SanitizeError::Unrepresentable {
                 ref path,
                 ref reason,
             }) => {
@@ -1147,7 +1147,7 @@ fn an_unnamed_first_loopback_cannot_implicitly_route_back_to_itself() {
         sanitize_provider_xray(
             &json!({ "outbounds": [loopback(None, "virtual"), server("exit")] })
         ),
-        Err(SanitizeError::Incompatible { .. })
+        Err(SanitizeError::Unrepresentable { .. })
     ));
 }
 
@@ -1158,7 +1158,7 @@ fn network_arrays_require_individual_protocol_names() {
     ]));
     assert!(matches!(
         sanitize_provider_xray(&config),
-        Err(SanitizeError::Incompatible { .. })
+        Err(SanitizeError::Unrepresentable { .. })
     ));
 }
 
@@ -1302,7 +1302,7 @@ fn a_bare_string_balancer_strategy_is_rejected() {
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { ref path, .. } if path == "routing.balancers[0].strategy"),
+        matches!(err, SanitizeError::Unrepresentable { ref path, .. } if path == "routing.balancers[0].strategy"),
         "expected rejection of a string strategy, got: {err:?}"
     );
 }
@@ -1315,7 +1315,7 @@ fn an_outbound_naming_two_dialer_hops_is_rejected() {
     let cfg = json!({ "outbounds": [chained, server("hop-1"), server("hop-2")] });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "both dialerProxy and proxySettings.tag are set"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "both dialerProxy and proxySettings.tag are set"),
         "expected rejection of two dialer hops, got: {err:?}"
     );
 }
@@ -1344,7 +1344,7 @@ fn proxy_settings_without_a_tag_is_rejected() {
         let cfg = json!({ "outbounds": [chained, server("hop-1")] });
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert!(
-            matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "proxySettings requires a tag"),
+            matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "proxySettings requires a tag"),
             "expected rejection of proxySettings {missing}, got: {err:?}"
         );
     }
@@ -1443,7 +1443,7 @@ fn an_observation_balancer_without_an_observatory_is_still_rejected() {
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "balancer members not covered by observatory"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "balancer members not covered by observatory"),
         "got: {err:?}"
     );
 }
@@ -1479,7 +1479,7 @@ fn observed_loopbacks_cannot_hide_service_only_probe_paths() {
         cfg[kind] = observation;
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert!(
-            matches!(err, SanitizeError::Incompatible { ref path, reason } if path == &format!("{kind}.subjectSelector") && reason == "observatory selector matches service outbound"),
+            matches!(err, SanitizeError::Unrepresentable { ref path, reason } if path == &format!("{kind}.subjectSelector") && reason == "observatory selector matches service outbound"),
             "{kind} must not probe through a service-only loopback: {err:?}"
         );
     }
@@ -1610,7 +1610,7 @@ fn burst_observatory_connectivity_is_stripped_with_warning_and_stable_across_rei
     .unwrap_err();
     assert_eq!(
         direct_err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "burstObservatory.pingConfig.connectivity".into(),
             reason: "unsupported burst connectivity check",
         }
@@ -1668,7 +1668,7 @@ fn costs_on_non_leastload_strategies_are_rejected() {
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert_eq!(
             err,
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy.settings.costs".into(),
                 reason: "leastLoad costs is not supported",
             }
@@ -1684,7 +1684,7 @@ fn object_and_non_array_costs_are_rejected_while_null_and_empty_are_accepted() {
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert_eq!(
             err,
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy.settings.costs".into(),
                 reason: "balancer costs must be an array",
             }
@@ -1703,7 +1703,7 @@ fn null_and_non_object_cost_entries_are_safely_rejected() {
     let cfg_null = balancer_leastload_config(json!([null]));
     assert_eq!(
         sanitize_provider_xray(&cfg_null).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0]".into(),
             reason: "cost entry cannot be null",
         }
@@ -1712,7 +1712,7 @@ fn null_and_non_object_cost_entries_are_safely_rejected() {
     let cfg_number = balancer_leastload_config(json!([123]));
     assert_eq!(
         sanitize_provider_xray(&cfg_number).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0]".into(),
             reason: "cost entry must be an object",
         }
@@ -1724,7 +1724,7 @@ fn unknown_cost_fields_and_invalid_field_types_are_rejected() {
     let cfg_unknown = balancer_leastload_config(json!([{"match": "a", "extra": true}]));
     assert_eq!(
         sanitize_provider_xray(&cfg_unknown).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].extra".into(),
             reason: "unknown cost rule field",
         }
@@ -1733,7 +1733,7 @@ fn unknown_cost_fields_and_invalid_field_types_are_rejected() {
     let cfg_bad_match = balancer_leastload_config(json!([{"match": 123}]));
     assert_eq!(
         sanitize_provider_xray(&cfg_bad_match).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].match".into(),
             reason: "cost match must be a string",
         }
@@ -1742,7 +1742,7 @@ fn unknown_cost_fields_and_invalid_field_types_are_rejected() {
     let cfg_bad_regexp = balancer_leastload_config(json!([{"regexp": "yes"}]));
     assert_eq!(
         sanitize_provider_xray(&cfg_bad_regexp).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].regexp".into(),
             reason: "cost regexp must be a boolean",
         }
@@ -1751,7 +1751,7 @@ fn unknown_cost_fields_and_invalid_field_types_are_rejected() {
     let cfg_bad_value = balancer_leastload_config(json!([{"value": "ten"}]));
     assert_eq!(
         sanitize_provider_xray(&cfg_bad_value).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].value".into(),
             reason: "cost value must be a number",
         }
@@ -1763,7 +1763,7 @@ fn explicit_f32_overflow_is_rejected() {
     let cfg = balancer_leastload_config(json!([{"match": "node", "value": 1e40}]));
     assert_eq!(
         sanitize_provider_xray(&cfg).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].value".into(),
             reason: "cost value exceeds float32 range",
         }
@@ -1796,7 +1796,7 @@ fn auto_cost_zero_and_non_exact_f32_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&cfg_zero).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0]".into(),
             reason: "auto cost value cannot be zero",
         }
@@ -1826,7 +1826,7 @@ fn auto_cost_zero_and_non_exact_f32_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&cfg_inexact).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0]".into(),
             reason: "auto cost value requires exact float32 representation",
         }
@@ -1865,7 +1865,7 @@ fn unsupported_and_invalid_regex_syntax_are_rejected() {
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert_eq!(
             err,
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy.settings.costs[0].match".into(),
                 reason: expected_reason,
             },
@@ -1881,7 +1881,7 @@ fn bounded_non_ascii_regex_rejected_but_unicode_literal_costs_accepted() {
         balancer_leastload_config(json!([{"match": "node-東京", "regexp": true, "value": 2}]));
     assert_eq!(
         sanitize_provider_xray(&cfg_non_ascii_pattern).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs[0].match".into(),
             reason: "regexp costs require ASCII pattern",
         }
@@ -1911,7 +1911,7 @@ fn bounded_non_ascii_regex_rejected_but_unicode_literal_costs_accepted() {
     });
     assert_eq!(
         sanitize_provider_xray(&cfg_non_ascii_tag).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs".into(),
             reason: "regexp costs require ASCII tags",
         }
@@ -1959,7 +1959,7 @@ fn cost_rule_count_limits_are_enforced() {
     let cfg = balancer_leastload_config(Value::Array(too_many_rules));
     assert_eq!(
         sanitize_provider_xray(&cfg).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].strategy.settings.costs".into(),
             reason: "balancer costs exceeds maximum rule limit",
         }
@@ -2045,7 +2045,7 @@ fn loopback_service_primary_candidate_rejected() {
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches service outbound",
         }
@@ -2084,7 +2084,7 @@ fn direct_entry_with_invalid_balancer_member_fails_as_incompatible() {
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches service outbound",
         }
@@ -2181,7 +2181,7 @@ fn burst_observatory_http_method_validation_and_preservation() {
         let err = sanitize_provider_xray(&cfg).unwrap_err();
         assert_eq!(
             err,
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "burstObservatory.pingConfig.httpMethod".into(),
                 reason: "unsupported probe HTTP method",
             }
@@ -2192,7 +2192,7 @@ fn burst_observatory_http_method_validation_and_preservation() {
     let cfg_num = burst_cfg(json!(123));
     assert_eq!(
         sanitize_provider_xray(&cfg_num).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "burstObservatory.pingConfig.httpMethod".into(),
             reason: "httpMethod must be a string",
         }
@@ -2244,7 +2244,7 @@ fn mixed_loopback_service_candidate_in_balancer_rejected() {
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.balancers[0].selector".into(),
             reason: "balancer selector matches service outbound",
         }
@@ -2280,7 +2280,7 @@ fn profile_costs_matching_text_budget_exceeded_rejected() {
     });
     let err = sanitize_provider_xray(&cfg).unwrap_err();
     assert!(
-        matches!(err, SanitizeError::Incompatible { reason, .. } if reason == "profile costs exceeds matching text budget"),
+        matches!(err, SanitizeError::Unrepresentable { reason, .. } if reason == "profile costs exceeds matching text budget"),
         "expected the profile-wide matching budget to reject repeated scanning: {err:?}"
     );
 }
@@ -2328,7 +2328,7 @@ fn balancer_strategy_type_is_matched_case_insensitively() {
         });
         assert_eq!(
             sanitize_provider_xray(&without_obs).unwrap_err(),
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy".into(),
                 reason: "balancer members not covered by observatory",
             },
@@ -2456,7 +2456,7 @@ fn empty_and_null_balancer_strategy_default_to_random_and_invalid_types_reject()
         });
         assert_eq!(
             sanitize_provider_xray(&cfg).unwrap_err(),
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy".into(),
                 reason: "unknown balancer strategy",
             },
@@ -2492,7 +2492,7 @@ fn costs_on_case_folded_non_leastload_strategies_are_rejected() {
         });
         assert_eq!(
             sanitize_provider_xray(&cfg).unwrap_err(),
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.balancers[0].strategy.settings.costs".into(),
                 reason: "leastLoad costs is not supported",
             },
@@ -2568,7 +2568,7 @@ fn unconditional_rules_with_unknown_targets_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&entry_case_mismatch).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules[0].outboundTag".into(),
             reason: "unknown outbound tag",
         }
@@ -2582,7 +2582,7 @@ fn unconditional_rules_with_unknown_targets_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&entry_unknown_balancer).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules[0].balancerTag".into(),
             reason: "unknown balancer tag",
         }
@@ -2596,7 +2596,7 @@ fn unconditional_rules_with_unknown_targets_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&context_case_mismatch).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules[0].outboundTag".into(),
             reason: "unknown outbound tag",
         }
@@ -2610,7 +2610,7 @@ fn unconditional_rules_with_unknown_targets_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&context_unknown_balancer).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules[0].balancerTag".into(),
             reason: "unknown balancer tag",
         }
@@ -2624,7 +2624,7 @@ fn unconditional_rules_with_unknown_targets_are_rejected() {
     });
     assert_eq!(
         sanitize_provider_xray(&listener_unknown_outbound).unwrap_err(),
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules[0].outboundTag".into(),
             reason: "unknown outbound tag",
         }
@@ -2653,7 +2653,7 @@ fn context_scoped_conditional_rules_with_unknown_targets_are_rejected() {
         });
         assert_eq!(
             sanitize_provider_xray(&cfg).unwrap_err(),
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.rules[0]".into(),
                 reason: "context-scoped conditional rules are not supported",
             }
@@ -2715,7 +2715,7 @@ fn empty_rule_target_strings_are_treated_as_unset() {
         });
         assert_eq!(
             sanitize_provider_xray(&cfg).unwrap_err(),
-            SanitizeError::Incompatible {
+            SanitizeError::Unrepresentable {
                 path: "routing.rules[0]".into(),
                 reason: "rule must specify either outboundTag or balancerTag",
             }
@@ -2863,9 +2863,13 @@ fn dns_subsystem_conflict_does_not_abort_sub_ingest_batch() {
     .expect("batch import should skip only the bad config");
     assert_eq!(ing.profiles.len(), 1);
     assert!(
-        ing.warnings
-            .iter()
-            .any(|w| matches!(w, SubWarning::RejectedConfigs { count: 1 })),
+        ing.warnings.iter().any(|w| matches!(
+            w,
+            SubWarning::RejectedConfigs { count: 1, details }
+            if details.len() == 1
+                && details[0].name == "Sub #1"
+                && details[0].reason.contains("default route is not a proxy")
+        )),
         "expected RejectedConfigs warning: {:?}",
         ing.warnings
     );
@@ -3069,7 +3073,7 @@ fn real_listener_ambiguity_still_rejected() {
     let err = sanitize_provider_xray(&socks_http).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules".into(),
             reason: "inbound rules have ambiguous targets",
         }
@@ -3091,7 +3095,7 @@ fn real_listener_ambiguity_still_rejected() {
     let err = sanitize_provider_xray(&socks_scoped_http_default).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules".into(),
             reason: "inbound rules have ambiguous targets",
         }
@@ -3134,7 +3138,7 @@ fn per_listener_tcp_udp_resolution_uses_udp_service_fallback() {
     let err = sanitize_provider_xray(&udp_proxy_conflict).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules".into(),
             reason: "ambiguous TCP and UDP targets",
         }
@@ -3342,7 +3346,7 @@ fn declaration_order_precedence_between_unscoped_and_scoped_rules() {
     let err = sanitize_provider_xray(&scoped_first).unwrap_err();
     assert_eq!(
         err,
-        SanitizeError::Incompatible {
+        SanitizeError::Unrepresentable {
             path: "routing.rules".into(),
             reason: "inbound rules have ambiguous targets",
         },

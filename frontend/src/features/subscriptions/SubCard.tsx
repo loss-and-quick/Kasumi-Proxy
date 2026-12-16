@@ -326,6 +326,32 @@ export function WarningsSheet({
                   {w.sample}
                 </div>
               )}
+              {w.kind === "rejectedConfigs" &&
+                w.details &&
+                w.details.length > 0 &&
+                (() => {
+                  const seen = new Map<string, number>();
+                  return w.details.map((d) => {
+                    const base = `${d.name}:${d.reason}`;
+                    const n = (seen.get(base) ?? 0) + 1;
+                    seen.set(base, n);
+                    return (
+                      <div
+                        key={n === 1 ? base : `${base}#${n}`}
+                        className="mono"
+                        dir="auto"
+                        style={{
+                          marginTop: 4,
+                          fontSize: 11.5,
+                          color: "var(--on-surface-variant)",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {d.name} — {d.reason}
+                      </div>
+                    );
+                  });
+                })()}
               {w.kind === "providerSettingsOmitted" && w.paths && w.paths.length > 0 && (
                 <div
                   className="mono"

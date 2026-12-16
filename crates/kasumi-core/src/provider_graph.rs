@@ -58,7 +58,7 @@ fn parse_balancer_strategy<'a>(
     strat_val: Option<&'a Value>,
     path: &str,
 ) -> Result<(BalancerStrategy, Option<&'a Value>), SanitizeError> {
-    let unknown = || SanitizeError::Incompatible {
+    let unknown = || SanitizeError::Unrepresentable {
         path: format!("{path}.strategy"),
         reason: "unknown balancer strategy",
     };
@@ -325,7 +325,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                 for canonical in ["dialerProxy", "sockopt", "tlsSettings"] {
                     if crate::custom_sanitize::eq_ignore_simple_case(k, canonical) && k != canonical
                     {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Forbidden {
                             path: format!("{base_path}.{canonical}"),
                             reason: "non-canonical schema field alias",
                         });
@@ -333,24 +333,24 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                 }
                 if crate::custom_sanitize::eq_ignore_simple_case(k, "certificateFile") {
                     if k != "certificateFile" {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Forbidden {
                             path: format!("{base_path}.certificateFile"),
                             reason: "non-canonical schema field alias",
                         });
                     }
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{base_path}.certificateFile"),
                         reason: "local certificate files are unsupported",
                     });
                 }
                 if crate::custom_sanitize::eq_ignore_simple_case(k, "keyFile") {
                     if k != "keyFile" {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Forbidden {
                             path: format!("{base_path}.keyFile"),
                             reason: "non-canonical schema field alias",
                         });
                     }
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{base_path}.keyFile"),
                         reason: "local certificate files are unsupported",
                     });
@@ -358,7 +358,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                 if crate::custom_sanitize::eq_ignore_simple_case(k, "masterKeyLog")
                     && k != "masterKeyLog"
                 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{base_path}.masterKeyLog"),
                         reason: "non-canonical schema field alias",
                     });
@@ -366,7 +366,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                 if crate::custom_sanitize::eq_ignore_simple_case(k, "allowInsecure")
                     && k != "allowInsecure"
                 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{base_path}.allowInsecure"),
                         reason: "non-canonical schema field alias",
                     });
@@ -374,7 +374,7 @@ pub fn validate_stream_security(v: &Value, base_path: &str) -> Result<(), Saniti
                 if crate::custom_sanitize::eq_ignore_simple_case(k, "pinnedPeerCertSha256")
                     && k != "pinnedPeerCertSha256"
                 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Forbidden {
                         path: format!("{base_path}.pinnedPeerCertSha256"),
                         reason: "non-canonical schema field alias",
                     });
@@ -454,7 +454,7 @@ pub(crate) fn validate_network_field(
                 for candidate in s.split(',') {
                     let c = candidate.trim();
                     if !["tcp", "udp"].contains(&c) {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.network"),
                             reason: "unknown network protocol",
                         });
@@ -464,13 +464,13 @@ pub(crate) fn validate_network_field(
             Value::Array(arr) => {
                 for item in arr {
                     let Some(s) = item.as_str() else {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.network"),
                             reason: "network array items must be strings",
                         });
                     };
                     if !["tcp", "udp"].contains(&s.trim()) {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.network"),
                             reason: "unknown network protocol",
                         });
@@ -478,7 +478,7 @@ pub(crate) fn validate_network_field(
                 }
             }
             _ => {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.network"),
                     reason: "invalid network specification",
                 });
@@ -609,7 +609,7 @@ impl ProviderFragment {
             return Err(SanitizeError::NoOutbounds);
         }
         if raw_outbounds.len() > MAX_GRAPH_NODES {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: "outbounds".into(),
                 reason: "routing graph exceeds node limit",
             });
@@ -662,7 +662,7 @@ impl ProviderFragment {
         for (i, ob) in raw_outbounds.iter().enumerate() {
             let tag = ob["tag"].as_str().unwrap().to_string();
             if !seen_tags.insert(tag) {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("outbounds[{i}].tag"),
                     reason: "duplicate outbound tag",
                 });
@@ -691,19 +691,19 @@ impl ProviderFragment {
                     .and_then(|s| s.get("inboundTag"))
                     .and_then(Value::as_str);
                 let Some(vtag) = vtag_opt.filter(|s| !s.trim().is_empty()) else {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("outbounds[{i}].settings.inboundTag"),
                         reason: "loopback requires non-empty inboundTag",
                     });
                 };
                 if vtag != vtag.trim() {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("outbounds[{i}].settings.inboundTag"),
                         reason: "inboundTag cannot contain leading or trailing whitespace",
                     });
                 }
                 if inbound_tags.iter().any(|t| t == vtag) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("outbounds[{i}].settings.inboundTag"),
                         reason: "virtual inbound tag collides with inbound tag",
                     });
@@ -732,26 +732,26 @@ impl ProviderFragment {
             if ob.get("proxySettings").is_some_and(|ps| !ps.is_null())
                 && proxy_settings_ref.is_none()
             {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("outbounds[{i}].proxySettings.tag"),
                     reason: "proxySettings requires a tag",
                 });
             }
             if dialer_proxy_ref.is_some() && proxy_settings_ref.is_some() {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("outbounds[{i}].proxySettings.tag"),
                     reason: "both dialerProxy and proxySettings.tag are set",
                 });
             }
             if let Some(dp) = dialer_proxy_ref.or(proxy_settings_ref) {
                 if dp == tag {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("outbounds[{i}].streamSettings.sockopt.dialerProxy"),
                         reason: "self-referential dialerProxy",
                     });
                 }
                 if !occupied.contains(dp) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("outbounds[{i}].streamSettings.sockopt.dialerProxy"),
                         reason: "unknown dialerProxy target",
                     });
@@ -781,7 +781,7 @@ impl ProviderFragment {
             for (i, b) in balancers.iter().enumerate() {
                 let path = format!("routing.balancers[{i}]");
                 let Some(b_obj) = b.as_object() else {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path,
                         reason: "balancer must be an object",
                     });
@@ -789,19 +789,19 @@ impl ProviderFragment {
                 let tag = b_obj
                     .get("tag")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| SanitizeError::Incompatible {
+                    .ok_or_else(|| SanitizeError::Unrepresentable {
                         path: format!("{path}.tag"),
                         reason: "balancer tag must be a string",
                     })?
                     .to_string();
                 if tag.is_empty() {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.tag"),
                         reason: "balancer tag cannot be empty",
                     });
                 }
                 if seen_tags.contains(&tag) || !balancer_tags.insert(tag.clone()) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.tag"),
                         reason: "duplicate balancer tag",
                     });
@@ -813,7 +813,7 @@ impl ProviderFragment {
                     && !costs.is_null()
                 {
                     if !costs.is_array() {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.strategy.settings.costs"),
                             reason: "balancer costs must be an array",
                         });
@@ -821,7 +821,7 @@ impl ProviderFragment {
                     if strat_kind != BalancerStrategy::LeastLoad
                         && costs.as_array().is_some_and(|a| !a.is_empty())
                     {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.strategy.settings.costs"),
                             reason: "leastLoad costs is not supported",
                         });
@@ -831,13 +831,13 @@ impl ProviderFragment {
                 let sel_arr = b_obj
                     .get("selector")
                     .and_then(Value::as_array)
-                    .ok_or_else(|| SanitizeError::Incompatible {
+                    .ok_or_else(|| SanitizeError::Unrepresentable {
                         path: format!("{path}.selector"),
                         reason: "balancer requires selector array",
                     })?;
                 let prefixes: Vec<&str> = sel_arr.iter().filter_map(Value::as_str).collect();
                 if prefixes.len() != sel_arr.len() {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.selector"),
                         reason: "selector items must be strings",
                     });
@@ -852,7 +852,7 @@ impl ProviderFragment {
                     {
                         let ob = fragment_outbounds.iter().find(|o| o.tag == *orig).unwrap();
                         if ob.is_service {
-                            return Err(SanitizeError::Incompatible {
+                            return Err(SanitizeError::Unrepresentable {
                                 path: format!("{path}.selector"),
                                 reason: "balancer selector matches service outbound",
                             });
@@ -864,7 +864,7 @@ impl ProviderFragment {
                     match b_obj.get("fallbackTag").and_then(Value::as_str) {
                         Some(fb) => {
                             if !seen_tags.contains(fb) {
-                                return Err(SanitizeError::Incompatible {
+                                return Err(SanitizeError::Unrepresentable {
                                     path: format!("{path}.fallbackTag"),
                                     reason: "unknown fallbackTag outbound",
                                 });
@@ -886,14 +886,14 @@ impl ProviderFragment {
                 // non-empty, which Xray requires. A stateless balancer with no
                 // fallback can never pick, so it stays rejected.
                 if sel_arr.is_empty() {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.selector"),
                         reason: "balancer selector matches no outbounds",
                     });
                 }
                 if members.is_empty() {
                     let Some(fallback) = fallback_tag.clone() else {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.selector"),
                             reason: "balancer selector matches no outbounds",
                         });
@@ -903,7 +903,7 @@ impl ProviderFragment {
                         .find(|o| o.tag == fallback)
                         .unwrap();
                     if ob.is_service {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.selector"),
                             reason: "balancer selector matches service outbound",
                         });
@@ -911,7 +911,7 @@ impl ProviderFragment {
                     members.push(fallback);
                 }
                 if members.len() > MAX_SELECTOR_MEMBERS {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.selector"),
                         reason: "balancer selector exceeds maximum member limit",
                     });
@@ -952,14 +952,14 @@ impl ProviderFragment {
 
         let total_nodes = fragment_outbounds.len() + fragment_balancers.len() + virtual_tags.len();
         if total_nodes > MAX_GRAPH_NODES {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: "routing".into(),
                 reason: "routing graph exceeds node limit",
             });
         }
 
         if observatory.is_some() && burst_observatory.is_some() {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: "observatory".into(),
                 reason: "cannot specify both observatory and burstObservatory",
             });
@@ -970,21 +970,21 @@ impl ProviderFragment {
         if let Some(obs) = observatory {
             let path = "observatory";
             let Some(obj) = obs.as_object() else {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: path.into(),
                     reason: "observatory must be an object",
                 });
             };
             for k in obj.keys() {
                 if !ALLOWED_OBSERVATORY_KEYS.contains(&k.as_str()) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.{k}"),
                         reason: "unsupported observatory key",
                     });
                 }
             }
             if obj.contains_key("probeURL") && obj.contains_key("probeUrl") {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.probeUrl"),
                     reason: "conflicting probeURL and probeUrl fields",
                 });
@@ -993,23 +993,24 @@ impl ProviderFragment {
                 .get("probeURL")
                 .or_else(|| obj.get("probeUrl"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| SanitizeError::Incompatible {
+                .ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.probeUrl"),
                     reason: "missing probe URL",
                 })?;
             let normalized_probe_url =
-                normalized_probe_url(probe_url).ok_or_else(|| SanitizeError::Incompatible {
+                normalized_probe_url(probe_url).ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.probeUrl"),
                     reason: "invalid probe URL",
                 })?;
             if let Some(dur_str) = obj.get("probeInterval").and_then(Value::as_str) {
-                let dur =
-                    parse_duration_string(dur_str).ok_or_else(|| SanitizeError::Incompatible {
+                let dur = parse_duration_string(dur_str).ok_or_else(|| {
+                    SanitizeError::Unrepresentable {
                         path: format!("{path}.probeInterval"),
                         reason: "invalid duration string",
-                    })?;
+                    }
+                })?;
                 if dur < MIN_PROBE_INTERVAL {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.probeInterval"),
                         reason: "probe interval below minimum",
                     });
@@ -1018,13 +1019,13 @@ impl ProviderFragment {
             let sel_arr = obj
                 .get("subjectSelector")
                 .and_then(Value::as_array)
-                .ok_or_else(|| SanitizeError::Incompatible {
+                .ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "missing subjectSelector",
                 })?;
             let prefixes: Vec<&str> = sel_arr.iter().filter_map(Value::as_str).collect();
             if prefixes.len() != sel_arr.len() {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "selector items must be strings",
                 });
@@ -1038,7 +1039,7 @@ impl ProviderFragment {
                 {
                     let ob = fragment_outbounds.iter().find(|o| o.tag == *orig).unwrap();
                     if ob.is_service {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.subjectSelector"),
                             reason: "observatory selector matches service outbound",
                         });
@@ -1050,7 +1051,7 @@ impl ProviderFragment {
             // probes nothing and observation balancers fall back. Rejecting it
             // would refuse whole provider variants over an inert block.
             if subjects.len() > MAX_SELECTOR_MEMBERS {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "observatory selector exceeds maximum members",
                 });
@@ -1070,14 +1071,14 @@ impl ProviderFragment {
         } else if let Some(bobs) = burst_observatory {
             let path = "burstObservatory";
             let Some(obj) = bobs.as_object() else {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: path.into(),
                     reason: "burstObservatory must be an object",
                 });
             };
             for k in obj.keys() {
                 if !ALLOWED_BURST_OBSERVATORY_KEYS.contains(&k.as_str()) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.{k}"),
                         reason: "unsupported burstObservatory key",
                     });
@@ -1086,20 +1087,20 @@ impl ProviderFragment {
             let ping_cfg = obj
                 .get("pingConfig")
                 .and_then(Value::as_object)
-                .ok_or_else(|| SanitizeError::Incompatible {
+                .ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.pingConfig"),
                     reason: "missing pingConfig",
                 })?;
             for k in ping_cfg.keys() {
                 if !ALLOWED_PING_CONFIG_KEYS.contains(&k.as_str()) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.pingConfig.{k}"),
                         reason: "unsupported pingConfig key",
                     });
                 }
             }
             if ping_cfg.get("connectivity").is_some() {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.pingConfig.connectivity"),
                     reason: "unsupported burst connectivity check",
                 });
@@ -1109,7 +1110,7 @@ impl ProviderFragment {
                     Value::String(s) => {
                         let trimmed = s.trim();
                         if !trimmed.is_empty() && trimmed != "HEAD" && trimmed != "GET" {
-                            return Err(SanitizeError::Incompatible {
+                            return Err(SanitizeError::Unrepresentable {
                                 path: format!("{path}.pingConfig.httpMethod"),
                                 reason: "unsupported probe HTTP method",
                             });
@@ -1117,7 +1118,7 @@ impl ProviderFragment {
                     }
                     Value::Null => {}
                     _ => {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.pingConfig.httpMethod"),
                             reason: "httpMethod must be a string",
                         });
@@ -1127,25 +1128,25 @@ impl ProviderFragment {
             let dest = ping_cfg
                 .get("destination")
                 .and_then(Value::as_str)
-                .ok_or_else(|| SanitizeError::Incompatible {
+                .ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.pingConfig.destination"),
                     reason: "missing destination URL",
                 })?;
             if !validate_probe_url(dest) {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.pingConfig.destination"),
                     reason: "invalid destination URL",
                 });
             }
             if let Some(interval_str) = ping_cfg.get("interval").and_then(Value::as_str) {
                 let dur = parse_duration_string(interval_str).ok_or_else(|| {
-                    SanitizeError::Incompatible {
+                    SanitizeError::Unrepresentable {
                         path: format!("{path}.pingConfig.interval"),
                         reason: "invalid duration string",
                     }
                 })?;
                 if dur < MIN_PROBE_INTERVAL {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.pingConfig.interval"),
                         reason: "burst interval below minimum",
                     });
@@ -1153,13 +1154,13 @@ impl ProviderFragment {
             }
             if let Some(timeout_str) = ping_cfg.get("timeout").and_then(Value::as_str) {
                 let dur = parse_duration_string(timeout_str).ok_or_else(|| {
-                    SanitizeError::Incompatible {
+                    SanitizeError::Unrepresentable {
                         path: format!("{path}.pingConfig.timeout"),
                         reason: "invalid duration string",
                     }
                 })?;
                 if dur.is_zero() || dur > MAX_BURST_TIMEOUT {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.pingConfig.timeout"),
                         reason: "burst timeout exceeds maximum",
                     });
@@ -1168,7 +1169,7 @@ impl ProviderFragment {
             if let Some(sampling) = ping_cfg.get("sampling").and_then(Value::as_u64)
                 && (sampling == 0 || sampling > MAX_BURST_SAMPLING)
             {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.pingConfig.sampling"),
                     reason: "burst sampling exceeds maximum",
                 });
@@ -1176,13 +1177,13 @@ impl ProviderFragment {
             let sel_arr = obj
                 .get("subjectSelector")
                 .and_then(Value::as_array)
-                .ok_or_else(|| SanitizeError::Incompatible {
+                .ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "missing subjectSelector",
                 })?;
             let prefixes: Vec<&str> = sel_arr.iter().filter_map(Value::as_str).collect();
             if prefixes.len() != sel_arr.len() {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "selector items must be strings",
                 });
@@ -1196,7 +1197,7 @@ impl ProviderFragment {
                 {
                     let ob = fragment_outbounds.iter().find(|o| o.tag == *orig).unwrap();
                     if ob.is_service {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.subjectSelector"),
                             reason: "observatory selector matches service outbound",
                         });
@@ -1205,7 +1206,7 @@ impl ProviderFragment {
                 }
             }
             if subjects.len() > MAX_SELECTOR_MEMBERS {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.subjectSelector"),
                     reason: "observatory selector exceeds maximum members",
                 });
@@ -1239,7 +1240,7 @@ impl ProviderFragment {
             if (is_observation_strategy(b.strategy.as_ref()) || b.has_explicit_fallback)
                 && fragment_observatory.is_none()
             {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("routing.balancers[{i}].strategy"),
                     reason: "balancer members not covered by observatory",
                 });
@@ -1267,7 +1268,7 @@ impl ProviderFragment {
             for (i, r) in rules.iter().enumerate() {
                 let path = format!("routing.rules[{i}]");
                 let Some(r_obj) = r.as_object() else {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path,
                         reason: "rule must be an object",
                     });
@@ -1276,7 +1277,7 @@ impl ProviderFragment {
                     let known = RULE_METADATA_KEYS.contains(&k.as_str())
                         || XRAY_RULE_CONDITIONS.contains(&k.as_str());
                     if !known {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Forbidden {
                             path: format!("{path}.{k}"),
                             reason: "unsupported rule field",
                         });
@@ -1298,7 +1299,7 @@ impl ProviderFragment {
                     (Some(ot), None) => TargetRef::Outbound(ot.to_string()),
                     (None, Some(bt)) => TargetRef::Balancer(bt.to_string()),
                     _ => {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path,
                             reason: "rule must specify either outboundTag or balancerTag",
                         });
@@ -1313,7 +1314,7 @@ impl ProviderFragment {
                             if let Some(s) = item.as_str() {
                                 res.push(s.to_string());
                             } else {
-                                return Err(SanitizeError::Incompatible {
+                                return Err(SanitizeError::Unrepresentable {
                                     path: format!("{path}.inboundTag"),
                                     reason: "inboundTag elements must be strings",
                                 });
@@ -1323,7 +1324,7 @@ impl ProviderFragment {
                     }
                     None => Vec::new(),
                     _ => {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.inboundTag"),
                             reason: "invalid inboundTag",
                         });
@@ -1336,7 +1337,7 @@ impl ProviderFragment {
                     .count();
                 let is_virtual = virtual_count == in_tags.len() && !in_tags.is_empty();
                 if virtual_count > 0 && !is_virtual {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{path}.inboundTag"),
                         reason: "cannot mix virtual and real inbound tags in a rule",
                     });
@@ -1344,7 +1345,7 @@ impl ProviderFragment {
 
                 let is_conditional = is_rule_conditional(r_obj);
                 if is_virtual && is_conditional {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path,
                         reason: "context-scoped conditional rules are not supported",
                     });
@@ -1379,7 +1380,7 @@ impl ProviderFragment {
                 match &target {
                     TargetRef::Outbound(ot) => {
                         if !seen_tags.contains(ot.as_str()) {
-                            return Err(SanitizeError::Incompatible {
+                            return Err(SanitizeError::Unrepresentable {
                                 path: format!("{path}.outboundTag"),
                                 reason: "unknown outbound tag",
                             });
@@ -1387,7 +1388,7 @@ impl ProviderFragment {
                     }
                     TargetRef::Balancer(bt) => {
                         if !balancer_tags.contains(bt.as_str()) {
-                            return Err(SanitizeError::Incompatible {
+                            return Err(SanitizeError::Unrepresentable {
                                 path: format!("{path}.balancerTag"),
                                 reason: "unknown balancer tag",
                             });
@@ -1445,7 +1446,7 @@ impl ProviderFragment {
                     dropped_warnings.push(format!("routing.context[{vtag}].udpPolicy"));
                     tcp_target
                 } else {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("routing.context[{vtag}]"),
                         reason: "ambiguous TCP and UDP targets",
                     });
@@ -1485,7 +1486,7 @@ impl ProviderFragment {
                 }
                 Ok(tcp_target.clone())
             } else {
-                Err(SanitizeError::Incompatible {
+                Err(SanitizeError::Unrepresentable {
                     path: "routing.rules".into(),
                     reason: "ambiguous TCP and UDP targets",
                 })
@@ -1601,7 +1602,7 @@ impl ProviderFragment {
                 )?;
                 if let Some(prev) = &agreed {
                     if prev != &resolved {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: "routing.rules".into(),
                             reason: "inbound rules have ambiguous targets",
                         });
@@ -1696,7 +1697,7 @@ impl ProviderFragment {
             let mut max_child_depth = 0;
             for &v in &adj[u] {
                 if state[v] == 1 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: "routing".into(),
                         reason: "routing graph contains a cycle",
                     });
@@ -1710,7 +1711,7 @@ impl ProviderFragment {
             }
             let node_depth = max_child_depth + 1;
             if node_depth > MAX_GRAPH_DEPTH {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: "routing".into(),
                     reason: "routing graph exceeds depth limit",
                 });
@@ -1815,7 +1816,7 @@ impl ProviderFragment {
                     &fragment_contexts,
                     &mut proxy_memo,
                 ) {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("routing.balancers[{b_idx}].selector"),
                         reason: "balancer selector matches service outbound",
                     });
@@ -1845,7 +1846,7 @@ impl ProviderFragment {
                     } else {
                         "observatory"
                     };
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{kind}.subjectSelector"),
                         reason: "observatory selector matches service outbound",
                     });

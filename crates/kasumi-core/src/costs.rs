@@ -46,14 +46,14 @@ fn validate_escape(text: &str, cost_path: &str) -> Result<(), SanitizeError> {
     }
 
     if next == b'<' || next == b'>' {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "unsupported regex escape sequence",
         });
     }
 
     if next == b'Q' || next == b'E' {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "unsupported regex syntax: literal quoting",
         });
@@ -70,7 +70,7 @@ fn validate_escape(text: &str, cost_path: &str) -> Result<(), SanitizeError> {
             if bytes.len() == 2 {
                 return Ok(());
             }
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex escape sequence",
             });
@@ -81,7 +81,7 @@ fn validate_escape(text: &str, cost_path: &str) -> Result<(), SanitizeError> {
         {
             return Ok(());
         } else {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex escape sequence",
             });
@@ -104,12 +104,12 @@ fn validate_escape(text: &str, cost_path: &str) -> Result<(), SanitizeError> {
                 {
                     return Ok(());
                 }
-                Err(SanitizeError::Incompatible {
+                Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "invalid regex hex escape",
                 })
             }
-            _ => Err(SanitizeError::Incompatible {
+            _ => Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex escape sequence",
             }),
@@ -127,7 +127,7 @@ fn validate_class_set(
     class_span: Option<regex_syntax::ast::Span>,
 ) -> Result<(), SanitizeError> {
     if depth > MAX_REGEX_AST_DEPTH {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "regex exceeds maximum nesting depth",
         });
@@ -146,7 +146,7 @@ fn validate_class_set(
                             && lit.span.start.offset == cs.start.offset + 2);
                     let is_last = lit.span.end.offset == cs.end.offset - 1;
                     if !is_first && !is_last {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{cost_path}.match"),
                             reason: "unsupported regex character class syntax",
                         });
@@ -155,7 +155,7 @@ fn validate_class_set(
                         && lit.span.end.offset < cs.end.offset - 1
                         && pattern.as_bytes()[lit.span.end.offset] == b'-'
                     {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{cost_path}.match"),
                             reason: "unsupported regex character class syntax",
                         });
@@ -167,7 +167,7 @@ fn validate_class_set(
                 let start_text =
                     &pattern[range.start.span.start.offset..range.start.span.end.offset];
                 if start_text == "-" {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{cost_path}.match"),
                         reason: "unsupported regex character class syntax",
                     });
@@ -193,7 +193,7 @@ fn validate_class_set(
                 | ClassAsciiKind::Xdigit => Ok(()),
             },
             ClassSetItem::Perl(_) | ClassSetItem::Empty(_) => Ok(()),
-            ClassSetItem::Bracketed(_) => Err(SanitizeError::Incompatible {
+            ClassSetItem::Bracketed(_) => Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex nested character class",
             }),
@@ -209,12 +209,12 @@ fn validate_class_set(
                 }
                 Ok(())
             }
-            ClassSetItem::Unicode(_) => Err(SanitizeError::Incompatible {
+            ClassSetItem::Unicode(_) => Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex syntax: unicode classes",
             }),
         },
-        ClassSet::BinaryOp(_) => Err(SanitizeError::Incompatible {
+        ClassSet::BinaryOp(_) => Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "unsupported regex character class operator",
         }),
@@ -229,7 +229,7 @@ fn validate_ast(
     repeat_product: u32,
 ) -> Result<(), SanitizeError> {
     if depth > MAX_REGEX_AST_DEPTH {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "regex exceeds maximum nesting depth",
         });
@@ -260,20 +260,20 @@ fn validate_ast(
             | AssertionKind::EndText
             | AssertionKind::WordBoundary
             | AssertionKind::NotWordBoundary => Ok(()),
-            _ => Err(SanitizeError::Incompatible {
+            _ => Err(SanitizeError::Unrepresentable {
                 path: format!("{cost_path}.match"),
                 reason: "unsupported regex escape sequence",
             }),
         },
         Ast::ClassPerl(_) => Ok(()),
-        Ast::ClassUnicode(_) => Err(SanitizeError::Incompatible {
+        Ast::ClassUnicode(_) => Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "unsupported regex syntax: unicode classes",
         }),
         Ast::ClassBracketed(cb) => {
             let class_slice = &pattern[cb.span.start.offset..cb.span.end.offset];
             if class_slice.starts_with("[--") || class_slice.starts_with("[^--") {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "unsupported regex character class syntax",
                 });
@@ -290,7 +290,7 @@ fn validate_ast(
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{cost_path}.match"),
                             reason: "invalid regex capture group name",
                         });
@@ -305,7 +305,7 @@ fn validate_ast(
                                 | Flag::DotMatchesNewLine
                                 | Flag::SwapGreed => {}
                                 _ => {
-                                    return Err(SanitizeError::Incompatible {
+                                    return Err(SanitizeError::Unrepresentable {
                                         path: format!("{cost_path}.match"),
                                         reason: "unsupported regex flag",
                                     });
@@ -326,7 +326,7 @@ fn validate_ast(
                         | Flag::DotMatchesNewLine
                         | Flag::SwapGreed => {}
                         _ => {
-                            return Err(SanitizeError::Incompatible {
+                            return Err(SanitizeError::Unrepresentable {
                                 path: format!("{cost_path}.match"),
                                 reason: "unsupported regex flag",
                             });
@@ -338,7 +338,7 @@ fn validate_ast(
         }
         Ast::Repetition(rep) => {
             if matches!(&*rep.ast, Ast::Repetition(_)) {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "unsupported regex stacked quantifier",
                 });
@@ -352,7 +352,7 @@ fn validate_ast(
                 let inner = &trimmed[1..trimmed.len() - 1];
                 let parts: Vec<&str> = inner.split(',').collect();
                 if parts.is_empty() || parts.len() > 2 {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{cost_path}.match"),
                         reason: "unsupported regex quantifier spelling",
                     });
@@ -365,7 +365,7 @@ fn validate_ast(
                         || !part.chars().all(|c| c.is_ascii_digit())
                         || (part.len() > 1 && part.starts_with('0'))
                     {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{cost_path}.match"),
                             reason: "unsupported regex quantifier spelling",
                         });
@@ -385,7 +385,7 @@ fn validate_ast(
             };
 
             if max_count > MAX_REPEAT_PRODUCT {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "regex repetition count exceeds limit",
                 });
@@ -394,7 +394,7 @@ fn validate_ast(
             let new_product =
                 repeat_product.saturating_mul(if max_count > 1 { max_count } else { 1 });
             if new_product > MAX_REPEAT_PRODUCT {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "regex repetition count exceeds limit",
                 });
@@ -411,14 +411,14 @@ pub(crate) fn validate_and_normalize_regex(
     cost_path: &str,
 ) -> Result<String, SanitizeError> {
     if !pattern.is_ascii() {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "regexp costs require ASCII pattern",
         });
     }
 
     if pattern.contains(r"\Q") {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "unsupported regex syntax: literal quoting",
         });
@@ -428,7 +428,7 @@ pub(crate) fn validate_and_normalize_regex(
         .octal(true)
         .build()
         .parse(pattern)
-        .map_err(|_| SanitizeError::Incompatible {
+        .map_err(|_| SanitizeError::Unrepresentable {
             path: format!("{cost_path}.match"),
             reason: "invalid regex pattern",
         })?;
@@ -543,13 +543,13 @@ pub fn resolve_leastload_costs(
 ) -> Result<Vec<(String, serde_json::Number)>, SanitizeError> {
     let costs_arr = costs_val
         .as_array()
-        .ok_or_else(|| SanitizeError::Incompatible {
+        .ok_or_else(|| SanitizeError::Unrepresentable {
             path: format!("{path}.strategy.settings.costs"),
             reason: "balancer costs must be an array",
         })?;
 
     if costs_arr.len() > MAX_COST_RULES_PER_BALANCER {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{path}.strategy.settings.costs"),
             reason: "balancer costs exceeds maximum rule limit",
         });
@@ -557,7 +557,7 @@ pub fn resolve_leastload_costs(
 
     budget.total_rules += costs_arr.len();
     if budget.total_rules > MAX_PROFILE_COST_RULES {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{path}.strategy.settings.costs"),
             reason: "profile costs exceeds total rule limit",
         });
@@ -569,7 +569,7 @@ pub fn resolve_leastload_costs(
         .matching_bytes
         .saturating_add(balancer_matching_bytes);
     if budget.matching_bytes > MAX_PROFILE_MATCHING_BYTES {
-        return Err(SanitizeError::Incompatible {
+        return Err(SanitizeError::Unrepresentable {
             path: format!("{path}.strategy.settings.costs"),
             reason: "profile costs exceeds matching text budget",
         });
@@ -581,21 +581,21 @@ pub fn resolve_leastload_costs(
     for (c_idx, c_val) in costs_arr.iter().enumerate() {
         let cost_path = format!("{path}.strategy.settings.costs[{c_idx}]");
         if c_val.is_null() {
-            return Err(SanitizeError::Incompatible {
+            return Err(SanitizeError::Unrepresentable {
                 path: cost_path,
                 reason: "cost entry cannot be null",
             });
         }
         let c_obj = c_val
             .as_object()
-            .ok_or_else(|| SanitizeError::Incompatible {
+            .ok_or_else(|| SanitizeError::Unrepresentable {
                 path: cost_path.clone(),
                 reason: "cost entry must be an object",
             })?;
 
         for k in c_obj.keys() {
             if !ALLOWED_COST_KEYS.contains(&k.as_str()) {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.{k}"),
                     reason: "unknown cost rule field",
                 });
@@ -606,7 +606,7 @@ pub fn resolve_leastload_costs(
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             _ => {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "cost match must be a string",
                 });
@@ -617,7 +617,7 @@ pub fn resolve_leastload_costs(
             Some(Value::Bool(b)) => *b,
             Some(Value::Null) | None => false,
             _ => {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.regexp"),
                     reason: "cost regexp must be a boolean",
                 });
@@ -629,13 +629,13 @@ pub fn resolve_leastload_costs(
 
         let explicit_value = match c_obj.get("value") {
             Some(Value::Number(n)) => {
-                let f = n.as_f64().ok_or_else(|| SanitizeError::Incompatible {
+                let f = n.as_f64().ok_or_else(|| SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.value"),
                     reason: "cost value must be a number",
                 })?;
                 let f32_val = f as f32;
                 if !f32_val.is_finite() {
-                    return Err(SanitizeError::Incompatible {
+                    return Err(SanitizeError::Unrepresentable {
                         path: format!("{cost_path}.value"),
                         reason: "cost value exceeds float32 range",
                     });
@@ -644,7 +644,7 @@ pub fn resolve_leastload_costs(
             }
             Some(Value::Null) | None => None,
             _ => {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.value"),
                     reason: "cost value must be a number",
                 });
@@ -661,7 +661,7 @@ pub fn resolve_leastload_costs(
     if has_regex_rule {
         for (_, orig_tag) in member_orig_tags {
             if !orig_tag.is_ascii() {
-                return Err(SanitizeError::Incompatible {
+                return Err(SanitizeError::Unrepresentable {
                     path: format!("{path}.strategy.settings.costs"),
                     reason: "regexp costs require ASCII tags",
                 });
@@ -682,7 +682,7 @@ pub fn resolve_leastload_costs(
                 .size_limit(MAX_REGEX_SIZE_LIMIT)
                 .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
                 .build()
-                .map_err(|_| SanitizeError::Incompatible {
+                .map_err(|_| SanitizeError::Unrepresentable {
                     path: format!("{cost_path}.match"),
                     reason: "invalid regex pattern",
                 })?;
@@ -720,19 +720,19 @@ pub fn resolve_leastload_costs(
                     weight = explicit.clone();
                 } else if let Some(val) = first_ascii_number(matched) {
                     if val <= 0.0 {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.strategy.settings.costs[{r_idx}]"),
                             reason: "auto cost value cannot be zero",
                         });
                     }
                     if !val.is_finite() || val > (f32::MAX as f64) {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.strategy.settings.costs[{r_idx}]"),
                             reason: "auto cost value exceeds float32 range",
                         });
                     }
                     if !is_exact_f32(val) {
-                        return Err(SanitizeError::Incompatible {
+                        return Err(SanitizeError::Unrepresentable {
                             path: format!("{path}.strategy.settings.costs[{r_idx}]"),
                             reason: "auto cost value requires exact float32 representation",
                         });
@@ -844,7 +844,7 @@ mod tests {
             let err = validate_and_normalize_regex(pat, "test").unwrap_err();
             assert_eq!(
                 err,
-                SanitizeError::Incompatible {
+                SanitizeError::Unrepresentable {
                     path: "test.match".into(),
                     reason: expected_reason,
                 },

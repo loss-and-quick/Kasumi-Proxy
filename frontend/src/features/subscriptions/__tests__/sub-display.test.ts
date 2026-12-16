@@ -151,7 +151,16 @@ describe("warningKey", () => {
       { kind: "invalidFragment" },
       { kind: "legacyParser" },
       { kind: "usedFallback", host: "h" },
-      { kind: "rejectedConfigs", count: 2 },
+      {
+        kind: "rejectedConfigs",
+        count: 2,
+        details: [
+          {
+            name: "Dead Balancer",
+            reason: "routing.balancers[0].selector: balancer selector matches no outbounds",
+          },
+        ],
+      },
       { kind: "skippedOutbounds", count: 3 },
       { kind: "unavailableProtocols", count: 1 },
       { kind: "providerSettingsOmitted", count: 2, paths: ["log"] },
