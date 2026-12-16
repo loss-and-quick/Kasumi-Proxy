@@ -235,6 +235,27 @@ fn collect_dropped_inbound_tags(top: &Map<String, Value>) -> Vec<String> {
     tags
 }
 
+/// Go binds `proxySettings` keys case-insensitively, so an alias would dial like
+/// the canonical field while staying invisible to graph extraction. The
+/// diagnostic names the canonical field the alias folds to, never the alias.
+fn check_proxy_settings_aliases(obj: &Map<String, Value>, path: &str) -> Result<(), SanitizeError> {
+    let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let known = ["tag", "transportLayer"];
+    for key in keys.keys() {
+        if let Some(canon) = known.iter().find(|c| eq_ignore_simple_case(c, key))
+            && !known.contains(&key.as_str())
+        {
+            return Err(SanitizeError::Forbidden {
+                path: format!("{path}.proxySettings.{canon}"),
+                reason: "non-canonical schema field alias",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The trust-boundary checks alone, over the whole document.
 ///
 /// A `Forbidden` config refuses the subscription update, so it must win over
@@ -259,19 +280,7 @@ fn scan_forbidden(top: &Map<String, Value>) -> Result<(), SanitizeError> {
                     });
                 }
             }
-            if let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) {
-                for key in keys.keys() {
-                    let known = ["tag", "transportLayer"];
-                    if known.iter().any(|c| eq_ignore_simple_case(c, key))
-                        && !known.contains(&key.as_str())
-                    {
-                        return Err(SanitizeError::Forbidden {
-                            path: format!("{path}.proxySettings.tag"),
-                            reason: "non-canonical schema field alias",
-                        });
-                    }
-                }
-            }
+            check_proxy_settings_aliases(obj, &path)?;
             if let Some(stream) = obj.get("streamSettings") {
                 validate_stream_security(stream, &format!("{path}.streamSettings"))?;
             }
@@ -812,21 +821,7 @@ fn sanitize_outbound(
         validate_stream_security(stream, &format!("{path}.streamSettings"))?;
     }
 
-    // Go's JSON decoder binds field names case-insensitively, so a `Tag` inside
-    // `proxySettings` dials like `tag` while staying invisible to graph
-    // extraction. Keep every alias out of the graph.
-    if let Some(keys) = obj.get("proxySettings").and_then(Value::as_object) {
-        for key in keys.keys() {
-            let known = ["tag", "transportLayer"];
-            if known.iter().any(|c| eq_ignore_simple_case(c, key)) && !known.contains(&key.as_str())
-            {
-                return Err(SanitizeError::Forbidden {
-                    path: format!("{path}.proxySettings.{key}"),
-                    reason: "non-canonical schema field alias",
-                });
-            }
-        }
-    }
+    check_proxy_settings_aliases(obj, &path)?;
 
     let mut out = Map::new();
     for (k, val) in obj {

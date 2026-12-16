@@ -1174,6 +1174,16 @@ fn chain_field_aliases_cannot_silently_remove_required_hops() {
             Err(SanitizeError::Forbidden { .. })
         ));
     }
+    // The alias is reported under the canonical field it folds to, not `tag`.
+    let mut outbound = server("exit");
+    outbound["proxySettings"]["TransportLayer"] = true.into();
+    assert_eq!(
+        sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] })).unwrap_err(),
+        SanitizeError::Forbidden {
+            path: "outbounds[0].proxySettings.transportLayer".into(),
+            reason: "non-canonical schema field alias",
+        }
+    );
     let mut outbound = server("exit");
     outbound["proxySettings"]["tag"] = "entry".into();
     let sanitized = sanitize_provider_xray(&json!({ "outbounds": [outbound, server("entry")] }))
