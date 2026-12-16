@@ -860,19 +860,6 @@ impl ProviderFragment {
                         members.push(orig.clone());
                     }
                 }
-                if members.is_empty() {
-                    return Err(SanitizeError::Incompatible {
-                        path: format!("{path}.selector"),
-                        reason: "balancer selector matches no outbounds",
-                    });
-                }
-                if members.len() > MAX_SELECTOR_MEMBERS {
-                    return Err(SanitizeError::Incompatible {
-                        path: format!("{path}.selector"),
-                        reason: "balancer selector exceeds maximum member limit",
-                    });
-                }
-
                 let (fallback_tag, has_explicit_fallback) =
                     match b_obj.get("fallbackTag").and_then(Value::as_str) {
                         Some(fb) => {
@@ -889,6 +876,46 @@ impl ProviderFragment {
                             false,
                         ),
                     };
+
+                // An empty selector list is invalid in Xray itself. A selector
+                // whose prefixes match nothing is not: every pick then lands on
+                // the fallback (the explicit fallbackTag, or the first outbound
+                // for observation strategies), which is how providers template a
+                // failover balancer for a single-server variant. Collapsing the
+                // balancer onto that fallback keeps the emitted selector
+                // non-empty, which Xray requires. A stateless balancer with no
+                // fallback can never pick, so it stays rejected.
+                if sel_arr.is_empty() {
+                    return Err(SanitizeError::Incompatible {
+                        path: format!("{path}.selector"),
+                        reason: "balancer selector matches no outbounds",
+                    });
+                }
+                if members.is_empty() {
+                    let Some(fallback) = fallback_tag.clone() else {
+                        return Err(SanitizeError::Incompatible {
+                            path: format!("{path}.selector"),
+                            reason: "balancer selector matches no outbounds",
+                        });
+                    };
+                    let ob = fragment_outbounds
+                        .iter()
+                        .find(|o| o.tag == fallback)
+                        .unwrap();
+                    if ob.is_service {
+                        return Err(SanitizeError::Incompatible {
+                            path: format!("{path}.selector"),
+                            reason: "balancer selector matches service outbound",
+                        });
+                    }
+                    members.push(fallback);
+                }
+                if members.len() > MAX_SELECTOR_MEMBERS {
+                    return Err(SanitizeError::Incompatible {
+                        path: format!("{path}.selector"),
+                        reason: "balancer selector exceeds maximum member limit",
+                    });
+                }
 
                 let resolved_costs = if strat_kind == BalancerStrategy::LeastLoad
                     && let Some(costs) = raw_costs
@@ -1019,12 +1046,9 @@ impl ProviderFragment {
                     subjects.push(orig.clone());
                 }
             }
-            if subjects.is_empty() {
-                return Err(SanitizeError::Incompatible {
-                    path: format!("{path}.subjectSelector"),
-                    reason: "observatory selector matches no outbounds",
-                });
-            }
+            // An unmatched subjectSelector is accepted by Xray: the observatory
+            // probes nothing and observation balancers fall back. Rejecting it
+            // would refuse whole provider variants over an inert block.
             if subjects.len() > MAX_SELECTOR_MEMBERS {
                 return Err(SanitizeError::Incompatible {
                     path: format!("{path}.subjectSelector"),
@@ -1179,12 +1203,6 @@ impl ProviderFragment {
                     }
                     subjects.push(orig.clone());
                 }
-            }
-            if subjects.is_empty() {
-                return Err(SanitizeError::Incompatible {
-                    path: format!("{path}.subjectSelector"),
-                    reason: "observatory selector matches no outbounds",
-                });
             }
             if subjects.len() > MAX_SELECTOR_MEMBERS {
                 return Err(SanitizeError::Incompatible {

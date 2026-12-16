@@ -98,6 +98,223 @@ fn implicit_fallback_becomes_explicit() {
     );
 }
 
+/// A provider templates its failover balancer with a `proxy-` selector for a
+/// multi-server variant, then ships a single-server variant whose only proxy
+/// outbound is tagged `proxy`. Xray accepts that config and sends every pick
+/// to the fallbackTag, so the balancer collapses onto the fallback instead of
+/// refusing the whole subscription update.
+#[test]
+fn balancer_selector_matching_nothing_collapses_onto_explicit_fallback() {
+    let cfg = json!({
+        "outbounds": [server("proxy"), freedom("direct"), blackhole("block")],
+        "routing": {
+            "balancers": [{
+                "tag": "proxy-failover",
+                "selector": ["proxy-"],
+                "fallbackTag": "proxy"
+            }],
+            "rules": [
+                { "type": "field", "domain": ["geosite:category-ads"], "outboundTag": "block" },
+                { "type": "field", "network": "tcp,udp", "balancerTag": "proxy-failover" }
+            ]
+        },
+        "burstObservatory": {
+            "pingConfig": {
+                "destination": "https://example.org/generate_204",
+                "interval": "1m",
+                "timeout": "3s",
+                "sampling": 1
+            },
+            "subjectSelector": ["proxy"]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&cfg).expect("single-server failover variant");
+    let balancer = &sanitized.fragment.balancers[0];
+    assert_eq!(balancer.members, vec!["proxy"]);
+    assert_eq!(balancer.fallback_tag.as_deref(), Some("proxy"));
+
+    // The emitted selector must stay non-empty: Xray rejects an empty list.
+    let rendered = sanitized.fragment.render(&cfg.to_string()).unwrap();
+    let emitted = &rendered.balancers[0];
+    let selector: Vec<&str> = emitted["selector"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    assert_eq!(selector.len(), 1);
+    assert_eq!(
+        Some(selector[0]),
+        emitted["fallbackTag"].as_str(),
+        "the only candidate is the fallback the pick always landed on"
+    );
+}
+
+#[test]
+fn balancer_selector_matching_nothing_collapses_onto_first_outbound_for_least_ping() {
+    let cfg = json!({
+        "outbounds": [server("proxy"), server("other")],
+        "routing": {
+            "balancers": [{
+                "tag": "lb",
+                "selector": ["missing-"],
+                "strategy": { "type": "leastPing" }
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        },
+        "observatory": {
+            "subjectSelector": ["proxy"],
+            "probeURL": "https://example.org/generate_204",
+            "probeInterval": "10s"
+        }
+    });
+    let sanitized =
+        sanitize_provider_xray(&cfg).expect("observation fallback is the first outbound");
+    let balancer = &sanitized.fragment.balancers[0];
+    assert_eq!(balancer.members, vec!["proxy"]);
+    assert_eq!(balancer.fallback_tag.as_deref(), Some("proxy"));
+}
+
+#[test]
+fn balancer_selector_matching_nothing_without_a_pick_rejected() {
+    // No fallback to land on: a stateless balancer whose selector matches
+    // nothing can never pick, and an empty selector list is invalid in Xray
+    // itself even when a fallback is named.
+    let unmatched = json!({
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "balancers": [{ "tag": "lb", "selector": ["missing-"] }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&unmatched).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.balancers[0].selector".into(),
+            reason: "balancer selector matches no outbounds",
+        }
+    );
+
+    let empty = json!({
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "balancers": [{ "tag": "lb", "selector": [], "fallbackTag": "proxy" }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&empty).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.balancers[0].selector".into(),
+            reason: "balancer selector matches no outbounds",
+        }
+    );
+
+    // Collapsing onto a service fallback would make the balancer a direct
+    // route in disguise, like any other service member.
+    let service_fallback = json!({
+        "outbounds": [server("proxy"), freedom("direct")],
+        "routing": {
+            "balancers": [{
+                "tag": "lb",
+                "selector": ["missing-"],
+                "fallbackTag": "direct"
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        },
+        "burstObservatory": {
+            "pingConfig": {
+                "destination": "https://example.org/generate_204",
+                "interval": "1m",
+                "timeout": "3s",
+                "sampling": 1
+            },
+            "subjectSelector": ["proxy"]
+        }
+    });
+    assert_eq!(
+        sanitize_provider_xray(&service_fallback).unwrap_err(),
+        SanitizeError::Incompatible {
+            path: "routing.balancers[0].selector".into(),
+            reason: "balancer selector matches service outbound",
+        }
+    );
+}
+
+#[test]
+fn observatory_selector_matching_nothing_is_inert_not_fatal() {
+    // Xray loads an observatory whose subjectSelector matches no outbound; it
+    // probes nothing and observation balancers fall back.
+    let classic = json!({
+        "outbounds": [server("node-1"), freedom("direct")],
+        "routing": {
+            "balancers": [{
+                "tag": "lb",
+                "selector": ["node-"],
+                "strategy": { "type": "leastPing" },
+                "fallbackTag": "direct"
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        },
+        "observatory": {
+            "subjectSelector": ["missing-"],
+            "probeURL": "https://example.org/generate_204",
+            "probeInterval": "10s"
+        }
+    });
+    let sanitized = sanitize_provider_xray(&classic).expect("classic observatory");
+    assert_eq!(
+        sanitized
+            .fragment
+            .observatory
+            .as_ref()
+            .unwrap()
+            .subjects
+            .len(),
+        0
+    );
+    let rendered = sanitized.fragment.render(&classic.to_string()).unwrap();
+    assert_eq!(rendered.observatory.unwrap()["subjectSelector"], json!([]));
+
+    let burst = json!({
+        "outbounds": [server("node-1"), freedom("direct")],
+        "routing": {
+            "balancers": [{
+                "tag": "lb",
+                "selector": ["node-"],
+                "strategy": { "type": "leastPing" },
+                "fallbackTag": "direct"
+            }],
+            "rules": [{ "type": "field", "network": "tcp,udp", "balancerTag": "lb" }]
+        },
+        "burstObservatory": {
+            "pingConfig": {
+                "destination": "https://example.org/generate_204",
+                "interval": "1m",
+                "timeout": "3s",
+                "sampling": 1
+            },
+            "subjectSelector": ["missing-"]
+        }
+    });
+    let sanitized = sanitize_provider_xray(&burst).expect("burst observatory");
+    assert_eq!(
+        sanitized
+            .fragment
+            .observatory
+            .as_ref()
+            .unwrap()
+            .subjects
+            .len(),
+        0
+    );
+    let rendered = sanitized.fragment.render(&burst.to_string()).unwrap();
+    assert_eq!(
+        rendered.burst_observatory.unwrap()["subjectSelector"],
+        json!([])
+    );
+}
+
 #[test]
 fn stateless_balancers_keep_ignoring_health_without_a_fallback() {
     // Xray only filters random/roundRobin members by health once the balancer
