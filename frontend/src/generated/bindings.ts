@@ -2092,6 +2092,16 @@ export type ReadinessReport = {
 	issues: ReadinessIssue[],
 };
 
+/**
+ *  One provider config skipped at ingest: what it called itself and why the
+ *  sanitiser refused it. `reason` is a display string built from fixed paths
+ *  and reasons, never from credential-bearing config values.
+ */
+export type RejectedConfig = {
+	name: string,
+	reason: string,
+};
+
 /**  Which client a subscription fetch presents itself as. */
 export type RequestClient = "happ" | "incy";
 
@@ -2967,8 +2977,10 @@ export type SubRequestOverrides_Serialize = {
 export type SubWarning = { kind: "skippedLines"; count: number; sample: string } | { kind: "unsupportedLinks"; count: number } | { kind: "invalidRouting"; message: string } | { kind: "invalidFragment" } | { kind: "legacyParser" } |
 /**  The primary URL failed and the accepted fallback URL answered. */
 { kind: "usedFallback"; host: string } |
-/**  Provider Xray configs the sanitiser could not use. */
-{ kind: "rejectedConfigs"; count: number } |
+/**  Provider Xray configs the sanitiser could not use, by name. */
+{ kind: "rejectedConfigs"; count: number;
+/**  Defaulted for warnings persisted before details existed. */
+details?: RejectedConfig[] } |
 /**
  *  sing-box outbounds Kasumi can't import: an unknown or unsupported type, or a
  *  server it can't read. Routing outbounds (`direct`, groups) are not counted.
