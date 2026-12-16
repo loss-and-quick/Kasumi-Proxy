@@ -2274,10 +2274,60 @@ export const DeviceFactsSchema = z.union([DeviceFacts_DeserializeSchema, DeviceF
 export type DeviceFacts = z.infer<typeof DeviceFactsSchema>;
 
 
-export const ExcludedProxyGroupMemberSchema = z.object({
+export const UnbuildableCauseSchema = z.union([z.object({
+	kind: z.literal("brokenChain"),
+	profile_id: z.string(),
+}), z.object({
+	kind: z.literal("chainLoop"),
+}), z.object({
+	kind: z.literal("coreConflict"),
+	conflict: CoreConflictSchema,
+}), z.object({
+	kind: z.literal("customConfig"),
+}), z.object({
+	kind: z.literal("customHop"),
+	profile_id: z.string(),
+}), z.object({
+	kind: z.literal("singBoxOnly"),
+})]);
+export type UnbuildableCause = z.infer<typeof UnbuildableCauseSchema>;
+
+
+export const MemberIncompatibilitySchema = z.union([z.object({
+	kind: z.literal("custom"),
+	profile_id: z.string(),
+}), z.object({
+	kind: z.literal("unbuildable"),
+	profile_id: z.string(),
+	engine: CoreEngineSchema,
+	detail: z.string(),
+	cause: UnbuildableCauseSchema,
+}), z.object({
+	kind: z.literal("wrongEngine"),
+	profile_id: z.string(),
+	locked: CoreEngineSchema,
+	engine: CoreEngineSchema,
+})]);
+export type MemberIncompatibility = z.infer<typeof MemberIncompatibilitySchema>;
+
+
+export const ExcludedProxyGroupMember_SerializeSchema = z.object({
 	profileId: z.string(),
 	reason: z.string(),
+	structured: MemberIncompatibilitySchema.nullable().optional(),
 });
+export type ExcludedProxyGroupMember_Serialize = z.infer<typeof ExcludedProxyGroupMember_SerializeSchema>;
+
+
+export const ExcludedProxyGroupMember_DeserializeSchema = z.object({
+	profileId: z.string(),
+	reason: z.string(),
+	structured: MemberIncompatibilitySchema.nullable().optional(),
+});
+export type ExcludedProxyGroupMember_Deserialize = z.infer<typeof ExcludedProxyGroupMember_DeserializeSchema>;
+
+
+export const ExcludedProxyGroupMemberSchema = z.union([ExcludedProxyGroupMember_DeserializeSchema, ExcludedProxyGroupMember_SerializeSchema]);
 export type ExcludedProxyGroupMember = z.infer<typeof ExcludedProxyGroupMemberSchema>;
 
 
@@ -2526,7 +2576,8 @@ export type ResolvedImport = z.infer<typeof ResolvedImportSchema>;
 
 export const ResolvedProxyGroupMembers_SerializeSchema = z.object({
 	members: z.array(ProxyGroupMember_SerializeSchema),
-	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	excluded: z.array(ExcludedProxyGroupMember_SerializeSchema),
+	unavailable: z.array(ExcludedProxyGroupMember_SerializeSchema),
 	truncated: z.boolean(),
 });
 export type ResolvedProxyGroupMembers_Serialize = z.infer<typeof ResolvedProxyGroupMembers_SerializeSchema>;
@@ -2534,7 +2585,8 @@ export type ResolvedProxyGroupMembers_Serialize = z.infer<typeof ResolvedProxyGr
 
 export const ResolvedProxyGroupMembers_DeserializeSchema = z.object({
 	members: z.array(ProxyGroupMember_DeserializeSchema),
-	excluded: z.array(ExcludedProxyGroupMemberSchema),
+	excluded: z.array(ExcludedProxyGroupMember_DeserializeSchema),
+	unavailable: z.array(ExcludedProxyGroupMember_DeserializeSchema),
 	truncated: z.boolean(),
 });
 export type ResolvedProxyGroupMembers_Deserialize = z.infer<typeof ResolvedProxyGroupMembers_DeserializeSchema>;

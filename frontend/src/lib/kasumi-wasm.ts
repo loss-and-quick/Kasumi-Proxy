@@ -279,6 +279,7 @@ export function resolveProxyGroupMembers(
 ): Promise<{
   members: ProxyGroupMember[];
   excluded: { profileId: string; reason: string }[];
+  unavailable: { profileId: string; reason: string }[];
   truncated: boolean;
 }> {
   return callWasm({ op: "resolveProxyGroupMembers", state, groupId });

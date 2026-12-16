@@ -138,7 +138,6 @@ const ru = {
   "profiles.closeBulk": "Закрыть массовый режим",
   "profiles.newProfile": "Новый",
   "profiles.searchPlaceholder": "Искать по имени или адресу",
-  "profiles.filterAll": "Все",
   "profiles.sortName": "Имя",
   "profiles.sortPing": "Пинг",
   "profiles.filterGroup": "Группа",
@@ -416,8 +415,6 @@ const ru = {
   "confirm.unreachable.body":
     "Это профили, у которых не прошёл последний пинг. Сервер, который лежал лишь минуту, тоже удалится.",
   "confirm.dedup.title": "Удалить дубликаты?",
-  "confirm.dedup.bodyAll":
-    "Профили с одинаковым сервером и учётными данными сократятся до одного во всех группах. Активный профиль всегда остаётся.",
   "confirm.dedup.bodyGroup":
     "Профили с одинаковым сервером и учётными данными в этой группе сократятся до одного. Активный профиль всегда остаётся.",
   "confirm.dedup.action": "Удалить",
@@ -1651,6 +1648,20 @@ const ru = {
   "routes.target.setting.verifyPeerCertName": "имя сертификата для проверки",
   "profiles.label.deleted": "Удалённый профиль",
   "profilePicker.title": "Выберите профиль",
+  "profilePicker.showUnavailable": "Показать недоступные",
+  "profilePicker.unavailable.custom": "Пользовательские профили не могут быть членами группы",
+  "profilePicker.unavailable.wrongEngine": "{name} работает только в {locked}, а не в {engine}",
+  "profilePicker.unavailable.unbuildable": "Не может быть собран в {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "отсутствует промежуточный профиль {name}",
+  "profilePicker.unavailable.cause.chainLoop": "цепочка зациклена",
+  "profilePicker.unavailable.cause.customHop": "пользовательский промежуточный профиль {name}",
+  "profilePicker.unavailable.cause.coreConflict": "конфликт ядра ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "только sing-box",
+  "profilePicker.unavailable.cause.customConfig": "полностью пользовательский профиль",
+  "profilePicker.availabilityPending": "Проверяем, какие профили могут присоединиться…",
+  "profilePicker.availabilityFailed": "Проверка доступности не удалась: {error}",
+  "profilePicker.allHiddenByFilter":
+    "Ничего доступного не совпадает — недоступные профили скрыты фильтром.",
   "routingSheet.outboundDeletedHint":
     "Профиль этого правила удалён, поэтому его трафик идёт через прокси. Выберите другой.",
   "routingSheet.outboundGroupDeletedHint":

@@ -129,7 +129,6 @@ const en = {
   "profiles.closeBulk": "Close bulk",
   "profiles.newProfile": "New",
   "profiles.searchPlaceholder": "Search name or address",
-  "profiles.filterAll": "All",
   "profiles.sortName": "Name",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "Group",
@@ -398,8 +397,6 @@ const en = {
   "confirm.unreachable.body":
     "These are the profiles whose last ping failed. A server that was only down for a moment goes too.",
   "confirm.dedup.title": "Remove duplicates?",
-  "confirm.dedup.bodyAll":
-    "Profiles with the same server and credentials are reduced to one, in every group. The active profile is always kept.",
   "confirm.dedup.bodyGroup":
     "Profiles with the same server and credentials in this group are reduced to one. The active profile is always kept.",
   "confirm.dedup.action": "Remove",
@@ -1472,6 +1469,20 @@ const en = {
   "routes.target.setting.verifyPeerCertName": "certificate name to verify",
   "profiles.label.deleted": "Deleted profile",
   "profilePicker.title": "Choose a profile",
+  "profilePicker.showUnavailable": "Show unavailable",
+  "profilePicker.unavailable.custom": "Custom profiles can't be group members",
+  "profilePicker.unavailable.wrongEngine": "{name} runs only on {locked}, not on {engine}",
+  "profilePicker.unavailable.unbuildable": "Can't be built on {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "missing hop {name}",
+  "profilePicker.unavailable.cause.chainLoop": "chain loops",
+  "profilePicker.unavailable.cause.customHop": "custom hop {name}",
+  "profilePicker.unavailable.cause.coreConflict": "core conflict ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "sing-box only",
+  "profilePicker.unavailable.cause.customConfig": "whole-config custom profile",
+  "profilePicker.availabilityPending": "Checking which profiles can join…",
+  "profilePicker.availabilityFailed": "Availability check failed: {error}",
+  "profilePicker.allHiddenByFilter":
+    "Nothing available matches — unavailable profiles are hidden by the filter.",
   "routingSheet.outboundDeletedHint":
     "The profile this rule pointed at was deleted, so its traffic goes through the proxy. Pick another one.",
   "routingSheet.outboundGroupDeletedHint":

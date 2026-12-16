@@ -124,7 +124,6 @@ const hi = {
   "profiles.closeBulk": "बल्क मोड बंद करें",
   "profiles.newProfile": "नई",
   "profiles.searchPlaceholder": "नाम या पते से खोजें",
-  "profiles.filterAll": "सभी",
   "profiles.sortName": "नाम",
   "profiles.sortPing": "पिंग",
   "profiles.filterGroup": "समूह",
@@ -381,8 +380,6 @@ const hi = {
   "confirm.unreachable.body":
     "ये वे प्रोफ़ाइलें हैं जिनका पिछला पिंग विफल रहा। कुछ पल के लिए बंद रहा सर्वर भी हट जाएगा।",
   "confirm.dedup.title": "डुप्लिकेट हटाएँ?",
-  "confirm.dedup.bodyAll":
-    "एक ही सर्वर और क्रेडेंशियल वाली प्रोफ़ाइलें सभी समूहों में एक रह जाएँगी। सक्रिय प्रोफ़ाइल हमेशा रहती है।",
   "confirm.dedup.bodyGroup":
     "इस समूह में एक ही सर्वर और क्रेडेंशियल वाली प्रोफ़ाइलें एक रह जाएँगी। सक्रिय प्रोफ़ाइल हमेशा रहती है।",
   "confirm.dedup.action": "हटाएँ",
@@ -1426,6 +1423,20 @@ const hi = {
   "routes.target.setting.verifyPeerCertName": "सत्यापित किया जाने वाला प्रमाणपत्र नाम",
   "profiles.label.deleted": "हटाई गई प्रोफ़ाइल",
   "profilePicker.title": "प्रोफ़ाइल चुनें",
+  "profilePicker.showUnavailable": "अनुपलब्ध दिखाएं",
+  "profilePicker.unavailable.custom": "कस्टम प्रोफ़ाइल समूह सदस्य नहीं हो सकती",
+  "profilePicker.unavailable.wrongEngine": "{name} केवल {locked} पर चलता है, {engine} पर नहीं",
+  "profilePicker.unavailable.unbuildable": "{engine} पर बनाया नहीं जा सकता",
+  "profilePicker.unavailable.cause.brokenChain": "गायब हॉप {name}",
+  "profilePicker.unavailable.cause.chainLoop": "श्रृंखला घूमती है",
+  "profilePicker.unavailable.cause.customHop": "कस्टम हॉप {name}",
+  "profilePicker.unavailable.cause.coreConflict": "कोर टकराव ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "केवल sing-box",
+  "profilePicker.unavailable.cause.customConfig": "पूरा-कॉन्फ़िग कस्टम प्रोफ़ाइल",
+  "profilePicker.availabilityPending": "जाँच रहे हैं कि कौन से प्रोफ़ाइल शामिल हो सकते हैं…",
+  "profilePicker.availabilityFailed": "उपलब्धता जाँच विफल: {error}",
+  "profilePicker.allHiddenByFilter":
+    "कोई उपलब्ध प्रोफ़ाइल मेल नहीं खाती — अनुपलब्ध प्रोफ़ाइल फ़िल्टर से छिपी हैं।",
   "routingSheet.outboundDeletedHint":
     "इस नियम की प्रोफ़ाइल हटा दी गई है, इसलिए इसका ट्रैफ़िक प्रॉक्सी से जाता है। कोई दूसरी चुनें।",
   "routingSheet.outboundGroupDeletedHint":

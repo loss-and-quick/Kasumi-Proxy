@@ -164,7 +164,6 @@ const ar = {
   "profiles.closeBulk": "إغلاق الوضع الجماعي",
   "profiles.newProfile": "جديد",
   "profiles.searchPlaceholder": "ابحث بالاسم أو العنوان",
-  "profiles.filterAll": "الكل",
   "profiles.sortName": "الاسم",
   "profiles.sortPing": "Ping",
   "profiles.filterGroup": "المجموعة",
@@ -458,8 +457,6 @@ const ar = {
   "confirm.unreachable.body":
     "هذه الملفات فشل آخر اختبار ping لها. سيُحذف أيضًا خادم تعطل للحظة فقط.",
   "confirm.dedup.title": "إزالة المكررات؟",
-  "confirm.dedup.bodyAll":
-    "تُختصر الملفات ذات الخادم وبيانات الاعتماد نفسها إلى ملف واحد في كل المجموعات. يُحتفظ دائمًا بالملف النشط.",
   "confirm.dedup.bodyGroup":
     "تُختصر الملفات ذات الخادم وبيانات الاعتماد نفسها في هذه المجموعة إلى ملف واحد. يُحتفظ دائمًا بالملف النشط.",
   "confirm.dedup.action": "إزالة",
@@ -1745,6 +1742,20 @@ const ar = {
   "routes.target.setting.verifyPeerCertName": "اسم الشهادة المراد التحقق منه",
   "profiles.label.deleted": "ملف محذوف",
   "profilePicker.title": "اختر ملفًا",
+  "profilePicker.showUnavailable": "إظهار غير المتاح",
+  "profilePicker.unavailable.custom": "لا يمكن أن تكون الملفات المخصصة أعضاء في مجموعة",
+  "profilePicker.unavailable.wrongEngine": "{name} يعمل فقط على {locked} وليس على {engine}",
+  "profilePicker.unavailable.unbuildable": "لا يمكن بناؤه على {engine}",
+  "profilePicker.unavailable.cause.brokenChain": "قفزة مفقودة {name}",
+  "profilePicker.unavailable.cause.chainLoop": "السلسلة تدور",
+  "profilePicker.unavailable.cause.customHop": "قفزة مخصصة {name}",
+  "profilePicker.unavailable.cause.coreConflict": "تعارض النواة ({conflict})",
+  "profilePicker.unavailable.cause.singBoxOnly": "لـ sing-box فقط",
+  "profilePicker.unavailable.cause.customConfig": "ملف مخصص كامل التكوين",
+  "profilePicker.availabilityPending": "جارٍ التحقق من الملفات التي يمكنها الانضمام…",
+  "profilePicker.availabilityFailed": "فشل التحقق من التوفر: {error}",
+  "profilePicker.allHiddenByFilter":
+    "لا شيء متاح يطابق — الملفات غير المتاحة مخفية بواسطة عامل التصفية.",
   "routingSheet.outboundDeletedHint":
     "حُذف الملف الذي تشير إليه هذه القاعدة، لذا تمر حركتها عبر الوكيل. اختر ملفًا آخر.",
   "routingSheet.outboundGroupDeletedHint":

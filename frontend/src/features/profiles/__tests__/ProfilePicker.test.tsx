@@ -1,7 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Profile, Protocol } from "../../../generated/bindings";
-import { type PickerChoice, ProfilePickerList, pickerSections } from "../ProfilePicker";
+import {
+  applyAvailabilityFilter,
+  hiddenByAvailability,
+  type PickerChoice,
+  ProfilePickerList,
+  pickerSections,
+} from "../ProfilePicker";
 
 const p = (id: string, remarks: string, groupId: string, protocol: Protocol, host: string) =>
   ({
@@ -74,6 +80,68 @@ describe("ProfilePickerList", () => {
     const withChoice = render("", "proxy", choices).rows;
     expect(withChoice[0]).toMatchObject({ selected: true, name: "Proxy" });
     expect(withChoice.filter((r) => r.selected)).toHaveLength(1);
+  });
+
+  it("hides resolver-unavailable profiles by default and reveals them disabled on opt-in", () => {
+    // The blocked map is the backend resolver's judgement for the context
+    // (e.g. proxy group engine): the picker only follows it.
+    const blocked = new Map([
+      ["c", 'custom profile "c" can\'t be a proxy group member'],
+      ["d", 'profile "d" runs only on SingBox, not on Xray'],
+    ]);
+    const shown = applyAvailabilityFilter(profiles, blocked, false);
+    expect(shown.map((x) => x.meta.id)).toEqual(["a", "b"]);
+    expect(applyAvailabilityFilter(profiles, blocked, true).map((x) => x.meta.id)).toEqual([
+      "a",
+      "b",
+      "c",
+      "d",
+    ]);
+    // Shown, an unavailable profile is listed but not pickable, with its reason.
+    const html = renderToStaticMarkup(
+      <ProfilePickerList
+        sections={pickerSections(applyAvailabilityFilter(profiles, blocked, true), groups, "")}
+        choices={[]}
+        value=""
+        tests={{}}
+        blocked={blocked}
+        onPick={() => {}}
+      />,
+    );
+    expect(html.match(/<button[^>]*disabled=""/g)).toHaveLength(2);
+    expect(html).toContain("be a proxy group member");
+    expect(html).toContain("runs only on SingBox");
+  });
+
+  it("never hides a profile the resolver deems available, whatever its kind", () => {
+    // A custom profile absent from the resolver's unavailable map (the
+    // resolver deems it available for this engine) stays offered.
+    const custom = p("cu", "My config", "g1", "custom", "cu.example");
+    const pool = [...profiles, custom];
+    const blocked = new Map([["b", "runs only on SingBox"]]);
+    expect(applyAvailabilityFilter(pool, blocked, false).map((x) => x.meta.id)).toEqual([
+      "a",
+      "c",
+      "d",
+      "cu",
+    ]);
+    // No availability judgement at all leaves the pool untouched.
+    expect(applyAvailabilityFilter(pool, undefined, false)).toHaveLength(5);
+  });
+
+  it("combines the availability filter with search", () => {
+    const blocked = new Map([["c", "runs only on SingBox"]]);
+    const available = applyAvailabilityFilter(profiles, blocked, false);
+    // Search narrows within what the filter left...
+    expect(
+      pickerSections(available, groups, "finland").flatMap((s) => s.profiles.map((x) => x.meta.id)),
+    ).toEqual(["a", "d"]);
+    // ...and the filter hides within what the search matched.
+    const matched = pickerSections(profiles, groups, "fi2.example").flatMap((s) => s.profiles);
+    expect(hiddenByAvailability(matched, blocked, false)).toBe(1);
+    expect(hiddenByAvailability(matched, blocked, true)).toBe(0);
+    expect(hiddenByAvailability([], blocked, false)).toBe(0);
+    expect(hiddenByAvailability(matched, undefined, false)).toBe(0);
   });
 
   it("keeps a blocked profile listed, disabled and with its reason", () => {

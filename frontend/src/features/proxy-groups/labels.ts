@@ -7,7 +7,9 @@
 // the state already says.
 // ============================================================
 
-import type { CoreEngine } from "../../generated/bindings";
+import type { CoreEngine, ExcludedProxyGroupMember } from "../../generated/bindings";
+import type { Vars } from "../../i18n/runtime";
+import type { DictKey } from "../../i18n/types";
 import type {
   ActiveTarget,
   ProxyGroup,
@@ -77,6 +79,61 @@ export function runtimeMismatch(runtime: ProxyGroupRuntimeStatus): boolean {
   if (runtime.mode !== "manual") return false;
   if (runtime.error) return true;
   return runtime.desiredMemberKey !== runtime.effectiveMemberKey;
+}
+
+/** The resolver's member-availability judgement as a picker blocklist:
+ *  profile id -> why it cannot join the group. A profile absent from the
+ *  map is one the resolver deems available — the judgement is the domain's
+ *  (engine, chain hops, conflicts), never re-derived here. */
+export function memberUnavailableReasons(
+  unavailable: readonly ExcludedProxyGroupMember[],
+  format: (e: ExcludedProxyGroupMember) => string = (e) => e.reason,
+): ReadonlyMap<string, string> {
+  return new Map(unavailable.map((e) => [e.profileId, format(e)]));
+}
+
+/** Localized picker text for one structured incompatibility; legacy rows
+ *  without the structured form keep the resolver's sentence. */
+export function unavailableReasonText(
+  e: ExcludedProxyGroupMember,
+  t: (key: DictKey, args?: Vars) => string,
+  profileName: (profileId: string) => string,
+): string {
+  switch (e.structured?.kind) {
+    case "custom":
+      return t("profilePicker.unavailable.custom");
+    case "wrongEngine":
+      return t("profilePicker.unavailable.wrongEngine", {
+        name: profileName(e.structured.profile_id),
+        locked: e.structured.locked,
+        engine: e.structured.engine,
+      });
+    case "unbuildable": {
+      const base = t("profilePicker.unavailable.unbuildable", { engine: e.structured.engine });
+      const cause = e.structured.cause;
+      const causeText =
+        cause.kind === "brokenChain"
+          ? t("profilePicker.unavailable.cause.brokenChain", {
+              name: profileName(cause.profile_id),
+            })
+          : cause.kind === "chainLoop"
+            ? t("profilePicker.unavailable.cause.chainLoop")
+            : cause.kind === "customHop"
+              ? t("profilePicker.unavailable.cause.customHop", {
+                  name: profileName(cause.profile_id),
+                })
+              : cause.kind === "coreConflict"
+                ? t("profilePicker.unavailable.cause.coreConflict", {
+                    conflict: cause.conflict.kind,
+                  })
+                : cause.kind === "singBoxOnly"
+                  ? t("profilePicker.unavailable.cause.singBoxOnly")
+                  : t("profilePicker.unavailable.cause.customConfig");
+      return `${base}: ${causeText}`;
+    }
+    default:
+      return e.reason;
+  }
 }
 
 /** Why a member row reads as unavailable: no resolved profile, or the

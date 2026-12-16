@@ -23,11 +23,15 @@ export function planLocateActive({
   currentGroupFilter,
   currentQuery,
   groups,
+  inProxyGroups = false,
 }: {
   activeProfile: Profile | null | undefined;
+  /** The ordinary group currently picked (already resolved to an existing one). */
   currentGroupFilter: string;
   currentQuery: string;
   groups: Group[];
+  /** The proxy-groups section is showing instead of any profiles. */
+  inProxyGroups?: boolean;
 }): LocatePlan | null {
   if (!activeProfile) {
     return null;
@@ -37,11 +41,19 @@ export function planLocateActive({
   const targetGroup = activeProfile.meta.groupId;
   let nextGroupFilter: string | undefined;
 
-  if (currentGroupFilter !== "all" && currentGroupFilter !== targetGroup) {
-    // Reveal the active node by switching to its group if that group exists,
-    // or to "all" if the group was deleted or missing.
+  if (inProxyGroups || currentGroupFilter !== targetGroup) {
+    // Reveal the active profile by showing the profiles half on its group;
+    // a group that no longer exists falls back to the one already picked.
+    // A fallback equal to the picked group is no change at all: emitting it
+    // would re-apply the same filter forever (the caller re-runs on every
+    // apply) and locate would never scroll or clear. The one exception is
+    // leaving the proxy-groups section, where re-applying the picked group
+    // is exactly the switch back to the profiles half.
     const groupExists = groups.some((g) => g.id === targetGroup);
-    nextGroupFilter = groupExists ? targetGroup : "all";
+    const candidate = groupExists ? targetGroup : currentGroupFilter;
+    if (candidate !== currentGroupFilter || inProxyGroups) {
+      nextGroupFilter = candidate;
+    }
   }
 
   let nextQuery: string | undefined;

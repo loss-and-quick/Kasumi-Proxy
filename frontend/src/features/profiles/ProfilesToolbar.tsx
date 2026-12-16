@@ -16,7 +16,9 @@ export function ProfilesToolbar({
   onToggleBulk,
   onOpenAdd,
   onManageGroups,
-  onManageProxyGroups,
+  proxyGroupsActive,
+  onSelectProxyGroups,
+  sectionDisabled,
   groupFilter,
   setGroupFilter,
   groups,
@@ -45,7 +47,13 @@ export function ProfilesToolbar({
   onToggleBulk: () => void;
   onOpenAdd: () => void;
   onManageGroups: () => void;
-  onManageProxyGroups: () => void;
+  /** The proxy-groups section (instead of an ordinary group's profiles) is showing. */
+  proxyGroupsActive: boolean;
+  onSelectProxyGroups: () => void;
+  /** A sheet opened from this screen is covering the toolbar and has no
+   *  focus trap: the section chips are really disabled (not just dimmed)
+   *  so keyboard focus cannot land behind the sheet either. */
+  sectionDisabled: boolean;
   groupFilter: string;
   setGroupFilter: (value: string) => void;
   groups: Group[];
@@ -75,84 +83,102 @@ export function ProfilesToolbar({
         subtitle={t("profiles.subtitle", { servers: profileCount, groups: groupCount })}
         actions={
           <>
-            <IconBtn
-              name={searchOpen ? "search_off" : "search"}
-              title={t("profiles.search")}
-              onClick={onToggleSearch}
-            />
-            <IconBtn name="speed" title={t("profiles.pingAll")} onClick={onOpenPingSheet} />
+            {/* Profile-only controls stay out of the proxy-groups section:
+                they would act on the ordinary group picked underneath. */}
+            {!proxyGroupsActive && (
+              <>
+                <IconBtn
+                  name={searchOpen ? "search_off" : "search"}
+                  title={t("profiles.search")}
+                  onClick={onToggleSearch}
+                />
+                <IconBtn name="speed" title={t("profiles.pingAll")} onClick={onOpenPingSheet} />
+                <IconBtn
+                  name={bulkMode ? "close" : "select_all"}
+                  title={bulkMode ? t("profiles.closeBulk") : t("profiles.bulk")}
+                  onClick={onToggleBulk}
+                />
+              </>
+            )}
             <IconBtn
               name="folder_managed"
               title={t("profiles.manageGroups")}
               onClick={onManageGroups}
             />
-            <IconBtn name="hub" title={t("proxyGroups.title")} onClick={onManageProxyGroups} />
             <IconBtn
-              name={bulkMode ? "close" : "select_all"}
-              title={bulkMode ? t("profiles.closeBulk") : t("profiles.bulk")}
-              onClick={onToggleBulk}
+              name="add"
+              title={proxyGroupsActive ? t("proxyGroups.list.newGroup") : t("profiles.newProfile")}
+              onClick={onOpenAdd}
             />
-            <IconBtn name="add" title={t("profiles.newProfile")} onClick={onOpenAdd} />
           </>
         }
       />
 
-      {/* Always mounted so it can expand/collapse smoothly (see .search-row). */}
-      <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
-        <div className="search-row-inner">
-          <div style={{ position: "relative" }}>
-            <Icon
-              name="search"
-              style={{
-                position: "absolute",
-                left: 12,
-                top: 13,
-                fontSize: 20,
-                color: "var(--on-surface-faint)",
-              }}
-            />
-            <input
-              className="input"
-              placeholder={t("profiles.searchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                // Enter/Escape collapse the field (the query stays applied).
-                if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
-              }}
-              tabIndex={searchOpen ? undefined : -1}
-              style={{
-                paddingLeft: 40,
-                fontFamily: "var(--font-ui)",
-                borderRadius: 12,
-                borderBottom: "2px solid var(--primary)",
-              }}
-            />
+      {/* Always mounted (in the profiles half) so it can expand/collapse smoothly (see .search-row). */}
+      {!proxyGroupsActive && (
+        <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
+          <div className="search-row-inner">
+            <div style={{ position: "relative" }}>
+              <Icon
+                name="search"
+                style={{
+                  position: "absolute",
+                  left: 12,
+                  top: 13,
+                  fontSize: 20,
+                  color: "var(--on-surface-faint)",
+                }}
+              />
+              <input
+                className="input"
+                placeholder={t("profiles.searchPlaceholder")}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter/Escape collapse the field (the query stays applied).
+                  if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
+                }}
+                tabIndex={searchOpen ? undefined : -1}
+                style={{
+                  paddingLeft: 40,
+                  fontFamily: "var(--font-ui)",
+                  borderRadius: 12,
+                  borderBottom: "2px solid var(--primary)",
+                }}
+              />
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Sort row */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          padding: "2px 16px 8px",
-        }}
-      >
-        <span
-          style={{ fontSize: 11, fontWeight: 600, color: "var(--on-surface-faint)", flexShrink: 0 }}
+      {/* Sort row (profiles only; proxy groups keep their own order) */}
+      {!proxyGroupsActive && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "2px 16px 8px",
+          }}
         >
-          {t("profiles.filterSort")}
-        </span>
-        <Chip active={sort === "name"} onClick={() => setSort("name")}>
-          {t("profiles.sortName")}
-        </Chip>
-        <Chip active={sort === "ping"} onClick={() => setSort("ping")}>
-          {t("profiles.sortPing")}
-        </Chip>
-      </div>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: "var(--on-surface-faint)",
+              flexShrink: 0,
+            }}
+          >
+            {t("profiles.filterSort")}
+          </span>
+          <Chip active={sort === "name"} onClick={() => setSort("name")}>
+            {t("profiles.sortName")}
+          </Chip>
+          <Chip active={sort === "ping"} onClick={() => setSort("ping")}>
+            {t("profiles.sortPing")}
+          </Chip>
+        </div>
+      )}
 
       {/* Group filter row */}
       <div
@@ -174,23 +200,34 @@ export function ProfilesToolbar({
         >
           {t("profiles.filterGroup")}
         </span>
-        <div style={{ display: "flex", overflowX: "auto", gap: 8, scrollbarWidth: "none" }}>
-          <Chip active={groupFilter === "all"} onClick={() => setGroupFilter("all")}>
-            {t("profiles.filterAll")}
+        <nav
+          style={{ display: "flex", overflowX: "auto", gap: 8, scrollbarWidth: "none" }}
+          aria-label={t("profiles.filterGroup")}
+        >
+          <Chip
+            active={proxyGroupsActive}
+            ariaPressed={proxyGroupsActive}
+            icon="hub"
+            disabled={sectionDisabled}
+            onClick={onSelectProxyGroups}
+          >
+            {t("proxyGroups.title")}
           </Chip>
           {groups.map((group) => (
             <Chip
               key={group.id}
-              active={groupFilter === group.id}
+              active={!proxyGroupsActive && groupFilter === group.id}
+              ariaPressed={!proxyGroupsActive && groupFilter === group.id}
+              disabled={sectionDisabled}
               onClick={() => setGroupFilter(group.id)}
             >
               {group.name}
             </Chip>
           ))}
-        </div>
+        </nav>
       </div>
 
-      {bulkMode && (
+      {bulkMode && !proxyGroupsActive && (
         <div style={{ padding: "0 16px 10px" }}>
           <Card className="flat" style={{ padding: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
