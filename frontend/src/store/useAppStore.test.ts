@@ -3861,17 +3861,23 @@ describe("useAppStore", () => {
         },
         toasts: [],
       });
-      // The transport returns nothing for the submitted target, and the old
-      // latency is already gone from storage before the batch dispatches.
+      // The transport returns nothing for the submitted target. Nothing is
+      // cleared before admission, so the old latency is still on disk here.
       bridge.pingAll = vi.fn(async () => {
         const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
-          results?: Record<string, unknown>;
+          results?: Record<string, { ping: number }>;
         };
-        expect(stored.results?.p1).toBeUndefined();
+        expect(stored.results?.p1?.ping).toBe(123);
         return {};
       });
 
       await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+      // The successful terminal admission cleared the skipped target.
+      const cleared = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, unknown>;
+      };
+      expect(cleared.results?.p1).toBeUndefined();
 
       const tombstones = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "{}") as {
         at?: Record<string, number>;
@@ -3954,6 +3960,93 @@ describe("useAppStore", () => {
       bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       await useAppStore.getState().hydrate();
       expect(useAppStore.getState().pingInvalidatedAt.p1).toEqual(expect.any(Number));
+    });
+
+    it("an admission conflict preserves metrics and storage", async () => {
+      const { CommandFailure } = await import("./errors");
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const old = {
+        ping: 99,
+        speed: null,
+        pingMeasuredAt: 1,
+        speedMeasuredAt: null,
+        pingRestored: false,
+        speedRestored: false,
+      };
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: { p1: { ping: 99, speed: null, pingMeasuredAt: 1, speedMeasuredAt: null } },
+        }),
+      );
+      localStorage.setItem(INVALIDATIONS_KEY, JSON.stringify({ v: 1, at: { p1: 1000 } }));
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: { p1: old },
+        pingInvalidatedAt: { p1: 1000 },
+        toasts: [],
+      });
+      bridge.pingAll = vi.fn(async () => {
+        throw new CommandFailure("revisionConflict", "stale scope");
+      });
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 5));
+
+      await expect(
+        useAppStore.getState().testProfiles(["p1"], "tcpPing", {
+          groupId: "pg1",
+          expectedRevision: 4,
+        }),
+      ).rejects.toMatchObject({ code: "revisionConflict" });
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(99);
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(1000);
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results: Record<string, { ping: number }>;
+      };
+      expect(stored.results.p1.ping).toBe(99);
+      const storedInvalidations = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "{}") as {
+        at: Record<string, number>;
+      };
+      expect(storedInvalidations.at.p1).toBe(1000);
+    });
+
+    it("clears metrics only after admission, before probes", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const old = {
+        ping: 99,
+        speed: null,
+        pingMeasuredAt: 1,
+        speedMeasuredAt: null,
+        pingRestored: false,
+        speedRestored: false,
+      };
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: { p1: old },
+        pingInvalidatedAt: {},
+        toasts: [],
+      });
+      let sawCleared = false;
+      bridge.pingAll = vi.fn(
+        async (_ids: string[], _apply?: unknown, _scope?: unknown, onAdmitted?: () => void) => {
+          onAdmitted?.();
+          sawCleared = useAppStore.getState().testResults.p1?.ping === null;
+          return {};
+        },
+      );
+
+      await useAppStore.getState().testProfiles(["p1"], "tcpPing", {
+        groupId: "pg1",
+        expectedRevision: 4,
+      });
+
+      expect(sawCleared).toBe(true);
+      expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
     });
 
     it("migrates v1 stored results to v2 and keeps restored age", async () => {
@@ -4533,7 +4626,7 @@ describe("proxy groups", () => {
 
     expect([...pendingAtStart].sort()).toEqual(["p1", "p2"]);
     expect(pendingAfterFirst).toEqual(["p2"]);
-    expect(oldResultAtStart).toBeNull();
+    expect(oldResultAtStart).toBe(99);
     expect(useAppStore.getState().pinging.size).toBe(0);
     expect(useAppStore.getState().testResults.p1?.ping).toBe(10);
     // No result for p2 this run: its old 99 is gone, never shown as current.
@@ -4924,5 +5017,93 @@ describe("monotonic ping watermark", () => {
     statusListener?.({ ...running, latencyMs: 260, latencyCheckedAtMs: 2600 });
     expect(useAppStore.getState().testResults.p1?.ping).toBe(260);
     expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(2600);
+  });
+});
+
+describe("single ping sentinels and best selection", () => {
+  const result = (ping: number) => ({
+    ping,
+    speed: null,
+    pingMeasuredAt: 1,
+    speedMeasuredAt: null,
+    pingRestored: false,
+    speedRestored: false,
+  });
+
+  it("keeps a Custom profile out of unreachable cleanup", async () => {
+    const custom = emptyProfile("custom");
+    custom.meta = { ...custom.meta, id: "c1", groupId: "g-main" };
+    useAppStore.setState({
+      profiles: [custom],
+      pinging: new Set(),
+      testResults: {},
+      toasts: [],
+    });
+    // The transport could not name a dialable endpoint: a local skip, not -1.
+    bridge.ping.mockResolvedValueOnce(-3);
+
+    await useAppStore.getState().testProfile("c1", "tcpPing");
+
+    expect(useAppStore.getState().testResults.c1?.ping).toBeNull();
+    bridge.mutate.mockClear();
+    await useAppStore.getState().removeUnreachable();
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().toasts.map((x) => x.msg)).toContain(
+      "No unreachable profiles found",
+    );
+  });
+
+  it("selects a 0 ms profile over a slower one", async () => {
+    const p0 = makeVless({ meta: { id: "p0", groupId: "g-main" } });
+    const p10 = makeVless({
+      meta: { id: "p10", groupId: "g-main" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [p10, p0],
+      groups: [{ id: "g-main", name: "Main" }],
+      testResults: { p0: result(0), p10: result(10) },
+      pinging: new Set(),
+      speedTesting: new Set(),
+    });
+
+    useAppStore.getState().selectBest("g-main");
+
+    expect(useAppStore.getState().recentProfileIds[0]).toBe("p0");
+  });
+
+  it("selects the only 0 ms profile", async () => {
+    const p0 = makeVless({ meta: { id: "p0", groupId: "g-main" } });
+    useAppStore.setState({
+      profiles: [p0],
+      groups: [{ id: "g-main", name: "Main" }],
+      testResults: { p0: result(0) },
+      pinging: new Set(),
+      speedTesting: new Set(),
+    });
+
+    useAppStore.getState().selectBest("g-main");
+
+    expect(useAppStore.getState().recentProfileIds[0]).toBe("p0");
+  });
+
+  it("preserves old metrics when a batch fails before any result", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { p1: result(99) },
+      toasts: [],
+    });
+    bridge.pingAll = vi.fn(async () => {
+      throw new Error("transport down");
+    });
+
+    await expect(useAppStore.getState().testProfiles(["p1"], "tcpPing")).rejects.toThrow(
+      "transport down",
+    );
+
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(99);
   });
 });

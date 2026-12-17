@@ -887,7 +887,7 @@ describe("dispatch-bridge TCP ping sentinels", () => {
     const bridge = createBridge(dispatch, noPush);
 
     expect(await bridge.ping("a")).toBe(0);
-    expect(await bridge.ping("missing")).toBe(-1);
+    expect(await bridge.ping("missing")).toBe(-3);
   });
 });
 
@@ -947,5 +947,25 @@ describe("dispatch-bridge admission", () => {
     });
 
     expect(order).toEqual(["diagnosticScope", "readState", "admitted", "ping"]);
+  });
+});
+
+describe("dispatch-bridge TCP local skips", () => {
+  it("uses -3 for a target without a dialable endpoint", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: {
+            revision: 1,
+            state: stateWith([{ meta: { id: "custom" }, endpoint: { address: "", port: null } }]),
+          },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.ping("custom")).toBe(-3);
   });
 });

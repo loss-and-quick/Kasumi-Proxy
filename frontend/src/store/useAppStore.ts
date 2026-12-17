@@ -1461,8 +1461,9 @@ export const useAppStore = create<Store>((set, get) => {
               : await bridge.speedTest(id);
         // tcp-ping treats 0 as "no result" (→ null); the core tests keep their value.
         // A 0 ms TCP result is a real sub-millisecond probe; a missing or
-        // invalid target already arrives as the -1 sentinel.
-        finish(v);
+        // invalid target arrives as the local-skip sentinel and has no result.
+        // Neither is unreachability (-1), so cleanup cannot delete the profile.
+        finish(kind === "tcpPing" && v === -3 ? null : v);
       } catch (e) {
         if (kind === "tcpPing") {
           set((s) => ({ pinging: new Set([...s.pinging].filter((x) => x !== id)) }));
@@ -1489,42 +1490,50 @@ export const useAppStore = create<Store>((set, get) => {
       // this run's cleanup.
       const ownedPending = new Set(unique);
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
-      // This run's pending set is exactly what it submitted. Clear the metric
-      // it is about to measure first: a target the transport never reports
-      // must end with no result, never with the previous run's value shown as
-      // if it were this run's.
-      set((s) => {
-        const testResults = { ...s.testResults };
-        const pingInvalidatedAt = { ...s.pingInvalidatedAt };
-        const clearedAt = Date.now();
-        for (const id of unique) {
-          const prev = testResults[id];
-          if (!prev) {
+      // Pending starts immediately; the stored metrics are cleared only once
+      // the batch is admitted (or the first result proves a legacy bridge ran
+      // it), so a pre-admission conflict leaves them and their storage intact.
+      set((s) =>
+        speed
+          ? { speedTesting: new Set([...s.speedTesting, ...unique]) }
+          : { pinging: new Set([...s.pinging, ...unique]) },
+      );
+      let admitted = false;
+      const admit = () => {
+        if (admitted) return;
+        admitted = true;
+        set((s) => {
+          const testResults = { ...s.testResults };
+          const pingInvalidatedAt = { ...s.pingInvalidatedAt };
+          const clearedAt = Date.now();
+          for (const id of unique) {
+            const prev = testResults[id];
+            if (prev) {
+              testResults[id] = speed
+                ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
+                : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
+            }
             // Even a never-tested target is invalidated: a cached status frame
             // must not create a ping for a run that skipped it.
             if (!speed) pingInvalidatedAt[id] = clearedAt;
-            continue;
           }
-          testResults[id] = speed
-            ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
-            : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
-          if (!speed) pingInvalidatedAt[id] = clearedAt;
-        }
-        return {
-          testResults,
-          pingInvalidatedAt,
-          ...(speed ? { speedTesting: new Set(unique) } : { pinging: new Set(unique) }),
-        };
-      });
-      // Cleared means cleared on disk too: a reload while the batch runs must
-      // not bring the old latency back. The terminal pass persists the rest.
-      persistTestResults(get().testResults);
-      persistPingInvalidations(get().pingInvalidatedAt);
+          return { testResults, pingInvalidatedAt };
+        });
+        // Cleared means cleared on disk too: a reload while the batch runs must
+        // not bring the old latency back.
+        persistTestResults(get().testResults);
+        persistPingInvalidations(get().pingInvalidatedAt);
+        // The UI closes only after the internal clear, never before admission.
+        onAdmitted?.();
+      };
       // Terminal truth per target: a streamed result or the batch's final
       // record. A submitted id in neither is skipped, not tested.
       const outcomes = new Map<string, number>();
       const apply = (id: string, value: number) => {
         if (!unique.includes(id)) return;
+        // A legacy bridge has no admission callback: its first result (or a
+        // successful terminal) is the admission proof.
+        admit();
         outcomes.set(id, value);
         ownedPending.delete(id);
         set((s) => ({
@@ -1550,10 +1559,13 @@ export const useAppStore = create<Store>((set, get) => {
       try {
         const out =
           kind === "tcpPing"
-            ? await bridge.pingAll(unique, apply, scope, onAdmitted)
+            ? await bridge.pingAll(unique, apply, scope, admit)
             : kind === "realPing"
-              ? await bridge.realPingAll(unique, apply, scope, onAdmitted)
-              : await bridge.speedTestAll(unique, apply, scope, onAdmitted);
+              ? await bridge.realPingAll(unique, apply, scope, admit)
+              : await bridge.speedTestAll(unique, apply, scope, admit);
+        // A successful batch that streamed nothing (all targets skipped) was
+        // still admitted; clear before the terminal summary.
+        admit();
         // Some transports only fill the final record; count those targets too.
         for (const [id, value] of Object.entries(out)) {
           if (!outcomes.has(id)) apply(id, value);
@@ -1574,8 +1586,9 @@ export const useAppStore = create<Store>((set, get) => {
             : { pinging: new Set([...s.pinging].filter((x) => !ownedPending.has(x))) },
         );
         // The run is terminal: persist cleared/skipped metrics now so a reload
-        // cannot restore a latency this run no longer stands behind.
-        persistTestResults(get().testResults);
+        // cannot restore a latency this run no longer stands behind. A rejected
+        // pre-admission run never cleared anything, so it persists nothing.
+        if (admitted) persistTestResults(get().testResults);
       }
       if (runError) {
         if (errorCode(runError) === "revisionConflict") {
@@ -1643,7 +1656,7 @@ export const useAppStore = create<Store>((set, get) => {
           ? profiles
           : profiles.filter((p) => p.meta.groupId === groupId);
       const best = candidates
-        .filter((p) => ping(p.meta.id) != null && (ping(p.meta.id) as number) > 0)
+        .filter((p) => ping(p.meta.id) != null && (ping(p.meta.id) as number) >= 0)
         .sort((a, b) => (ping(a.meta.id) ?? Infinity) - (ping(b.meta.id) ?? Infinity))[0];
       if (!best) {
         get().notify(translateCurrent("store.ping.noPingData"));

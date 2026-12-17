@@ -120,7 +120,9 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // longer knows about (and pingAll fans out through this path).
       const state = (await this.readState()).state;
       const p = state.profiles.find((x) => x.meta.id === profileId);
-      if (!p || !profileAddress(p) || profilePort(p) == null) return -1;
+      // -3 is a local skip (no dialable endpoint, Custom without host/port), not
+      // unreachability: cleanup must never treat it as an unreachable profile.
+      if (!p || !profileAddress(p) || profilePort(p) == null) return -3;
       return asPing(await dispatch({ cmd: "ping", profileId }));
     },
     async diagnosticScope(groupId, expectedRevision) {
