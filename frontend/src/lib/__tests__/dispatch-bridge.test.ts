@@ -719,3 +719,253 @@ describe("dispatch-bridge route assignments and subscription ownership", () => {
     expect(dispatch).toHaveBeenCalledWith({ cmd: "subOwnership", subId: "s1" });
   });
 });
+
+describe("dispatch-bridge diagnostic scope", () => {
+  it("names the group and the revision it resolved members at", async () => {
+    const reply = {
+      groupId: "pg1",
+      revision: 7,
+      memberProfileIds: ["p1", "p2"],
+      unavailableMembers: 1,
+    };
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "diagnosticScope", value: reply }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.diagnosticScope("pg1", 7)).toEqual(reply);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "diagnosticScope",
+      groupId: "pg1",
+      expectedRevision: 7,
+    });
+  });
+
+  it("propagates a revision conflict instead of returning targets", async () => {
+    const conflict = new Error("state changed concurrently (expected revision 7, found 8)");
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw conflict;
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(bridge.diagnosticScope("pg1", 7)).rejects.toBe(conflict);
+  });
+});
+
+describe("dispatch-bridge scoped probes", () => {
+  const readState = (): Response_Serialize =>
+    ({
+      kind: "state",
+      value: { revision: 3, state: stateWith([endpointProfile("a")]) },
+    }) as unknown as Response_Serialize;
+
+  it("carries the named scope into every probe of the batch", async () => {
+    const scopes: unknown[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "diagnosticScope")
+        return {
+          kind: "diagnosticScope",
+          value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+        } as Response_Serialize;
+      if (cmd.cmd === "readState") return readState();
+      if (cmd.cmd === "ping") {
+        scopes.push(cmd.scope);
+        return { kind: "ping", value: 10 } as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 });
+
+    expect(scopes).toEqual([{ groupId: "pg1", expectedRevision: 3 }]);
+  });
+
+  it("classifies a transport error as failed, not as a 0 ms result", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") return readState();
+      if (cmd.cmd === "ping") throw new Error("socket closed");
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const streamed: Record<string, number> = {};
+
+    const out = await bridge.pingAll(["a"], (id, value) => {
+      streamed[id] = value;
+    });
+
+    expect(out.a).toBe(-2);
+    expect(streamed.a).toBe(-2);
+  });
+});
+
+describe("dispatch-bridge scope conflicts", () => {
+  it("propagates a revision conflict from a probe instead of recording -2", async () => {
+    const { CommandFailure } = await import("../../store/errors");
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw new CommandFailure("revisionConflict", "state changed concurrently");
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(bridge.realPingAll(["a"])).rejects.toMatchObject({
+      code: "revisionConflict",
+    });
+  });
+});
+
+describe("dispatch-bridge scope entry and settling", () => {
+  const scope = { groupId: "pg1", expectedRevision: 3 };
+  const scopeReply = {
+    kind: "diagnosticScope",
+    value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+  } as Response_Serialize;
+
+  it("checks the named scope before filtering an empty batch", async () => {
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw new Error("revisionConflict");
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(bridge.pingAll([], undefined, scope)).rejects.toThrow("revisionConflict");
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "diagnosticScope",
+      groupId: "pg1",
+      expectedRevision: 3,
+    });
+  });
+
+  it("waits for deferred workers before rejecting, keeping streamed results", async () => {
+    const { CommandFailure } = await import("../../store/errors");
+    let releaseB: (() => void) | undefined;
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "diagnosticScope") return scopeReply;
+      if (cmd.cmd === "realPing") {
+        if (cmd.profileId === "a") throw new CommandFailure("revisionConflict", "stale");
+        await new Promise<void>((resolve) => {
+          releaseB = resolve;
+        });
+        return { kind: "ping", value: 20 } as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const streamed: Record<string, number> = {};
+    let rejected = false;
+
+    const run = bridge.realPingAll(
+      ["a", "b"],
+      (id, value) => {
+        streamed[id] = value;
+      },
+      scope,
+    );
+    run.catch(() => {
+      rejected = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(releaseB).toBeDefined();
+    expect(rejected).toBe(false);
+    releaseB?.();
+    await expect(run).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(streamed.b).toBe(20);
+  });
+});
+
+describe("dispatch-bridge TCP ping sentinels", () => {
+  it("keeps a successful 0 ms ping and uses -1 only for a missing target", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: { revision: 1, state: stateWith([endpointProfile("a")]) },
+        } as unknown as Response_Serialize;
+      }
+      if (cmd.cmd === "ping") return { kind: "ping", value: 0 } as Response_Serialize;
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.ping("a")).toBe(0);
+    expect(await bridge.ping("missing")).toBe(-3);
+  });
+});
+
+describe("dispatch-bridge scope/read consistency", () => {
+  it("conflicts when a mutation lands between the scope reply and the batch read", async () => {
+    const dispatched: string[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      dispatched.push(cmd.cmd);
+      if (cmd.cmd === "diagnosticScope") {
+        return {
+          kind: "diagnosticScope",
+          value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+        } as Response_Serialize;
+      }
+      if (cmd.cmd === "readState") {
+        // The scope said revision 3; the state moved on before the read.
+        return {
+          kind: "state",
+          value: { revision: 4, state: stateWith([]) },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(
+      bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(dispatched).not.toContain("ping");
+  });
+});
+
+describe("dispatch-bridge admission", () => {
+  it("reports admission after the entry checks and before probes", async () => {
+    const order: string[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      order.push(cmd.cmd);
+      if (cmd.cmd === "diagnosticScope") {
+        return {
+          kind: "diagnosticScope",
+          value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+        } as Response_Serialize;
+      }
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: { revision: 3, state: stateWith([endpointProfile("a")]) },
+        } as unknown as Response_Serialize;
+      }
+      if (cmd.cmd === "ping") return { kind: "ping", value: 10 } as Response_Serialize;
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 }, () => {
+      order.push("admitted");
+    });
+
+    expect(order).toEqual(["diagnosticScope", "readState", "admitted", "ping"]);
+  });
+});
+
+describe("dispatch-bridge TCP local skips", () => {
+  it("uses -3 for a target without a dialable endpoint", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: {
+            revision: 1,
+            state: stateWith([{ meta: { id: "custom" }, endpoint: { address: "", port: null } }]),
+          },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.ping("custom")).toBe(-3);
+  });
+});

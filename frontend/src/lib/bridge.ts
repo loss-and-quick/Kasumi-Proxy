@@ -16,6 +16,8 @@ import type {
   Capabilities,
   ConnectionProbe,
   CoreResolution,
+  DiagnosticScopeInput,
+  DiagnosticScopeReply,
   FetchMode,
   HopConflict,
   IdentityInput_Serialize as IdentityInput,
@@ -58,6 +60,8 @@ export type {
   ChangeAction_Serialize as ChangeAction,
   ConnectionProbe,
   CoreResolution,
+  DiagnosticScopeInput,
+  DiagnosticScopeReply,
   Group,
   HwidSource,
   IdentityInput_Serialize as IdentityInput,
@@ -190,15 +194,35 @@ export interface Bridge {
   // per-profile calls fired together; `*All` is a thin helper that does that and
   // streams each result via `onResult` as it resolves.
   ping(profileId: string): Promise<number>;
-  pingAll(ids: string[], onResult?: BatchProgress): Promise<Record<string, number>>;
+  pingAll(
+    ids: string[],
+    onResult?: BatchProgress,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
+  ): Promise<Record<string, number>>;
+  /** Validate a proxy group's members against the persisted state at the
+   *  revision the caller resolved them at. A stale revision rejects with a
+   *  typed `revisionConflict` before any probe; the reply's ids are the only
+   *  targets the following per-profile tests may use. */
+  diagnosticScope(groupId: string, expectedRevision: number): Promise<DiagnosticScopeReply>;
   realPing(profileId: string): Promise<number>;
-  realPingAll(ids: string[], onResult?: BatchProgress): Promise<Record<string, number>>;
+  realPingAll(
+    ids: string[],
+    onResult?: BatchProgress,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
+  ): Promise<Record<string, number>>;
   // One connectivity check through the running core (not a test core): the live
   // path's round trip and the profile whose core answered — not necessarily the
   // active one while a saved switch is still restarting.
   probeConnection(): Promise<ConnectionProbe>;
   speedTest(profileId: string): Promise<number>; // bytes/sec, -1 = unreachable
-  speedTestAll(ids: string[], onResult?: BatchProgress): Promise<Record<string, number>>;
+  speedTestAll(
+    ids: string[],
+    onResult?: BatchProgress,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
+  ): Promise<Record<string, number>>;
   log(input?: { target?: LogTarget; lines?: number }): Promise<string>;
   // The retained core log of a profile's last failed real-ping / speed-test, so the
   // UI can open the reason behind an `err`. Empty when the test passed or never ran.
@@ -368,6 +392,7 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     engine: s.engine === "xray" || s.engine === "sing-box" ? s.engine : null,
     pendingRestart: s.pendingRestart === true,
     latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
+    latencyCheckedAtMs: typeof s.latencyCheckedAtMs === "number" ? s.latencyCheckedAtMs : null,
     tetherOffloadBypass: s.tetherOffloadBypass === true,
     proxyGroups: parseProxyGroupRuntimeStatuses(s.proxyGroups),
   };

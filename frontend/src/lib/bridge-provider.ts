@@ -73,8 +73,11 @@ export const bridge: Bridge = {
   async ping(profileId) {
     return (await loadBridge()).ping(profileId);
   },
-  async pingAll(ids, onResult) {
-    return (await loadBridge()).pingAll(ids, onResult);
+  async pingAll(ids, onResult, scope, onAdmitted) {
+    return (await loadBridge()).pingAll(ids, onResult, scope, onAdmitted);
+  },
+  async diagnosticScope(groupId, expectedRevision) {
+    return (await loadBridge()).diagnosticScope(groupId, expectedRevision);
   },
   async realPing(profileId) {
     return (await loadBridge()).realPing(profileId);
@@ -82,14 +85,14 @@ export const bridge: Bridge = {
   async probeConnection() {
     return (await loadBridge()).probeConnection();
   },
-  async realPingAll(ids, onResult) {
-    return (await loadBridge()).realPingAll(ids, onResult);
+  async realPingAll(ids, onResult, scope, onAdmitted) {
+    return (await loadBridge()).realPingAll(ids, onResult, scope, onAdmitted);
   },
   async speedTest(profileId) {
     return (await loadBridge()).speedTest(profileId);
   },
-  async speedTestAll(ids, onResult) {
-    return (await loadBridge()).speedTestAll(ids, onResult);
+  async speedTestAll(ids, onResult, scope, onAdmitted) {
+    return (await loadBridge()).speedTestAll(ids, onResult, scope, onAdmitted);
   },
   async log(input) {
     return (await loadBridge()).log(input);

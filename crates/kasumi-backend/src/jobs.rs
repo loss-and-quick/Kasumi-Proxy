@@ -81,15 +81,37 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
     limiter(&C, limit)
 }
 
+/// Run a probe only once a concurrency permit is held. The closure reloads and
+/// revalidates its snapshot inside, so a probe queued behind others cannot act
+/// on a scope that went stale while it waited.
+async fn with_probe_permit<T, F, Fut>(permits: Arc<Semaphore>, probe: F) -> Result<T, CommandError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, CommandError>>,
+{
+    let _permit = permits.acquire_owned().await.ok();
+    probe().await
+}
+
 async fn load_profile(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Loaded, CommandError> {
-    let state = crate::state::try_read_app_state_locked(platform, state_write)
-        .await
-        .map_err(state_error)?
-        .ok_or_else(|| err("app-state not found"))?;
+    let snapshot = {
+        let _guard = state_write.lock().await;
+        crate::state::try_read_state_snapshot(platform)
+            .await
+            .map_err(state_error)?
+            .ok_or_else(|| err("app-state not found"))?
+    };
+    let state = snapshot.state;
+    if let Some(scope) = scope {
+        // Scope rejection takes precedence over profile lookup: deleting a
+        // captured member is a stale revision, not a terminal probe failure.
+        crate::commands::check_diagnostic_scope(scope, snapshot.revision, &state, profile_id)?;
+    }
     let profiles = state.profiles.clone();
     let profile = profiles
         .iter()
@@ -103,6 +125,47 @@ async fn load_profile(
     })
 }
 
+/// Load one attempt's snapshot for a core-backed probe. A stale scope is
+/// side-effect-free; an ordinary load failure is this attempt's retained
+/// failure, exactly as before the scope existed.
+async fn load_for_attempt(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+    kind: TestKind,
+) -> Result<Loaded, CommandError> {
+    match load_profile(platform, state_write, profile_id, scope).await {
+        Ok(loaded) => Ok(loaded),
+        Err(e) => {
+            if e.code != crate::commands::CommandErrorCode::RevisionConflict {
+                platform.remove_test_log(profile_id, kind).await;
+                platform
+                    .note_test_failure(profile_id, kind, &e.message)
+                    .await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Record a core-backed probe's failure in its retained log, except a stale
+/// scope: that run was rejected before any probe and must stay side-effect-free.
+async fn note_failure_unless_stale(
+    platform: &dyn Platform,
+    profile_id: &str,
+    kind: TestKind,
+    result: &Result<Option<i64>, CommandError>,
+) {
+    if let Err(e) = result
+        && e.code != crate::commands::CommandErrorCode::RevisionConflict
+    {
+        platform
+            .note_test_failure(profile_id, kind, &e.message)
+            .await;
+    }
+}
+
 /// TCP-connect latency to the server the device dials for this profile (no core
 /// needed): its own endpoint, or for a proxy chain the last hop, the only one
 /// reached directly. `None` if that endpoint is unknown, unreachable, or the
@@ -112,7 +175,18 @@ pub async fn run_ping(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
-    let loaded = load_profile(platform, state_write, profile_id).await?;
+    run_ping_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_ping`] bound to a named diagnostic snapshot: the scope is checked
+/// against the exact state revision this probe loads, before it dials.
+pub async fn run_ping_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
+    let loaded = load_profile(platform, state_write, profile_id, scope).await?;
     let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
         return Ok(None);
     };
@@ -426,41 +500,70 @@ pub async fn run_real_ping(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
+    run_real_ping_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_real_ping`] bound to a named diagnostic snapshot: a stale scope is
+/// refused before a test core is built or started.
+pub async fn run_real_ping_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
             .retained_test_log(profile_id, TestKind::RealPing),
     );
     let _slot = slot.lock().await;
-    // A log left by an earlier failure describes that run, not this one: drop it up front
-    // so whichever branch below fails writes the truth for this attempt —
-    // [`Platform::note_test_failure`] then only fills in when the attempt produced no
-    // core log of its own.
-    platform
-        .remove_test_log(profile_id, TestKind::RealPing)
-        .await;
-    let result = real_ping(platform, state_write, profile_id).await;
-    if let Err(e) = &result {
+    // First read also yields the concurrency setting; the authoritative scope
+    // check runs again after the permit is granted.
+    let first =
+        load_for_attempt(platform, state_write, profile_id, scope, TestKind::RealPing).await?;
+    let permits = ping_limiter(first.state.settings.ping_concurrency as usize);
+    run_real_ping_with_permits(platform, state_write, profile_id, scope, first, permits).await
+}
+
+/// The probe half of [`run_real_ping_scoped`], with the limiter passed in so a
+/// test can hold its permit and observe the post-wait validation.
+async fn run_real_ping_with_permits(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+    first: Loaded,
+    permits: Arc<Semaphore>,
+) -> Result<Option<i64>, CommandError> {
+    let result = with_probe_permit(permits, || async {
+        // A queued probe may have waited past its scope: reload the exact
+        // state+revision and revalidate before touching the log or starting a core.
+        let loaded = if scope.is_some() {
+            load_for_attempt(platform, state_write, profile_id, scope, TestKind::RealPing).await?
+        } else {
+            first
+        };
+        // A log left by an earlier failure describes that run, not this one: drop it up front
+        // so whichever branch below fails writes the truth for this attempt —
+        // [`Platform::note_test_failure`] then only fills in when the attempt produced no
+        // core log of its own.
         platform
-            .note_test_failure(profile_id, TestKind::RealPing, &e.message)
+            .remove_test_log(profile_id, TestKind::RealPing)
             .await;
-    }
+        real_ping(platform, loaded, profile_id).await
+    })
+    .await;
+    note_failure_unless_stale(platform, profile_id, TestKind::RealPing, &result).await;
     result
 }
 
 async fn real_ping(
     platform: &dyn Platform,
-    state_write: &crate::state::StateWriteLock,
+    loaded: Loaded,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
-    let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    // Hold a concurrency permit for the whole test (released on drop).
-    let _permit = ping_limiter(loaded.state.settings.ping_concurrency as usize)
-        .acquire_owned()
-        .await
-        .ok();
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
@@ -530,36 +633,63 @@ pub async fn run_speed_test(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
+    run_speed_test_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_speed_test`] bound to a named diagnostic snapshot: a stale scope is
+/// refused before a test core is built or started.
+pub async fn run_speed_test_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
             .retained_test_log(profile_id, TestKind::Speed),
     );
     let _slot = slot.lock().await;
-    // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
-    // failure that raised before a core could write its own.
-    platform.remove_test_log(profile_id, TestKind::Speed).await;
-    let result = speed_test(platform, state_write, profile_id).await;
-    if let Err(e) = &result {
-        platform
-            .note_test_failure(profile_id, TestKind::Speed, &e.message)
-            .await;
-    }
+    let first = load_for_attempt(platform, state_write, profile_id, scope, TestKind::Speed).await?;
+    let permits = speed_limiter(first.state.settings.speed_concurrency as usize);
+    run_speed_test_with_permits(platform, state_write, profile_id, scope, first, permits).await
+}
+
+/// The probe half of [`run_speed_test_scoped`], with the limiter passed in for
+/// the same post-wait regression test as [`run_real_ping_with_permits`].
+async fn run_speed_test_with_permits(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+    first: Loaded,
+    permits: Arc<Semaphore>,
+) -> Result<Option<i64>, CommandError> {
+    let result = with_probe_permit(permits, || async {
+        // See [`run_real_ping_scoped`]: a queued speed test revalidates the exact
+        // snapshot once it holds the permit.
+        let loaded = if scope.is_some() {
+            load_for_attempt(platform, state_write, profile_id, scope, TestKind::Speed).await?
+        } else {
+            first
+        };
+        // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
+        // failure that raised before a core could write its own.
+        platform.remove_test_log(profile_id, TestKind::Speed).await;
+        speed_test(platform, loaded, profile_id).await
+    })
+    .await;
+    note_failure_unless_stale(platform, profile_id, TestKind::Speed, &result).await;
     result
 }
 
 async fn speed_test(
     platform: &dyn Platform,
-    state_write: &crate::state::StateWriteLock,
+    loaded: Loaded,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
-    let loaded = load_profile(platform, state_write, profile_id).await?;
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
-        .acquire_owned()
-        .await
-        .ok();
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
@@ -807,6 +937,137 @@ mod tests {
         }
     }
 
+    /// A probe queued behind other probes starts only after it holds a permit,
+    /// and the closure it runs is where the snapshot is reloaded and checked.
+    #[tokio::test]
+    async fn a_probe_waits_for_its_permit_before_running() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let run = with_probe_permit(permits.clone(), || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        tokio::pin!(run);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut run)
+                .await
+                .is_err()
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(held);
+        run.await.unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A probe that is queued on its permit revalidates afterwards: a conflict
+    /// there is a rejected run and must leave the previous retained log alone.
+    #[tokio::test]
+    async fn a_post_permit_scope_conflict_keeps_the_previous_real_ping_log() {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(id.clone()),
+                identity: ProfileIdentity::from_profile(&prof),
+                source_tag: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        drop(write);
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        // First validation passes, then the probe queues on its permit.
+        let first = load_for_attempt(&p, &lock, &id, Some(&scope), TestKind::RealPing)
+            .await
+            .unwrap();
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let write = lock.lock().await;
+        state.proxy_groups[0].members.clear();
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        drop(write);
+        p.write_test_log(&id, TestKind::RealPing, "previous failure\n")
+            .await;
+
+        let run = run_real_ping_with_permits(&p, &lock, &id, Some(&scope), first, permits);
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut run)
+                .await
+                .is_err()
+        );
+        drop(held);
+        let err = run.await.unwrap_err();
+
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
+        assert_eq!(
+            read_test_log(&p, &id, TestKind::RealPing).await,
+            "previous failure\n"
+        );
+    }
+
+    /// A conflict leaves the retained log alone for both core-backed kinds; an
+    /// ordinary probe failure still records its reason.
+    #[tokio::test]
+    async fn a_stale_scope_never_writes_a_failure_note() {
+        let (p, _d) = TestPlatform::new();
+        p.write_test_log("p1", TestKind::Speed, "previous failure\n")
+            .await;
+        let stale: Result<Option<i64>, CommandError> = Err(CommandError::revision_conflict(1, 2));
+        note_failure_unless_stale(&p, "p1", TestKind::Speed, &stale).await;
+        assert_eq!(
+            read_test_log(&p, "p1", TestKind::Speed).await,
+            "previous failure\n"
+        );
+
+        let failed: Result<Option<i64>, CommandError> = Err(err("boom"));
+        p.remove_test_log("p1", TestKind::Speed).await;
+        note_failure_unless_stale(&p, "p1", TestKind::Speed, &failed).await;
+        assert!(
+            read_test_log(&p, "p1", TestKind::Speed)
+                .await
+                .contains("boom")
+        );
+    }
+
     /// A test core must never depend on the geo rule-sets only a service start
     /// generates: with a geo-heavy route configured and no `.dat` on disk at all,
     /// the probe config names no rule-set and still sends everything to the node.
@@ -1031,6 +1292,180 @@ mod tests {
         );
         assert!(!cfg.text.contains("10808"), "{}", cfg.text);
         assert_eq!(cfg.measured, "measured path: outbound proxy");
+    }
+
+    /// The scope check at the command boundary is only an optimization: the
+    /// probe re-checks the exact snapshot it loads. A writer that removes the
+    /// member between the two must stop it before a test core is built.
+    #[tokio::test]
+    async fn a_scope_removed_after_the_command_check_never_starts_a_test_core() {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(id.clone()),
+                identity: ProfileIdentity::from_profile(&prof),
+                source_tag: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        // The writer removes the member while the profile itself stays.
+        state.proxy_groups[0].members.clear();
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        drop(write);
+
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        p.write_test_log(&id, TestKind::RealPing, "previous failure\n")
+            .await;
+        let err = run_real_ping_scoped(&p, &crate::state::StateWriteLock::new(), &id, Some(&scope))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
+        assert!(p.tuned().is_empty(), "no test core may be built");
+        // A rejected run is side-effect-free: the earlier log stays untouched.
+        assert_eq!(
+            read_test_log(&p, &id, TestKind::RealPing).await,
+            "previous failure\n"
+        );
+    }
+
+    /// A member profile deleted from state after the scope was captured is a
+    /// stale snapshot (typed conflict), not a terminal probe failure, for every
+    /// probe kind.
+    #[tokio::test]
+    async fn a_deleted_member_is_a_stale_scope_for_every_probe_kind() {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let group = ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(id.clone()),
+                identity: ProfileIdentity::from_profile(&prof),
+                source_tag: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let mut state = default_app_state();
+        state.profiles = vec![prof];
+        state.proxy_groups = vec![group];
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        // The profile is gone, the member entry stays.
+        state.profiles.clear();
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        drop(write);
+
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        let state_write = crate::state::StateWriteLock::new();
+        let ping = run_ping_scoped(&p, &state_write, &id, Some(&scope))
+            .await
+            .unwrap_err();
+        let real = run_real_ping_scoped(&p, &state_write, &id, Some(&scope))
+            .await
+            .unwrap_err();
+        let speed = run_speed_test_scoped(&p, &state_write, &id, Some(&scope))
+            .await
+            .unwrap_err();
+        for (name, err) in [("ping", ping), ("real", real), ("speed", speed)] {
+            assert_eq!(
+                err.code,
+                crate::commands::CommandErrorCode::RevisionConflict,
+                "{name}: {err}"
+            );
+        }
+    }
+
+    /// Without a scope, an ordinary load failure keeps the old contract: the
+    /// attempt's retained log says why it failed.
+    #[tokio::test]
+    async fn an_ordinary_missing_profile_still_records_its_failure_log() {
+        let (p, _d) = TestPlatform::new();
+        write_json_atomic(&p, &p.paths().app_state, &default_app_state())
+            .await
+            .unwrap();
+        write_json_atomic(&p, &p.paths().profiles, &Vec::<Profile>::new())
+            .await
+            .unwrap();
+        let state_write = crate::state::StateWriteLock::new();
+
+        let err = run_real_ping(&p, &state_write, "missing")
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("profile not found"), "{err}");
+        let log = read_test_log(&p, "missing", TestKind::RealPing).await;
+        assert!(log.contains("profile not found"), "{log}");
+
+        let err = run_speed_test(&p, &state_write, "missing")
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("profile not found"), "{err}");
+        let log = read_test_log(&p, "missing", TestKind::Speed).await;
+        assert!(log.contains("profile not found"), "{log}");
     }
 
     /// A config the sanitiser refuses cannot be probed, and says so instead of

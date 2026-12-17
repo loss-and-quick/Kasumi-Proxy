@@ -135,6 +135,43 @@ export const EmptyHint = ({ icon, text }: { icon: string; text: string }) => (
 );
 
 /**
+ * The first-run state of a list: one centred icon, title, explanation and an
+ * optional action, in the same card the profile list uses. Shared so the
+ * proxy-group section cannot drift into an ad-hoc div-and-text layout.
+ */
+export const EmptyState = ({
+  icon,
+  title,
+  body,
+  action,
+}: {
+  icon: string;
+  title: ReactNode;
+  body?: ReactNode;
+  action?: ReactNode;
+}) => (
+  <Card
+    className="flat"
+    style={{
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      gap: 10,
+      padding: "28px 16px",
+      textAlign: "center",
+      marginTop: 4,
+    }}
+  >
+    <Icon name={icon} style={{ fontSize: 32, color: "var(--on-surface-variant)" }} />
+    <div style={{ fontSize: 15, fontWeight: 600 }}>{title}</div>
+    {body && (
+      <div style={{ fontSize: 13, color: "var(--on-surface-variant)", maxWidth: 300 }}>{body}</div>
+    )}
+    {action}
+  </Card>
+);
+
+/**
  * Text that gives up its middle when the line is too narrow, so the ends that
  * tell hosts apart (the first label, the domain suffix and the port) stay in view.
  * The full text is the hover title.
