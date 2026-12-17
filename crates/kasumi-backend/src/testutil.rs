@@ -76,9 +76,28 @@ pub struct TestPlatform {
     /// Engines `tune_config` was called for, in order.
     tuned: Mutex<Vec<CoreEngine>>,
     io_faults: Mutex<IoFaults>,
+    /// When set, `tcp_ping` pauses until released, so a test can commit a
+    /// state change between a probe's preflight and its result.
+    tcp_ping_block: AtomicBool,
+    tcp_ping_entered: tokio::sync::Notify,
+    tcp_ping_release: tokio::sync::Notify,
 }
 
 impl TestPlatform {
+    /// Pause `tcp_ping` until [`release_tcp_ping`](Self::release_tcp_ping).
+    pub fn block_tcp_ping(&self) {
+        self.tcp_ping_block.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves once a blocked `tcp_ping` has started.
+    pub async fn tcp_ping_entered(&self) {
+        self.tcp_ping_entered.notified().await;
+    }
+
+    pub fn release_tcp_ping(&self) {
+        self.tcp_ping_release.notify_one();
+    }
+
     /// Make `convert_asset` fail (or succeed again), so a test can drive the
     /// "downloaded but not converted" branch.
     pub fn fail_conversions(&self, yes: bool) {
@@ -202,6 +221,9 @@ impl TestPlatform {
             unavailable: Mutex::new(&[]),
             tuned: Mutex::new(Vec::new()),
             io_faults: Mutex::new(IoFaults::default()),
+            tcp_ping_block: AtomicBool::new(false),
+            tcp_ping_entered: tokio::sync::Notify::new(),
+            tcp_ping_release: tokio::sync::Notify::new(),
         }
     }
 
@@ -234,6 +256,9 @@ impl TestPlatform {
                 unavailable: Mutex::new(&[]),
                 tuned: Mutex::new(Vec::new()),
                 io_faults: Mutex::new(IoFaults::default()),
+                tcp_ping_block: AtomicBool::new(false),
+                tcp_ping_entered: tokio::sync::Notify::new(),
+                tcp_ping_release: tokio::sync::Notify::new(),
             },
             dir,
         )
@@ -256,6 +281,13 @@ impl Platform for TestPlatform {
     }
     fn tune_config(&self, engine: Engine, _config: &mut serde_json::Value) {
         self.tuned.lock().unwrap().push(engine);
+    }
+    async fn tcp_ping(&self, host: &str, port: u16, timeout: std::time::Duration) -> Option<u64> {
+        if self.tcp_ping_block.load(Ordering::SeqCst) {
+            self.tcp_ping_entered.notify_one();
+            self.tcp_ping_release.notified().await;
+        }
+        crate::net::tcp_ping(host, port, timeout).await
     }
     async fn start_data_path(&self, _plan: &DataPathPlan) -> anyhow::Result<()> {
         Ok(())

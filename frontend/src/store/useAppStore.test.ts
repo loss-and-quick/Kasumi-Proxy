@@ -4049,6 +4049,62 @@ describe("useAppStore", () => {
       expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
     });
 
+    it("a scoped result is pruned on a newer revision and never restored", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const scoped = {
+        ping: 123,
+        speed: null,
+        pingMeasuredAt: 10,
+        speedMeasuredAt: null,
+        pingRestored: false,
+        speedRestored: false,
+        pingScopeRevision: 3,
+        speedScopeRevision: null,
+      };
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: {
+              ping: 123,
+              speed: null,
+              pingMeasuredAt: 10,
+              speedMeasuredAt: null,
+              pingScopeRevision: 3,
+              speedScopeRevision: null,
+            },
+          },
+        }),
+      );
+      useAppStore.setState({
+        profiles: [p1],
+        testResults: { p1: scoped },
+        stateRevision: 3,
+        toasts: [],
+      });
+
+      // The same id was edited: the old snapshot's result is not its result.
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 4));
+      await useAppStore.getState().refreshState();
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, { ping: number | null }>;
+      };
+      expect(stored.results?.p1?.ping ?? null).toBeNull();
+
+      // A reload cannot bring it back either.
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 4));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.p1?.ping ?? null).not.toBe(123);
+
+      // With no stale measurement left, cleanup cannot delete the profile.
+      bridge.mutate.mockClear();
+      await useAppStore.getState().removeUnreachable();
+      expect(bridge.mutate).not.toHaveBeenCalled();
+    });
+
     it("migrates v1 stored results to v2 and keeps restored age", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       const measuredAt = 1_700_000_000_000;
@@ -4746,6 +4802,7 @@ describe("proxy groups", () => {
       pinging: new Set(),
       speedTesting: new Set(),
       testResults: {},
+      stateRevision: 4,
       toasts: [],
     });
     bridge.realPingAll = vi.fn(
@@ -4763,7 +4820,9 @@ describe("proxy groups", () => {
       }),
     ).rejects.toMatchObject({ code: "revisionConflict" });
 
-    expect(useAppStore.getState().testResults.p1?.ping).toBe(12);
+    // The streamed value belonged to revision 4; the canonical read is 9, so it
+    // is not attributed to the current profile.
+    expect(useAppStore.getState().testResults.p1?.ping ?? null).toBeNull();
     expect(useAppStore.getState().pinging.size).toBe(0);
     // The canonical state was adopted, so a retry validates against revision 9.
     expect(useAppStore.getState().stateRevision).toBe(9);
@@ -4788,7 +4847,12 @@ describe("proxy groups", () => {
 
   it("admits the batch after the entry checks and before probes", async () => {
     const p1 = makeVless({ meta: { id: "p1" } });
-    useAppStore.setState({ profiles: [p1], pinging: new Set(), speedTesting: new Set() });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      stateRevision: 1,
+    });
     const order: string[] = [];
     bridge.pingAll = vi.fn(
       async (
@@ -5105,5 +5169,123 @@ describe("single ping sentinels and best selection", () => {
     );
 
     expect(useAppStore.getState().testResults.p1?.ping).toBe(99);
+  });
+});
+
+describe("scoped measurement attribution", () => {
+  it("refuses a deferred scoped result after the state revision advanced", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const old = {
+      ping: 55,
+      speed: null,
+      pingMeasuredAt: 1,
+      speedMeasuredAt: null,
+      pingRestored: false,
+      speedRestored: false,
+    };
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { p1: old },
+      pingInvalidatedAt: { p1: 1000 },
+      stateRevision: 3,
+      toasts: [],
+    });
+    bridge.realPingAll = vi.fn(
+      async (ids: string[], apply?: (id: string, value: number) => void) => {
+        // A same-id edit committed before the deferred probe result arrives.
+        useAppStore.setState({ stateRevision: 4 });
+        apply?.(ids[0], 123);
+        return {};
+      },
+    );
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 4));
+
+    await expect(
+      useAppStore.getState().testProfiles(["p1"], "realPing", {
+        groupId: "pg1",
+        expectedRevision: 3,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+
+    // Nothing was published and the watermark did not move.
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(55);
+    expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(1000);
+  });
+});
+
+describe("cross-instance scoped prune", () => {
+  it("keeps a fresher external result while removing only the local stale one", async () => {
+    const storageKey = "kasumi-proxy.test-results.v2";
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => store.delete(k),
+        clear: () => store.clear(),
+        key: (i: number) => [...store.keys()][i] ?? null,
+        get length() {
+          return store.size;
+        },
+      } as Storage,
+      configurable: true,
+      writable: true,
+    });
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const p2 = makeVless({ meta: { id: "p2" } });
+    const p3 = makeVless({ meta: { id: "p3" } });
+    const metric = (ping: number, measuredAt: number, scopeRevision: number | null) => ({
+      ping,
+      speed: null,
+      pingMeasuredAt: measuredAt,
+      speedMeasuredAt: null,
+      pingScopeRevision: scopeRevision,
+      speedScopeRevision: null,
+    });
+    // Another instance committed a fresh p1 at revision 5, plus unrelated data.
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        v: 2,
+        results: {
+          p1: metric(500, 5000, 5),
+          p2: { ping: 42, speed: null, pingMeasuredAt: 4000, speedMeasuredAt: null },
+          p3: metric(100, 1000, 3),
+        },
+      }),
+    );
+    useAppStore.setState({
+      profiles: [p1, p2, p3],
+      testResults: {
+        p1: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
+        p3: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
+      },
+      stateRevision: 3,
+      toasts: [],
+    });
+    try {
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      await useAppStore.getState().refreshState();
+
+      const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
+        results: Record<string, { ping: number | null }>;
+      };
+      // The fresher external measurement and the unrelated id survive.
+      expect(stored.results.p1.ping).toBe(500);
+      expect(stored.results.p2.ping).toBe(42);
+      // The locally owned stale metric is the only one removed.
+      expect(stored.results.p3?.ping ?? null).toBeNull();
+
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(500);
+    } finally {
+      localStorage.removeItem(storageKey);
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 });

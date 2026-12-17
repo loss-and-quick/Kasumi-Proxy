@@ -198,10 +198,16 @@ pub async fn run_ping_scoped(
     if addr.is_empty() {
         return Ok(None);
     }
-    Ok(platform
+    let result = platform
         .tcp_ping(addr, port, Duration::from_secs(3))
         .await
-        .map(|ms| ms as i64))
+        .map(|ms| ms as i64);
+    // The probe measured a configuration that may have changed meanwhile: a
+    // stale result is refused rather than attributed to the edited profile.
+    if let Some(scope) = scope {
+        crate::commands::validate_diagnostic_scope(platform, scope, profile_id).await?;
+    }
+    Ok(result)
 }
 
 /// How long to wait for a freshly-spawned test core to start listening. Generous
@@ -550,7 +556,13 @@ async fn run_real_ping_with_permits(
         platform
             .remove_test_log(profile_id, TestKind::RealPing)
             .await;
-        real_ping(platform, loaded, profile_id).await
+        let result = real_ping(platform, loaded, profile_id).await;
+        // Publication check: the measured configuration must still be the
+        // named one. This refuses the result, not the probe's side effects.
+        if let Some(scope) = scope {
+            crate::commands::validate_diagnostic_scope(platform, scope, profile_id).await?;
+        }
+        result
     })
     .await;
     note_failure_unless_stale(platform, profile_id, TestKind::RealPing, &result).await;
@@ -676,7 +688,11 @@ async fn run_speed_test_with_permits(
         // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
         // failure that raised before a core could write its own.
         platform.remove_test_log(profile_id, TestKind::Speed).await;
-        speed_test(platform, loaded, profile_id).await
+        let result = speed_test(platform, loaded, profile_id).await;
+        if let Some(scope) = scope {
+            crate::commands::validate_diagnostic_scope(platform, scope, profile_id).await?;
+        }
+        result
     })
     .await;
     note_failure_unless_stale(platform, profile_id, TestKind::Speed, &result).await;
@@ -935,6 +951,144 @@ mod tests {
             state,
             profiles: vec![profile.clone()],
         }
+    }
+
+    /// One Manual Xray group whose single member is `profile`.
+    fn group_naming(profile: &Profile) -> kasumi_core::proxy_group::ProxyGroup {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(profile.meta().id.clone()),
+                identity: ProfileIdentity::from_profile(profile),
+                source_tag: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }
+    }
+
+    /// A result measured before a same-id edit must not be published: the
+    /// post-probe validation re-reads the current snapshot and refuses it.
+    #[tokio::test]
+    async fn a_post_probe_edit_of_the_same_profile_is_a_stale_scope() {
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![group_naming(&prof)];
+        let lock = crate::state::StateWriteLock::new();
+        {
+            let write = lock.lock().await;
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        // Valid before the edit.
+        crate::commands::validate_diagnostic_scope(&p, &scope, &id)
+            .await
+            .unwrap();
+
+        // A same-id edit commits while the probe runs.
+        state.profiles[0].meta_mut().remarks = "edited".into();
+        {
+            let write = lock.lock().await;
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+
+        let err = crate::commands::validate_diagnostic_scope(&p, &scope, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
+        // A refused publication writes no failure note over an earlier log.
+        for kind in [TestKind::RealPing, TestKind::Speed] {
+            p.write_test_log(&id, kind, "previous failure\n").await;
+            note_failure_unless_stale(&p, &id, kind, &Err(err.clone())).await;
+            assert_eq!(read_test_log(&p, &id, kind).await, "previous failure\n");
+        }
+    }
+
+    /// Entry-point regression: the TCP probe pauses after its preflight, a
+    /// same-ID edit commits, and the finished probe refuses its own result.
+    #[tokio::test]
+    async fn a_post_probe_revision_change_refuses_the_tcp_result() {
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![group_naming(&prof)];
+        let lock = crate::state::StateWriteLock::new();
+        {
+            let write = lock.lock().await;
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+
+        p.block_tcp_ping();
+        let run = run_ping_scoped(&p, &lock, &id, Some(&scope));
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = p.tcp_ping_entered() => {}
+                r = &mut run => panic!("finished before the probe: {r:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        // The probe is measuring the old configuration; edit the same profile.
+        {
+            let write = lock.lock().await;
+            state.profiles[0].meta_mut().remarks = "edited".into();
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+        p.release_tcp_ping();
+
+        let err = run.await.unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
     }
 
     /// A probe queued behind other probes starts only after it holds a permit,
