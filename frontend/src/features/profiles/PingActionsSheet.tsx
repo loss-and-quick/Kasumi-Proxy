@@ -10,6 +10,7 @@ export function PingActionsSheet({
   onDeleteUnreachable,
   onSelectBest,
   blockedReason,
+  notice,
   pinging,
   speedTesting,
 }: {
@@ -25,6 +26,8 @@ export function PingActionsSheet({
   /** Why every test action is currently unavailable (a stale resolution, no
    *  targets): shown in the sheet instead of silently doing nothing. */
   blockedReason?: string;
+  /** A visible but non-blocking message (a failed request the user may retry). */
+  notice?: string;
   pinging: boolean;
   speedTesting: boolean;
 }) {
@@ -86,7 +89,7 @@ export function PingActionsSheet({
       title={title ?? t("profiles.pingSheet.title")}
       onClose={onClose}
       items={items}
-      notice={blockedReason}
+      notice={notice ?? blockedReason}
     />
   );
 }

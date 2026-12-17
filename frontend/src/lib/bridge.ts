@@ -389,6 +389,7 @@ export function parseServiceStatus(value: unknown): ServiceStatus {
     engine: s.engine === "xray" || s.engine === "sing-box" ? s.engine : null,
     pendingRestart: s.pendingRestart === true,
     latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
+    latencyCheckedAtMs: typeof s.latencyCheckedAtMs === "number" ? s.latencyCheckedAtMs : null,
     tetherOffloadBypass: s.tetherOffloadBypass === true,
     proxyGroups: parseProxyGroupRuntimeStatuses(s.proxyGroups),
   };

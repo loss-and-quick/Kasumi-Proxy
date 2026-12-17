@@ -1749,6 +1749,38 @@ describe("useAppStore", () => {
     }
   });
 
+  it("a cached status frame cannot restore a ping a run cleared", async () => {
+    let statusListener: ((status: ServiceStatus) => void) | undefined;
+    bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+      statusListener = cb;
+      return () => {};
+    });
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
+    bridge.status.mockResolvedValue(running);
+    await useAppStore.getState().hydrate();
+    const base = 1_700_000_100_000;
+    useAppStore.setState({
+      testResults: {
+        p1: {
+          ping: null,
+          speed: null,
+          pingMeasuredAt: null,
+          speedMeasuredAt: null,
+          pingRestored: false,
+          speedRestored: false,
+        },
+      },
+      pingInvalidatedAt: { p1: base },
+    });
+
+    statusListener?.({ ...running, latencyMs: 77, latencyCheckedAtMs: base - 1 });
+    expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+    statusListener?.({ ...running, latencyMs: 88, latencyCheckedAtMs: base + 1 });
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(88);
+  });
+
   it("promotes a restored ping when the status frame carries a newer probe verdict", async () => {
     vi.useFakeTimers();
     try {
@@ -3796,8 +3828,15 @@ describe("useAppStore", () => {
         },
         toasts: [],
       });
-      // The transport returns nothing for the submitted target.
-      bridge.pingAll = vi.fn(async () => ({}));
+      // The transport returns nothing for the submitted target, and the old
+      // latency is already gone from storage before the batch dispatches.
+      bridge.pingAll = vi.fn(async () => {
+        const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+          results?: Record<string, unknown>;
+        };
+        expect(stored.results?.p1).toBeUndefined();
+        return {};
+      });
 
       await useAppStore.getState().testProfiles(["p1"], "tcpPing");
 

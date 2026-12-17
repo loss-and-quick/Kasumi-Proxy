@@ -303,6 +303,9 @@ interface Store extends AppState {
   /** The named snapshot (proxy group + revision) of the last scoped run, so
    *  its results stay attributable after the state moves on. */
   testScope: { groupId: string; revision: number } | null;
+  /** Epoch ms at which a run cleared a profile's ping: a status frame whose
+   *  verdict is not newer must not put the old latency back. */
+  pingInvalidatedAt: Record<string, number>;
   // Which core each profile runs on, resolved by the backend (`resolveCores`) and
   // keyed by profile id. Refreshed whenever profiles/settings change; the UI reads
   // it instead of re-implementing the resolution matrix.
@@ -815,6 +818,15 @@ export const useAppStore = create<Store>((set, get) => {
     const freshPing =
       get().hydrated && activeId && latencyMs != null
         ? (() => {
+            // A run cleared this ping: only a verdict newer than the clear may
+            // put a latency back (a cached status frame must not).
+            const invalidatedAt = get().pingInvalidatedAt[activeId];
+            if (
+              invalidatedAt != null &&
+              !(latencyCheckedAtMs != null && latencyCheckedAtMs > invalidatedAt)
+            ) {
+              return {};
+            }
             if (!activeTest) {
               return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
             }
@@ -928,6 +940,7 @@ export const useAppStore = create<Store>((set, get) => {
     speedTesting: new Set<string>(),
     testResults: {},
     testScope: null,
+    pingInvalidatedAt: {},
     coreResolutions: {},
     catchAllRules: {},
     redundantCatchAll: {},
@@ -1370,18 +1383,25 @@ export const useAppStore = create<Store>((set, get) => {
       // if it were this run's.
       set((s) => {
         const testResults = { ...s.testResults };
+        const pingInvalidatedAt = { ...s.pingInvalidatedAt };
+        const clearedAt = Date.now();
         for (const id of unique) {
           const prev = testResults[id];
           if (!prev) continue;
           testResults[id] = speed
             ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
             : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
+          if (!speed) pingInvalidatedAt[id] = clearedAt;
         }
         return {
           testResults,
+          pingInvalidatedAt,
           ...(speed ? { speedTesting: new Set(unique) } : { pinging: new Set(unique) }),
         };
       });
+      // Cleared means cleared on disk too: a reload while the batch runs must
+      // not bring the old latency back. The terminal pass persists the rest.
+      persistTestResults(get().testResults);
       // Terminal truth per target: a streamed result or the batch's final
       // record. A submitted id in neither is skipped, not tested.
       const outcomes = new Map<string, number>();
