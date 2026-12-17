@@ -289,11 +289,21 @@ export const Dialog = ({
   // contained, and focus returns to whatever held it when it closes.
   const dialogRef = useRef<HTMLDivElement>(null);
   const dialogTitleId = useId();
+  // Captured at render, like the sheet's: when the dialog first mounts
+  // already open, the layout focus effect below runs before any passive
+  // effect and would otherwise be captured as the opener.
+  const dialogOpener = useRef<HTMLElement | null>(null);
+  const dialogWasOpen = useRef(false);
+  if (open && !dialogWasOpen.current && typeof document !== "undefined") {
+    dialogOpener.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  dialogWasOpen.current = open;
   useEffect(() => {
     if (!open) return;
     openDialogs += 1;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return () => {
+      const opener = dialogOpener.current;
       openDialogs -= 1;
       setTimeout(() => {
         if (opener?.isConnected && !opener.closest("[inert]")) {
