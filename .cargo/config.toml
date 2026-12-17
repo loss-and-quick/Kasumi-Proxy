@@ -1,2 +1,10 @@
 [target.wasm32-unknown-unknown]
-rustflags = ['--cfg', 'getrandom_backend="custom"']
+rustflags = [
+  '--cfg', 'getrandom_backend="custom"',
+  # kasumi-wasm is a cdylib and the JS host provides kasumi_wasm_random
+  # (crates/kasumi-wasm/src/lib.rs). Rust 1.95 still passed wasm-ld
+  # --allow-undefined for this target; 1.98 does not, so the host-provided symbol
+  # must be imported explicitly. --import-undefined only turns *undefined* symbols
+  # into imports, so a symbol a dependency really fails to define still shows up.
+  '-C', 'link-arg=--import-undefined',
+]
