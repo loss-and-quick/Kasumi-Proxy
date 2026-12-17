@@ -257,6 +257,7 @@ export function ProxyGroupsManager({
       )}
       {actionsGroup && (
         <ProxyGroupActionsSheet
+          key={actionsGroup.id}
           group={actionsGroup}
           onClose={() => setActionsGroupId(null)}
           onEdit={(group) => {

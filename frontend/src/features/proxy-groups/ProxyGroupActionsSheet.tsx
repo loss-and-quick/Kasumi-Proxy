@@ -39,6 +39,7 @@ export function ProxyGroupActionsSheet({
   const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const testProfiles = useAppStore((s) => s.testProfiles);
   const notify = useAppStore((s) => s.notify);
+  const refreshState = useAppStore((s) => s.refreshState);
   const stateRevision = useAppStore((s) => s.stateRevision);
   const pinging = useAppStore((s) => s.pinging.size > 0);
   const speedTesting = useAppStore((s) => s.speedTesting.size > 0);
@@ -62,12 +63,14 @@ export function ProxyGroupActionsSheet({
   const requestSeq = useRef(0);
   const currentGroupId = useRef(group.id);
   currentGroupId.current = group.id;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // StrictMode runs setup -> cleanup -> setup: the second setup must mark the
+    // component mounted again or every later ping stays disabled.
+    mounted.current = true;
+    return () => {
       mounted.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
   const scopeNotice = scopeError?.message;
 
   const providerOwned = group.origin.kind === "subscription";
@@ -108,6 +111,14 @@ export function ProxyGroupActionsSheet({
   const pingBlockedReason = pingStatus === "ready" ? undefined : pingSub;
   const blockedReason = scopeBlocked ?? pingBlockedReason;
   const canPing = blockedReason == null && !busy && !scopeBusy;
+
+  /** Closing the nested sheet while its scope is pending invalidates the
+   *  request: a late reply must not start a test or close the outer sheet. */
+  const cancelScopeRequest = () => {
+    requestSeq.current += 1;
+    setScopeBusy(false);
+    setPingOpen(false);
+  };
 
   // The backend freezes the allowed member list at the revision the UI
   // resolved it at; a conflict means nothing is probed and the sheet stays
@@ -175,6 +186,9 @@ export function ProxyGroupActionsSheet({
           : t("proxyGroups.ping.scopeFailed", { error: errorMessage(e) }),
       });
       setScopeBusy(false);
+      // Adopt the canonical revision so a retry (or reopen) is unblocked; the
+      // original conflict stays on screen even if this read fails.
+      if (conflict) void refreshState();
     }
   };
 
@@ -235,7 +249,7 @@ export function ProxyGroupActionsSheet({
           <PingActionsSheet
             open
             title={t("proxyGroups.ping.title")}
-            onClose={() => setPingOpen(false)}
+            onClose={cancelScopeRequest}
             blockedReason={blockedReason}
             notice={scopeNotice}
             pinging={pinging || scopeBusy}

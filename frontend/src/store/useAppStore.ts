@@ -376,6 +376,8 @@ interface Store extends AppState {
   stateRevision: number;
 
   hydrate: () => Promise<void>;
+  /** Re-read canonical state after a revision conflict (no replay). */
+  refreshState: () => Promise<void>;
   refreshReadiness: () => void;
   notify: (msg: string) => void;
   dismissToast: (id: string) => void;
@@ -1047,6 +1049,17 @@ export const useAppStore = create<Store>((set, get) => {
       tetherOffloadBypass: false,
     },
 
+    // Re-read the canonical state after a revision conflict, without replaying
+    // the failed operation. The revision guard in applyState drops an older read,
+    // and a failed read leaves the caller's original error intact.
+    async refreshState() {
+      try {
+        applyState(await bridge.readState());
+      } catch {
+        // The caller keeps and reports its original error.
+      }
+    },
+
     async hydrate() {
       set({ hydrateError: null });
       // Process truth does not depend on the saved document, and it is subscribed
@@ -1442,7 +1455,9 @@ export const useAppStore = create<Store>((set, get) => {
               ? await bridge.realPing(id)
               : await bridge.speedTest(id);
         // tcp-ping treats 0 as "no result" (→ null); the core tests keep their value.
-        finish(kind === "tcpPing" ? v || null : v);
+        // A 0 ms TCP result is a real sub-millisecond probe; a missing or
+        // invalid target already arrives as the -1 sentinel.
+        finish(v);
       } catch (e) {
         if (kind === "tcpPing") {
           set((s) => ({ pinging: new Set([...s.pinging].filter((x) => x !== id)) }));
@@ -1464,6 +1479,10 @@ export const useAppStore = create<Store>((set, get) => {
       if ((speed ? get().speedTesting : get().pinging).size) return;
       const unique = [...new Set(ids)];
       if (!unique.length) return;
+      // What this run still owns as pending: ids released by a streamed result
+      // leave it, so a newer single probe for the same id is never cleared by
+      // this run's cleanup.
+      const ownedPending = new Set(unique);
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
       // This run's pending set is exactly what it submitted. Clear the metric
       // it is about to measure first: a target the transport never reports
@@ -1502,12 +1521,25 @@ export const useAppStore = create<Store>((set, get) => {
       const apply = (id: string, value: number) => {
         if (!unique.includes(id)) return;
         outcomes.set(id, value);
+        ownedPending.delete(id);
         set((s) => ({
           testResults: withTest(s, id, speed ? { speed: value } : { ping: value }),
           ...(speed
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
         }));
+        if (!speed && value != null) {
+          // The fresh result becomes the freshness watermark: a status verdict
+          // checked before it cannot overwrite it, even if it is newer than the
+          // run's start.
+          const measuredAt = get().testResults[id]?.pingMeasuredAt ?? 0;
+          const watermark = Math.max(get().pingInvalidatedAt[id] ?? 0, measuredAt);
+          if (watermark > (get().pingInvalidatedAt[id] ?? 0)) {
+            const pingInvalidatedAt = { ...get().pingInvalidatedAt, [id]: watermark };
+            set({ pingInvalidatedAt });
+            persistPingInvalidations(pingInvalidatedAt);
+          }
+        }
       };
       let runError: unknown = null;
       try {
@@ -1527,13 +1559,14 @@ export const useAppStore = create<Store>((set, get) => {
         // the real reason instead of a generic per-target failure.
         runError = e;
       } finally {
-        // Clear only this run's targets: a single probe for another profile may
-        // still be pending.
-        const submitted = new Set(unique);
+        // Clear only what this run still owns: a released id may already
+        // belong to a newer probe.
         set((s) =>
           speed
-            ? { speedTesting: new Set([...s.speedTesting].filter((x) => !submitted.has(x))) }
-            : { pinging: new Set([...s.pinging].filter((x) => !submitted.has(x))) },
+            ? {
+                speedTesting: new Set([...s.speedTesting].filter((x) => !ownedPending.has(x))),
+              }
+            : { pinging: new Set([...s.pinging].filter((x) => !ownedPending.has(x))) },
         );
         // The run is terminal: persist cleared/skipped metrics now so a reload
         // cannot restore a latency this run no longer stands behind.

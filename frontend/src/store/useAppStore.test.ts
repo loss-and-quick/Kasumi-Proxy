@@ -4046,7 +4046,7 @@ describe("useAppStore", () => {
       });
     });
 
-    it("null tcp ping does not corrupt persisted results for other profiles on reload", async () => {
+    it("a zero tcp ping persists as a real result without corrupting other profiles", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       const p2 = makeVless({ meta: { id: "p2" } });
       const measuredAt = 1_700_000_000_000;
@@ -4078,8 +4078,8 @@ describe("useAppStore", () => {
         speedRestored: false,
       });
       const p1Result = useAppStore.getState().testResults.p1;
-      expect(p1Result?.ping ?? null).toBeNull();
-      expect(p1Result?.pingMeasuredAt ?? null).toBeNull();
+      expect(p1Result?.ping).toBe(0);
+      expect(p1Result?.pingMeasuredAt).toEqual(expect.any(Number));
     });
 
     it("prunes removed profiles from persisted results after headless sub apply", async () => {
@@ -4759,5 +4759,125 @@ describe("proxy groups", () => {
     releaseOther?.(20);
     await other;
     expect(useAppStore.getState().pinging.size).toBe(0);
+  });
+});
+
+describe("diagnostic run ownership", () => {
+  it("batch cleanup does not clear a newer same-id probe", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {},
+      toasts: [],
+    });
+    let releaseBatch: (() => void) | undefined;
+    bridge.pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+      apply?.(ids[0], 10);
+      await new Promise<void>((resolve) => {
+        releaseBatch = resolve;
+      });
+      return { [ids[0]]: 10 };
+    });
+    let releaseSingle: ((value: number) => void) | undefined;
+    bridge.ping = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseSingle = resolve;
+        }),
+    );
+
+    const batch = useAppStore.getState().testProfiles(["p1"], "tcpPing");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The batch released p1 with its streamed result.
+    expect(useAppStore.getState().pinging.has("p1")).toBe(false);
+
+    const single = useAppStore.getState().testProfile("p1", "tcpPing");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(useAppStore.getState().pinging.has("p1")).toBe(true);
+
+    releaseBatch?.();
+    await batch;
+    // The finished batch no longer owns p1.
+    expect(useAppStore.getState().pinging.has("p1")).toBe(true);
+
+    releaseSingle?.(20);
+    await single;
+    expect(useAppStore.getState().pinging.size).toBe(0);
+  });
+
+  it("keeps a single TCP 0 as a real result", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({ profiles: [p1], pinging: new Set(), testResults: {} });
+    bridge.ping.mockResolvedValueOnce(0);
+
+    await useAppStore.getState().testProfile("p1", "tcpPing");
+
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(0);
+  });
+
+  it("refreshState adopts a newer revision and keeps the old one on failure", async () => {
+    bridge.readState.mockResolvedValue(snap(makeState({ version: "2" }), 9));
+
+    await useAppStore.getState().refreshState();
+    expect(useAppStore.getState().stateRevision).toBe(9);
+
+    bridge.readState.mockRejectedValue(new Error("read down"));
+    await expect(useAppStore.getState().refreshState()).resolves.toBeUndefined();
+    expect(useAppStore.getState().stateRevision).toBe(9);
+  });
+});
+
+describe("ping freshness watermark", () => {
+  it("a fresh batch result outranks an older status verdict", async () => {
+    let statusListener: ((status: ServiceStatus) => void) | undefined;
+    bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+      statusListener = cb;
+      return () => {};
+    });
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
+    bridge.status.mockResolvedValue(running);
+    await useAppStore.getState().hydrate();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1000);
+      useAppStore.setState({
+        testResults: {
+          p1: {
+            ping: null,
+            speed: null,
+            pingMeasuredAt: null,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
+        },
+        pingInvalidatedAt: { p1: 1000 },
+      });
+      bridge.pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+        // A status verdict newer than the clear lands while the probe runs.
+        vi.setSystemTime(1500);
+        statusListener?.({ ...running, latencyMs: 150, latencyCheckedAtMs: 1500 });
+        // Then the probe's own result lands.
+        vi.setSystemTime(2000);
+        apply?.(ids[0], 200);
+        return { [ids[0]]: 200 };
+      });
+
+      await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(200);
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(2000);
+
+      // The cached 1500 verdict cannot overwrite the 2000 result.
+      statusListener?.({ ...running, latencyMs: 150, latencyCheckedAtMs: 1500 });
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
