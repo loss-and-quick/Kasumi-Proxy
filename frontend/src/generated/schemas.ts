@@ -1646,6 +1646,13 @@ export const IdentityInput_SerializeSchema = z.object({
 export type IdentityInput_Serialize = z.infer<typeof IdentityInput_SerializeSchema>;
 
 
+export const DiagnosticScopeInputSchema = z.object({
+	groupId: z.string(),
+	expectedRevision: z.number(),
+});
+export type DiagnosticScopeInput = z.infer<typeof DiagnosticScopeInputSchema>;
+
+
 export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("analyzeRuleBlocks"),
 	blocks: z.array(RuleBlock_SerializeSchema),
@@ -1682,6 +1689,10 @@ export const Command_SerializeSchema = z.union([z.object({
 	url: z.string(),
 }), z.object({
 	cmd: z.literal("clearLogs"),
+}), z.object({
+	cmd: z.literal("diagnosticScope"),
+	groupId: z.string(),
+	expectedRevision: z.number(),
 }), z.object({
 	cmd: z.literal("downloadAsset"),
 	filename: z.string(),
@@ -1732,6 +1743,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("ping"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
@@ -1747,6 +1759,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("realPing"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("reloadAppFilter"),
 }), z.object({
@@ -1777,6 +1790,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("speedTest"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("start"),
 	profileId: z.string().nullable(),
@@ -2039,6 +2053,10 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("clearLogs"),
 }), z.object({
+	cmd: z.literal("diagnosticScope"),
+	groupId: z.string(),
+	expectedRevision: z.number(),
+}), z.object({
 	cmd: z.literal("downloadAsset"),
 	filename: z.string(),
 	url: z.string(),
@@ -2088,6 +2106,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("ping"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
@@ -2103,6 +2122,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("realPing"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("reloadAppFilter"),
 }), z.object({
@@ -2133,6 +2153,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("speedTest"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("start"),
 	profileId: z.string().nullable().optional(),
@@ -2280,6 +2301,15 @@ export type DeviceFacts_Deserialize = z.infer<typeof DeviceFacts_DeserializeSche
 
 export const DeviceFactsSchema = z.union([DeviceFacts_DeserializeSchema, DeviceFacts_SerializeSchema]);
 export type DeviceFacts = z.infer<typeof DeviceFactsSchema>;
+
+
+export const DiagnosticScopeReplySchema = z.object({
+	groupId: z.string(),
+	revision: z.number(),
+	memberProfileIds: z.array(z.string()),
+	unavailableMembers: z.number(),
+});
+export type DiagnosticScopeReply = z.infer<typeof DiagnosticScopeReplySchema>;
 
 
 export const UnbuildableCauseSchema = z.union([z.object({
@@ -2726,6 +2756,9 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("coreResolutions"),
 	value: z.array(CoreResolutionSchema),
 }), z.object({
+	kind: z.literal("diagnosticScope"),
+	value: DiagnosticScopeReplySchema,
+}), z.object({
 	kind: z.literal("filterRegexValid"),
 	value: z.boolean(),
 }), z.object({
@@ -2877,6 +2910,9 @@ export const Response_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("coreResolutions"),
 	value: z.array(CoreResolutionSchema),
+}), z.object({
+	kind: z.literal("diagnosticScope"),
+	value: DiagnosticScopeReplySchema,
 }), z.object({
 	kind: z.literal("filterRegexValid"),
 	value: z.boolean(),

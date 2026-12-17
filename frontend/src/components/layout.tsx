@@ -30,6 +30,7 @@ export const ListRow = ({
   title,
   sub,
   onClick,
+  ariaLabel,
   right,
   danger,
   disabled,
@@ -40,6 +41,8 @@ export const ListRow = ({
   title: ReactNode;
   sub?: ReactNode;
   onClick?: () => void;
+  /** Accessible name of the row's main button, when its title alone is not one. */
+  ariaLabel?: string;
   right?: ReactNode;
   danger?: boolean;
   disabled?: boolean;
@@ -89,6 +92,7 @@ export const ListRow = ({
           className="btn-reset"
           onClick={onClick}
           disabled={disabled}
+          aria-label={ariaLabel}
           style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0, flex: 1 }}
         >
           {content}
