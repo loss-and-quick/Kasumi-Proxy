@@ -443,11 +443,11 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
 /// from that directory down: `/data/adb` itself must still be root-owned and
 /// not group/other-writable, and every directory below it is checked as usual.
 /// Other platforms (and paths outside `/data/adb`) keep the full walk.
-#[cfg(target_os = "android")]
+#[cfg(all(unix, target_os = "android"))]
 fn trust_root() -> Option<&'static Path> {
     Some(Path::new("/data/adb"))
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 fn trust_root() -> Option<&'static Path> {
     None
 }
