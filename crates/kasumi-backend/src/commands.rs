@@ -224,10 +224,10 @@ pub(crate) fn check_diagnostic_scope(
     Ok(())
 }
 
-/// Early, non-authoritative scope check at the command boundary: it fails fast
-/// before a job starts, while the probe itself re-checks against the snapshot it
-/// actually loads (see `jobs::load_profile`).
-async fn validate_diagnostic_scope(
+/// Read the current persisted snapshot and check a named diagnostic scope against
+/// it. Used at the command boundary, after each probe, and by the mock's parity path:
+/// a stale revision or a removed member is a typed conflict.
+pub(crate) async fn validate_diagnostic_scope(
     platform: &dyn Platform,
     scope: &DiagnosticScopeInput,
     profile_id: &str,

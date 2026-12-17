@@ -579,6 +579,7 @@ export const mockBridge: Bridge = {
         try {
           await enforceMockScope(scope, p.meta.id);
           await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
+          await enforceMockScope(scope, p.meta.id);
         } catch (e) {
           if (errorCode(e) === "revisionConflict") stopped = true;
           throw e;
@@ -627,6 +628,7 @@ export const mockBridge: Bridge = {
         try {
           await enforceMockScope(scope, p.meta.id);
           await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+          await enforceMockScope(scope, p.meta.id);
         } catch (e) {
           if (errorCode(e) === "revisionConflict") stopped = true;
           throw e;
@@ -660,6 +662,7 @@ export const mockBridge: Bridge = {
     for (const p of state.profiles.filter((x) => want.has(x.meta.id))) {
       await enforceMockScope(scope, p.meta.id);
       const bps = await this.speedTest(p.meta.id);
+      await enforceMockScope(scope, p.meta.id);
       results[p.meta.id] = bps;
       onResult?.(p.meta.id, bps);
     }
