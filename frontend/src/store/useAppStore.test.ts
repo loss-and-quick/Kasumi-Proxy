@@ -189,6 +189,12 @@ function createBridgeMock(): BridgeMock {
     onStatus: vi.fn((_cb: (s: ServiceStatus) => void) => () => {}),
     ping: vi.fn(async (_profileId: string) => 0),
     pingAll: vi.fn(async () => ({})),
+    diagnosticScope: vi.fn(async () => ({
+      groupId: "pg1",
+      revision: 0,
+      memberProfileIds: [],
+      unavailableMembers: 0,
+    })),
     log: vi.fn(async (_input?: { target?: LogTarget; lines?: number }) => ""),
     testLog: vi.fn(async () => ""),
     clearLogs: vi.fn(async () => ({ ok: true })),
@@ -2112,7 +2118,10 @@ describe("useAppStore", () => {
       await useAppStore.getState().testAll("speed");
 
       const toasts = useAppStore.getState().toasts.map((x) => x.msg);
-      expect(toasts).toEqual(["Testing speed…", "Speed test complete"]);
+      expect(toasts).toEqual([
+        "Testing speed…",
+        "Speed test complete · 1 tested · 0 failed · 0 skipped",
+      ]);
     });
 
     it("removeUnreachable pushes unreachableRemoved activity", async () => {
@@ -4296,5 +4305,105 @@ describe("proxy groups", () => {
     await useAppStore.getState().testAll("tcpPing", "g-main");
 
     expect(pingAll.mock.calls[0]?.[0]).toEqual(["p1"]);
+  });
+
+  it("accounts tested and skipped targets and keeps pending honest", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const p2 = makeVless({
+      meta: { id: "p2" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [p1, p2],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {
+        p2: {
+          ping: 99,
+          speed: null,
+          pingMeasuredAt: 1,
+          speedMeasuredAt: null,
+          pingRestored: false,
+          speedRestored: false,
+        },
+      },
+      toasts: [],
+    });
+    let pendingAtStart: string[] = [];
+    let pendingAfterFirst: string[] = [];
+    let oldResultAtStart: number | null | undefined;
+    bridge.pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+      pendingAtStart = [...useAppStore.getState().pinging];
+      oldResultAtStart = useAppStore.getState().testResults.p2?.ping;
+      apply?.(ids[0], 10);
+      pendingAfterFirst = [...useAppStore.getState().pinging];
+      // Only the first of the two submitted targets comes back.
+      return { [ids[0]]: 10 };
+    });
+
+    await useAppStore.getState().testProfiles(["p1", "p2"], "tcpPing");
+
+    expect([...pendingAtStart].sort()).toEqual(["p1", "p2"]);
+    expect(pendingAfterFirst).toEqual(["p2"]);
+    expect(oldResultAtStart).toBeNull();
+    expect(useAppStore.getState().pinging.size).toBe(0);
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(10);
+    // No result for p2 this run: its old 99 is gone, never shown as current.
+    expect(useAppStore.getState().testResults.p2?.ping).toBeNull();
+    const summary = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(summary).toContain("1 tested");
+    expect(summary).toContain("1 skipped");
+  });
+
+  it("marks a target the transport never returned as skipped with a reason", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {
+        p1: {
+          ping: 99,
+          speed: null,
+          pingMeasuredAt: 1,
+          speedMeasuredAt: null,
+          pingRestored: false,
+          speedRestored: false,
+        },
+      },
+      toasts: [],
+    });
+    bridge.pingAll = vi.fn(async () => ({}));
+
+    await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+    expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+    const summary = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(summary).toContain("0 tested");
+    expect(summary).toContain("1 skipped");
+    expect(summary).toContain("no result");
+  });
+
+  it("counts a returned negative result as failed, not skipped", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      toasts: [],
+    });
+    bridge.realPingAll = vi.fn(
+      async (ids: string[], apply?: (id: string, value: number) => void) => {
+        apply?.(ids[0], -2);
+        return { [ids[0]]: -2 };
+      },
+    );
+
+    await useAppStore.getState().testProfiles(["p1"], "realPing");
+
+    const summary = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(summary).toContain("1 tested");
+    expect(summary).toContain("1 failed");
+    expect(summary).toContain("0 skipped");
   });
 });

@@ -653,6 +653,8 @@ const zh = {
   "proxyGroups.ping.action": "对成员测 ping",
   "proxyGroups.ping.resolving": "正在解析成员…",
   "proxyGroups.ping.resolveFailed": "无法解析成员：{error}",
+  "proxyGroups.ping.revisionConflict": "成员解析后状态已变化，重新加载后再试。",
+  "proxyGroups.ping.scopeFailed": "无法验证成员：{error}",
   "proxyGroups.ping.noMembers": "没有可测试的可用成员",
   "proxyGroups.ping.members": plural("count", {
     one: "待测 # 个成员",
@@ -1274,6 +1276,8 @@ const zh = {
   }),
   "store.ping.started": "测速中…",
   "store.ping.complete": "测速完成",
+  "store.test.counts": "已测 {tested} · 失败 {failed} · 跳过 {skipped}",
+  "store.test.skippedReason": "无结果（缺少地址/端口或配置已删除）",
   "store.speed.started": "正在测速…",
   "store.speed.complete": "测速完成",
   "store.rule.addedAboveCatchAll": "已添加到“{name}”之上，该规则会匹配所有流量",

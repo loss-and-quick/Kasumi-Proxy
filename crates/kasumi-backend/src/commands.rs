@@ -137,6 +137,17 @@ impl CommandError {
             message: message.into(),
         }
     }
+
+    /// The caller's named snapshot no longer describes the persisted state:
+    /// nothing was executed, and the caller must re-read before retrying.
+    pub fn revision_conflict(expected: u64, actual: u64) -> Self {
+        Self {
+            code: CommandErrorCode::RevisionConflict,
+            message: format!(
+                "state changed concurrently (expected revision {expected}, found {actual})"
+            ),
+        }
+    }
 }
 
 /// Map a persisted-state read failure onto the command error code that reaches the
@@ -343,6 +354,15 @@ pub enum Command {
     ValidateProxyGroups {
         state: Box<AppState>,
     },
+    /// Freeze the members a proxy-group diagnostic may test, checked against
+    /// the persisted state at `expected_revision`. A stale revision is a typed
+    /// `revisionConflict` and nothing is probed; the reply is the only member
+    /// list the subsequent per-profile tests may use.
+    #[serde(rename_all = "camelCase")]
+    DiagnosticScope {
+        group_id: String,
+        expected_revision: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Ping {
         profile_id: String,
@@ -468,6 +488,8 @@ pub enum Response {
     SubOwnership(SubOwnershipInfo),
     /// One proxy group's resolved membership (members, exclusions, truncation).
     ProxyGroupMembers(Box<kasumi_core::proxy_group::ResolvedProxyGroupMembers>),
+    /// A validated diagnostic snapshot for one proxy group.
+    DiagnosticScope(Box<DiagnosticScopeReply>),
     /// Unresolved/invalid proxy-group references, in the domain's wording.
     ProxyGroupErrors(Vec<String>),
 }
@@ -486,6 +508,19 @@ pub struct BackupRestoredReply {
     pub state: AppState,
     pub skipped_profiles: u32,
     pub revision: u64,
+}
+
+/// A named diagnostic snapshot: the revision it was validated at and the exact
+/// member profile ids a proxy-group test may probe. `unavailable_members`
+/// counts resolved members without a testable profile, so the UI can say why
+/// they are skipped instead of silently testing fewer targets.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticScopeReply {
+    pub group_id: String,
+    pub revision: u64,
+    pub member_profile_ids: Vec<String>,
+    pub unavailable_members: u32,
 }
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
@@ -1031,6 +1066,55 @@ pub async fn dispatch(
         Command::ValidateProxyGroups { state } => Ok(Response::ProxyGroupErrors(
             kasumi_core::proxy_group::proxy_group_target_errors(&state),
         )),
+
+        // The caller resolved members at `expected_revision`; freeze that
+        // answer against the persisted state before any probe runs. A stale
+        // revision or a changed membership is answered here, never by probing
+        // profiles the current state no longer offers.
+        Command::DiagnosticScope {
+            group_id,
+            expected_revision,
+        } => {
+            let snapshot = crate::state::try_read_state_snapshot(platform)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(|| err("no saved state"))?;
+            if snapshot.revision != expected_revision {
+                return Err(CommandError::revision_conflict(
+                    expected_revision,
+                    snapshot.revision,
+                ));
+            }
+            let state = snapshot.state;
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| err(format!("proxy group not found: {group_id}")))?;
+            let resolved = kasumi_core::proxy_group::resolve_proxy_group_members(&state, group)
+                .map_err(err)?;
+            let mut member_profile_ids: Vec<String> = Vec::new();
+            let mut unavailable_members = 0u32;
+            for member in &resolved.members {
+                let Some(profile_id) = member.profile_id.as_ref() else {
+                    unavailable_members += 1;
+                    continue;
+                };
+                if member.withdrawn {
+                    unavailable_members += 1;
+                    continue;
+                }
+                if !member_profile_ids.contains(profile_id) {
+                    member_profile_ids.push(profile_id.clone());
+                }
+            }
+            Ok(Response::DiagnosticScope(Box::new(DiagnosticScopeReply {
+                group_id,
+                revision: snapshot.revision,
+                member_profile_ids,
+                unavailable_members,
+            })))
+        }
 
         Command::ResolveCores { profiles } => {
             // The shell supplies settings. Stored profiles are walked only
@@ -1907,6 +1991,57 @@ mod tests {
             probe_interval_secs: None,
         };
         (member_profile, group)
+    }
+
+    #[tokio::test]
+    async fn diagnostic_scope_freezes_members_at_the_expected_revision() {
+        let (p, _d) = TestPlatform::new();
+        let (member_profile, mut group) = manual_group_member();
+        let mut unavailable = group.members[0].clone();
+        unavailable.key = "k2".into();
+        unavailable.profile_id = None;
+        unavailable.identity.address = "gone.example".into();
+        unavailable.identity.remarks = "Gone".into();
+        group.members.push(unavailable);
+        let mut state = default_app_state();
+        state.profiles = vec![member_profile];
+        state.proxy_groups = vec![group];
+
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        let revision = crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap()
+            .revision();
+        drop(write);
+
+        let stale = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DiagnosticScope {
+                group_id: "pg1".into(),
+                expected_revision: revision - 1,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, CommandErrorCode::RevisionConflict, "{stale}");
+
+        let Response::DiagnosticScope(reply) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DiagnosticScope {
+                group_id: "pg1".into(),
+                expected_revision: revision,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected diagnostic scope")
+        };
+        assert_eq!(reply.revision, revision);
+        assert_eq!(reply.member_profile_ids, vec!["m1".to_string()]);
+        assert_eq!(reply.unavailable_members, 1);
     }
 
     #[test]

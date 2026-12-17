@@ -2,6 +2,8 @@ import { useState } from "react";
 import { ActionsSheet, BesideSheet, type SheetActionItem } from "../../components";
 import { useT } from "../../i18n";
 import type { ProxyGroup } from "../../lib/bridge";
+import { bridge } from "../../lib/bridge-provider";
+import { errorCode, errorMessage } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
@@ -30,12 +32,19 @@ export function ProxyGroupActionsSheet({
   const activeTarget = useAppStore((s) => s.activeTarget);
   const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const testProfiles = useAppStore((s) => s.testProfiles);
+  const stateRevision = useAppStore((s) => s.stateRevision);
   const pinging = useAppStore((s) => s.pinging.size > 0);
   const speedTesting = useAppStore((s) => s.speedTesting.size > 0);
   const busy = pinging || speedTesting;
   const snapshot = useAppStateSnapshot();
   const { resolved, error, loading } = useResolvedProxyGroupMembers(snapshot, group.id);
   const [pingOpen, setPingOpen] = useState(false);
+  const [scopeBusy, setScopeBusy] = useState(false);
+  // A conflict belongs to the revision it was seen at: once the state moves on,
+  // the next attempt validates against the new one instead of staying blocked.
+  const [scopeError, setScopeError] = useState<{ revision: number; message: string } | null>(null);
+  const scopeErrorText =
+    scopeError && scopeError.revision === stateRevision ? scopeError.message : null;
 
   const providerOwned = group.origin.kind === "subscription";
   const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === group.id;
@@ -63,7 +72,40 @@ export function ProxyGroupActionsSheet({
   // The same reason blocks the ping action and every action of the nested
   // sheet: after a revision advance the member ids above are no longer current.
   const pingBlockedReason = pingStatus === "ready" ? undefined : pingSub;
-  const canPing = pingBlockedReason == null && !busy;
+  const blockedReason = scopeErrorText ?? pingBlockedReason;
+  const canPing = blockedReason == null && !busy && !scopeBusy;
+
+  // The backend freezes the allowed member list at the revision the UI
+  // resolved it at; a conflict means nothing is probed and the sheet stays
+  // open with the reason instead of closing as if the test ran.
+  const runScopedTest = async (kind: "tcpPing" | "realPing" | "speed") => {
+    if (blockedReason != null || plan.ids.length === 0) return;
+    setScopeBusy(true);
+    try {
+      const scope = await bridge.diagnosticScope(group.id, stateRevision);
+      if (scope.memberProfileIds.length === 0) {
+        setScopeError({
+          revision: stateRevision,
+          message: t("proxyGroups.ping.noMembers"),
+        });
+        setScopeBusy(false);
+        return;
+      }
+      setScopeBusy(false);
+      setPingOpen(false);
+      onClose();
+      void testProfiles(scope.memberProfileIds, kind);
+    } catch (e) {
+      setScopeError({
+        revision: stateRevision,
+        message:
+          errorCode(e) === "revisionConflict"
+            ? t("proxyGroups.ping.revisionConflict")
+            : t("proxyGroups.ping.scopeFailed", { error: errorMessage(e) }),
+      });
+      setScopeBusy(false);
+    }
+  };
 
   const items: SheetActionItem[] = [];
   if (!isActive) {
@@ -88,7 +130,7 @@ export function ProxyGroupActionsSheet({
       key: "ping",
       icon: "speed",
       label: t("proxyGroups.ping.action"),
-      sub: pingSub,
+      sub: scopeErrorText ?? pingSub,
       disabled: !canPing,
       onClick: () => setPingOpen(true),
     },
@@ -123,16 +165,11 @@ export function ProxyGroupActionsSheet({
             open
             title={t("proxyGroups.ping.title")}
             onClose={() => setPingOpen(false)}
-            blockedReason={pingBlockedReason}
-            pinging={pinging}
+            blockedReason={blockedReason}
+            pinging={pinging || scopeBusy}
             speedTesting={speedTesting}
             onTestAll={(kind) => {
-              // A no-op must not close the sheet silently: keep it open with
-              // the reason while the plan is stale or empty.
-              if (pingBlockedReason != null || plan.ids.length === 0) return;
-              void testProfiles(plan.ids, kind);
-              setPingOpen(false);
-              onClose();
+              void runScopedTest(kind);
             }}
           />
         </BesideSheet>

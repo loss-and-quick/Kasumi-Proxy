@@ -76,6 +76,9 @@ export const bridge: Bridge = {
   async pingAll(ids, onResult) {
     return (await loadBridge()).pingAll(ids, onResult);
   },
+  async diagnosticScope(groupId, expectedRevision) {
+    return (await loadBridge()).diagnosticScope(groupId, expectedRevision);
+  },
   async realPing(profileId) {
     return (await loadBridge()).realPing(profileId);
   },

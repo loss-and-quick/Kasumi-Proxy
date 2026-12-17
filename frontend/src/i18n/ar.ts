@@ -784,6 +784,9 @@ const ar = {
   "proxyGroups.ping.action": "اختبار بينغ الأعضاء",
   "proxyGroups.ping.resolving": "جارٍ تحديد الأعضاء…",
   "proxyGroups.ping.resolveFailed": "تعذّر تحديد الأعضاء: {error}",
+  "proxyGroups.ping.revisionConflict":
+    "تغيّرت الحالة بعد تحديد الأعضاء. أعد المحاولة بعد إعادة التحميل.",
+  "proxyGroups.ping.scopeFailed": "تعذّر التحقق من الأعضاء: {error}",
   "proxyGroups.ping.noMembers": "لا يوجد أعضاء متاحون للاختبار",
   "proxyGroups.ping.members": plural("count", {
     one: "عضو واحد للاختبار",
@@ -1583,6 +1586,8 @@ const ar = {
   }),
   "store.ping.started": "جارٍ اختبار Ping…",
   "store.ping.complete": "اكتمل اختبار Ping",
+  "store.test.counts": "تم اختبار {tested} · فشل {failed} · تم تخطي {skipped}",
+  "store.test.skippedReason": "لا نتيجة (عنوان/منفذ مفقود أو الملف التعريفي محذوف)",
   "store.speed.started": "جارٍ اختبار السرعة…",
   "store.speed.complete": "اكتمل اختبار السرعة",
   "store.rule.addedAboveCatchAll": "أُضيفت فوق «{name}»، الذي يلتقط كل حركة المرور",

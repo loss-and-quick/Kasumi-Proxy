@@ -58,6 +58,8 @@ const asSpeed = (r: Response_Serialize): number =>
   r.kind === "speed" ? (r.value ?? -1) : wrongKind(r, "speed");
 const asProbe = (r: Response_Serialize): ConnectionProbe =>
   r.kind === "probe" ? r.value : wrongKind(r, "probe");
+const asDiagnosticScope = (r: Response_Serialize) =>
+  r.kind === "diagnosticScope" ? r.value : wrongKind(r, "diagnosticScope");
 
 /** Build a Bridge over a dispatcher + push streams. The on-disk split (state file
  *  without profiles, profiles file) and the UI's status shaping live here. */
@@ -100,6 +102,11 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       const p = state.profiles.find((x) => x.meta.id === profileId);
       if (!p || !profileAddress(p) || profilePort(p) == null) return 0;
       return asPing(await dispatch({ cmd: "ping", profileId }));
+    },
+    async diagnosticScope(groupId, expectedRevision) {
+      return asDiagnosticScope(
+        await dispatch({ cmd: "diagnosticScope", groupId, expectedRevision }),
+      );
     },
     async pingAll(ids, onResult) {
       // TCP-ping needs each profile's address/port, so read fresh state rather than

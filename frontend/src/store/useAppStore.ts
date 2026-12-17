@@ -1355,8 +1355,30 @@ export const useAppStore = create<Store>((set, get) => {
       const unique = [...new Set(ids)];
       if (!unique.length) return;
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
-      set(speed ? { speedTesting: new Set(unique) } : { pinging: new Set(unique) });
-      const apply = (id: string, value: number) =>
+      // This run's pending set is exactly what it submitted. Clear the metric
+      // it is about to measure first: a target the transport never reports
+      // must end with no result, never with the previous run's value shown as
+      // if it were this run's.
+      set((s) => {
+        const testResults = { ...s.testResults };
+        for (const id of unique) {
+          const prev = testResults[id];
+          if (!prev) continue;
+          testResults[id] = speed
+            ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
+            : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
+        }
+        return {
+          testResults,
+          ...(speed ? { speedTesting: new Set(unique) } : { pinging: new Set(unique) }),
+        };
+      });
+      // Terminal truth per target: a streamed result or the batch's final
+      // record. A submitted id in neither is skipped, not tested.
+      const outcomes = new Map<string, number>();
+      const apply = (id: string, value: number) => {
+        if (!unique.includes(id)) return;
+        outcomes.set(id, value);
         set((s) => ({
           testResults: withTest(
             s,
@@ -1367,18 +1389,34 @@ export const useAppStore = create<Store>((set, get) => {
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
         }));
+      };
       try {
-        if (kind === "tcpPing") await bridge.pingAll(unique, apply);
-        else if (kind === "realPing") await bridge.realPingAll(unique, apply);
-        else await bridge.speedTestAll(unique, apply);
+        const out =
+          kind === "tcpPing"
+            ? await bridge.pingAll(unique, apply)
+            : kind === "realPing"
+              ? await bridge.realPingAll(unique, apply)
+              : await bridge.speedTestAll(unique, apply);
+        // Some transports only fill the final record; count those targets too.
+        for (const [id, value] of Object.entries(out)) {
+          if (!outcomes.has(id)) apply(id, value);
+        }
       } finally {
         set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
       }
-      get().notify(translateCurrent(speed ? "store.speed.complete" : "store.ping.complete"));
+      const tested = outcomes.size;
+      const failed = [...outcomes.values()].filter((value) => value < 0).length;
+      const skipped = unique.length - tested;
+      const counts = translateCurrent("store.test.counts", { tested, failed, skipped });
+      get().notify(
+        `${translateCurrent(speed ? "store.speed.complete" : "store.ping.complete")} · ${counts}${
+          skipped ? ` · ${translateCurrent("store.test.skippedReason")}` : ""
+        }`,
+      );
       pushActivity(
         "speed",
         translateCurrent(speed ? "activity.speedTestComplete" : "activity.pingComplete", {
-          count: unique.length,
+          count: tested,
         }),
       );
     },

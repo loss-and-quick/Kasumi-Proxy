@@ -16,6 +16,7 @@ import type {
   Capabilities,
   ConnectionProbe,
   CoreResolution,
+  DiagnosticScopeReply,
   FetchMode,
   HopConflict,
   IdentityInput_Serialize as IdentityInput,
@@ -58,6 +59,7 @@ export type {
   ChangeAction_Serialize as ChangeAction,
   ConnectionProbe,
   CoreResolution,
+  DiagnosticScopeReply,
   Group,
   HwidSource,
   IdentityInput_Serialize as IdentityInput,
@@ -191,6 +193,11 @@ export interface Bridge {
   // streams each result via `onResult` as it resolves.
   ping(profileId: string): Promise<number>;
   pingAll(ids: string[], onResult?: BatchProgress): Promise<Record<string, number>>;
+  /** Validate a proxy group's members against the persisted state at the
+   *  revision the caller resolved them at. A stale revision rejects with a
+   *  typed `revisionConflict` before any probe; the reply's ids are the only
+   *  targets the following per-profile tests may use. */
+  diagnosticScope(groupId: string, expectedRevision: number): Promise<DiagnosticScopeReply>;
   realPing(profileId: string): Promise<number>;
   realPingAll(ids: string[], onResult?: BatchProgress): Promise<Record<string, number>>;
   // One connectivity check through the running core (not a test core): the live

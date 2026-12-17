@@ -22,6 +22,7 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
+import { CommandFailure } from "../store/errors";
 import type {
   AppState,
   Bridge,
@@ -506,6 +507,30 @@ export const mockBridge: Bridge = {
   async ping(_profileId: string): Promise<number> {
     await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
     return simPing();
+  },
+
+  async diagnosticScope(groupId: string, expectedRevision: number) {
+    if (expectedRevision !== revision) {
+      throw new CommandFailure(
+        "revisionConflict",
+        `state changed concurrently (expected revision ${expectedRevision}, found ${revision})`,
+      );
+    }
+    const s = snapshot();
+    const resolved = await wasm.resolveProxyGroupMembers(s, groupId).catch(() => null);
+    if (!resolved) throw new Error(`proxy group not found: ${groupId}`);
+    const memberProfileIds: string[] = [];
+    let unavailableMembers = 0;
+    for (const member of resolved.members) {
+      if (member.profileId == null || member.withdrawn) {
+        unavailableMembers += 1;
+        continue;
+      }
+      if (!memberProfileIds.includes(member.profileId)) {
+        memberProfileIds.push(member.profileId);
+      }
+    }
+    return { groupId, revision, memberProfileIds, unavailableMembers };
   },
 
   async pingAll(

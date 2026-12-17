@@ -1683,6 +1683,10 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("clearLogs"),
 }), z.object({
+	cmd: z.literal("diagnosticScope"),
+	groupId: z.string(),
+	expectedRevision: z.number(),
+}), z.object({
 	cmd: z.literal("downloadAsset"),
 	filename: z.string(),
 	url: z.string(),
@@ -2039,6 +2043,10 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("clearLogs"),
 }), z.object({
+	cmd: z.literal("diagnosticScope"),
+	groupId: z.string(),
+	expectedRevision: z.number(),
+}), z.object({
 	cmd: z.literal("downloadAsset"),
 	filename: z.string(),
 	url: z.string(),
@@ -2280,6 +2288,15 @@ export type DeviceFacts_Deserialize = z.infer<typeof DeviceFacts_DeserializeSche
 
 export const DeviceFactsSchema = z.union([DeviceFacts_DeserializeSchema, DeviceFacts_SerializeSchema]);
 export type DeviceFacts = z.infer<typeof DeviceFactsSchema>;
+
+
+export const DiagnosticScopeReplySchema = z.object({
+	groupId: z.string(),
+	revision: z.number(),
+	memberProfileIds: z.array(z.string()),
+	unavailableMembers: z.number(),
+});
+export type DiagnosticScopeReply = z.infer<typeof DiagnosticScopeReplySchema>;
 
 
 export const UnbuildableCauseSchema = z.union([z.object({
@@ -2726,6 +2743,9 @@ export const Response_SerializeSchema = z.union([z.object({
 	kind: z.literal("coreResolutions"),
 	value: z.array(CoreResolutionSchema),
 }), z.object({
+	kind: z.literal("diagnosticScope"),
+	value: DiagnosticScopeReplySchema,
+}), z.object({
 	kind: z.literal("filterRegexValid"),
 	value: z.boolean(),
 }), z.object({
@@ -2877,6 +2897,9 @@ export const Response_DeserializeSchema = z.union([z.object({
 }), z.object({
 	kind: z.literal("coreResolutions"),
 	value: z.array(CoreResolutionSchema),
+}), z.object({
+	kind: z.literal("diagnosticScope"),
+	value: DiagnosticScopeReplySchema,
 }), z.object({
 	kind: z.literal("filterRegexValid"),
 	value: z.boolean(),

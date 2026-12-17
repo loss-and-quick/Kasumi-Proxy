@@ -699,6 +699,9 @@ const es = {
   "proxyGroups.ping.action": "Hacer ping a los miembros",
   "proxyGroups.ping.resolving": "Resolviendo miembros…",
   "proxyGroups.ping.resolveFailed": "No se pudieron resolver los miembros: {error}",
+  "proxyGroups.ping.revisionConflict":
+    "El estado cambió desde que se resolvieron los miembros. Inténtalo de nuevo cuando se recargue.",
+  "proxyGroups.ping.scopeFailed": "No se pudieron validar los miembros: {error}",
   "proxyGroups.ping.noMembers": "No hay miembros disponibles que probar",
   "proxyGroups.ping.members": plural("count", {
     one: "# miembro que probar",
@@ -1374,6 +1377,8 @@ const es = {
   }),
   "store.ping.started": "Haciendo ping…",
   "store.ping.complete": "Ping completado",
+  "store.test.counts": "{tested} probados · {failed} fallidos · {skipped} omitidos",
+  "store.test.skippedReason": "sin resultado (falta dirección/puerto o perfil eliminado)",
   "store.speed.started": "Midiendo la velocidad…",
   "store.speed.complete": "Prueba de velocidad terminada",
   "store.rule.addedAboveCatchAll": "Añadida encima de «{name}», que captura todo el tráfico",

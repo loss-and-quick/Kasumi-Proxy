@@ -679,6 +679,9 @@ const vi = {
   "proxyGroups.ping.action": "Ping các thành viên",
   "proxyGroups.ping.resolving": "Đang xác định thành viên…",
   "proxyGroups.ping.resolveFailed": "Không xác định được thành viên: {error}",
+  "proxyGroups.ping.revisionConflict":
+    "Trạng thái đã thay đổi sau khi xác định thành viên. Thử lại sau khi tải lại.",
+  "proxyGroups.ping.scopeFailed": "Không thể xác thực thành viên: {error}",
   "proxyGroups.ping.noMembers": "Không có thành viên khả dụng để kiểm tra",
   "proxyGroups.ping.members": plural("count", {
     one: "# thành viên để kiểm tra",
@@ -1328,6 +1331,8 @@ const vi = {
   }),
   "store.ping.started": "Đang ping…",
   "store.ping.complete": "Ping hoàn tất",
+  "store.test.counts": "{tested} đã kiểm tra · {failed} lỗi · {skipped} bỏ qua",
+  "store.test.skippedReason": "không có kết quả (thiếu địa chỉ/cổng hoặc hồ sơ đã xóa)",
   "store.speed.started": "Đang đo tốc độ…",
   "store.speed.complete": "Đã đo tốc độ xong",
   "store.rule.addedAboveCatchAll": "Đã thêm phía trên “{name}”, quy tắc khớp mọi lưu lượng",

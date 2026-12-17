@@ -719,3 +719,35 @@ describe("dispatch-bridge route assignments and subscription ownership", () => {
     expect(dispatch).toHaveBeenCalledWith({ cmd: "subOwnership", subId: "s1" });
   });
 });
+
+describe("dispatch-bridge diagnostic scope", () => {
+  it("names the group and the revision it resolved members at", async () => {
+    const reply = {
+      groupId: "pg1",
+      revision: 7,
+      memberProfileIds: ["p1", "p2"],
+      unavailableMembers: 1,
+    };
+    const dispatch: Dispatch = vi.fn(
+      async () => ({ kind: "diagnosticScope", value: reply }) as Response_Serialize,
+    );
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.diagnosticScope("pg1", 7)).toEqual(reply);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "diagnosticScope",
+      groupId: "pg1",
+      expectedRevision: 7,
+    });
+  });
+
+  it("propagates a revision conflict instead of returning targets", async () => {
+    const conflict = new Error("state changed concurrently (expected revision 7, found 8)");
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw conflict;
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(bridge.diagnosticScope("pg1", 7)).rejects.toBe(conflict);
+  });
+});

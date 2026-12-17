@@ -761,6 +761,9 @@ const ru = {
   "proxyGroups.ping.action": "Проверить ping участников",
   "proxyGroups.ping.resolving": "Определяем участников…",
   "proxyGroups.ping.resolveFailed": "Не удалось определить участников: {error}",
+  "proxyGroups.ping.revisionConflict":
+    "Состояние изменилось после определения участников. Повторите после перезагрузки.",
+  "proxyGroups.ping.scopeFailed": "Не удалось проверить участников: {error}",
   "proxyGroups.ping.noMembers": "Нет доступных участников для проверки",
   "proxyGroups.ping.members": plural("count", {
     one: "# участник для проверки",
@@ -1518,6 +1521,8 @@ const ru = {
   }),
   "store.ping.started": "Пингуем…",
   "store.ping.complete": "Пинг завершён",
+  "store.test.counts": "проверено {tested} · с ошибкой {failed} · пропущено {skipped}",
+  "store.test.skippedReason": "нет результата (нет адреса/порта или профиль удалён)",
   "store.speed.started": "Измеряю скорость…",
   "store.speed.complete": "Тест скорости завершён",
   "store.rule.addedAboveCatchAll": "Добавлено выше «{name}» — это правило ловит весь трафик",

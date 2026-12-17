@@ -667,6 +667,9 @@ const hi = {
   "proxyGroups.ping.action": "सदस्यों का ping",
   "proxyGroups.ping.resolving": "सदस्य हल किए जा रहे हैं…",
   "proxyGroups.ping.resolveFailed": "सदस्य हल नहीं हो सके: {error}",
+  "proxyGroups.ping.revisionConflict":
+    "सदस्य हल होने के बाद स्थिति बदल गई। पुनः लोड होने पर दोबारा प्रयास करें।",
+  "proxyGroups.ping.scopeFailed": "सदस्यों को सत्यापित नहीं किया जा सका: {error}",
   "proxyGroups.ping.noMembers": "परीक्षण के लिए कोई उपलब्ध सदस्य नहीं",
   "proxyGroups.ping.members": plural("count", {
     one: "परीक्षण हेतु # सदस्य",
@@ -1315,6 +1318,8 @@ const hi = {
   }),
   "store.ping.started": "पिंग किया जा रहा है…",
   "store.ping.complete": "पिंग पूरा हुआ",
+  "store.test.counts": "{tested} परीक्षित · {failed} विफल · {skipped} छोड़े गए",
+  "store.test.skippedReason": "कोई परिणाम नहीं (पता/पोर्ट नहीं या प्रोफ़ाइल हटाया गया)",
   "store.speed.started": "स्पीड जाँची जा रही है…",
   "store.speed.complete": "स्पीड टेस्ट पूरा हुआ",
   "store.rule.addedAboveCatchAll": "“{name}” के ऊपर जोड़ा गया, जो सारा ट्रैफ़िक पकड़ता है",
