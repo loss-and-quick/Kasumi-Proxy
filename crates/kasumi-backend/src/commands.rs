@@ -137,6 +137,28 @@ impl CommandError {
             message: message.into(),
         }
     }
+
+    /// The caller's named snapshot no longer describes the persisted state:
+    /// nothing was executed, and the caller must re-read before retrying.
+    pub fn revision_conflict(expected: u64, actual: u64) -> Self {
+        Self {
+            code: CommandErrorCode::RevisionConflict,
+            message: format!(
+                "state changed concurrently (expected revision {expected}, found {actual})"
+            ),
+        }
+    }
+
+    /// The named snapshot no longer contains this member: the group, its
+    /// membership or the profile changed after the caller resolved it.
+    pub fn diagnostic_scope_stale(group_id: &str, profile_id: &str, revision: u64) -> Self {
+        Self {
+            code: CommandErrorCode::RevisionConflict,
+            message: format!(
+                "profile {profile_id} is no longer a member of proxy group {group_id} at revision {revision}"
+            ),
+        }
+    }
 }
 
 /// Map a persisted-state read failure onto the command error code that reaches the
@@ -161,6 +183,60 @@ async fn stored_profiles(platform: &dyn Platform) -> Result<Vec<Profile>, Comman
         .map_err(state_error)?
         .map(|s| s.profiles)
         .unwrap_or_default())
+}
+
+/// The authoritative scope check, over one exact state snapshot: the revision
+/// must match and `profile_id` must still resolve as an available member of the
+/// named group. Shared by the early command check and by every probe, which
+/// runs it against the same `Loaded` snapshot it builds its test core from.
+pub(crate) fn check_diagnostic_scope(
+    scope: &DiagnosticScopeInput,
+    revision: u64,
+    state: &AppState,
+    profile_id: &str,
+) -> Result<(), CommandError> {
+    if revision != scope.expected_revision {
+        return Err(CommandError::revision_conflict(
+            scope.expected_revision,
+            revision,
+        ));
+    }
+    let group = state
+        .proxy_groups
+        .iter()
+        .find(|g| g.id == scope.group_id)
+        .ok_or_else(|| {
+            CommandError::diagnostic_scope_stale(&scope.group_id, profile_id, revision)
+        })?;
+    let resolved =
+        kasumi_core::proxy_group::resolve_proxy_group_members(state, group).map_err(err)?;
+    let is_member = resolved
+        .members
+        .iter()
+        .any(|m| !m.withdrawn && m.profile_id.as_deref() == Some(profile_id));
+    if !is_member {
+        return Err(CommandError::diagnostic_scope_stale(
+            &scope.group_id,
+            profile_id,
+            revision,
+        ));
+    }
+    Ok(())
+}
+
+/// Read the current persisted snapshot and check a named diagnostic scope against
+/// it. Used at the command boundary, after each probe, and by the mock's parity path:
+/// a stale revision or a removed member is a typed conflict.
+pub(crate) async fn validate_diagnostic_scope(
+    platform: &dyn Platform,
+    scope: &DiagnosticScopeInput,
+    profile_id: &str,
+) -> Result<(), CommandError> {
+    let snapshot = crate::state::try_read_state_snapshot(platform)
+        .await
+        .map_err(state_error)?
+        .ok_or_else(|| err("no saved state"))?;
+    check_diagnostic_scope(scope, snapshot.revision, &snapshot.state, profile_id)
 }
 
 /// One client request. The tag `cmd` selects the variant; fields are its inputs.
@@ -343,9 +419,22 @@ pub enum Command {
     ValidateProxyGroups {
         state: Box<AppState>,
     },
+    /// Freeze the members a proxy-group diagnostic may test, checked against
+    /// the persisted state at `expected_revision`. A stale revision is a typed
+    /// `revisionConflict` and nothing is probed; the reply is the only member
+    /// list the subsequent per-profile tests may use.
+    #[serde(rename_all = "camelCase")]
+    DiagnosticScope {
+        group_id: String,
+        expected_revision: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Ping {
         profile_id: String,
+        /// The named snapshot this probe belongs to, when it came from a group
+        /// diagnostic. Re-checked immediately before the test core starts.
+        #[serde(default)]
+        scope: Option<DiagnosticScopeInput>,
     },
     // No port: the daemon leases its own per test and bounds concurrency itself, so
     // a caller just fires one of these per profile (solo or batch — batch is simply
@@ -353,10 +442,14 @@ pub enum Command {
     #[serde(rename_all = "camelCase")]
     RealPing {
         profile_id: String,
+        #[serde(default)]
+        scope: Option<DiagnosticScopeInput>,
     },
     #[serde(rename_all = "camelCase")]
     SpeedTest {
         profile_id: String,
+        #[serde(default)]
+        scope: Option<DiagnosticScopeInput>,
     },
     /// One connectivity check through the running core, on demand; replies with
     /// its round trip and the profile it measured (`Probe`). Stateful: it updates
@@ -468,6 +561,8 @@ pub enum Response {
     SubOwnership(SubOwnershipInfo),
     /// One proxy group's resolved membership (members, exclusions, truncation).
     ProxyGroupMembers(Box<kasumi_core::proxy_group::ResolvedProxyGroupMembers>),
+    /// A validated diagnostic snapshot for one proxy group.
+    DiagnosticScope(Box<DiagnosticScopeReply>),
     /// Unresolved/invalid proxy-group references, in the domain's wording.
     ProxyGroupErrors(Vec<String>),
 }
@@ -486,6 +581,29 @@ pub struct BackupRestoredReply {
     pub state: AppState,
     pub skipped_profiles: u32,
     pub revision: u64,
+}
+
+/// A named diagnostic snapshot: the revision it was validated at and the exact
+/// member profile ids a proxy-group test may probe. `unavailable_members`
+/// counts resolved members without a testable profile, so the UI can say why
+/// they are skipped instead of silently testing fewer targets.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticScopeReply {
+    pub group_id: String,
+    pub revision: u64,
+    pub member_profile_ids: Vec<String>,
+    pub unavailable_members: u32,
+}
+
+/// The named snapshot a group diagnostic belongs to, carried into every probe
+/// it dispatches: the proxy group and the state revision its member list was
+/// validated at. A probe re-checks both before starting a test core.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticScopeInput {
+    pub group_id: String,
+    pub expected_revision: u64,
 }
 
 /// Re-export path traversal / quoting tricks rejection in asset filenames.
@@ -1032,6 +1150,55 @@ pub async fn dispatch(
             kasumi_core::proxy_group::proxy_group_target_errors(&state),
         )),
 
+        // The caller resolved members at `expected_revision`; freeze that
+        // answer against the persisted state before any probe runs. A stale
+        // revision or a changed membership is answered here, never by probing
+        // profiles the current state no longer offers.
+        Command::DiagnosticScope {
+            group_id,
+            expected_revision,
+        } => {
+            let snapshot = crate::state::try_read_state_snapshot(platform)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(|| err("no saved state"))?;
+            if snapshot.revision != expected_revision {
+                return Err(CommandError::revision_conflict(
+                    expected_revision,
+                    snapshot.revision,
+                ));
+            }
+            let state = snapshot.state;
+            let group = state
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| err(format!("proxy group not found: {group_id}")))?;
+            let resolved = kasumi_core::proxy_group::resolve_proxy_group_members(&state, group)
+                .map_err(err)?;
+            let mut member_profile_ids: Vec<String> = Vec::new();
+            let mut unavailable_members = 0u32;
+            for member in &resolved.members {
+                let Some(profile_id) = member.profile_id.as_ref() else {
+                    unavailable_members += 1;
+                    continue;
+                };
+                if member.withdrawn {
+                    unavailable_members += 1;
+                    continue;
+                }
+                if !member_profile_ids.contains(profile_id) {
+                    member_profile_ids.push(profile_id.clone());
+                }
+            }
+            Ok(Response::DiagnosticScope(Box::new(DiagnosticScopeReply {
+                group_id,
+                revision: snapshot.revision,
+                member_profile_ids,
+                unavailable_members,
+            })))
+        }
+
         Command::ResolveCores { profiles } => {
             // The shell supplies settings. Stored profiles are walked only
             // when a draft actually has a `via` chain to resolve; a draft
@@ -1053,18 +1220,29 @@ pub async fn dispatch(
             )))
         }
 
-        Command::Ping { profile_id } => crate::jobs::run_ping(platform, state_write, &profile_id)
-            .await
-            .map(Response::Ping),
-        // A test-core start failure surfaces as a WS error (ok:false); `Ok(None)`
-        // still means "core ran, server unreachable" — a normal no-result.
-        Command::RealPing { profile_id } => {
-            crate::jobs::run_real_ping(platform, state_write, &profile_id)
+        Command::Ping { profile_id, scope } => {
+            if let Some(scope) = scope.as_ref() {
+                validate_diagnostic_scope(platform, scope, &profile_id).await?;
+            }
+            crate::jobs::run_ping_scoped(platform, state_write, &profile_id, scope.as_ref())
                 .await
                 .map(Response::Ping)
         }
-        Command::SpeedTest { profile_id } => {
-            crate::jobs::run_speed_test(platform, state_write, &profile_id)
+        // A test-core start failure surfaces as a WS error (ok:false); `Ok(None)`
+        // still means "core ran, server unreachable" — a normal no-result.
+        Command::RealPing { profile_id, scope } => {
+            if let Some(scope) = scope.as_ref() {
+                validate_diagnostic_scope(platform, scope, &profile_id).await?;
+            }
+            crate::jobs::run_real_ping_scoped(platform, state_write, &profile_id, scope.as_ref())
+                .await
+                .map(Response::Ping)
+        }
+        Command::SpeedTest { profile_id, scope } => {
+            if let Some(scope) = scope.as_ref() {
+                validate_diagnostic_scope(platform, scope, &profile_id).await?;
+            }
+            crate::jobs::run_speed_test_scoped(platform, state_write, &profile_id, scope.as_ref())
                 .await
                 .map(Response::Speed)
         }
@@ -1907,6 +2085,84 @@ mod tests {
             probe_interval_secs: None,
         };
         (member_profile, group)
+    }
+
+    #[tokio::test]
+    async fn diagnostic_scope_freezes_members_at_the_expected_revision() {
+        let (p, _d) = TestPlatform::new();
+        let (member_profile, mut group) = manual_group_member();
+        let mut unavailable = group.members[0].clone();
+        unavailable.key = "k2".into();
+        unavailable.profile_id = None;
+        unavailable.identity.address = "gone.example".into();
+        unavailable.identity.remarks = "Gone".into();
+        group.members.push(unavailable);
+        let mut state = default_app_state();
+        state.profiles = vec![member_profile];
+        state.proxy_groups = vec![group];
+
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        let revision = crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap()
+            .revision();
+        drop(write);
+
+        let stale = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DiagnosticScope {
+                group_id: "pg1".into(),
+                expected_revision: revision - 1,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, CommandErrorCode::RevisionConflict, "{stale}");
+
+        let Response::DiagnosticScope(reply) = dispatch(
+            &p,
+            &crate::state::StateWriteLock::new(),
+            Command::DiagnosticScope {
+                group_id: "pg1".into(),
+                expected_revision: revision,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected diagnostic scope")
+        };
+        assert_eq!(reply.revision, revision);
+        assert_eq!(reply.member_profile_ids, vec!["m1".to_string()]);
+        assert_eq!(reply.unavailable_members, 1);
+
+        // Every probe re-checks the same named snapshot: a stale revision or a
+        // profile that is no longer a member is refused before any test core.
+        let current = DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        validate_diagnostic_scope(&p, &current, "m1").await.unwrap();
+        let stale = validate_diagnostic_scope(
+            &p,
+            &DiagnosticScopeInput {
+                group_id: "pg1".into(),
+                expected_revision: revision - 1,
+            },
+            "m1",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, CommandErrorCode::RevisionConflict, "{stale}");
+        let removed = validate_diagnostic_scope(&p, &current, "not-a-member")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            removed.code,
+            CommandErrorCode::RevisionConflict,
+            "{removed}"
+        );
     }
 
     #[test]
