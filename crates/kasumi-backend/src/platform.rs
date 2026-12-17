@@ -266,6 +266,10 @@ pub struct FileMeta {
 }
 
 /// An advisory cross-process file lock held for the lifetime of the value.
+///
+/// Backed by [`std::fs::File::lock`], which Android only supports from Rust 1.98
+/// (flock). With an older std the lock fails with `Unsupported`, and the state
+/// layer fails closed instead of reading or committing unlocked.
 pub struct StateFileLock(#[allow(dead_code)] pub(crate) std::fs::File);
 
 /// Options for [`Platform::stop_data_path`].

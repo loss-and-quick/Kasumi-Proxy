@@ -3,6 +3,10 @@ name = "kasumi-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The state layer locks through std::fs::File::lock, which std only implements on
+# Android from 1.98 (flock); an older toolchain fails every state read and commit
+# at runtime, so cargo refuses to build the daemon with one.
+rust-version = "1.98"
 description = "Headless daemon binary for the KSU/Magisk/APatch module: serves webroot + token-gated WS over the neutral backend. Implements Platform for Android."
 
 # The Android module invokes `kasumi-proxy daemon` / `kasumi-proxy wsInfo`, so the

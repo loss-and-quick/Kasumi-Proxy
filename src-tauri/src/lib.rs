@@ -477,7 +477,7 @@ fn tray_icon(state: RunState) -> Option<tauri::image::Image<'static>> {
         let src = base()?;
         let (w, h) = (src.width(), src.height());
         let mut rgba = src.rgba().to_vec();
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             px[0] = (r * sat + lum * (1.0 - sat)).round() as u8;
