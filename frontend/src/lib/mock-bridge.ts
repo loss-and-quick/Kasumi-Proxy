@@ -563,8 +563,10 @@ export const mockBridge: Bridge = {
     ids: string[],
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
     if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const want = new Set(ids);
     const profiles = state.profiles.filter((p) => want.has(p.meta.id));
@@ -609,8 +611,10 @@ export const mockBridge: Bridge = {
     ids: string[],
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
     if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const CONCURRENCY = 3;
     const want = new Set(ids);
@@ -647,8 +651,10 @@ export const mockBridge: Bridge = {
     ids: string[],
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
     if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const want = new Set(ids);
     for (const p of state.profiles.filter((x) => want.has(x.meta.id))) {

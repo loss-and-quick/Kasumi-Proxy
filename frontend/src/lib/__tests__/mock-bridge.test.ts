@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { wasmPath } from "../../../scripts/build-wasm";
 import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
 import type {
@@ -1861,5 +1861,66 @@ describe("mockBridge batch scope parity", () => {
     await expect(mockBridge.pingAll([member.meta.id], undefined, scope)).rejects.toMatchObject({
       code: "revisionConflict",
     });
+  });
+
+  it("calls onAdmitted after the entry check and before probes for all three", async () => {
+    const { state } = await mockBridge.readState();
+    const member = state.profiles[0];
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-admit", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+    const scope = { groupId: "pg-admit", expectedRevision: current };
+    const order: string[] = [];
+
+    await mockBridge.pingAll(
+      [member.meta.id],
+      (id) => order.push(`ping:${id}`),
+      scope,
+      () => order.push("admitted-ping"),
+    );
+    expect(order[0]).toBe("admitted-ping");
+    expect(order).toContain(`ping:${member.meta.id}`);
+
+    order.length = 0;
+    await mockBridge.realPingAll(
+      [member.meta.id],
+      (id) => order.push(`real:${id}`),
+      scope,
+      () => order.push("admitted-real"),
+    );
+    expect(order[0]).toBe("admitted-real");
+    expect(order).toContain(`real:${member.meta.id}`);
+
+    const speed = vi.spyOn(mockBridge, "speedTest").mockResolvedValue(123);
+    order.length = 0;
+    await mockBridge.speedTestAll(
+      [member.meta.id],
+      (id) => order.push(`speed:${id}`),
+      scope,
+      () => order.push("admitted-speed"),
+    );
+    expect(order[0]).toBe("admitted-speed");
+    expect(order).toContain(`speed:${member.meta.id}`);
+    speed.mockRestore();
+  });
+
+  it("does not call onAdmitted when the entry check rejects", async () => {
+    const { state, revision } = await mockBridge.readState();
+    const member = state.profiles[0];
+    const stale = { groupId: "pg-admit", expectedRevision: revision - 1 };
+    const admitted = vi.fn();
+
+    await expect(
+      mockBridge.pingAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    await expect(
+      mockBridge.realPingAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    await expect(
+      mockBridge.speedTestAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(admitted).not.toHaveBeenCalled();
   });
 });

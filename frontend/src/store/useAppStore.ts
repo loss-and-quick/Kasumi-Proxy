@@ -901,19 +901,24 @@ export const useAppStore = create<Store>((set, get) => {
           })()
         : {};
     const wasPending = get().service.pendingRestart;
-    // A status verdict newer than a run's clear supersedes the tombstone: this
-    // is the only path that clears it (a finished batch keeps the watermark so
-    // an older cached frame still cannot revive its ping).
-    const supersedesInvalidation =
+    // A status verdict newer than a run's watermark advances it monotonically:
+    // never delete it, or a delayed older RPC could revive the old ping. Older
+    // or equal verdicts stay rejected; genuinely newer ones apply.
+    const previousWatermark = activeId != null ? get().pingInvalidatedAt[activeId] : undefined;
+    const acceptedStatusAt =
       activeId != null &&
       latencyMs != null &&
-      get().pingInvalidatedAt[activeId] != null &&
       latencyCheckedAtMs != null &&
-      latencyCheckedAtMs > (get().pingInvalidatedAt[activeId] ?? 0);
+      previousWatermark != null &&
+      latencyCheckedAtMs > previousWatermark
+        ? latencyCheckedAtMs
+        : null;
     let pingInvalidatedAt = get().pingInvalidatedAt;
-    if (supersedesInvalidation && activeId != null) {
-      pingInvalidatedAt = { ...pingInvalidatedAt };
-      delete pingInvalidatedAt[activeId];
+    if (acceptedStatusAt != null && activeId != null) {
+      pingInvalidatedAt = {
+        ...pingInvalidatedAt,
+        [activeId]: Math.max(previousWatermark ?? 0, acceptedStatusAt),
+      };
       persistPingInvalidations(pingInvalidatedAt);
     }
     set({
@@ -921,7 +926,7 @@ export const useAppStore = create<Store>((set, get) => {
       uploadRate,
       downloadRate,
       ...freshPing,
-      ...(supersedesInvalidation ? { pingInvalidatedAt } : {}),
+      ...(acceptedStatusAt != null ? { pingInvalidatedAt } : {}),
     });
     // The cue also lands as a toast on the flip, so it reaches whichever
     // screen the edit was made from, not only Settings and Overview.

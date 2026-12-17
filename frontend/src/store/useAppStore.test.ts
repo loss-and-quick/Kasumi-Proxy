@@ -3925,11 +3925,12 @@ describe("useAppStore", () => {
       expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(batchInvalidatedAt);
 
       statusListener?.({ ...running, latencyMs: 88, latencyCheckedAtMs: batchInvalidatedAt + 1 });
-      expect(useAppStore.getState().pingInvalidatedAt.p1).toBeUndefined();
+      // The watermark advances to the accepted verdict instead of vanishing.
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(batchInvalidatedAt + 1);
       stored = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "null") as {
         at?: Record<string, number>;
       } | null;
-      expect(stored?.at?.p1).toBeUndefined();
+      expect(stored?.at?.p1).toBe(batchInvalidatedAt + 1);
     });
 
     it("persists a tombstone for a never-tested skipped target too", async () => {
@@ -4879,5 +4880,49 @@ describe("ping freshness watermark", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("monotonic ping watermark", () => {
+  it("accepts newer status verdicts and rejects delayed older RPCs", async () => {
+    let statusListener: ((status: ServiceStatus) => void) | undefined;
+    bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+      statusListener = cb;
+      return () => {};
+    });
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
+    bridge.status.mockResolvedValue(running);
+    await useAppStore.getState().hydrate();
+    // A skipped run left its watermark at 2000.
+    useAppStore.setState({
+      testResults: {
+        p1: {
+          ping: null,
+          speed: null,
+          pingMeasuredAt: null,
+          speedMeasuredAt: null,
+          pingRestored: false,
+          speedRestored: false,
+        },
+      },
+      pingInvalidatedAt: { p1: 2000 },
+    });
+
+    // A pushed verdict at 2500 is accepted and advances the watermark.
+    statusListener?.({ ...running, latencyMs: 250, latencyCheckedAtMs: 2500 });
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(250);
+    expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(2500);
+
+    // A delayed RPC from before it is rejected.
+    statusListener?.({ ...running, latencyMs: 150, latencyCheckedAtMs: 1500 });
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(250);
+    expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(2500);
+
+    // A genuinely newer verdict is accepted.
+    statusListener?.({ ...running, latencyMs: 260, latencyCheckedAtMs: 2600 });
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(260);
+    expect(useAppStore.getState().pingInvalidatedAt.p1).toBe(2600);
   });
 });
