@@ -91,11 +91,25 @@ describe("ProxyGroupsManager", () => {
     expect(html).not.toContain("New proxy group");
   });
 
-  it("shows the empty hint (and still no create button) when there are none", () => {
+  it("gives each proxy-group row the edit and overflow affordances of a profile row", () => {
+    state.proxyGroups = [group()];
+    const html = render();
+    expect(html).toContain('title="Edit"');
+    expect(html).toContain('title="More"');
+    // The overflow sheet owns "use"; the row no longer carries its own play button.
+    expect(html).not.toContain('title="Use as active target"');
+  });
+
+  it("shows the shared empty state (and still no create button) when there are none", () => {
     state.proxyGroups = [];
     const html = render();
+    // The same Card-based EmptyState the profile list uses, not a bare hint div.
+    expect(html).toContain("card flat");
     expect(html).toContain("No proxy groups yet.");
+    expect(html).toContain("Use + to create one");
     expect(html).not.toContain("New proxy group");
+    // The explanatory hint would repeat the empty state.
+    expect(html).not.toContain("A proxy group runs several profiles");
   });
 
   it("does not validate proxy groups while inactive", () => {
