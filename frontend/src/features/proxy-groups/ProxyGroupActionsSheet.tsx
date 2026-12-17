@@ -32,6 +32,7 @@ export function ProxyGroupActionsSheet({
   const activeTarget = useAppStore((s) => s.activeTarget);
   const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const testProfiles = useAppStore((s) => s.testProfiles);
+  const notify = useAppStore((s) => s.notify);
   const stateRevision = useAppStore((s) => s.stateRevision);
   const pinging = useAppStore((s) => s.pinging.size > 0);
   const speedTesting = useAppStore((s) => s.speedTesting.size > 0);
@@ -94,7 +95,10 @@ export function ProxyGroupActionsSheet({
       setScopeBusy(false);
       setPingOpen(false);
       onClose();
-      void testProfiles(scope.memberProfileIds, kind);
+      // The sheets are gone by now: a rejected run must still reach the user.
+      void testProfiles(scope.memberProfileIds, kind).catch((e: unknown) => {
+        notify(t("store.ping.testFailed", { error: errorMessage(e) }));
+      });
     } catch (e) {
       setScopeError({
         revision: stateRevision,

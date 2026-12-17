@@ -155,14 +155,13 @@ export const Sheet = ({
   // only see that input instead of the trigger.
   const openerRef = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
-  if (open !== wasOpen.current) {
-    wasOpen.current = open;
-    // `document` is absent in server rendering (the frontend tests).
+  // Only captured on opening: the render with open=false runs before the
+  // effect cleanup, which must still see the opener it will restore to.
+  if (open && !wasOpen.current && typeof document !== "undefined") {
     openerRef.current =
-      open && typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }
+  wasOpen.current = open;
   useEffect(() => {
     if (!open) return;
     return () => {
@@ -294,8 +293,6 @@ export const Dialog = ({
     if (!open) return;
     openDialogs += 1;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const root = dialogRef.current;
-    (root?.querySelector<HTMLElement>(FOCUSABLE) ?? root)?.focus({ preventScroll: true });
     return () => {
       openDialogs -= 1;
       setTimeout(() => {
@@ -305,6 +302,13 @@ export const Dialog = ({
       }, 0);
     };
   }, [open]);
+  // The dialog body appears one state update after `open` (it stays mounted
+  // through its exit animation), so focus is entered on `render`, not `open`.
+  useLayoutEffect(() => {
+    if (!open || !render) return;
+    const root = dialogRef.current;
+    (root?.querySelector<HTMLElement>(FOCUSABLE) ?? root)?.focus({ preventScroll: true });
+  }, [open, render]);
 
   useEffect(() => {
     if (open) {
