@@ -459,6 +459,13 @@ pub async fn run_real_ping_scoped(
     profile_id: &str,
     scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
+    // Load and validate the exact snapshot before any side effect: a rejected
+    // run must not drop the retained log of an earlier run or write a failure
+    // for a probe that never started.
+    let loaded = load_profile(platform, state_write, profile_id).await?;
+    if let Some(scope) = scope {
+        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
+    }
     let slot = attempt_lock(
         &platform
             .paths()
@@ -472,7 +479,7 @@ pub async fn run_real_ping_scoped(
     platform
         .remove_test_log(profile_id, TestKind::RealPing)
         .await;
-    let result = real_ping(platform, state_write, profile_id, scope).await;
+    let result = real_ping(platform, loaded, profile_id).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::RealPing, &e.message)
@@ -483,14 +490,9 @@ pub async fn run_real_ping_scoped(
 
 async fn real_ping(
     platform: &dyn Platform,
-    state_write: &crate::state::StateWriteLock,
+    loaded: Loaded,
     profile_id: &str,
-    scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
-    let loaded = load_profile(platform, state_write, profile_id).await?;
-    if let Some(scope) = scope {
-        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
-    }
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
     // Hold a concurrency permit for the whole test (released on drop).
@@ -578,6 +580,12 @@ pub async fn run_speed_test_scoped(
     profile_id: &str,
     scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
+    // See [`run_real_ping_scoped`]: validate the exact snapshot before any
+    // side effect of the run.
+    let loaded = load_profile(platform, state_write, profile_id).await?;
+    if let Some(scope) = scope {
+        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
+    }
     let slot = attempt_lock(
         &platform
             .paths()
@@ -587,7 +595,7 @@ pub async fn run_speed_test_scoped(
     // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
     // failure that raised before a core could write its own.
     platform.remove_test_log(profile_id, TestKind::Speed).await;
-    let result = speed_test(platform, state_write, profile_id, scope).await;
+    let result = speed_test(platform, loaded, profile_id).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::Speed, &e.message)
@@ -598,14 +606,9 @@ pub async fn run_speed_test_scoped(
 
 async fn speed_test(
     platform: &dyn Platform,
-    state_write: &crate::state::StateWriteLock,
+    loaded: Loaded,
     profile_id: &str,
-    scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
-    let loaded = load_profile(platform, state_write, profile_id).await?;
-    if let Some(scope) = scope {
-        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
-    }
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
     let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
@@ -1140,6 +1143,8 @@ mod tests {
             group_id: "pg1".into(),
             expected_revision: revision,
         };
+        p.write_test_log(&id, TestKind::RealPing, "previous failure\n")
+            .await;
         let err = run_real_ping_scoped(&p, &crate::state::StateWriteLock::new(), &id, Some(&scope))
             .await
             .unwrap_err();
@@ -1150,6 +1155,11 @@ mod tests {
             "{err}"
         );
         assert!(p.tuned().is_empty(), "no test core may be built");
+        // A rejected run is side-effect-free: the earlier log stays untouched.
+        assert_eq!(
+            read_test_log(&p, &id, TestKind::RealPing).await,
+            "previous failure\n"
+        );
     }
 
     /// A config the sanitiser refuses cannot be probed, and says so instead of
