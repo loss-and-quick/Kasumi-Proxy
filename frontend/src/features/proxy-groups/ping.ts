@@ -51,3 +51,20 @@ export function proxyGroupPingStatus(args: {
   if (args.ids === 0) return "empty";
   return "ready";
 }
+
+/**
+ * Whether a stored scope failure still blocks retrying. A revision conflict
+ * belongs to the revision it was seen at: once the state has advanced and the
+ * current resolution is ready again, it stays visible but no longer blocks a
+ * new attempt. Other failures never block, and an unresolved plan always does.
+ */
+export function scopeFailureBlocks(args: {
+  blocking: boolean;
+  revision: number;
+  stateRevision: number;
+  status: ProxyGroupPingStatus;
+}): boolean {
+  if (!args.blocking) return false;
+  if (args.status !== "ready") return true;
+  return args.revision >= args.stateRevision;
+}

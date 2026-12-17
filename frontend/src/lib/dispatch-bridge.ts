@@ -9,6 +9,7 @@
 // ============================================================
 
 import type { Command_Deserialize, Profile, Response_Serialize } from "../generated/bindings";
+import { errorCode } from "../store/errors";
 import type {
   AppEntry,
   Bridge,
@@ -129,7 +130,10 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
             // valid address/port, so dispatch the ping command directly instead of
             // going through this.ping() (which would re-read state per profile).
             ms = asPing(await dispatch({ cmd: "ping", profileId: p.meta.id, scope }));
-          } catch {
+          } catch (e) {
+            // A stale scope is the run's failure, not this target's latency:
+            // let the caller surface the typed conflict.
+            if (errorCode(e) === "revisionConflict") throw e;
             // A transport failure is a failed probe, not a 0 ms result: keep it
             // negative so the store's accounting counts it as failed.
             ms = -2;
@@ -161,7 +165,8 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
           let ms: number;
           try {
             ms = asPing(await dispatch({ cmd: "realPing", profileId: id, scope }));
-          } catch {
+          } catch (e) {
+            if (errorCode(e) === "revisionConflict") throw e;
             ms = -2;
           }
           out[id] = ms;
@@ -184,7 +189,8 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
           let bps: number;
           try {
             bps = asSpeed(await dispatch({ cmd: "speedTest", profileId: id, scope }));
-          } catch {
+          } catch (e) {
+            if (errorCode(e) === "revisionConflict") throw e;
             bps = -2;
           }
           out[id] = bps;

@@ -185,10 +185,48 @@ async fn stored_profiles(platform: &dyn Platform) -> Result<Vec<Profile>, Comman
         .unwrap_or_default())
 }
 
-/// Re-check a named diagnostic snapshot immediately before a probe starts its
-/// test core: the revision must still be current and `profile_id` must still
-/// resolve as an available member of the named group. A stale scope is a typed
-/// conflict and the probe is never started.
+/// The authoritative scope check, over one exact state snapshot: the revision
+/// must match and `profile_id` must still resolve as an available member of the
+/// named group. Shared by the early command check and by every probe, which
+/// runs it against the same `Loaded` snapshot it builds its test core from.
+pub(crate) fn check_diagnostic_scope(
+    scope: &DiagnosticScopeInput,
+    revision: u64,
+    state: &AppState,
+    profile_id: &str,
+) -> Result<(), CommandError> {
+    if revision != scope.expected_revision {
+        return Err(CommandError::revision_conflict(
+            scope.expected_revision,
+            revision,
+        ));
+    }
+    let group = state
+        .proxy_groups
+        .iter()
+        .find(|g| g.id == scope.group_id)
+        .ok_or_else(|| {
+            CommandError::diagnostic_scope_stale(&scope.group_id, profile_id, revision)
+        })?;
+    let resolved =
+        kasumi_core::proxy_group::resolve_proxy_group_members(state, group).map_err(err)?;
+    let is_member = resolved
+        .members
+        .iter()
+        .any(|m| !m.withdrawn && m.profile_id.as_deref() == Some(profile_id));
+    if !is_member {
+        return Err(CommandError::diagnostic_scope_stale(
+            &scope.group_id,
+            profile_id,
+            revision,
+        ));
+    }
+    Ok(())
+}
+
+/// Early, non-authoritative scope check at the command boundary: it fails fast
+/// before a job starts, while the probe itself re-checks against the snapshot it
+/// actually loads (see `jobs::load_profile`).
 async fn validate_diagnostic_scope(
     platform: &dyn Platform,
     scope: &DiagnosticScopeInput,
@@ -198,34 +236,7 @@ async fn validate_diagnostic_scope(
         .await
         .map_err(state_error)?
         .ok_or_else(|| err("no saved state"))?;
-    if snapshot.revision != scope.expected_revision {
-        return Err(CommandError::revision_conflict(
-            scope.expected_revision,
-            snapshot.revision,
-        ));
-    }
-    let state = snapshot.state;
-    let group = state
-        .proxy_groups
-        .iter()
-        .find(|g| g.id == scope.group_id)
-        .ok_or_else(|| {
-            CommandError::diagnostic_scope_stale(&scope.group_id, profile_id, snapshot.revision)
-        })?;
-    let resolved =
-        kasumi_core::proxy_group::resolve_proxy_group_members(&state, group).map_err(err)?;
-    let is_member = resolved
-        .members
-        .iter()
-        .any(|m| !m.withdrawn && m.profile_id.as_deref() == Some(profile_id));
-    if !is_member {
-        return Err(CommandError::diagnostic_scope_stale(
-            &scope.group_id,
-            profile_id,
-            snapshot.revision,
-        ));
-    }
-    Ok(())
+    check_diagnostic_scope(scope, snapshot.revision, &snapshot.state, profile_id)
 }
 
 /// One client request. The tag `cmd` selects the variant; fields are its inputs.
@@ -1213,7 +1224,7 @@ pub async fn dispatch(
             if let Some(scope) = scope.as_ref() {
                 validate_diagnostic_scope(platform, scope, &profile_id).await?;
             }
-            crate::jobs::run_ping(platform, state_write, &profile_id)
+            crate::jobs::run_ping_scoped(platform, state_write, &profile_id, scope.as_ref())
                 .await
                 .map(Response::Ping)
         }
@@ -1223,7 +1234,7 @@ pub async fn dispatch(
             if let Some(scope) = scope.as_ref() {
                 validate_diagnostic_scope(platform, scope, &profile_id).await?;
             }
-            crate::jobs::run_real_ping(platform, state_write, &profile_id)
+            crate::jobs::run_real_ping_scoped(platform, state_write, &profile_id, scope.as_ref())
                 .await
                 .map(Response::Ping)
         }
@@ -1231,7 +1242,7 @@ pub async fn dispatch(
             if let Some(scope) = scope.as_ref() {
                 validate_diagnostic_scope(platform, scope, &profile_id).await?;
             }
-            crate::jobs::run_speed_test(platform, state_write, &profile_id)
+            crate::jobs::run_speed_test_scoped(platform, state_write, &profile_id, scope.as_ref())
                 .await
                 .map(Response::Speed)
         }

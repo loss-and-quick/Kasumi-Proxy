@@ -8,7 +8,7 @@ import { useAppStore } from "../../store/useAppStore";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { proxyGroupPingPlan, proxyGroupPingStatus } from "./ping";
+import { proxyGroupPingPlan, proxyGroupPingStatus, scopeFailureBlocks } from "./ping";
 
 /**
  * The overflow sheet of one proxy-group row: the same action list a profile
@@ -45,9 +45,12 @@ export function ProxyGroupActionsSheet({
   // attempt, not something the next revision may hide. Only a revision
   // conflict blocks the next attempt; other failures stay visible as a notice
   // and a new request clears them.
-  const [scopeError, setScopeError] = useState<{ message: string; blocking: boolean } | null>(null);
+  const [scopeError, setScopeError] = useState<{
+    message: string;
+    blocking: boolean;
+    revision: number;
+  } | null>(null);
   const scopeNotice = scopeError?.message;
-  const scopeBlocked = scopeError?.blocking ? scopeError.message : undefined;
 
   const providerOwned = group.origin.kind === "subscription";
   const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === group.id;
@@ -60,6 +63,16 @@ export function ProxyGroupActionsSheet({
     error,
     ids: plan.ids.length,
   });
+  const scopeBlocked =
+    scopeError &&
+    scopeFailureBlocks({
+      blocking: scopeError.blocking,
+      revision: scopeError.revision,
+      stateRevision,
+      status: pingStatus,
+    })
+      ? scopeError.message
+      : undefined;
 
   let pingSub: string;
   if (pingStatus === "failed")
@@ -90,6 +103,7 @@ export function ProxyGroupActionsSheet({
       if (scope.memberProfileIds.length === 0) {
         setScopeError({
           blocking: false,
+          revision: stateRevision,
           message: scope.unavailableMembers
             ? `${t("proxyGroups.ping.noMembers")} · ${t("proxyGroups.ping.skipped", {
                 count: scope.unavailableMembers,
@@ -110,12 +124,17 @@ export function ProxyGroupActionsSheet({
         groupId: scope.groupId,
         expectedRevision: scope.revision,
       }).catch((e: unknown) => {
-        notify(t("store.ping.testFailed", { error: errorMessage(e) }));
+        notify(
+          errorCode(e) === "revisionConflict"
+            ? t("proxyGroups.ping.revisionConflict")
+            : t("store.ping.testFailed", { error: errorMessage(e) }),
+        );
       });
     } catch (e) {
       const conflict = errorCode(e) === "revisionConflict";
       setScopeError({
         blocking: conflict,
+        revision: stateRevision,
         message: conflict
           ? t("proxyGroups.ping.revisionConflict")
           : t("proxyGroups.ping.scopeFailed", { error: errorMessage(e) }),

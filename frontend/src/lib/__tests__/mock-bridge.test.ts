@@ -5,6 +5,7 @@ import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
 import type {
   AppState_Serialize,
   Profile,
+  ProxyGroup_Serialize,
   ProxyGroupMember_Serialize,
 } from "../../generated/bindings";
 import { SCHEMA_VERSION } from "../../generated/defaults";
@@ -1789,5 +1790,71 @@ describe("mockBridge diagnostic scope", () => {
     await expect(mockBridge.diagnosticScope("pg1", revision - 1)).rejects.toMatchObject({
       code: "revisionConflict",
     });
+  });
+});
+
+describe("mockBridge batch scope parity", () => {
+  const groupWith = (id: string, profileId: string): ProxyGroup_Serialize => ({
+    id,
+    name: id,
+    engine: "xray",
+    origin: { kind: "user" },
+    mode: "manual",
+    membership: { kind: "explicit" },
+    members: [
+      {
+        key: "k1",
+        profileId,
+        identity: { protocol: "trojan", address: "ex.com", port: 443, remarks: "Home" },
+        sourceTag: null,
+        withdrawn: false,
+      },
+    ],
+    selectedMemberKey: "k1",
+    probeUrl: null,
+    probeIntervalSecs: null,
+  });
+
+  it("enforces revision and membership in batch probes, not only in diagnosticScope", async () => {
+    const { state } = await mockBridge.readState();
+    const [member, other] = state.profiles;
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-scope", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+
+    await expect(
+      mockBridge.pingAll([member.meta.id], undefined, {
+        groupId: "pg-scope",
+        expectedRevision: current - 1,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+
+    // The profile exists but is not a member of this group.
+    await expect(
+      mockBridge.realPingAll([other.meta.id], undefined, {
+        groupId: "pg-scope",
+        expectedRevision: current,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+  });
+
+  it("a mid-batch mutation stops a stale probe", async () => {
+    const { state } = await mockBridge.readState();
+    const member = state.profiles[0];
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-mid", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+
+    const run = mockBridge.pingAll([member.meta.id], undefined, {
+      groupId: "pg-mid",
+      expectedRevision: current,
+    });
+    await mockBridge.mutate({ kind: "ensureGroup", id: "g-race", name: "Race", subId: null });
+
+    await expect(run).rejects.toMatchObject({ code: "revisionConflict" });
   });
 });

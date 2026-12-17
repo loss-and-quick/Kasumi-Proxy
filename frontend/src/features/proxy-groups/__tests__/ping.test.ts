@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroupMember } from "../../../lib/bridge";
-import { proxyGroupPingPlan, proxyGroupPingStatus } from "../ping";
+import { proxyGroupPingPlan, proxyGroupPingStatus, scopeFailureBlocks } from "../ping";
 
 const member = (patch: Partial<ProxyGroupMember>): ProxyGroupMember =>
   ({
@@ -52,5 +52,31 @@ describe("proxyGroupPingStatus", () => {
     expect(proxyGroupPingStatus({ resolved: false, loading: true, error: null, ids: 0 })).toBe(
       "resolving",
     );
+  });
+});
+
+describe("scopeFailureBlocks", () => {
+  const ready = "ready" as const;
+
+  it("blocks a conflict at the current revision", () => {
+    expect(
+      scopeFailureBlocks({ blocking: true, revision: 4, stateRevision: 4, status: ready }),
+    ).toBe(true);
+  });
+
+  it("stops blocking once a newer revision resolves again, while staying visible", () => {
+    expect(
+      scopeFailureBlocks({ blocking: true, revision: 4, stateRevision: 5, status: ready }),
+    ).toBe(false);
+    // Still stale while the new resolution is in flight.
+    expect(
+      scopeFailureBlocks({ blocking: true, revision: 4, stateRevision: 5, status: "resolving" }),
+    ).toBe(true);
+  });
+
+  it("never blocks a non-conflict failure", () => {
+    expect(
+      scopeFailureBlocks({ blocking: false, revision: 4, stateRevision: 4, status: ready }),
+    ).toBe(false);
   });
 });

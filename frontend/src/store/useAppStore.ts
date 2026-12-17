@@ -300,9 +300,6 @@ interface Store extends AppState {
   updatingSubs: Set<string>; // subscription ids being fetched
   speedTesting: Set<string>; // profile ids currently being speed-tested
   testResults: Record<string, ProfileTest>; // last ping/speed per profile id
-  /** The named snapshot (proxy group + revision) of the last scoped run, so
-   *  its results stay attributable after the state moves on. */
-  testScope: { groupId: string; revision: number } | null;
   /** Epoch ms at which a run cleared a profile's ping: a status frame whose
    *  verdict is not newer must not put the old latency back. */
   pingInvalidatedAt: Record<string, number>;
@@ -939,7 +936,6 @@ export const useAppStore = create<Store>((set, get) => {
     updatingSubs: new Set<string>(),
     speedTesting: new Set<string>(),
     testResults: {},
-    testScope: null,
     pingInvalidatedAt: {},
     coreResolutions: {},
     catchAllRules: {},
@@ -1374,9 +1370,6 @@ export const useAppStore = create<Store>((set, get) => {
       const unique = [...new Set(ids)];
       if (!unique.length) return;
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
-      set({
-        testScope: scope ? { groupId: scope.groupId, revision: scope.expectedRevision } : null,
-      });
       // This run's pending set is exactly what it submitted. Clear the metric
       // it is about to measure first: a target the transport never reports
       // must end with no result, never with the previous run's value shown as
@@ -1387,7 +1380,12 @@ export const useAppStore = create<Store>((set, get) => {
         const clearedAt = Date.now();
         for (const id of unique) {
           const prev = testResults[id];
-          if (!prev) continue;
+          if (!prev) {
+            // Even a never-tested target is invalidated: a cached status frame
+            // must not create a ping for a run that skipped it.
+            if (!speed) pingInvalidatedAt[id] = clearedAt;
+            continue;
+          }
           testResults[id] = speed
             ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
             : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
@@ -1421,6 +1419,7 @@ export const useAppStore = create<Store>((set, get) => {
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
         }));
       };
+      let runError: unknown = null;
       try {
         const out =
           kind === "tcpPing"
@@ -1432,6 +1431,11 @@ export const useAppStore = create<Store>((set, get) => {
         for (const [id, value] of Object.entries(out)) {
           if (!outcomes.has(id)) apply(id, value);
         }
+      } catch (e) {
+        // A typed run-level failure (a stale diagnostic scope) is not a target
+        // result: keep the outcomes already streamed, then let the caller show
+        // the real reason instead of a generic per-target failure.
+        runError = e;
       } finally {
         set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
         // The run is terminal: persist cleared/skipped metrics now so a reload
@@ -1439,6 +1443,7 @@ export const useAppStore = create<Store>((set, get) => {
         // results survived in storage until this point on purpose.
         persistTestResults(get().testResults);
       }
+      if (runError) throw runError;
       const tested = outcomes.size;
       const failed = [...outcomes.values()].filter((value) => value < 0).length;
       const skipped = unique.length - tested;

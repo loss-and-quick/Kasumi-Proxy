@@ -793,3 +793,17 @@ describe("dispatch-bridge scoped probes", () => {
     expect(streamed.a).toBe(-2);
   });
 });
+
+describe("dispatch-bridge scope conflicts", () => {
+  it("propagates a revision conflict from a probe instead of recording -2", async () => {
+    const { CommandFailure } = await import("../../store/errors");
+    const dispatch: Dispatch = vi.fn(async () => {
+      throw new CommandFailure("revisionConflict", "state changed concurrently");
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(bridge.realPingAll(["a"])).rejects.toMatchObject({
+      code: "revisionConflict",
+    });
+  });
+});

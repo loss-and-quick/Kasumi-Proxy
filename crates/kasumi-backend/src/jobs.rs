@@ -37,6 +37,9 @@ struct Loaded {
     profile: Profile,
     state: AppState,
     profiles: Vec<Profile>,
+    /// The StateStore revision `state` was read at. Scope validation uses this
+    /// exact snapshot, never a second read.
+    revision: u64,
 }
 
 /// The daemon — not the caller — owns how many probe cores run at once. A caller
@@ -86,10 +89,14 @@ async fn load_profile(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Loaded, CommandError> {
-    let state = crate::state::try_read_app_state_locked(platform, state_write)
-        .await
-        .map_err(state_error)?
-        .ok_or_else(|| err("app-state not found"))?;
+    let snapshot = {
+        let _guard = state_write.lock().await;
+        crate::state::try_read_state_snapshot(platform)
+            .await
+            .map_err(state_error)?
+            .ok_or_else(|| err("app-state not found"))?
+    };
+    let state = snapshot.state;
     let profiles = state.profiles.clone();
     let profile = profiles
         .iter()
@@ -100,6 +107,7 @@ async fn load_profile(
         profile,
         state,
         profiles,
+        revision: snapshot.revision,
     })
 }
 
@@ -112,7 +120,21 @@ pub async fn run_ping(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
+    run_ping_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_ping`] bound to a named diagnostic snapshot: the scope is checked
+/// against the exact state revision this probe loads, before it dials.
+pub async fn run_ping_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
+    if let Some(scope) = scope {
+        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
+    }
     let Ok(hops) = chain_hops(&loaded.profile, &loaded.profiles) else {
         return Ok(None);
     };
@@ -426,6 +448,17 @@ pub async fn run_real_ping(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
+    run_real_ping_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_real_ping`] bound to a named diagnostic snapshot: a stale scope is
+/// refused before a test core is built or started.
+pub async fn run_real_ping_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
@@ -439,7 +472,7 @@ pub async fn run_real_ping(
     platform
         .remove_test_log(profile_id, TestKind::RealPing)
         .await;
-    let result = real_ping(platform, state_write, profile_id).await;
+    let result = real_ping(platform, state_write, profile_id, scope).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::RealPing, &e.message)
@@ -452,8 +485,12 @@ async fn real_ping(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
+    if let Some(scope) = scope {
+        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
+    }
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
     // Hold a concurrency permit for the whole test (released on drop).
@@ -530,6 +567,17 @@ pub async fn run_speed_test(
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
 ) -> Result<Option<i64>, CommandError> {
+    run_speed_test_scoped(platform, state_write, profile_id, None).await
+}
+
+/// [`run_speed_test`] bound to a named diagnostic snapshot: a stale scope is
+/// refused before a test core is built or started.
+pub async fn run_speed_test_scoped(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+) -> Result<Option<i64>, CommandError> {
     let slot = attempt_lock(
         &platform
             .paths()
@@ -539,7 +587,7 @@ pub async fn run_speed_test(
     // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
     // failure that raised before a core could write its own.
     platform.remove_test_log(profile_id, TestKind::Speed).await;
-    let result = speed_test(platform, state_write, profile_id).await;
+    let result = speed_test(platform, state_write, profile_id, scope).await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::Speed, &e.message)
@@ -552,8 +600,12 @@ async fn speed_test(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
     profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
 ) -> Result<Option<i64>, CommandError> {
     let loaded = load_profile(platform, state_write, profile_id).await?;
+    if let Some(scope) = scope {
+        crate::commands::check_diagnostic_scope(scope, loaded.revision, &loaded.state, profile_id)?;
+    }
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
     let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
@@ -804,6 +856,7 @@ mod tests {
             profile: profile.clone(),
             state,
             profiles: vec![profile.clone()],
+            revision: 0,
         }
     }
 
@@ -1031,6 +1084,72 @@ mod tests {
         );
         assert!(!cfg.text.contains("10808"), "{}", cfg.text);
         assert_eq!(cfg.measured, "measured path: outbound proxy");
+    }
+
+    /// The scope check at the command boundary is only an optimization: the
+    /// probe re-checks the exact snapshot it loads. A writer that removes the
+    /// member between the two must stop it before a test core is built.
+    #[tokio::test]
+    async fn a_scope_removed_after_the_command_check_never_starts_a_test_core() {
+        use kasumi_core::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "Group".into(),
+            engine: CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some(id.clone()),
+                identity: ProfileIdentity::from_profile(&prof),
+                source_tag: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+
+        let lock = crate::state::StateWriteLock::new();
+        let write = lock.lock().await;
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        // The writer removes the member while the profile itself stays.
+        state.proxy_groups[0].members.clear();
+        crate::state::write_app_state(&p, &state, &write)
+            .await
+            .unwrap();
+        drop(write);
+
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+        let err = run_real_ping_scoped(&p, &crate::state::StateWriteLock::new(), &id, Some(&scope))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
+        assert!(p.tuned().is_empty(), "no test core may be built");
     }
 
     /// A config the sanitiser refuses cannot be probed, and says so instead of

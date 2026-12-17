@@ -1781,6 +1781,29 @@ describe("useAppStore", () => {
     expect(useAppStore.getState().testResults.p1?.ping).toBe(88);
   });
 
+  it("invalidates a never-tested ping target so a cached frame cannot create it", async () => {
+    let statusListener: ((status: ServiceStatus) => void) | undefined;
+    bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+      statusListener = cb;
+      return () => {};
+    });
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+    bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
+    bridge.status.mockResolvedValue(running);
+    await useAppStore.getState().hydrate();
+    useAppStore.setState({ testResults: {}, pingInvalidatedAt: {} });
+    // The transport returns nothing for the submitted target.
+    bridge.pingAll = vi.fn(async () => ({}));
+
+    await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+    const invalidatedAt = useAppStore.getState().pingInvalidatedAt.p1;
+    expect(typeof invalidatedAt).toBe("number");
+    statusListener?.({ ...running, latencyMs: 55, latencyCheckedAtMs: invalidatedAt - 1 });
+    expect(useAppStore.getState().testResults.p1?.ping ?? null).toBeNull();
+  });
+
   it("promotes a restored ping when the status frame carries a newer probe verdict", async () => {
     vi.useFakeTimers();
     try {
@@ -4528,6 +4551,37 @@ describe("proxy groups", () => {
     });
 
     expect(seenScope).toEqual({ groupId: "pg1", expectedRevision: 4 });
-    expect(useAppStore.getState().testScope).toEqual({ groupId: "pg1", revision: 4 });
+  });
+
+  it("propagates a run-level revision conflict and keeps streamed outcomes", async () => {
+    const { CommandFailure } = await import("./errors");
+    const p1 = makeVless({ meta: { id: "p1" } });
+    const p2 = makeVless({
+      meta: { id: "p2" },
+      uuid: "22222222-2222-2222-2222-222222222222",
+    });
+    useAppStore.setState({
+      profiles: [p1, p2],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {},
+      toasts: [],
+    });
+    bridge.realPingAll = vi.fn(
+      async (ids: string[], apply?: (id: string, value: number) => void) => {
+        apply?.(ids[0], 12);
+        throw new CommandFailure("revisionConflict", "state changed concurrently");
+      },
+    );
+
+    await expect(
+      useAppStore.getState().testProfiles(["p1", "p2"], "realPing", {
+        groupId: "pg1",
+        expectedRevision: 4,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+
+    expect(useAppStore.getState().testResults.p1?.ping).toBe(12);
+    expect(useAppStore.getState().pinging.size).toBe(0);
   });
 });

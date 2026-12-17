@@ -11,6 +11,7 @@ import type {
   AssetDraftInput,
   AssetDraftIssue,
   BlockCatchAllReport,
+  DiagnosticScopeInput,
   Endpoint,
   Meta,
   Profile,
@@ -22,6 +23,7 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
+import { CommandFailure } from "../store/errors";
 import type {
   AppState,
   Bridge,
@@ -462,6 +464,30 @@ function simFetchSub(url: string): Profile[] {
   ];
 }
 
+/**
+ * The mock's per-probe scope check, mirroring the backend: the named revision
+ * must still be current and the profile must still be an available member of
+ * the group, checked before and after the simulated probe so a mid-batch
+ * mutation cannot record a stale result.
+ */
+async function enforceMockScope(
+  scope: DiagnosticScopeInput | undefined,
+  profileId: string,
+): Promise<void> {
+  if (!scope) return;
+  const before = revision;
+  assertStableRevision(scope.expectedRevision, before, before);
+  const resolved = await wasm.resolveProxyGroupMembers(snapshot(), scope.groupId);
+  assertStableRevision(scope.expectedRevision, before, revision);
+  const isMember = resolved.members.some((m) => !m.withdrawn && m.profileId === profileId);
+  if (!isMember) {
+    throw new CommandFailure(
+      "revisionConflict",
+      `profile ${profileId} is no longer a member of proxy group ${scope.groupId} at revision ${before}`,
+    );
+  }
+}
+
 export const mockBridge: Bridge = {
   start(profileId?: string) {
     return serialized(() => simStart(profileId));
@@ -536,6 +562,7 @@ export const mockBridge: Bridge = {
   async pingAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
     const results: Record<string, number> = {};
     const want = new Set(ids);
@@ -545,7 +572,9 @@ export const mockBridge: Bridge = {
     const worker = async () => {
       while (i < profiles.length) {
         const p = profiles[i++];
+        await enforceMockScope(scope, p.meta.id);
         await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
+        await enforceMockScope(scope, p.meta.id);
         const ms = simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
@@ -571,6 +600,7 @@ export const mockBridge: Bridge = {
   async realPingAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
     const results: Record<string, number> = {};
     const CONCURRENCY = 3;
@@ -580,7 +610,9 @@ export const mockBridge: Bridge = {
     const worker = async () => {
       while (i < profiles.length) {
         const p = profiles[i++];
+        await enforceMockScope(scope, p.meta.id);
         await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+        await enforceMockScope(scope, p.meta.id);
         const ms = Math.random() < 0.15 ? -1 : simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
@@ -598,11 +630,14 @@ export const mockBridge: Bridge = {
   async speedTestAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
     const results: Record<string, number> = {};
     const want = new Set(ids);
     for (const p of state.profiles.filter((x) => want.has(x.meta.id))) {
+      await enforceMockScope(scope, p.meta.id);
       const bps = await this.speedTest(p.meta.id);
+      await enforceMockScope(scope, p.meta.id);
       results[p.meta.id] = bps;
       onResult?.(p.meta.id, bps);
     }
