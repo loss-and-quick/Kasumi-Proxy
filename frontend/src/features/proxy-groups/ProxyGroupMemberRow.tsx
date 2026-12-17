@@ -12,6 +12,7 @@ import type { ProxyGroupRuntimeStatus } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { ProxyGroupMember } from "../../lib/bridge";
 import { useProfileLabels } from "../profiles/labels";
+import { ProfileTestMetrics } from "../profiles/TestMetrics";
 import { memberUnavailableReason, runtimeMismatch } from "./labels";
 
 export function ProxyGroupMemberRow({
@@ -117,6 +118,17 @@ export function ProxyGroupMemberRow({
           <div className="lr-sub" style={{ color: "var(--error)" }}>
             {health.lastError ?? t("proxyGroups.member.dead")}
           </div>
+        )}
+        {/* The last diagnostic of the member's profile, kept apart from the
+            core's runtime health above: a stopped group still has results. */}
+        {member.profileId && (
+          <ProfileTestMetrics
+            profileId={member.profileId}
+            hideWhenEmpty
+            label={t("proxyGroups.member.testResult")}
+            align="start"
+            className="lr-sub"
+          />
         )}
         {excludedReason && (
           <div className="lr-sub" style={{ color: "var(--warn)" }}>

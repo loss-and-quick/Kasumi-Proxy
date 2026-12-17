@@ -11,6 +11,7 @@ import type {
   AssetDraftInput,
   AssetDraftIssue,
   BlockCatchAllReport,
+  DiagnosticScopeInput,
   Endpoint,
   Meta,
   Profile,
@@ -22,6 +23,7 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
+import { CommandFailure, errorCode } from "../store/errors";
 import type {
   AppState,
   Bridge,
@@ -42,6 +44,7 @@ import type {
 } from "./bridge";
 import * as wasm from "./kasumi-wasm";
 import { emptyProfile, type ProfileOf } from "./profile-utils";
+import { assertStableRevision } from "./revision-guard";
 import { seedAppState } from "./seed";
 import { uid } from "./utils";
 
@@ -461,6 +464,30 @@ function simFetchSub(url: string): Profile[] {
   ];
 }
 
+/**
+ * The mock's per-probe scope check, mirroring the backend: the named revision
+ * must still be current and the profile must still be an available member of
+ * the group, checked before and after the simulated probe so a mid-batch
+ * mutation cannot record a stale result.
+ */
+async function enforceMockScope(
+  scope: DiagnosticScopeInput | undefined,
+  profileId: string,
+): Promise<void> {
+  if (!scope) return;
+  const before = revision;
+  assertStableRevision(scope.expectedRevision, before, before);
+  const resolved = await wasm.resolveProxyGroupMembers(snapshot(), scope.groupId);
+  assertStableRevision(scope.expectedRevision, before, revision);
+  const isMember = resolved.members.some((m) => !m.withdrawn && m.profileId === profileId);
+  if (!isMember) {
+    throw new CommandFailure(
+      "revisionConflict",
+      `profile ${profileId} is no longer a member of proxy group ${scope.groupId} at revision ${before}`,
+    );
+  }
+}
+
 export const mockBridge: Bridge = {
   start(profileId?: string) {
     return serialized(() => simStart(profileId));
@@ -508,25 +535,62 @@ export const mockBridge: Bridge = {
     return simPing();
   },
 
+  async diagnosticScope(groupId: string, expectedRevision: number) {
+    const before = revision;
+    assertStableRevision(expectedRevision, before, before);
+    const s = snapshot();
+    // Resolver errors keep their own message: a missing group is not renamed
+    // into a generic one here.
+    const resolved = await wasm.resolveProxyGroupMembers(s, groupId);
+    // A commit may land while the resolver awaits: the reply must describe one
+    // revision, not a read of two moments.
+    assertStableRevision(expectedRevision, before, revision);
+    const memberProfileIds: string[] = [];
+    let unavailableMembers = 0;
+    for (const member of resolved.members) {
+      if (member.profileId == null || member.withdrawn) {
+        unavailableMembers += 1;
+        continue;
+      }
+      if (!memberProfileIds.includes(member.profileId)) {
+        memberProfileIds.push(member.profileId);
+      }
+    }
+    return { groupId, revision: before, memberProfileIds, unavailableMembers };
+  },
+
   async pingAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const want = new Set(ids);
     const profiles = state.profiles.filter((p) => want.has(p.meta.id));
     const CONCURRENCY = 10;
     let i = 0;
+    let stopped = false;
     const worker = async () => {
-      while (i < profiles.length) {
+      while (!stopped && i < profiles.length) {
         const p = profiles[i++];
-        await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
+        try {
+          await enforceMockScope(scope, p.meta.id);
+          await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
+        } catch (e) {
+          if (errorCode(e) === "revisionConflict") stopped = true;
+          throw e;
+        }
         const ms = simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    const settled = await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
+    const failure = settled.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
     return results;
   },
 
@@ -546,22 +610,35 @@ export const mockBridge: Bridge = {
   async realPingAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const CONCURRENCY = 3;
     const want = new Set(ids);
     const profiles = state.profiles.filter((x) => want.has(x.meta.id));
     let i = 0;
+    let stopped = false;
     const worker = async () => {
-      while (i < profiles.length) {
+      while (!stopped && i < profiles.length) {
         const p = profiles[i++];
-        await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+        try {
+          await enforceMockScope(scope, p.meta.id);
+          await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+        } catch (e) {
+          if (errorCode(e) === "revisionConflict") stopped = true;
+          throw e;
+        }
         const ms = Math.random() < 0.15 ? -1 : simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    const settled = await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
+    const failure = settled.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
     return results;
   },
 
@@ -573,10 +650,15 @@ export const mockBridge: Bridge = {
   async speedTestAll(
     ids: string[],
     onResult?: (id: string, value: number) => void,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
+    onAdmitted?.();
     const results: Record<string, number> = {};
     const want = new Set(ids);
     for (const p of state.profiles.filter((x) => want.has(x.meta.id))) {
+      await enforceMockScope(scope, p.meta.id);
       const bps = await this.speedTest(p.meta.id);
       results[p.meta.id] = bps;
       onResult?.(p.meta.id, bps);
