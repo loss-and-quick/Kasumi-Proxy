@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import type {
   AppState_Serialize,
+  DiagnosticScopeInput,
   Profile,
   Route,
   Route_Serialize,
@@ -47,7 +48,14 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
+import {
+  CommandFailure,
+  errorCode,
+  errorMessage,
+  isErrorSaveFailed,
+  isSuperseded,
+  ReportedError,
+} from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -66,11 +74,21 @@ export interface ProfileTest {
   speedMeasuredAt: number | null; // epoch ms when speed was measured
   pingRestored: boolean; // true when ping loaded from a previous session
   speedRestored: boolean; // true when speed loaded from a previous session
+  /** State revision the ping was measured at, when the run was scoped. An
+   *  optional field: documents written before it restore as unscoped. */
+  pingScopeRevision?: number | null;
+  /** State revision the speed result was measured at, when scoped. */
+  speedScopeRevision?: number | null;
 }
 
 const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
 const TEST_RESULTS_STORAGE_VERSION = 2;
 const TEST_RESULTS_STORAGE_KEY_V1 = "kasumi-proxy.test-results.v1";
+// Ping tombstones live apart from the results: a cleared target may have no
+// result entry at all, and it must survive a reload so a cached status frame
+// cannot resurrect the latency a run dropped.
+const PING_INVALIDATIONS_STORAGE_KEY = "kasumi-proxy.ping-invalidations.v1";
+const PING_INVALIDATIONS_STORAGE_VERSION = 1;
 const TEST_RESULTS_STORAGE_VERSION_V1 = 1;
 const MAX_PERSISTED_TEST_RESULTS = 500;
 
@@ -79,6 +97,8 @@ interface StoredProfileTest {
   speed: number | null;
   pingMeasuredAt: number | null;
   speedMeasuredAt: number | null;
+  pingScopeRevision?: number | null;
+  speedScopeRevision?: number | null;
 }
 
 interface StoredTestResults {
@@ -101,7 +121,10 @@ function isStoredProfileTest(value: unknown): value is StoredProfileTest {
   const speedOk = r.speed === null || isFiniteNumber(r.speed);
   const pingMeasuredAtOk = isMeasuredAt(r.pingMeasuredAt);
   const speedMeasuredAtOk = isMeasuredAt(r.speedMeasuredAt);
+  const pingScopeOk = r.pingScopeRevision == null || isFiniteNumber(r.pingScopeRevision);
+  const speedScopeOk = r.speedScopeRevision == null || isFiniteNumber(r.speedScopeRevision);
   if (!pingOk || !speedOk || !pingMeasuredAtOk || !speedMeasuredAtOk) return false;
+  if (!pingScopeOk || !speedScopeOk) return false;
   // A value and its timestamp must agree: measured value => timestamp, no value => no timestamp.
   if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
   if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
@@ -183,6 +206,8 @@ function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> 
       speed: value.speed,
       pingMeasuredAt: value.pingMeasuredAt,
       speedMeasuredAt: value.speedMeasuredAt,
+      pingScopeRevision: value.pingScopeRevision ?? null,
+      speedScopeRevision: value.speedScopeRevision ?? null,
     };
   }
   return out;
@@ -204,6 +229,59 @@ function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeas
   return Math.max(value.pingMeasuredAt ?? 0, value.speedMeasuredAt ?? 0);
 }
 
+/** Drop measurements attributed to a state revision older than `revision`.
+ *  A result that landed just before a same-id endpoint edit must not stay
+ *  attached to the edited profile; unscoped measurements (no attribution) are
+ *  left untouched. */
+interface ScopedMetricRemoval {
+  id: string;
+  metric: "ping" | "speed";
+  /** The stale local entry the removal is based on. */
+  local: ProfileTest;
+}
+
+/** Drop measurements attributed to a state revision older than `revision`.
+ *  A result that landed just before a same-id endpoint edit must not stay
+ *  attached to the edited profile; unscoped measurements (no attribution) are
+ *  left untouched. The returned removals let persistence delete only what this
+ *  instance actually owned. */
+function pruneScopedMeasurements(
+  results: Record<string, ProfileTest>,
+  revision: number,
+): { results: Record<string, ProfileTest>; changed: boolean; removals: ScopedMetricRemoval[] } {
+  let changed = false;
+  const removals: ScopedMetricRemoval[] = [];
+  const out: Record<string, ProfileTest> = { ...results };
+  for (const [id, value] of Object.entries(out)) {
+    let next = value;
+    if (value.pingScopeRevision != null && value.pingScopeRevision < revision) {
+      removals.push({ id, metric: "ping", local: value });
+      next = {
+        ...next,
+        ping: null,
+        pingMeasuredAt: null,
+        pingRestored: false,
+        pingScopeRevision: null,
+      };
+    }
+    if (value.speedScopeRevision != null && value.speedScopeRevision < revision) {
+      removals.push({ id, metric: "speed", local: value });
+      next = {
+        ...next,
+        speed: null,
+        speedMeasuredAt: null,
+        speedRestored: false,
+        speedScopeRevision: null,
+      };
+    }
+    if (next !== value) {
+      out[id] = next;
+      changed = true;
+    }
+  }
+  return { results: out, changed, removals };
+}
+
 function storedToProfileTests(
   parsed: Record<string, StoredProfileTest>,
 ): Record<string, ProfileTest> {
@@ -216,6 +294,8 @@ function storedToProfileTests(
       speedMeasuredAt: value.speedMeasuredAt,
       pingRestored: value.pingMeasuredAt !== null,
       speedRestored: value.speedMeasuredAt !== null,
+      ...(value.pingScopeRevision != null ? { pingScopeRevision: value.pingScopeRevision } : {}),
+      ...(value.speedScopeRevision != null ? { speedScopeRevision: value.speedScopeRevision } : {}),
     };
   }
   return out;
@@ -272,6 +352,8 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
         speed: v.speed,
         pingMeasuredAt: v.pingMeasuredAt,
         speedMeasuredAt: v.speedMeasuredAt,
+        ...(v.pingScopeRevision != null ? { pingScopeRevision: v.pingScopeRevision } : {}),
+        ...(v.speedScopeRevision != null ? { speedScopeRevision: v.speedScopeRevision } : {}),
       };
     }
     const payload: StoredTestResults = { v: TEST_RESULTS_STORAGE_VERSION, results: out };
@@ -279,6 +361,124 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
     return true;
   } catch (e: unknown) {
     logWarn("failed to persist test results", {}, errorStack(e));
+    return false;
+  }
+}
+
+/** Whether a stored metric is the one a local entry describes (value, timestamp
+ *  and scope attribution all agree). A mismatch means another instance wrote a
+ *  newer measurement that this one must not delete. */
+function storedMetricMatches(
+  stored: StoredProfileTest,
+  local: ProfileTest,
+  metric: "ping" | "speed",
+): boolean {
+  return metric === "ping"
+    ? stored.ping === local.ping &&
+        stored.pingMeasuredAt === (local.pingMeasuredAt ?? null) &&
+        (stored.pingScopeRevision ?? null) === (local.pingScopeRevision ?? null)
+    : stored.speed === local.speed &&
+        stored.speedMeasuredAt === (local.speedMeasuredAt ?? null) &&
+        (stored.speedScopeRevision ?? null) === (local.speedScopeRevision ?? null);
+}
+
+/**
+ * Ownership-preserving persistence for pruned results: re-read the stored map
+ * and apply only the removals this instance owns. A newer external measurement
+ * (another app instance committed at a higher revision) or another profile's
+ * entry is left exactly as stored. Unlike `persistTestResults`, this never
+ * rewrites the whole map from local memory.
+ */
+function persistTestResultsPrune(args: {
+  dropIds?: Map<string, ProfileTest>;
+  metricRemovals?: ScopedMetricRemoval[];
+}): boolean {
+  const storage = availableLocalStorage();
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(TEST_RESULTS_STORAGE_KEY);
+    if (raw === null) return true;
+    const parsed = parseStoredTestResults(raw);
+    if (parsed === null) return false;
+    let changed = false;
+    for (const [id, local] of args.dropIds ?? []) {
+      const stored = parsed[id];
+      if (!stored) continue;
+      if (
+        storedMetricMatches(stored, local, "ping") &&
+        storedMetricMatches(stored, local, "speed")
+      ) {
+        delete parsed[id];
+        changed = true;
+      }
+    }
+    for (const removal of args.metricRemovals ?? []) {
+      const stored = parsed[removal.id];
+      if (!stored || !storedMetricMatches(stored, removal.local, removal.metric)) continue;
+      if (removal.metric === "ping") {
+        stored.ping = null;
+        stored.pingMeasuredAt = null;
+        stored.pingScopeRevision = null;
+      } else {
+        stored.speed = null;
+        stored.speedMeasuredAt = null;
+        stored.speedScopeRevision = null;
+      }
+      changed = true;
+    }
+    if (changed) {
+      storage.setItem(
+        TEST_RESULTS_STORAGE_KEY,
+        JSON.stringify({ v: TEST_RESULTS_STORAGE_VERSION, results: parsed }),
+      );
+    }
+    return true;
+  } catch (e: unknown) {
+    logWarn("failed to prune test results", {}, errorStack(e));
+    return false;
+  }
+}
+
+/** Ping tombstones from the previous session. Absent or older documents read
+ *  as empty, so a device without the key keeps its old behaviour. */
+export function readStoredPingInvalidations(): Record<string, number> {
+  const storage = availableLocalStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(PING_INVALIDATIONS_STORAGE_KEY);
+    if (raw === null) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const doc = parsed as { v?: unknown; at?: unknown };
+    if (doc.v !== PING_INVALIDATIONS_STORAGE_VERSION || !doc.at || typeof doc.at !== "object") {
+      return {};
+    }
+    const out: Record<string, number> = {};
+    for (const [id, value] of Object.entries(doc.at as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value)) out[id] = value;
+    }
+    return out;
+  } catch (e: unknown) {
+    logWarn("ping invalidations in storage are unreadable, ignoring", {}, errorStack(e));
+    return {};
+  }
+}
+
+export function persistPingInvalidations(at: Record<string, number>): boolean {
+  const storage = availableLocalStorage();
+  if (!storage) return false;
+  try {
+    if (Object.keys(at).length === 0) {
+      storage.removeItem(PING_INVALIDATIONS_STORAGE_KEY);
+      return true;
+    }
+    storage.setItem(
+      PING_INVALIDATIONS_STORAGE_KEY,
+      JSON.stringify({ v: PING_INVALIDATIONS_STORAGE_VERSION, at }),
+    );
+    return true;
+  } catch (e: unknown) {
+    logWarn("failed to persist ping invalidations", {}, errorStack(e));
     return false;
   }
 }
@@ -299,6 +499,9 @@ interface Store extends AppState {
   updatingSubs: Set<string>; // subscription ids being fetched
   speedTesting: Set<string>; // profile ids currently being speed-tested
   testResults: Record<string, ProfileTest>; // last ping/speed per profile id
+  /** Epoch ms at which a run cleared a profile's ping: a status frame whose
+   *  verdict is not newer must not put the old latency back. */
+  pingInvalidatedAt: Record<string, number>;
   // Which core each profile runs on, resolved by the backend (`resolveCores`) and
   // keyed by profile id. Refreshed whenever profiles/settings change; the UI reads
   // it instead of re-implementing the resolution matrix.
@@ -323,6 +526,8 @@ interface Store extends AppState {
   stateRevision: number;
 
   hydrate: () => Promise<void>;
+  /** Re-read canonical state after a revision conflict (no replay). */
+  refreshState: () => Promise<void>;
   refreshReadiness: () => void;
   notify: (msg: string) => void;
   dismissToast: (id: string) => void;
@@ -345,6 +550,15 @@ interface Store extends AppState {
   // (tcp-ping · real-ping · speed-test) — see the `TestKind` enum shared with Rust.
   testProfile: (id: string, kind: TestKind) => Promise<void>;
   testAll: (kind: TestKind, groupId?: string) => Promise<void>;
+  /** The same diagnostics over an explicit set of profiles (proxy-group
+   *  members, a bulk selection): ids are deduplicated. A `scope` makes every
+   *  probe revalidate that named snapshot in the backend before it runs. */
+  testProfiles: (
+    ids: string[],
+    kind: TestKind,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
+  ) => Promise<void>;
   // Re-check the running connection now and refresh the active profile's ping.
   probeActive: () => Promise<void>;
   removeUnreachable: (groupId?: string) => Promise<void>;
@@ -468,7 +682,9 @@ export const useAppStore = create<Store>((set, get) => {
   const withTest = (
     s: Pick<Store, "testResults">,
     id: string,
-    patch: Partial<Pick<ProfileTest, "ping" | "speed">>,
+    patch: Partial<
+      Pick<ProfileTest, "ping" | "speed" | "pingScopeRevision" | "speedScopeRevision">
+    >,
   ): Record<string, ProfileTest> => {
     const prev = s.testResults[id] ?? {
       ping: null,
@@ -477,16 +693,21 @@ export const useAppStore = create<Store>((set, get) => {
       speedMeasuredAt: null,
       pingRestored: false,
       speedRestored: false,
+      pingScopeRevision: null,
+      speedScopeRevision: null,
     };
     const now = Date.now();
     const nextEntry: ProfileTest = { ...prev, ...patch };
     if ("ping" in patch) {
       nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
       nextEntry.pingRestored = false;
+      nextEntry.pingScopeRevision = patch.ping === null ? null : (patch.pingScopeRevision ?? null);
     }
     if ("speed" in patch) {
       nextEntry.speedMeasuredAt = patch.speed === null ? null : now;
       nextEntry.speedRestored = false;
+      nextEntry.speedScopeRevision =
+        patch.speed === null ? null : (patch.speedScopeRevision ?? null);
     }
     const next = { ...s.testResults, [id]: nextEntry };
     persistTestResults(next);
@@ -527,10 +748,27 @@ export const useAppStore = create<Store>((set, get) => {
       // can't grow without bound (cheap no-op when nothing went stale).
       const ids = new Set(next.profiles.map((p) => p.meta.id));
       const stale = Object.keys(s.testResults).some((id) => !ids.has(id));
-      const testResults = stale
+      const baseResults = stale
         ? Object.fromEntries(Object.entries(s.testResults).filter(([id]) => ids.has(id)))
         : s.testResults;
-      if (stale) persistTestResults(testResults);
+      // Measurements attributed to an older state revision belong to a
+      // configuration that no longer exists (a same-id endpoint edit).
+      const {
+        results: testResults,
+        changed: scopedChanged,
+        removals,
+      } = pruneScopedMeasurements(baseResults, snapshot.revision);
+      const removedIds = stale
+        ? new Map(Object.entries(s.testResults).filter(([id]) => !ids.has(id)))
+        : undefined;
+      if (stale || scopedChanged) {
+        persistTestResultsPrune({ dropIds: removedIds, metricRemovals: removals });
+      }
+      const staleInvalidations = Object.keys(s.pingInvalidatedAt).some((id) => !ids.has(id));
+      const pingInvalidatedAt = staleInvalidations
+        ? Object.fromEntries(Object.entries(s.pingInvalidatedAt).filter(([id]) => ids.has(id)))
+        : s.pingInvalidatedAt;
+      if (staleInvalidations) persistPingInvalidations(pingInvalidatedAt);
       return {
         profiles: next.profiles,
         groups: next.groups,
@@ -542,6 +780,7 @@ export const useAppStore = create<Store>((set, get) => {
         activeId: next.activeId,
         activeTarget: next.activeTarget ?? null,
         proxyGroups: next.proxyGroups ?? [],
+        pingInvalidatedAt,
         version: next.version ?? __MODULE_VERSION__,
         stateRevision: snapshot.revision,
         testResults,
@@ -807,6 +1046,15 @@ export const useAppStore = create<Store>((set, get) => {
     const freshPing =
       get().hydrated && activeId && latencyMs != null
         ? (() => {
+            // A run cleared this ping: only a verdict newer than the clear may
+            // put a latency back (a cached status frame must not).
+            const invalidatedAt = get().pingInvalidatedAt[activeId];
+            if (
+              invalidatedAt != null &&
+              !(latencyCheckedAtMs != null && latencyCheckedAtMs > invalidatedAt)
+            ) {
+              return {};
+            }
             if (!activeTest) {
               return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
             }
@@ -822,7 +1070,33 @@ export const useAppStore = create<Store>((set, get) => {
           })()
         : {};
     const wasPending = get().service.pendingRestart;
-    set({ service: { ...service, pendingRestart }, uploadRate, downloadRate, ...freshPing });
+    // A status verdict newer than a run's watermark advances it monotonically:
+    // never delete it, or a delayed older RPC could revive the old ping. Older
+    // or equal verdicts stay rejected; genuinely newer ones apply.
+    const previousWatermark = activeId != null ? get().pingInvalidatedAt[activeId] : undefined;
+    const acceptedStatusAt =
+      activeId != null &&
+      latencyMs != null &&
+      latencyCheckedAtMs != null &&
+      previousWatermark != null &&
+      latencyCheckedAtMs > previousWatermark
+        ? latencyCheckedAtMs
+        : null;
+    let pingInvalidatedAt = get().pingInvalidatedAt;
+    if (acceptedStatusAt != null && activeId != null) {
+      pingInvalidatedAt = {
+        ...pingInvalidatedAt,
+        [activeId]: Math.max(previousWatermark ?? 0, acceptedStatusAt),
+      };
+      persistPingInvalidations(pingInvalidatedAt);
+    }
+    set({
+      service: { ...service, pendingRestart },
+      uploadRate,
+      downloadRate,
+      ...freshPing,
+      ...(acceptedStatusAt != null ? { pingInvalidatedAt } : {}),
+    });
     // The cue also lands as a toast on the flip, so it reaches whichever
     // screen the edit was made from, not only Settings and Overview.
     if (!wasPending && pendingRestart) get().notify(translateCurrent("overview.pendingRestart"));
@@ -919,6 +1193,7 @@ export const useAppStore = create<Store>((set, get) => {
     updatingSubs: new Set<string>(),
     speedTesting: new Set<string>(),
     testResults: {},
+    pingInvalidatedAt: {},
     coreResolutions: {},
     catchAllRules: {},
     redundantCatchAll: {},
@@ -948,6 +1223,17 @@ export const useAppStore = create<Store>((set, get) => {
       tetherOffloadBypass: false,
     },
 
+    // Re-read the canonical state after a revision conflict, without replaying
+    // the failed operation. The revision guard in applyState drops an older read,
+    // and a failed read leaves the caller's original error intact.
+    async refreshState() {
+      try {
+        applyState(await bridge.readState());
+      } catch {
+        // The caller keeps and reports its original error.
+      }
+    },
+
     async hydrate() {
       set({ hydrateError: null });
       // Process truth does not depend on the saved document, and it is subscribed
@@ -974,6 +1260,10 @@ export const useAppStore = create<Store>((set, get) => {
       const settings = mergeSettings(state.settings);
       const profileIds = new Set(state.profiles.map((p) => p.meta.id));
       const storedTestResults = readStoredTestResults();
+      const storedInvalidations = readStoredPingInvalidations();
+      const restoredInvalidations = Object.fromEntries(
+        Object.entries(storedInvalidations).filter(([id]) => profileIds.has(id)),
+      );
       let restoredEntries = Object.entries(storedTestResults).filter(([id]) => profileIds.has(id));
       if (restoredEntries.length > MAX_PERSISTED_TEST_RESULTS) {
         restoredEntries = restoredEntries
@@ -982,11 +1272,24 @@ export const useAppStore = create<Store>((set, get) => {
       }
       const restoredTestResults = Object.fromEntries(restoredEntries);
       const superseded = appliedRevision !== null && snapshot.revision < appliedRevision;
+      const prunedRestored = pruneScopedMeasurements(restoredTestResults, snapshot.revision);
       // Prune storage only for the snapshot actually applied: a superseded
       // hydrate's stale profile set must not delete diagnostics belonging to
       // profiles only the newer generation carries.
-      if (!superseded && restoredEntries.length !== Object.keys(storedTestResults).length) {
-        persistTestResults(restoredTestResults);
+      if (!superseded) {
+        const keptIds = new Set(restoredEntries.map(([id]) => id));
+        const dropIds = new Map(
+          Object.entries(storedTestResults).filter(([id]) => !keptIds.has(id)),
+        );
+        if (dropIds.size || prunedRestored.removals.length) {
+          persistTestResultsPrune({ dropIds, metricRemovals: prunedRestored.removals });
+        }
+      }
+      if (
+        !superseded &&
+        Object.keys(restoredInvalidations).length !== Object.keys(storedInvalidations).length
+      ) {
+        persistPingInvalidations(restoredInvalidations);
       }
       if (superseded) {
         // A newer generation already landed (a mutation finishing ahead of
@@ -1004,7 +1307,13 @@ export const useAppStore = create<Store>((set, get) => {
         }
         set({
           hydrated: true,
-          testResults: Object.fromEntries(kept),
+          testResults: pruneScopedMeasurements(
+            Object.fromEntries(kept),
+            appliedRevision ?? get().stateRevision,
+          ).results,
+          pingInvalidatedAt: Object.fromEntries(
+            Object.entries(storedInvalidations).filter(([id]) => currentIds.has(id)),
+          ),
         });
       } else {
         appliedRevision = snapshot.revision;
@@ -1021,7 +1330,8 @@ export const useAppStore = create<Store>((set, get) => {
           recentProfileIds: state.activeId ? [state.activeId] : [],
           recentGroupIds: state.activeTarget?.kind === "proxyGroup" ? [state.activeTarget.id] : [],
           stateRevision: snapshot.revision,
-          testResults: restoredTestResults,
+          testResults: prunedRestored.results,
+          pingInvalidatedAt: restoredInvalidations,
         });
         refreshCoreResolutions(state.profiles);
         get().refreshReadiness();
@@ -1329,7 +1639,10 @@ export const useAppStore = create<Store>((set, get) => {
               ? await bridge.realPing(id)
               : await bridge.speedTest(id);
         // tcp-ping treats 0 as "no result" (→ null); the core tests keep their value.
-        finish(kind === "tcpPing" ? v || null : v);
+        // A 0 ms TCP result is a real sub-millisecond probe; a missing or
+        // invalid target arrives as the local-skip sentinel and has no result.
+        // Neither is unreachability (-1), so cleanup cannot delete the profile.
+        finish(kind === "tcpPing" && v === -3 ? null : v);
       } catch (e) {
         if (kind === "tcpPing") {
           set((s) => ({ pinging: new Set([...s.pinging].filter((x) => x !== id)) }));
@@ -1340,45 +1653,185 @@ export const useAppStore = create<Store>((set, get) => {
       }
     },
 
-    // The same diagnostic across a group (or all). Batch concurrency + port
-    // allocation live inside the bridge (so the on-demand test cores never collide
-    // on a SOCKS port — see ws-bridge realPingAll); each result streams back via the
-    // callback the moment it resolves, so we update that one profile and clear its
-    // spinner progressively instead of waiting for the whole run.
-    async testAll(kind, groupId) {
+    // The same diagnostic across an explicit set of profiles (proxy-group
+    // members, a bulk selection). Batch concurrency + port allocation live
+    // inside the bridge (so the on-demand test cores never collide on a SOCKS
+    // port — see ws-bridge realPingAll); each result streams back via the
+    // callback the moment it resolves, so we update that one profile and clear
+    // its spinner progressively instead of waiting for the whole run.
+    async testProfiles(ids, kind, scope, onAdmitted) {
       const speed = kind === "speed";
       if ((speed ? get().speedTesting : get().pinging).size) return;
-      const ids = get()
-        .profiles.filter((p) => !groupId || groupId === "all" || p.meta.groupId === groupId)
-        .map((p) => p.meta.id);
-      if (!ids.length) return;
+      const unique = [...new Set(ids)];
+      if (!unique.length) return;
+      // What this run still owns as pending: ids released by a streamed result
+      // leave it, so a newer single probe for the same id is never cleared by
+      // this run's cleanup.
+      const ownedPending = new Set(unique);
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
-      set(speed ? { speedTesting: new Set(ids) } : { pinging: new Set(ids) });
-      const apply = (id: string, value: number) =>
+      // Pending starts immediately; the stored metrics are cleared only once
+      // the batch is admitted (or the first result proves a legacy bridge ran
+      // it), so a pre-admission conflict leaves them and their storage intact.
+      set((s) =>
+        speed
+          ? { speedTesting: new Set([...s.speedTesting, ...unique]) }
+          : { pinging: new Set([...s.pinging, ...unique]) },
+      );
+      let admitted = false;
+      const admit = () => {
+        if (admitted) return;
+        admitted = true;
+        set((s) => {
+          const testResults = { ...s.testResults };
+          const pingInvalidatedAt = { ...s.pingInvalidatedAt };
+          const clearedAt = Date.now();
+          for (const id of unique) {
+            const prev = testResults[id];
+            if (prev) {
+              testResults[id] = speed
+                ? {
+                    ...prev,
+                    speed: null,
+                    speedMeasuredAt: null,
+                    speedRestored: false,
+                    speedScopeRevision: null,
+                  }
+                : {
+                    ...prev,
+                    ping: null,
+                    pingMeasuredAt: null,
+                    pingRestored: false,
+                    pingScopeRevision: null,
+                  };
+            }
+            // Even a never-tested target is invalidated: a cached status frame
+            // must not create a ping for a run that skipped it.
+            if (!speed) pingInvalidatedAt[id] = clearedAt;
+          }
+          return { testResults, pingInvalidatedAt };
+        });
+        // Cleared means cleared on disk too: a reload while the batch runs must
+        // not bring the old latency back.
+        persistTestResults(get().testResults);
+        persistPingInvalidations(get().pingInvalidatedAt);
+        // The UI closes only after the internal clear, never before admission.
+        onAdmitted?.();
+      };
+      // Terminal truth per target: a streamed result or the batch's final
+      // record. A submitted id in neither is skipped, not tested.
+      const outcomes = new Map<string, number>();
+      const apply = (id: string, value: number) => {
+        if (!unique.includes(id)) return;
+        // The result belongs to the snapshot the run was admitted for. A
+        // same-id edit that landed meanwhile makes it unattributable: refuse
+        // before touching results, outcomes or the watermark.
+        if (scope && get().stateRevision !== scope.expectedRevision) {
+          throw new CommandFailure(
+            "revisionConflict",
+            `state changed while testing (expected revision ${scope.expectedRevision}, found ${get().stateRevision})`,
+          );
+        }
+        // A legacy bridge has no admission callback: its first result (or a
+        // successful terminal) is the admission proof.
+        admit();
+        outcomes.set(id, value);
+        ownedPending.delete(id);
         set((s) => ({
           testResults: withTest(
             s,
             id,
-            speed ? { speed: value } : { ping: kind === "tcpPing" ? value || null : value },
+            speed
+              ? { speed: value, speedScopeRevision: scope?.expectedRevision ?? null }
+              : { ping: value, pingScopeRevision: scope?.expectedRevision ?? null },
           ),
           ...(speed
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
         }));
+        if (!speed && value != null) {
+          // The fresh result becomes the freshness watermark: a status verdict
+          // checked before it cannot overwrite it, even if it is newer than the
+          // run's start.
+          const measuredAt = get().testResults[id]?.pingMeasuredAt ?? 0;
+          const watermark = Math.max(get().pingInvalidatedAt[id] ?? 0, measuredAt);
+          if (watermark > (get().pingInvalidatedAt[id] ?? 0)) {
+            const pingInvalidatedAt = { ...get().pingInvalidatedAt, [id]: watermark };
+            set({ pingInvalidatedAt });
+            persistPingInvalidations(pingInvalidatedAt);
+          }
+        }
+      };
+      let runError: unknown = null;
       try {
-        if (kind === "tcpPing") await bridge.pingAll(ids, apply);
-        else if (kind === "realPing") await bridge.realPingAll(ids, apply);
-        else await bridge.speedTestAll(ids, apply);
+        const out =
+          kind === "tcpPing"
+            ? await bridge.pingAll(unique, apply, scope, admit)
+            : kind === "realPing"
+              ? await bridge.realPingAll(unique, apply, scope, admit)
+              : await bridge.speedTestAll(unique, apply, scope, admit);
+        // A successful batch that streamed nothing (all targets skipped) was
+        // still admitted; clear before the terminal summary.
+        admit();
+        // Some transports only fill the final record; count those targets too.
+        for (const [id, value] of Object.entries(out)) {
+          if (!outcomes.has(id)) apply(id, value);
+        }
+      } catch (e) {
+        // A typed run-level failure (a stale diagnostic scope) is not a target
+        // result: keep the outcomes already streamed, then let the caller show
+        // the real reason instead of a generic per-target failure.
+        runError = e;
       } finally {
-        set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
+        // Clear only what this run still owns: a released id may already
+        // belong to a newer probe.
+        set((s) =>
+          speed
+            ? {
+                speedTesting: new Set([...s.speedTesting].filter((x) => !ownedPending.has(x))),
+              }
+            : { pinging: new Set([...s.pinging].filter((x) => !ownedPending.has(x))) },
+        );
+        // The run is terminal: persist cleared/skipped metrics now so a reload
+        // cannot restore a latency this run no longer stands behind. A rejected
+        // pre-admission run never cleared anything, so it persists nothing.
+        if (admitted) persistTestResults(get().testResults);
       }
-      get().notify(translateCurrent(speed ? "store.speed.complete" : "store.ping.complete"));
+      if (runError) {
+        if (errorCode(runError) === "revisionConflict") {
+          // The named snapshot was rejected: adopt the canonical state (no
+          // replay of the failed run) so a retry validates against it. The
+          // original error survives a failed read.
+          try {
+            applyState(await bridge.readState());
+          } catch {
+            // keep runError
+          }
+        }
+        throw runError;
+      }
+      const tested = outcomes.size;
+      const failed = [...outcomes.values()].filter((value) => value < 0).length;
+      const skipped = unique.length - tested;
+      const counts = translateCurrent("store.test.counts", { tested, failed, skipped });
+      get().notify(
+        `${translateCurrent(speed ? "store.speed.complete" : "store.ping.complete")} · ${counts}${
+          skipped ? ` · ${translateCurrent("store.test.skippedReason")}` : ""
+        }`,
+      );
       pushActivity(
         "speed",
         translateCurrent(speed ? "activity.speedTestComplete" : "activity.pingComplete", {
-          count: ids.length,
+          count: tested,
         }),
       );
+    },
+
+    // A whole ordinary group (or all profiles).
+    async testAll(kind, groupId) {
+      const ids = get()
+        .profiles.filter((p) => !groupId || groupId === "all" || p.meta.groupId === groupId)
+        .map((p) => p.meta.id);
+      await get().testProfiles(ids, kind);
     },
 
     async removeUnreachable(groupId?: string) {
@@ -1409,7 +1862,7 @@ export const useAppStore = create<Store>((set, get) => {
           ? profiles
           : profiles.filter((p) => p.meta.groupId === groupId);
       const best = candidates
-        .filter((p) => ping(p.meta.id) != null && (ping(p.meta.id) as number) > 0)
+        .filter((p) => ping(p.meta.id) != null && (ping(p.meta.id) as number) >= 0)
         .sort((a, b) => (ping(a.meta.id) ?? Infinity) - (ping(b.meta.id) ?? Infinity))[0];
       if (!best) {
         get().notify(translateCurrent("store.ping.noPingData"));

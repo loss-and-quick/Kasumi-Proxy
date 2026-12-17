@@ -1,10 +1,11 @@
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { wasmPath } from "../../../scripts/build-wasm";
 import { resolveCargoWasmPath } from "../../../scripts/wasm-path";
 import type {
   AppState_Serialize,
   Profile,
+  ProxyGroup_Serialize,
   ProxyGroupMember_Serialize,
 } from "../../generated/bindings";
 import { SCHEMA_VERSION } from "../../generated/defaults";
@@ -1780,5 +1781,149 @@ describe("mockBridge proxy groups", () => {
         state: { ...before, schemaVersion: 0 } as AppState_Serialize,
       });
     }
+  });
+});
+
+describe("mockBridge diagnostic scope", () => {
+  it("refuses a caller that resolved at another revision", async () => {
+    const { revision } = await mockBridge.readState();
+    await expect(mockBridge.diagnosticScope("pg1", revision - 1)).rejects.toMatchObject({
+      code: "revisionConflict",
+    });
+  });
+});
+
+describe("mockBridge batch scope parity", () => {
+  const groupWith = (id: string, profileId: string): ProxyGroup_Serialize => ({
+    id,
+    name: id,
+    engine: "xray",
+    origin: { kind: "user" },
+    mode: "manual",
+    membership: { kind: "explicit" },
+    members: [
+      {
+        key: "k1",
+        profileId,
+        identity: { protocol: "trojan", address: "ex.com", port: 443, remarks: "Home" },
+        sourceTag: null,
+        withdrawn: false,
+      },
+    ],
+    selectedMemberKey: "k1",
+    probeUrl: null,
+    probeIntervalSecs: null,
+  });
+
+  it("enforces revision and membership in batch probes, not only in diagnosticScope", async () => {
+    const { state } = await mockBridge.readState();
+    const [member, other] = state.profiles;
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-scope", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+
+    await expect(
+      mockBridge.pingAll([member.meta.id], undefined, {
+        groupId: "pg-scope",
+        expectedRevision: current - 1,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+
+    // The profile exists but is not a member of this group.
+    await expect(
+      mockBridge.realPingAll([other.meta.id], undefined, {
+        groupId: "pg-scope",
+        expectedRevision: current,
+      }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+  });
+
+  it("a mid-batch same-id edit conflicts the in-flight probe without a result", async () => {
+    const { state } = await mockBridge.readState();
+    const member = state.profiles[0];
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-mid", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+    const scope = { groupId: "pg-mid", expectedRevision: current };
+    const streamed: number[] = [];
+
+    const run = mockBridge.pingAll([member.meta.id], (_id, value) => streamed.push(value), scope);
+    // Let the pre-probe check pass; the simulated probe is still in flight.
+    await new Promise((r) => setTimeout(r, 100));
+    const edited = {
+      ...member,
+      meta: { ...member.meta, remarks: `${member.meta.remarks} edited` },
+    } as Profile;
+    await mockBridge.mutate({ kind: "upsertProfile", profile: edited });
+
+    // The result was measured against the old configuration: refused, and the
+    // callback never receives it.
+    await expect(run).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(streamed).toEqual([]);
+  });
+
+  it("calls onAdmitted after the entry check and before probes for all three", async () => {
+    const { state } = await mockBridge.readState();
+    const member = state.profiles[0];
+    await mockBridge.mutate({
+      kind: "upsertProxyGroup",
+      group: groupWith("pg-admit", member.meta.id),
+    });
+    const current = (await mockBridge.readState()).revision;
+    const scope = { groupId: "pg-admit", expectedRevision: current };
+    const order: string[] = [];
+
+    await mockBridge.pingAll(
+      [member.meta.id],
+      (id) => order.push(`ping:${id}`),
+      scope,
+      () => order.push("admitted-ping"),
+    );
+    expect(order[0]).toBe("admitted-ping");
+    expect(order).toContain(`ping:${member.meta.id}`);
+
+    order.length = 0;
+    await mockBridge.realPingAll(
+      [member.meta.id],
+      (id) => order.push(`real:${id}`),
+      scope,
+      () => order.push("admitted-real"),
+    );
+    expect(order[0]).toBe("admitted-real");
+    expect(order).toContain(`real:${member.meta.id}`);
+
+    const speed = vi.spyOn(mockBridge, "speedTest").mockResolvedValue(123);
+    order.length = 0;
+    await mockBridge.speedTestAll(
+      [member.meta.id],
+      (id) => order.push(`speed:${id}`),
+      scope,
+      () => order.push("admitted-speed"),
+    );
+    expect(order[0]).toBe("admitted-speed");
+    expect(order).toContain(`speed:${member.meta.id}`);
+    speed.mockRestore();
+  });
+
+  it("does not call onAdmitted when the entry check rejects", async () => {
+    const { state, revision } = await mockBridge.readState();
+    const member = state.profiles[0];
+    const stale = { groupId: "pg-admit", expectedRevision: revision - 1 };
+    const admitted = vi.fn();
+
+    await expect(
+      mockBridge.pingAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    await expect(
+      mockBridge.realPingAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    await expect(
+      mockBridge.speedTestAll([member.meta.id], undefined, stale, admitted),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(admitted).not.toHaveBeenCalled();
   });
 });

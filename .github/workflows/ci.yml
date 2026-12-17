@@ -223,6 +223,12 @@ jobs:
           git diff --exit-code -- frontend/src/generated
           BASH
 
+      - name: Android-targeted check
+        # The module runs on Android, where the ancestor trust boundary is a
+        # separate cfg branch from the host build. Type-check kasumi-backend with
+        # its tests for the daemon's real target so that branch cannot rot
+        # unnoticed.
+        run: nix develop .#android --command cargo check -p kasumi-backend --target aarch64-linux-android --tests
       # The wasm cdylib links against an import the JS host provides
       # (kasumi-wasm); clippy and the tests run on the host target and never reach
       # that link, so a toolchain bump could break it unseen. The frontend job

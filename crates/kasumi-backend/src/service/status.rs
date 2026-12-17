@@ -1269,23 +1269,29 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_refused_connect_confirms_a_lost_endpoint() {
-        // Listening: a real accepted connection.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
+        // One socket owns the port from `bind` to the end of the test: a
+        // probe-and-release allocation would leave a window in which a
+        // parallel test could bind the freed port and turn the expected
+        // refusal into a successful connect.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        // Refused: bound but not listening, so the endpoint rejects the
+        // connection while the port stays reserved.
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(_) => panic!("connecting to a non-listening endpoint must fail"),
+            Err(e) => assert_eq!(classify_connect_result(Err(e)), EndpointProbe::Refused),
+        }
+
+        // Listening: the same endpoint accepts once it starts listening.
+        let listener = socket.listen(1024).unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         assert_eq!(
             classify_connect_result(Ok(stream)),
             EndpointProbe::Listening
         );
-
-        // Refused: nothing listens on the port any more.
         drop(listener);
-        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-            Ok(_) => panic!("connecting to a closed port must fail"),
-            Err(e) => assert_eq!(classify_connect_result(Err(e)), EndpointProbe::Refused),
-        }
 
         // Everything else — timeout, unreachable host, DNS/address
         // failures — is inconclusive evidence, never a confirmed loss.
