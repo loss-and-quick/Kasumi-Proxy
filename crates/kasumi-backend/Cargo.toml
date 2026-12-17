@@ -71,6 +71,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+kasumi-testport = { path = "../kasumi-testport" }
 kasumi-wasm = { path = "../kasumi-wasm" }
 # A paused clock for tests of fetch deadlines.
 tokio = { version = "1", features = ["test-util"] }

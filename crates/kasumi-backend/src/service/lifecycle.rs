@@ -650,7 +650,10 @@ impl Service {
         verb: &str,
         launch: Option<crate::group_control::MaterializedLaunch>,
     ) -> Result<bool, CommandError> {
-        let (launch_config, control) = match launch {
+        // The control-port lease must outlive the startup proof (or the
+        // teardown of a failed start): it is bound to this scope, never
+        // dropped with the materialized config it arrived in.
+        let (launch_config, control, _port_lease) = match launch {
             Some(materialized) => (
                 Some(materialized.config),
                 Some((
@@ -658,8 +661,9 @@ impl Service {
                     materialized.groups,
                     materialized.health_groups,
                 )),
+                Some(materialized.port_lease),
             ),
-            None => (None, None),
+            None => (None, None, None),
         };
         {
             let mut blocked = self.os_proxy_blocked.lock().await;

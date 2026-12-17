@@ -1,0 +1,12 @@
+[package]
+name = "kasumi-testport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Test-only port ownership helpers: a held non-listening socket, a process-local lease registry and a child-core readiness wait."
+
+[dependencies]
+tokio = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "net"] }

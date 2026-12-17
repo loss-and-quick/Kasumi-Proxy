@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 use strum::IntoEnumIterator;
 
 use happ_sub::MergeMode;
+use kasumi_testport::{PortLease, reserve_ports};
+
 use kasumi_core::core::{core_conflict, forced_core};
 use kasumi_core::core_config::build_core_config;
 use kasumi_core::data_path_plan::{AppRouting, HostTraits};
@@ -2561,57 +2563,11 @@ fn socks5_connect_ipv4(
     Ok(stream)
 }
 
-fn wait_for_child_port(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "child process exited prematurely with status {status} before port {port} opened"
-            ));
-        }
-        if let Ok(stream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-            drop(stream);
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-        return Err(format!(
-            "child process exited with status {status} while waiting for port {port}"
-        ));
-    }
-    Err(format!(
-        "port {port} did not become available within {timeout:?}"
-    ))
-}
-
-fn reserve_client_ports() -> Result<(u16, u16, u16), String> {
-    for _ in 0..100 {
-        let Ok(l_socks) = TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let socks = l_socks.local_addr().map_err(|e| e.to_string())?.port();
-
-        let Ok(l_http) = TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let http = l_http.local_addr().map_err(|e| e.to_string())?.port();
-
-        let force = force_socks_port(socks, http);
-        if force == socks || force == http {
-            continue;
-        }
-
-        let Ok(l_force) = TcpListener::bind(format!("127.0.0.1:{force}")) else {
-            continue;
-        };
-
-        drop(l_force);
-        drop(l_http);
-        drop(l_socks);
-        return Ok((socks, http, force));
-    }
-    Err("failed to reserve non-colliding client inbound ports (socks, http, force)".to_string())
+fn reserve_client_ports() -> Result<(u16, u16, u16, PortLease), String> {
+    let (ports, lease) = reserve_ports(2, |p| vec![force_socks_port(p[0], p[1])])
+        .map_err(|e| format!("failed to reserve non-colliding client inbound ports: {e}"))?;
+    let force = force_socks_port(ports[0], ports[1]);
+    Ok((ports[0], ports[1], force, lease))
 }
 
 fn read_http_response_body(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -2701,7 +2657,7 @@ fn spawn_trojan_client(
     .ok_or_else(|| "parse share link failed".to_string())?;
     profile.meta_mut().core_type = Some(CoreEngine::SingBox);
 
-    let (socks_port, http_port, force_port) = reserve_client_ports()?;
+    let (socks_port, http_port, force_port, lease) = reserve_client_ports()?;
 
     let settings = AdvancedSettings {
         local_socks_port: Some(socks_port),
@@ -2743,12 +2699,14 @@ fn spawn_trojan_client(
         .map_err(|e| format!("spawn sing-box client: {e}"))?;
 
     let mut guard = ChildGuard::new(client_child);
-    wait_for_child_port(guard.child_mut(), force_port, Duration::from_secs(3)).map_err(|e| {
+    kasumi_testport::wait_until_listening(guard.child_mut(), force_port, Duration::from_secs(3)).map_err(|e| {
         let log = std::fs::read_to_string(&client_log_path).unwrap_or_default();
         format!(
             "client ({label}) failed readiness check on port {force_port}: {e}\nclient log:\n{log}"
         )
     })?;
+    // The core is listening: its own sockets now hold the ports.
+    drop(lease);
 
     Ok(SpawnedClient {
         guard,
@@ -2826,9 +2784,9 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
     };
 
     // 2. Benign localhost TLS Trojan server using the localhost fixture
-    let server_listener = TcpListener::bind("127.0.0.1:0").expect("bind server listener");
-    let server_port = server_listener.local_addr().unwrap().port();
-    drop(server_listener);
+    let (server_ports, server_lease) =
+        reserve_ports(1, |_| Vec::new()).expect("reserve a server listener port");
+    let server_port = server_ports[0];
 
     let server_dir = tempfile::tempdir().unwrap();
     let server_cfg_path = server_dir.path().join("server.json");
@@ -2880,7 +2838,7 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
         .expect("spawn sing-box server");
     let mut server_guard = ChildGuard::new(server_child);
 
-    wait_for_child_port(
+    kasumi_testport::wait_until_listening(
         server_guard.child_mut(),
         server_port,
         Duration::from_secs(3),
@@ -2889,6 +2847,8 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
         let log = std::fs::read_to_string(&server_log_path).unwrap_or_default();
         panic!("server failed readiness check on port {server_port}: {e}\nserver log:\n{log}");
     });
+    // The server core owns the port now.
+    drop(server_lease);
 
     // 3. Client with MATCHING leaf certificate pin
     let mut matching_client =

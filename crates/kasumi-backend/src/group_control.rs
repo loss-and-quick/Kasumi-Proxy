@@ -211,6 +211,10 @@ pub struct MaterializedLaunch {
     /// Every materialized group's health obligation (Manual and Auto), so
     /// an Auto-only launch still gets a control endpoint to poll.
     pub health_groups: Vec<GroupHealthControl>,
+    /// The control port reservation: held from materialization through the
+    /// startup proof (or teardown of a failed start), so no other in-process
+    /// allocation can hand the core's control port to a sibling launch.
+    pub port_lease: crate::net::PortLease,
 }
 
 impl std::fmt::Debug for MaterializedLaunch {
@@ -475,31 +479,19 @@ pub fn config_has_groups(engine: CoreEngine, config: &serde_json::Value) -> bool
     }
 }
 
-/// An OS-assigned loopback port: probed by binding, then released for the
-/// core to take. The window between release and the core's own bind is the
-/// accepted race of every ephemeral-port handoff; a lost race surfaces as
-/// the core failing to start, never as a silently shared endpoint.
-async fn loopback_ephemeral_port(reserved: &[u16]) -> Result<u16, CommandError> {
-    // Excluding only currently-bound sockets is not enough: the semantic
-    // config's own listener ports (settings-assigned, free at probe time)
-    // are reserved by the launch that is about to bind them, and the
-    // control port must never collide with one.
-    for _ in 0..32 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| err(format!("cannot read the reserved loopback port: {e}")))?
-            .port();
-        drop(listener);
-        if !reserved.contains(&port) {
-            return Ok(port);
-        }
-    }
-    Err(err(
-        "cannot reserve a loopback control port outside the launch's reserved ports",
-    ))
+/// An OS-assigned loopback port for the launch control endpoint, leased in
+/// the process-wide registry: the port stays reserved while the core starts and
+/// is proven reachable, and is released when the lease drops on success, a
+/// failed start or teardown. A foreign process can still take the port between
+/// our probe and the core's bind; that surfaces as a failed start, never as a
+/// silently shared endpoint.
+async fn loopback_ephemeral_port(
+    reserved: &[u16],
+) -> Result<(u16, crate::net::PortLease), CommandError> {
+    let lease = crate::net::lease_ephemeral_port(reserved)
+        .await
+        .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
+    Ok((lease.base(), lease))
 }
 
 /// The inbound listen ports a semantic config itself will bind: sing-box
@@ -589,7 +581,7 @@ pub async fn materialize_launch(
     validate_health_groups(engine, semantic, health_groups)?;
     let mut reserved: Vec<u16> = reserved_ports.to_vec();
     reserved.extend(config_listener_ports(semantic));
-    let port = loopback_ephemeral_port(&reserved).await?;
+    let (port, port_lease) = loopback_ephemeral_port(&reserved).await?;
     let mut config = semantic.clone();
     let control = match engine {
         CoreEngine::SingBox => {
@@ -787,6 +779,7 @@ pub async fn materialize_launch(
         control,
         groups: groups.to_vec(),
         health_groups: health_groups.to_vec(),
+        port_lease,
     }))
 }
 
@@ -2999,47 +2992,36 @@ mod tests {
         Some((child, launch, groups, dir))
     }
 
-    /// Serializes the real-core tests: each launches a core on probed-and-
-    /// released ephemeral ports, so two running in parallel can be handed
-    /// the same port and the second core dies on bind.
-    static REAL_CORE_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn real_core_port_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        REAL_CORE_PORT_LOCK.lock().await
-    }
-
-    /// Give a state an OS-assigned local port so a test core can run beside
-    /// anything already bound to the defaults on a developer machine.
-    /// Assign ephemeral SOCKS/HTTP ports, probing the derived force/PAC
-    /// ports at the same time so a parallel launch cannot be mid-claim on
-    /// any of them. The listeners are released before returning: the child
-    /// must bind the ports itself, so holding them would refuse the child.
-    fn with_ephemeral_port(state: &mut AppState) {
+    /// Give a state an OS-assigned local port set and lease it until the
+    /// returned guard drops. The probe listeners stay bound while the lease is
+    /// recorded and are dropped only afterwards: the child must bind the ports
+    /// itself, so holding the sockets would refuse it, while the registry keeps
+    /// a parallel allocator from handing the same ports out in between. The
+    /// caller keeps the lease through the core's readiness proof or teardown.
+    fn with_ephemeral_port(state: &mut AppState) -> crate::net::PortLease {
         state.settings.proxy_mode = ProxyMode::ProxyOnly;
         loop {
             let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            state.settings.local_socks_port = Some(socks.local_addr().unwrap().port());
-            state.settings.local_http_port = Some(http.local_addr().unwrap().port());
-            let socks_port = state.settings.local_socks_port.unwrap();
-            let http_port = state.settings.local_http_port.unwrap();
+            let socks_port = socks.local_addr().unwrap().port();
+            let http_port = http.local_addr().unwrap().port();
             // Only listeners this ProxyOnly launch actually binds: the
             // derived force port. (PAC binds only in Pac mode; probing its
             // fixed default port here could retry forever on a busy port.)
-            let derived = [kasumi_core::state::force_socks_port(socks_port, http_port)];
-            let mut reserved = true;
-            for port in derived {
-                if port == socks_port || port == http_port {
-                    continue;
-                }
-                if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-                    reserved = false;
-                    break;
-                }
+            let force_port = kasumi_core::state::force_socks_port(socks_port, http_port);
+            if force_port == socks_port || force_port == http_port {
+                continue;
             }
-            if reserved {
-                return;
-            }
+            let Ok(force) = std::net::TcpListener::bind(("127.0.0.1", force_port)) else {
+                continue;
+            };
+            let Some(lease) = crate::net::claim_ports(&[socks_port, http_port, force_port]) else {
+                continue;
+            };
+            state.settings.local_socks_port = Some(socks_port);
+            state.settings.local_http_port = Some(http_port);
+            drop((socks, http, force));
+            return lease;
         }
     }
 
@@ -3048,9 +3030,8 @@ mod tests {
     /// then switch the live group to its other member on the same process
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let Some((mut child, launch, groups, _dir)) = spawn_real_core(engine, &state, &root).await
         else {
@@ -3155,9 +3136,8 @@ mod tests {
     /// through a routing rule (the root is a plain profile): startup
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
             // The launch engine follows the root profile; the group must
             // resolve to the same engine or the launch is cross-engine.
@@ -3308,14 +3288,41 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_port_never_lands_on_a_reserved_one() {
-        let first = loopback_ephemeral_port(&[]).await.unwrap();
+        let (first, first_lease) = loopback_ephemeral_port(&[]).await.unwrap();
         for _ in 0..20 {
             assert_ne!(
-                loopback_ephemeral_port(&[first]).await.unwrap(),
+                loopback_ephemeral_port(&[first]).await.unwrap().0,
                 first,
                 "the reserved port is excluded on every draw"
             );
         }
+        drop(first_lease);
+    }
+
+    #[tokio::test]
+    async fn materialized_control_port_stays_leased_until_the_launch_drops() {
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let launch = materialize_launch(
+            CoreEngine::Xray,
+            &built.config,
+            &groups,
+            &[],
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let port = launch.port_lease.base();
+        assert!(
+            crate::net::claim_ports(&[port]).is_none(),
+            "the materialized launch keeps its control port reserved"
+        );
+        drop(launch);
+        let released = crate::net::claim_ports(&[port])
+            .expect("dropping the launch releases its control port");
+        drop(released);
     }
 
     /// A control whose select always lands just past any deadline: the
@@ -3545,13 +3552,11 @@ mod tests {
     /// must hold is that the collection itself succeeds against the real
     /// core's API shape, for Xray through the observatory service.
     async fn real_core_auto_health(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
-        let bin = match find_staged_core(engine) {
-            Some(bin) => bin,
-            None => return,
+        let Some(bin) = find_staged_core(engine) else {
+            return;
         };
         let mut state = group_state(engine, ProxyGroupMode::AutoLatency, None);
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let (built, manual) = control_groups_for(&state, &root);
         assert!(manual.is_empty());
@@ -3804,13 +3809,12 @@ mod tests {
     /// startup proof must still land on the same core.
     #[tokio::test]
     async fn real_core_mixed_auto_manual_health() {
-        let _ports = real_core_port_guard().await;
         let engine = CoreEngine::Xray;
         let Some(bin) = find_staged_core(engine) else {
             return;
         };
         let mut state = mixed_auto_manual_state();
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let (built, manual) = control_groups_for(&state, &root);
         assert_eq!(manual.len(), 1);

@@ -2519,6 +2519,7 @@ dependencies = [
  "http",
  "kasumi-core",
  "kasumi-log",
+ "kasumi-testport",
  "kasumi-wasm",
  "libc",
  "log",
@@ -2545,6 +2546,7 @@ dependencies = [
  "base64 0.22.1",
  "fancy-regex",
  "happ-sub",
+ "kasumi-testport",
  "percent-encoding",
  "regex",
  "regex-syntax",
@@ -2571,6 +2573,7 @@ dependencies = [
  "kasumi-backend",
  "kasumi-core",
  "kasumi-log",
+ "kasumi-testport",
  "log",
  "reqwest 0.12.28",
  "serde",
@@ -2634,6 +2637,13 @@ dependencies = [
  "fern",
  "log",
  "tempfile",
+]
+
+[[package]]
+name = "kasumi-testport"
+version = "0.0.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
