@@ -68,3 +68,19 @@ export function scopeFailureBlocks(args: {
   if (args.status !== "ready") return true;
   return args.revision >= args.stateRevision;
 }
+
+/** The notice a ping sheet shows: a currently blocking reason wins over an
+ *  older, non-blocking failure message. */
+export function pingNotice(args: { blockedReason?: string; notice?: string }): string | undefined {
+  return args.blockedReason ?? args.notice;
+}
+
+/** The sub-line of the proxy-group ping action: a currently blocking reason
+ *  wins over an older scope notice, which wins over the plan text. */
+export function proxyGroupPingSub(args: {
+  blockedReason?: string;
+  scopeNotice?: string;
+  pingSub: string;
+}): string {
+  return args.blockedReason ?? args.scopeNotice ?? args.pingSub;
+}

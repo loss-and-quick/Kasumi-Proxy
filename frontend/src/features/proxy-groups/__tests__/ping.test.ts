@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroupMember } from "../../../lib/bridge";
-import { proxyGroupPingPlan, proxyGroupPingStatus, scopeFailureBlocks } from "../ping";
+import {
+  pingNotice,
+  proxyGroupPingPlan,
+  proxyGroupPingStatus,
+  proxyGroupPingSub,
+  scopeFailureBlocks,
+} from "../ping";
 
 const member = (patch: Partial<ProxyGroupMember>): ProxyGroupMember =>
   ({
@@ -78,5 +84,27 @@ describe("scopeFailureBlocks", () => {
     expect(
       scopeFailureBlocks({ blocking: false, revision: 4, stateRevision: 4, status: ready }),
     ).toBe(false);
+  });
+});
+
+describe("ping message priority", () => {
+  it("a currently blocked reason wins over an older notice", () => {
+    expect(pingNotice({ blockedReason: "blocked now", notice: "old failure" })).toBe("blocked now");
+    expect(pingNotice({ notice: "old failure" })).toBe("old failure");
+    expect(pingNotice({})).toBeUndefined();
+  });
+
+  it("the proxy-group sub-line uses the same order", () => {
+    expect(
+      proxyGroupPingSub({
+        blockedReason: "blocked now",
+        scopeNotice: "old scope failure",
+        pingSub: "plan",
+      }),
+    ).toBe("blocked now");
+    expect(proxyGroupPingSub({ scopeNotice: "old scope failure", pingSub: "plan" })).toBe(
+      "old scope failure",
+    );
+    expect(proxyGroupPingSub({ pingSub: "plan" })).toBe("plan");
   });
 });

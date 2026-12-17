@@ -8,7 +8,12 @@
 // transport only provides `dispatch(cmd)` plus the two push subscriptions.
 // ============================================================
 
-import type { Command_Deserialize, Profile, Response_Serialize } from "../generated/bindings";
+import type {
+  Command_Deserialize,
+  DiagnosticScopeInput,
+  Profile,
+  Response_Serialize,
+} from "../generated/bindings";
 import { errorCode } from "../store/errors";
 import type {
   AppEntry,
@@ -65,6 +70,19 @@ const asDiagnosticScope = (r: Response_Serialize) =>
 /** Build a Bridge over a dispatcher + push streams. The on-disk split (state file
  *  without profiles, profiles file) and the UI's status shaping live here. */
 export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
+  // Fail a batch before it filters itself to nothing when its named snapshot is
+  // stale. This is an entry check only: every probe still validates against the
+  // exact snapshot it loads, which stays the authoritative check.
+  const requireCurrentScope = async (scope: DiagnosticScopeInput | undefined) => {
+    if (!scope) return;
+    asDiagnosticScope(
+      await dispatch({
+        cmd: "diagnosticScope",
+        groupId: scope.groupId,
+        expectedRevision: scope.expectedRevision,
+      }),
+    );
+  };
   // The status command answers with the same full frame the push stream carries, so
   // `status()` reads one reply and never a push cache: a frame not yet delivered says
   // nothing about which profile the core dials now.
@@ -110,6 +128,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       );
     },
     async pingAll(ids, onResult, scope) {
+      await requireCurrentScope(scope);
       // TCP-ping needs each profile's address/port, so read fresh state rather than
       // trusting a possibly-stale cache — a stale cache would filter out the
       // requested ids and make the batch finish instantly without testing anything.
@@ -121,8 +140,11 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       );
       const concurrency = state.settings.pingConcurrency ?? 10;
       let i = 0;
+      // A stale scope ends the run: no further target is scheduled, but every
+      // worker already running settles before the batch rejects.
+      let stopped = false;
       const worker = async () => {
-        while (i < profiles.length) {
+        while (!stopped && i < profiles.length) {
           const p = profiles[i++];
           let ms = 0;
           try {
@@ -133,7 +155,10 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
           } catch (e) {
             // A stale scope is the run's failure, not this target's latency:
             // let the caller surface the typed conflict.
-            if (errorCode(e) === "revisionConflict") throw e;
+            if (errorCode(e) === "revisionConflict") {
+              stopped = true;
+              throw e;
+            }
             // A transport failure is a failed probe, not a 0 ms result: keep it
             // negative so the store's accounting counts it as failed.
             ms = -2;
@@ -142,7 +167,9 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
           onResult?.(p.meta.id, ms);
         }
       };
-      await Promise.all(Array.from({ length: concurrency }, worker));
+      const settled = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+      const failure = settled.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
       return out;
     },
 
@@ -153,6 +180,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return asProbe(await dispatch({ cmd: "probeConnection" }));
     },
     async realPingAll(ids, onResult, scope) {
+      await requireCurrentScope(scope);
       const out: Record<string, number> = {};
       // Fire one per profile id straight at the daemon (it loads the profile from
       // disk and bounds how many probe cores run at once); each resolves
@@ -160,19 +188,26 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // gate on the cached state here — a stale cache would silently drop ids and
       // make the whole batch a no-op. Ok(None) (unreachable) comes back as -1; a
       // thrown error is the infra-failure case (-2 → "err"), kept distinct.
-      await Promise.all(
+      let stopped = false;
+      const settled = await Promise.allSettled(
         [...new Set(ids)].map(async (id) => {
+          if (stopped) return;
           let ms: number;
           try {
             ms = asPing(await dispatch({ cmd: "realPing", profileId: id, scope }));
           } catch (e) {
-            if (errorCode(e) === "revisionConflict") throw e;
+            if (errorCode(e) === "revisionConflict") {
+              stopped = true;
+              throw e;
+            }
             ms = -2;
           }
           out[id] = ms;
           onResult?.(id, ms);
         }),
       );
+      const failure = settled.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
       return out;
     },
 
@@ -180,23 +215,31 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return asSpeed(await dispatch({ cmd: "speedTest", profileId }));
     },
     async speedTestAll(ids, onResult, scope) {
+      await requireCurrentScope(scope);
       const out: Record<string, number> = {};
       // Same as realPingAll: drive the batch off the ids the caller passed, not the
       // cached state — the daemon resolves each profile by id, so a stale cache
       // must never be allowed to collapse the list into a silent no-op.
-      await Promise.all(
+      let stopped = false;
+      const settled = await Promise.allSettled(
         [...new Set(ids)].map(async (id) => {
+          if (stopped) return;
           let bps: number;
           try {
             bps = asSpeed(await dispatch({ cmd: "speedTest", profileId: id, scope }));
           } catch (e) {
-            if (errorCode(e) === "revisionConflict") throw e;
+            if (errorCode(e) === "revisionConflict") {
+              stopped = true;
+              throw e;
+            }
             bps = -2;
           }
           out[id] = bps;
           onResult?.(id, bps);
         }),
       );
+      const failure = settled.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
       return out;
     },
 

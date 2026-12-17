@@ -1,6 +1,7 @@
 import { ActionsSheet, type SheetActionItem } from "../../components";
 import type { TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
+import { pingNotice } from "../proxy-groups/ping";
 
 export function PingActionsSheet({
   open,
@@ -89,7 +90,7 @@ export function PingActionsSheet({
       title={title ?? t("profiles.pingSheet.title")}
       onClose={onClose}
       items={items}
-      notice={notice ?? blockedReason}
+      notice={pingNotice({ blockedReason, notice })}
     />
   );
 }

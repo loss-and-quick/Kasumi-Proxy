@@ -3595,6 +3595,7 @@ describe("useAppStore", () => {
 
   describe("persisted test results", () => {
     const STORAGE_KEY = "kasumi-proxy.test-results.v2";
+    const INVALIDATIONS_KEY = "kasumi-proxy.ping-invalidations.v1";
     const originalLocalStorage = globalThis.localStorage;
 
     beforeEach(() => {
@@ -3863,9 +3864,68 @@ describe("useAppStore", () => {
 
       await useAppStore.getState().testProfiles(["p1"], "tcpPing");
 
+      const tombstones = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "{}") as {
+        at?: Record<string, number>;
+      };
+      expect(tombstones.at?.p1).toEqual(expect.any(Number));
+
       bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
       await useAppStore.getState().hydrate();
       expect(useAppStore.getState().testResults.p1?.ping ?? null).not.toBe(123);
+      // The tombstone survives the reload too, so a cached status frame still
+      // cannot bring the skipped latency back.
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toEqual(expect.any(Number));
+    });
+
+    it("a new accepted ping clears the persisted tombstone", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: {},
+        pingInvalidatedAt: { p1: 1_700_000_000_000 },
+        toasts: [],
+      });
+      localStorage.setItem(
+        INVALIDATIONS_KEY,
+        JSON.stringify({ v: 1, at: { p1: 1_700_000_000_000 } }),
+      );
+      bridge.pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+        apply?.(ids[0], 50);
+        return { [ids[0]]: 50 };
+      });
+
+      await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toBeUndefined();
+      const stored = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "null") as {
+        at?: Record<string, number>;
+      } | null;
+      expect(stored?.at?.p1).toBeUndefined();
+    });
+
+    it("persists a tombstone for a never-tested skipped target too", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: {},
+        pingInvalidatedAt: {},
+        toasts: [],
+      });
+      bridge.pingAll = vi.fn(async () => ({}));
+
+      await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+      const stored = JSON.parse(localStorage.getItem(INVALIDATIONS_KEY) ?? "{}") as {
+        at?: Record<string, number>;
+      };
+      expect(stored.at?.p1).toEqual(expect.any(Number));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().pingInvalidatedAt.p1).toEqual(expect.any(Number));
     });
 
     it("migrates v1 stored results to v2 and keeps restored age", async () => {

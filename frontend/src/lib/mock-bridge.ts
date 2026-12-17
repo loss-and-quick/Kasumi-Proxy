@@ -23,7 +23,7 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
-import { CommandFailure } from "../store/errors";
+import { CommandFailure, errorCode } from "../store/errors";
 import type {
   AppState,
   Bridge,
@@ -564,23 +564,32 @@ export const mockBridge: Bridge = {
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
     const results: Record<string, number> = {};
     const want = new Set(ids);
     const profiles = state.profiles.filter((p) => want.has(p.meta.id));
     const CONCURRENCY = 10;
     let i = 0;
+    let stopped = false;
     const worker = async () => {
-      while (i < profiles.length) {
+      while (!stopped && i < profiles.length) {
         const p = profiles[i++];
-        await enforceMockScope(scope, p.meta.id);
-        await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
-        await enforceMockScope(scope, p.meta.id);
+        try {
+          await enforceMockScope(scope, p.meta.id);
+          await new Promise((r) => setTimeout(r, 300 + Math.random() * 700));
+          await enforceMockScope(scope, p.meta.id);
+        } catch (e) {
+          if (errorCode(e) === "revisionConflict") stopped = true;
+          throw e;
+        }
         const ms = simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    const settled = await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
+    const failure = settled.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
     return results;
   },
 
@@ -602,23 +611,32 @@ export const mockBridge: Bridge = {
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
     const results: Record<string, number> = {};
     const CONCURRENCY = 3;
     const want = new Set(ids);
     const profiles = state.profiles.filter((x) => want.has(x.meta.id));
     let i = 0;
+    let stopped = false;
     const worker = async () => {
-      while (i < profiles.length) {
+      while (!stopped && i < profiles.length) {
         const p = profiles[i++];
-        await enforceMockScope(scope, p.meta.id);
-        await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
-        await enforceMockScope(scope, p.meta.id);
+        try {
+          await enforceMockScope(scope, p.meta.id);
+          await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+          await enforceMockScope(scope, p.meta.id);
+        } catch (e) {
+          if (errorCode(e) === "revisionConflict") stopped = true;
+          throw e;
+        }
         const ms = Math.random() < 0.15 ? -1 : simPing();
         results[p.meta.id] = ms;
         onResult?.(p.meta.id, ms);
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    const settled = await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
+    const failure = settled.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
     return results;
   },
 
@@ -632,6 +650,7 @@ export const mockBridge: Bridge = {
     onResult?: (id: string, value: number) => void,
     scope?: DiagnosticScopeInput,
   ): Promise<Record<string, number>> {
+    if (scope) assertStableRevision(scope.expectedRevision, revision, revision);
     const results: Record<string, number> = {};
     const want = new Set(ids);
     for (const p of state.profiles.filter((x) => want.has(x.meta.id))) {

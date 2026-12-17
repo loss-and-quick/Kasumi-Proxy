@@ -8,7 +8,12 @@ import { useAppStore } from "../../store/useAppStore";
 import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { proxyGroupPingPlan, proxyGroupPingStatus, scopeFailureBlocks } from "./ping";
+import {
+  proxyGroupPingPlan,
+  proxyGroupPingStatus,
+  proxyGroupPingSub,
+  scopeFailureBlocks,
+} from "./ping";
 
 /**
  * The overflow sheet of one proxy-group row: the same action list a profile
@@ -166,7 +171,7 @@ export function ProxyGroupActionsSheet({
       key: "ping",
       icon: "speed",
       label: t("proxyGroups.ping.action"),
-      sub: scopeNotice ?? pingSub,
+      sub: proxyGroupPingSub({ blockedReason, scopeNotice, pingSub }),
       disabled: !canPing,
       onClick: () => setPingOpen(true),
     },

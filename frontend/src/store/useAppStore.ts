@@ -72,6 +72,11 @@ export interface ProfileTest {
 const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
 const TEST_RESULTS_STORAGE_VERSION = 2;
 const TEST_RESULTS_STORAGE_KEY_V1 = "kasumi-proxy.test-results.v1";
+// Ping tombstones live apart from the results: a cleared target may have no
+// result entry at all, and it must survive a reload so a cached status frame
+// cannot resurrect the latency a run dropped.
+const PING_INVALIDATIONS_STORAGE_KEY = "kasumi-proxy.ping-invalidations.v1";
+const PING_INVALIDATIONS_STORAGE_VERSION = 1;
 const TEST_RESULTS_STORAGE_VERSION_V1 = 1;
 const MAX_PERSISTED_TEST_RESULTS = 500;
 
@@ -280,6 +285,50 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
     return true;
   } catch (e: unknown) {
     logWarn("failed to persist test results", {}, errorStack(e));
+    return false;
+  }
+}
+
+/** Ping tombstones from the previous session. Absent or older documents read
+ *  as empty, so a device without the key keeps its old behaviour. */
+export function readStoredPingInvalidations(): Record<string, number> {
+  const storage = availableLocalStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(PING_INVALIDATIONS_STORAGE_KEY);
+    if (raw === null) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const doc = parsed as { v?: unknown; at?: unknown };
+    if (doc.v !== PING_INVALIDATIONS_STORAGE_VERSION || !doc.at || typeof doc.at !== "object") {
+      return {};
+    }
+    const out: Record<string, number> = {};
+    for (const [id, value] of Object.entries(doc.at as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value)) out[id] = value;
+    }
+    return out;
+  } catch (e: unknown) {
+    logWarn("ping invalidations in storage are unreadable, ignoring", {}, errorStack(e));
+    return {};
+  }
+}
+
+export function persistPingInvalidations(at: Record<string, number>): boolean {
+  const storage = availableLocalStorage();
+  if (!storage) return false;
+  try {
+    if (Object.keys(at).length === 0) {
+      storage.removeItem(PING_INVALIDATIONS_STORAGE_KEY);
+      return true;
+    }
+    storage.setItem(
+      PING_INVALIDATIONS_STORAGE_KEY,
+      JSON.stringify({ v: PING_INVALIDATIONS_STORAGE_VERSION, at }),
+    );
+    return true;
+  } catch (e: unknown) {
+    logWarn("failed to persist ping invalidations", {}, errorStack(e));
     return false;
   }
 }
@@ -539,6 +588,11 @@ export const useAppStore = create<Store>((set, get) => {
         ? Object.fromEntries(Object.entries(s.testResults).filter(([id]) => ids.has(id)))
         : s.testResults;
       if (stale) persistTestResults(testResults);
+      const staleInvalidations = Object.keys(s.pingInvalidatedAt).some((id) => !ids.has(id));
+      const pingInvalidatedAt = staleInvalidations
+        ? Object.fromEntries(Object.entries(s.pingInvalidatedAt).filter(([id]) => ids.has(id)))
+        : s.pingInvalidatedAt;
+      if (staleInvalidations) persistPingInvalidations(pingInvalidatedAt);
       return {
         profiles: next.profiles,
         groups: next.groups,
@@ -550,6 +604,7 @@ export const useAppStore = create<Store>((set, get) => {
         activeId: next.activeId,
         activeTarget: next.activeTarget ?? null,
         proxyGroups: next.proxyGroups ?? [],
+        pingInvalidatedAt,
         version: next.version ?? __MODULE_VERSION__,
         stateRevision: snapshot.revision,
         testResults,
@@ -992,6 +1047,13 @@ export const useAppStore = create<Store>((set, get) => {
       const settings = mergeSettings(state.settings);
       const profileIds = new Set(state.profiles.map((p) => p.meta.id));
       const storedTestResults = readStoredTestResults();
+      const storedInvalidations = readStoredPingInvalidations();
+      const restoredInvalidations = Object.fromEntries(
+        Object.entries(storedInvalidations).filter(([id]) => profileIds.has(id)),
+      );
+      if (Object.keys(restoredInvalidations).length !== Object.keys(storedInvalidations).length) {
+        persistPingInvalidations(restoredInvalidations);
+      }
       let restoredEntries = Object.entries(storedTestResults).filter(([id]) => profileIds.has(id));
       if (restoredEntries.length > MAX_PERSISTED_TEST_RESULTS) {
         restoredEntries = restoredEntries
@@ -1023,6 +1085,9 @@ export const useAppStore = create<Store>((set, get) => {
         set({
           hydrated: true,
           testResults: Object.fromEntries(kept),
+          pingInvalidatedAt: Object.fromEntries(
+            Object.entries(storedInvalidations).filter(([id]) => currentIds.has(id)),
+          ),
         });
       } else {
         appliedRevision = snapshot.revision;
@@ -1040,6 +1105,7 @@ export const useAppStore = create<Store>((set, get) => {
           recentGroupIds: state.activeTarget?.kind === "proxyGroup" ? [state.activeTarget.id] : [],
           stateRevision: snapshot.revision,
           testResults: restoredTestResults,
+          pingInvalidatedAt: restoredInvalidations,
         });
         refreshCoreResolutions(state.profiles);
         get().refreshReadiness();
@@ -1400,6 +1466,7 @@ export const useAppStore = create<Store>((set, get) => {
       // Cleared means cleared on disk too: a reload while the batch runs must
       // not bring the old latency back. The terminal pass persists the rest.
       persistTestResults(get().testResults);
+      persistPingInvalidations(get().pingInvalidatedAt);
       // Terminal truth per target: a streamed result or the batch's final
       // record. A submitted id in neither is skipped, not tested.
       const outcomes = new Map<string, number>();
@@ -1408,16 +1475,24 @@ export const useAppStore = create<Store>((set, get) => {
         // TCP 0 means the transport produced no measurement, not a 0 ms probe:
         // count it as failed while the row keeps showing no result.
         outcomes.set(id, kind === "tcpPing" && value === 0 ? -1 : value);
-        set((s) => ({
-          testResults: withTest(
-            s,
-            id,
-            speed ? { speed: value } : { ping: kind === "tcpPing" ? value || null : value },
-          ),
-          ...(speed
-            ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
-            : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
-        }));
+        const acceptedPing = !speed && value > 0;
+        set((s) => {
+          const pingInvalidatedAt = { ...s.pingInvalidatedAt };
+          // A real latency supersedes the tombstone; a failed/no-result one does not.
+          if (acceptedPing) delete pingInvalidatedAt[id];
+          return {
+            testResults: withTest(
+              s,
+              id,
+              speed ? { speed: value } : { ping: kind === "tcpPing" ? value || null : value },
+            ),
+            pingInvalidatedAt,
+            ...(speed
+              ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
+              : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
+          };
+        });
+        if (acceptedPing) persistPingInvalidations(get().pingInvalidatedAt);
       };
       let runError: unknown = null;
       try {
