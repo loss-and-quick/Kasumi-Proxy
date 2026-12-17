@@ -48,7 +48,14 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorCode, errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
+import {
+  CommandFailure,
+  errorCode,
+  errorMessage,
+  isErrorSaveFailed,
+  isSuperseded,
+  ReportedError,
+} from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -67,6 +74,11 @@ export interface ProfileTest {
   speedMeasuredAt: number | null; // epoch ms when speed was measured
   pingRestored: boolean; // true when ping loaded from a previous session
   speedRestored: boolean; // true when speed loaded from a previous session
+  /** State revision the ping was measured at, when the run was scoped. An
+   *  optional field: documents written before it restore as unscoped. */
+  pingScopeRevision?: number | null;
+  /** State revision the speed result was measured at, when scoped. */
+  speedScopeRevision?: number | null;
 }
 
 const TEST_RESULTS_STORAGE_KEY = "kasumi-proxy.test-results.v2";
@@ -85,6 +97,8 @@ interface StoredProfileTest {
   speed: number | null;
   pingMeasuredAt: number | null;
   speedMeasuredAt: number | null;
+  pingScopeRevision?: number | null;
+  speedScopeRevision?: number | null;
 }
 
 interface StoredTestResults {
@@ -107,7 +121,10 @@ function isStoredProfileTest(value: unknown): value is StoredProfileTest {
   const speedOk = r.speed === null || isFiniteNumber(r.speed);
   const pingMeasuredAtOk = isMeasuredAt(r.pingMeasuredAt);
   const speedMeasuredAtOk = isMeasuredAt(r.speedMeasuredAt);
+  const pingScopeOk = r.pingScopeRevision == null || isFiniteNumber(r.pingScopeRevision);
+  const speedScopeOk = r.speedScopeRevision == null || isFiniteNumber(r.speedScopeRevision);
   if (!pingOk || !speedOk || !pingMeasuredAtOk || !speedMeasuredAtOk) return false;
+  if (!pingScopeOk || !speedScopeOk) return false;
   // A value and its timestamp must agree: measured value => timestamp, no value => no timestamp.
   if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
   if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
@@ -189,6 +206,8 @@ function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> 
       speed: value.speed,
       pingMeasuredAt: value.pingMeasuredAt,
       speedMeasuredAt: value.speedMeasuredAt,
+      pingScopeRevision: value.pingScopeRevision ?? null,
+      speedScopeRevision: value.speedScopeRevision ?? null,
     };
   }
   return out;
@@ -210,6 +229,44 @@ function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeas
   return Math.max(value.pingMeasuredAt ?? 0, value.speedMeasuredAt ?? 0);
 }
 
+/** Drop measurements attributed to a state revision older than `revision`.
+ *  A result that landed just before a same-id endpoint edit must not stay
+ *  attached to the edited profile; unscoped measurements (no attribution) are
+ *  left untouched. */
+function pruneScopedMeasurements(
+  results: Record<string, ProfileTest>,
+  revision: number,
+): { results: Record<string, ProfileTest>; changed: boolean } {
+  let changed = false;
+  const out: Record<string, ProfileTest> = { ...results };
+  for (const [id, value] of Object.entries(out)) {
+    let next = value;
+    if (value.pingScopeRevision != null && value.pingScopeRevision < revision) {
+      next = {
+        ...next,
+        ping: null,
+        pingMeasuredAt: null,
+        pingRestored: false,
+        pingScopeRevision: null,
+      };
+    }
+    if (value.speedScopeRevision != null && value.speedScopeRevision < revision) {
+      next = {
+        ...next,
+        speed: null,
+        speedMeasuredAt: null,
+        speedRestored: false,
+        speedScopeRevision: null,
+      };
+    }
+    if (next !== value) {
+      out[id] = next;
+      changed = true;
+    }
+  }
+  return { results: out, changed };
+}
+
 function storedToProfileTests(
   parsed: Record<string, StoredProfileTest>,
 ): Record<string, ProfileTest> {
@@ -222,6 +279,8 @@ function storedToProfileTests(
       speedMeasuredAt: value.speedMeasuredAt,
       pingRestored: value.pingMeasuredAt !== null,
       speedRestored: value.speedMeasuredAt !== null,
+      ...(value.pingScopeRevision != null ? { pingScopeRevision: value.pingScopeRevision } : {}),
+      ...(value.speedScopeRevision != null ? { speedScopeRevision: value.speedScopeRevision } : {}),
     };
   }
   return out;
@@ -278,6 +337,8 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
         speed: v.speed,
         pingMeasuredAt: v.pingMeasuredAt,
         speedMeasuredAt: v.speedMeasuredAt,
+        ...(v.pingScopeRevision != null ? { pingScopeRevision: v.pingScopeRevision } : {}),
+        ...(v.speedScopeRevision != null ? { speedScopeRevision: v.speedScopeRevision } : {}),
       };
     }
     const payload: StoredTestResults = { v: TEST_RESULTS_STORAGE_VERSION, results: out };
@@ -532,7 +593,9 @@ export const useAppStore = create<Store>((set, get) => {
   const withTest = (
     s: Pick<Store, "testResults">,
     id: string,
-    patch: Partial<Pick<ProfileTest, "ping" | "speed">>,
+    patch: Partial<
+      Pick<ProfileTest, "ping" | "speed" | "pingScopeRevision" | "speedScopeRevision">
+    >,
   ): Record<string, ProfileTest> => {
     const prev = s.testResults[id] ?? {
       ping: null,
@@ -541,16 +604,21 @@ export const useAppStore = create<Store>((set, get) => {
       speedMeasuredAt: null,
       pingRestored: false,
       speedRestored: false,
+      pingScopeRevision: null,
+      speedScopeRevision: null,
     };
     const now = Date.now();
     const nextEntry: ProfileTest = { ...prev, ...patch };
     if ("ping" in patch) {
       nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
       nextEntry.pingRestored = false;
+      nextEntry.pingScopeRevision = patch.ping === null ? null : (patch.pingScopeRevision ?? null);
     }
     if ("speed" in patch) {
       nextEntry.speedMeasuredAt = patch.speed === null ? null : now;
       nextEntry.speedRestored = false;
+      nextEntry.speedScopeRevision =
+        patch.speed === null ? null : (patch.speedScopeRevision ?? null);
     }
     const next = { ...s.testResults, [id]: nextEntry };
     persistTestResults(next);
@@ -591,10 +659,16 @@ export const useAppStore = create<Store>((set, get) => {
       // can't grow without bound (cheap no-op when nothing went stale).
       const ids = new Set(next.profiles.map((p) => p.meta.id));
       const stale = Object.keys(s.testResults).some((id) => !ids.has(id));
-      const testResults = stale
+      const baseResults = stale
         ? Object.fromEntries(Object.entries(s.testResults).filter(([id]) => ids.has(id)))
         : s.testResults;
-      if (stale) persistTestResults(testResults);
+      // Measurements attributed to an older state revision belong to a
+      // configuration that no longer exists (a same-id endpoint edit).
+      const { results: testResults, changed: scopedChanged } = pruneScopedMeasurements(
+        baseResults,
+        snapshot.revision,
+      );
+      if (stale || scopedChanged) persistTestResults(testResults);
       const staleInvalidations = Object.keys(s.pingInvalidatedAt).some((id) => !ids.has(id));
       const pingInvalidatedAt = staleInvalidations
         ? Object.fromEntries(Object.entries(s.pingInvalidatedAt).filter(([id]) => ids.has(id)))
@@ -1103,11 +1177,15 @@ export const useAppStore = create<Store>((set, get) => {
       }
       const restoredTestResults = Object.fromEntries(restoredEntries);
       const superseded = appliedRevision !== null && snapshot.revision < appliedRevision;
+      const prunedRestored = pruneScopedMeasurements(restoredTestResults, snapshot.revision);
       // Prune storage only for the snapshot actually applied: a superseded
       // hydrate's stale profile set must not delete diagnostics belonging to
       // profiles only the newer generation carries.
-      if (!superseded && restoredEntries.length !== Object.keys(storedTestResults).length) {
-        persistTestResults(restoredTestResults);
+      if (
+        !superseded &&
+        (restoredEntries.length !== Object.keys(storedTestResults).length || prunedRestored.changed)
+      ) {
+        persistTestResults(prunedRestored.results);
       }
       if (
         !superseded &&
@@ -1131,7 +1209,10 @@ export const useAppStore = create<Store>((set, get) => {
         }
         set({
           hydrated: true,
-          testResults: Object.fromEntries(kept),
+          testResults: pruneScopedMeasurements(
+            Object.fromEntries(kept),
+            appliedRevision ?? get().stateRevision,
+          ).results,
           pingInvalidatedAt: Object.fromEntries(
             Object.entries(storedInvalidations).filter(([id]) => currentIds.has(id)),
           ),
@@ -1151,7 +1232,7 @@ export const useAppStore = create<Store>((set, get) => {
           recentProfileIds: state.activeId ? [state.activeId] : [],
           recentGroupIds: state.activeTarget?.kind === "proxyGroup" ? [state.activeTarget.id] : [],
           stateRevision: snapshot.revision,
-          testResults: restoredTestResults,
+          testResults: prunedRestored.results,
           pingInvalidatedAt: restoredInvalidations,
         });
         refreshCoreResolutions(state.profiles);
@@ -1510,8 +1591,20 @@ export const useAppStore = create<Store>((set, get) => {
             const prev = testResults[id];
             if (prev) {
               testResults[id] = speed
-                ? { ...prev, speed: null, speedMeasuredAt: null, speedRestored: false }
-                : { ...prev, ping: null, pingMeasuredAt: null, pingRestored: false };
+                ? {
+                    ...prev,
+                    speed: null,
+                    speedMeasuredAt: null,
+                    speedRestored: false,
+                    speedScopeRevision: null,
+                  }
+                : {
+                    ...prev,
+                    ping: null,
+                    pingMeasuredAt: null,
+                    pingRestored: false,
+                    pingScopeRevision: null,
+                  };
             }
             // Even a never-tested target is invalidated: a cached status frame
             // must not create a ping for a run that skipped it.
@@ -1531,13 +1624,28 @@ export const useAppStore = create<Store>((set, get) => {
       const outcomes = new Map<string, number>();
       const apply = (id: string, value: number) => {
         if (!unique.includes(id)) return;
+        // The result belongs to the snapshot the run was admitted for. A
+        // same-id edit that landed meanwhile makes it unattributable: refuse
+        // before touching results, outcomes or the watermark.
+        if (scope && get().stateRevision !== scope.expectedRevision) {
+          throw new CommandFailure(
+            "revisionConflict",
+            `state changed while testing (expected revision ${scope.expectedRevision}, found ${get().stateRevision})`,
+          );
+        }
         // A legacy bridge has no admission callback: its first result (or a
         // successful terminal) is the admission proof.
         admit();
         outcomes.set(id, value);
         ownedPending.delete(id);
         set((s) => ({
-          testResults: withTest(s, id, speed ? { speed: value } : { ping: value }),
+          testResults: withTest(
+            s,
+            id,
+            speed
+              ? { speed: value, speedScopeRevision: scope?.expectedRevision ?? null }
+              : { ping: value, pingScopeRevision: scope?.expectedRevision ?? null },
+          ),
           ...(speed
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),

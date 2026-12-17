@@ -1840,7 +1840,7 @@ describe("mockBridge batch scope parity", () => {
     ).rejects.toMatchObject({ code: "revisionConflict" });
   });
 
-  it("accepts an in-flight result but rejects the next queued stale probe", async () => {
+  it("a mid-batch same-id edit conflicts the in-flight probe without a result", async () => {
     const { state } = await mockBridge.readState();
     const member = state.profiles[0];
     await mockBridge.mutate({
@@ -1849,18 +1849,21 @@ describe("mockBridge batch scope parity", () => {
     });
     const current = (await mockBridge.readState()).revision;
     const scope = { groupId: "pg-mid", expectedRevision: current };
+    const streamed: number[] = [];
 
-    const run = mockBridge.pingAll([member.meta.id], undefined, scope);
+    const run = mockBridge.pingAll([member.meta.id], (_id, value) => streamed.push(value), scope);
     // Let the pre-probe check pass; the simulated probe is still in flight.
     await new Promise((r) => setTimeout(r, 100));
-    await mockBridge.mutate({ kind: "ensureGroup", id: "g-race", name: "Race", subId: null });
+    const edited = {
+      ...member,
+      meta: { ...member.meta, remarks: `${member.meta.remarks} edited` },
+    } as Profile;
+    await mockBridge.mutate({ kind: "upsertProfile", profile: edited });
 
-    // The started probe returns its result, as production does.
-    await expect(run).resolves.toMatchObject({ [member.meta.id]: expect.any(Number) });
-    // A probe queued after the mutation is refused at entry.
-    await expect(mockBridge.pingAll([member.meta.id], undefined, scope)).rejects.toMatchObject({
-      code: "revisionConflict",
-    });
+    // The result was measured against the old configuration: refused, and the
+    // callback never receives it.
+    await expect(run).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(streamed).toEqual([]);
   });
 
   it("calls onAdmitted after the entry check and before probes for all three", async () => {
