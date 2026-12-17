@@ -751,3 +751,45 @@ describe("dispatch-bridge diagnostic scope", () => {
     await expect(bridge.diagnosticScope("pg1", 7)).rejects.toBe(conflict);
   });
 });
+
+describe("dispatch-bridge scoped probes", () => {
+  const readState = (): Response_Serialize =>
+    ({
+      kind: "state",
+      value: { revision: 3, state: stateWith([endpointProfile("a")]) },
+    }) as unknown as Response_Serialize;
+
+  it("carries the named scope into every probe of the batch", async () => {
+    const scopes: unknown[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") return readState();
+      if (cmd.cmd === "ping") {
+        scopes.push(cmd.scope);
+        return { kind: "ping", value: 10 } as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 });
+
+    expect(scopes).toEqual([{ groupId: "pg1", expectedRevision: 3 }]);
+  });
+
+  it("classifies a transport error as failed, not as a 0 ms result", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") return readState();
+      if (cmd.cmd === "ping") throw new Error("socket closed");
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const streamed: Record<string, number> = {};
+
+    const out = await bridge.pingAll(["a"], (id, value) => {
+      streamed[id] = value;
+    });
+
+    expect(out.a).toBe(-2);
+    expect(streamed.a).toBe(-2);
+  });
+});

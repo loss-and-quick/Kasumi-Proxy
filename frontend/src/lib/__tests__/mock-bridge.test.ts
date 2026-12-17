@@ -1782,3 +1782,12 @@ describe("mockBridge proxy groups", () => {
     }
   });
 });
+
+describe("mockBridge diagnostic scope", () => {
+  it("refuses a caller that resolved at another revision", async () => {
+    const { revision } = await mockBridge.readState();
+    await expect(mockBridge.diagnosticScope("pg1", revision - 1)).rejects.toMatchObject({
+      code: "revisionConflict",
+    });
+  });
+});

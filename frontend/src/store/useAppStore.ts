@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import type {
   AppState_Serialize,
+  DiagnosticScopeInput,
   Profile,
   Route,
   Route_Serialize,
@@ -299,6 +300,9 @@ interface Store extends AppState {
   updatingSubs: Set<string>; // subscription ids being fetched
   speedTesting: Set<string>; // profile ids currently being speed-tested
   testResults: Record<string, ProfileTest>; // last ping/speed per profile id
+  /** The named snapshot (proxy group + revision) of the last scoped run, so
+   *  its results stay attributable after the state moves on. */
+  testScope: { groupId: string; revision: number } | null;
   // Which core each profile runs on, resolved by the backend (`resolveCores`) and
   // keyed by profile id. Refreshed whenever profiles/settings change; the UI reads
   // it instead of re-implementing the resolution matrix.
@@ -346,8 +350,9 @@ interface Store extends AppState {
   testProfile: (id: string, kind: TestKind) => Promise<void>;
   testAll: (kind: TestKind, groupId?: string) => Promise<void>;
   /** The same diagnostics over an explicit set of profiles (proxy-group
-   *  members, a bulk selection): ids are deduplicated. */
-  testProfiles: (ids: string[], kind: TestKind) => Promise<void>;
+   *  members, a bulk selection): ids are deduplicated. A `scope` makes every
+   *  probe revalidate that named snapshot in the backend before it runs. */
+  testProfiles: (ids: string[], kind: TestKind, scope?: DiagnosticScopeInput) => Promise<void>;
   // Re-check the running connection now and refresh the active profile's ping.
   probeActive: () => Promise<void>;
   removeUnreachable: (groupId?: string) => Promise<void>;
@@ -922,6 +927,7 @@ export const useAppStore = create<Store>((set, get) => {
     updatingSubs: new Set<string>(),
     speedTesting: new Set<string>(),
     testResults: {},
+    testScope: null,
     coreResolutions: {},
     catchAllRules: {},
     redundantCatchAll: {},
@@ -1349,12 +1355,15 @@ export const useAppStore = create<Store>((set, get) => {
     // port — see ws-bridge realPingAll); each result streams back via the
     // callback the moment it resolves, so we update that one profile and clear
     // its spinner progressively instead of waiting for the whole run.
-    async testProfiles(ids, kind) {
+    async testProfiles(ids, kind, scope) {
       const speed = kind === "speed";
       if ((speed ? get().speedTesting : get().pinging).size) return;
       const unique = [...new Set(ids)];
       if (!unique.length) return;
       get().notify(translateCurrent(speed ? "store.speed.started" : "store.ping.started"));
+      set({
+        testScope: scope ? { groupId: scope.groupId, revision: scope.expectedRevision } : null,
+      });
       // This run's pending set is exactly what it submitted. Clear the metric
       // it is about to measure first: a target the transport never reports
       // must end with no result, never with the previous run's value shown as
@@ -1378,7 +1387,9 @@ export const useAppStore = create<Store>((set, get) => {
       const outcomes = new Map<string, number>();
       const apply = (id: string, value: number) => {
         if (!unique.includes(id)) return;
-        outcomes.set(id, value);
+        // TCP 0 means the transport produced no measurement, not a 0 ms probe:
+        // count it as failed while the row keeps showing no result.
+        outcomes.set(id, kind === "tcpPing" && value === 0 ? -1 : value);
         set((s) => ({
           testResults: withTest(
             s,
@@ -1393,16 +1404,20 @@ export const useAppStore = create<Store>((set, get) => {
       try {
         const out =
           kind === "tcpPing"
-            ? await bridge.pingAll(unique, apply)
+            ? await bridge.pingAll(unique, apply, scope)
             : kind === "realPing"
-              ? await bridge.realPingAll(unique, apply)
-              : await bridge.speedTestAll(unique, apply);
+              ? await bridge.realPingAll(unique, apply, scope)
+              : await bridge.speedTestAll(unique, apply, scope);
         // Some transports only fill the final record; count those targets too.
         for (const [id, value] of Object.entries(out)) {
           if (!outcomes.has(id)) apply(id, value);
         }
       } finally {
         set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
+        // The run is terminal: persist cleared/skipped metrics now so a reload
+        // cannot restore a latency this run no longer stands behind. Earlier
+        // results survived in storage until this point on purpose.
+        persistTestResults(get().testResults);
       }
       const tested = outcomes.size;
       const failed = [...outcomes.values()].filter((value) => value < 0).length;

@@ -22,7 +22,6 @@ import type {
   Tls,
   Transport,
 } from "../generated/bindings";
-import { CommandFailure } from "../store/errors";
 import type {
   AppState,
   Bridge,
@@ -43,6 +42,7 @@ import type {
 } from "./bridge";
 import * as wasm from "./kasumi-wasm";
 import { emptyProfile, type ProfileOf } from "./profile-utils";
+import { assertStableRevision } from "./revision-guard";
 import { seedAppState } from "./seed";
 import { uid } from "./utils";
 
@@ -510,15 +510,15 @@ export const mockBridge: Bridge = {
   },
 
   async diagnosticScope(groupId: string, expectedRevision: number) {
-    if (expectedRevision !== revision) {
-      throw new CommandFailure(
-        "revisionConflict",
-        `state changed concurrently (expected revision ${expectedRevision}, found ${revision})`,
-      );
-    }
+    const before = revision;
+    assertStableRevision(expectedRevision, before, before);
     const s = snapshot();
-    const resolved = await wasm.resolveProxyGroupMembers(s, groupId).catch(() => null);
-    if (!resolved) throw new Error(`proxy group not found: ${groupId}`);
+    // Resolver errors keep their own message: a missing group is not renamed
+    // into a generic one here.
+    const resolved = await wasm.resolveProxyGroupMembers(s, groupId);
+    // A commit may land while the resolver awaits: the reply must describe one
+    // revision, not a read of two moments.
+    assertStableRevision(expectedRevision, before, revision);
     const memberProfileIds: string[] = [];
     let unavailableMembers = 0;
     for (const member of resolved.members) {
@@ -530,7 +530,7 @@ export const mockBridge: Bridge = {
         memberProfileIds.push(member.profileId);
       }
     }
-    return { groupId, revision, memberProfileIds, unavailableMembers };
+    return { groupId, revision: before, memberProfileIds, unavailableMembers };
   },
 
   async pingAll(

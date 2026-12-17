@@ -3768,6 +3768,44 @@ describe("useAppStore", () => {
       expect(reloaded?.speedMeasuredAt).toEqual(afterSpeed?.speedMeasuredAt);
     });
 
+    it("a skipped batch target is persisted cleared, so reload cannot restore its latency", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const measuredAt = 1_700_000_000_000;
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: { ping: 123, speed: null, pingMeasuredAt: measuredAt, speedMeasuredAt: null },
+          },
+        }),
+      );
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: {
+          p1: {
+            ping: 123,
+            speed: null,
+            pingMeasuredAt: measuredAt,
+            speedMeasuredAt: null,
+            pingRestored: true,
+            speedRestored: false,
+          },
+        },
+        toasts: [],
+      });
+      // The transport returns nothing for the submitted target.
+      bridge.pingAll = vi.fn(async () => ({}));
+
+      await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.p1?.ping ?? null).not.toBe(123);
+    });
+
     it("migrates v1 stored results to v2 and keeps restored age", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       const measuredAt = 1_700_000_000_000;
@@ -4405,5 +4443,52 @@ describe("proxy groups", () => {
     expect(summary).toContain("1 tested");
     expect(summary).toContain("1 failed");
     expect(summary).toContain("0 skipped");
+  });
+
+  it("counts a TCP 0 as failed/no-result, not as a tested latency", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {},
+      toasts: [],
+    });
+    bridge.pingAll = vi.fn(async (ids: string[], apply?: (id: string, value: number) => void) => {
+      apply?.(ids[0], 0);
+      return { [ids[0]]: 0 };
+    });
+
+    await useAppStore.getState().testProfiles(["p1"], "tcpPing");
+
+    expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+    const summary = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(summary).toContain("1 tested");
+    expect(summary).toContain("1 failed");
+    expect(summary).toContain("0 skipped");
+  });
+
+  it("remembers the scope of a scoped run and forwards it to every probe", async () => {
+    const p1 = makeVless({ meta: { id: "p1" } });
+    useAppStore.setState({
+      profiles: [p1],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      toasts: [],
+    });
+    let seenScope: unknown;
+    const realPingAll = vi.fn(async (_ids: string[], _apply?: unknown, scope?: unknown) => {
+      seenScope = scope;
+      return {};
+    });
+    bridge.realPingAll = realPingAll;
+
+    await useAppStore.getState().testProfiles(["p1"], "realPing", {
+      groupId: "pg1",
+      expectedRevision: 4,
+    });
+
+    expect(seenScope).toEqual({ groupId: "pg1", expectedRevision: 4 });
+    expect(useAppStore.getState().testScope).toEqual({ groupId: "pg1", revision: 4 });
   });
 });

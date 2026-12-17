@@ -108,7 +108,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
         await dispatch({ cmd: "diagnosticScope", groupId, expectedRevision }),
       );
     },
-    async pingAll(ids, onResult) {
+    async pingAll(ids, onResult, scope) {
       // TCP-ping needs each profile's address/port, so read fresh state rather than
       // trusting a possibly-stale cache — a stale cache would filter out the
       // requested ids and make the batch finish instantly without testing anything.
@@ -128,9 +128,11 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
             // We already read fresh state above and filtered to profiles with a
             // valid address/port, so dispatch the ping command directly instead of
             // going through this.ping() (which would re-read state per profile).
-            ms = asPing(await dispatch({ cmd: "ping", profileId: p.meta.id }));
+            ms = asPing(await dispatch({ cmd: "ping", profileId: p.meta.id, scope }));
           } catch {
-            /* failure → 0 */
+            // A transport failure is a failed probe, not a 0 ms result: keep it
+            // negative so the store's accounting counts it as failed.
+            ms = -2;
           }
           out[p.meta.id] = ms;
           onResult?.(p.meta.id, ms);
@@ -140,13 +142,13 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return out;
     },
 
-    async realPing(profileId) {
+    async realPing(profileId: string) {
       return asPing(await dispatch({ cmd: "realPing", profileId }));
     },
     async probeConnection() {
       return asProbe(await dispatch({ cmd: "probeConnection" }));
     },
-    async realPingAll(ids, onResult) {
+    async realPingAll(ids, onResult, scope) {
       const out: Record<string, number> = {};
       // Fire one per profile id straight at the daemon (it loads the profile from
       // disk and bounds how many probe cores run at once); each resolves
@@ -158,7 +160,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
         [...new Set(ids)].map(async (id) => {
           let ms: number;
           try {
-            ms = await this.realPing(id);
+            ms = asPing(await dispatch({ cmd: "realPing", profileId: id, scope }));
           } catch {
             ms = -2;
           }
@@ -169,10 +171,10 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       return out;
     },
 
-    async speedTest(profileId) {
+    async speedTest(profileId: string) {
       return asSpeed(await dispatch({ cmd: "speedTest", profileId }));
     },
-    async speedTestAll(ids, onResult) {
+    async speedTestAll(ids, onResult, scope) {
       const out: Record<string, number> = {};
       // Same as realPingAll: drive the batch off the ids the caller passed, not the
       // cached state — the daemon resolves each profile by id, so a stale cache
@@ -181,7 +183,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
         [...new Set(ids)].map(async (id) => {
           let bps: number;
           try {
-            bps = await this.speedTest(id);
+            bps = asSpeed(await dispatch({ cmd: "speedTest", profileId: id, scope }));
           } catch {
             bps = -2;
           }

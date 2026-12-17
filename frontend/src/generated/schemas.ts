@@ -1646,6 +1646,13 @@ export const IdentityInput_SerializeSchema = z.object({
 export type IdentityInput_Serialize = z.infer<typeof IdentityInput_SerializeSchema>;
 
 
+export const DiagnosticScopeInputSchema = z.object({
+	groupId: z.string(),
+	expectedRevision: z.number(),
+});
+export type DiagnosticScopeInput = z.infer<typeof DiagnosticScopeInputSchema>;
+
+
 export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("analyzeRuleBlocks"),
 	blocks: z.array(RuleBlock_SerializeSchema),
@@ -1736,6 +1743,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("ping"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
@@ -1751,6 +1759,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("realPing"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("reloadAppFilter"),
 }), z.object({
@@ -1781,6 +1790,7 @@ export const Command_SerializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("speedTest"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable(),
 }), z.object({
 	cmd: z.literal("start"),
 	profileId: z.string().nullable(),
@@ -2096,6 +2106,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("ping"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("probeConnection"),
 }), z.object({
@@ -2111,6 +2122,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("realPing"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("reloadAppFilter"),
 }), z.object({
@@ -2141,6 +2153,7 @@ export const Command_DeserializeSchema = z.union([z.object({
 }), z.object({
 	cmd: z.literal("speedTest"),
 	profileId: z.string(),
+	scope: DiagnosticScopeInputSchema.nullable().optional(),
 }), z.object({
 	cmd: z.literal("start"),
 	profileId: z.string().nullable().optional(),

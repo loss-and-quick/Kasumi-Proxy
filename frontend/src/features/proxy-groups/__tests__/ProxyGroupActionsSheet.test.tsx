@@ -22,6 +22,7 @@ type MockState = {
   activeId: null;
   version: number;
   setActiveTarget: () => void;
+  notify: () => void;
   testProfiles: () => Promise<void>;
 };
 
@@ -42,6 +43,7 @@ vi.mock("../../../store/useAppStore", () => {
     activeId: null,
     version: 1,
     setActiveTarget: () => {},
+    notify: () => {},
     testProfiles: async () => {},
   };
   const useAppStore = (selector: (s: MockState) => unknown) => selector(state);

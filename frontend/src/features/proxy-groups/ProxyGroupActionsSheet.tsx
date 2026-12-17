@@ -41,11 +41,9 @@ export function ProxyGroupActionsSheet({
   const { resolved, error, loading } = useResolvedProxyGroupMembers(snapshot, group.id);
   const [pingOpen, setPingOpen] = useState(false);
   const [scopeBusy, setScopeBusy] = useState(false);
-  // A conflict belongs to the revision it was seen at: once the state moves on,
-  // the next attempt validates against the new one instead of staying blocked.
-  const [scopeError, setScopeError] = useState<{ revision: number; message: string } | null>(null);
-  const scopeErrorText =
-    scopeError && scopeError.revision === stateRevision ? scopeError.message : null;
+  // Kept across a revision advance: a stale failure is the truth about the
+  // attempt, not something the next revision may hide.
+  const [scopeError, setScopeError] = useState<string | null>(null);
 
   const providerOwned = group.origin.kind === "subscription";
   const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === group.id;
@@ -73,7 +71,7 @@ export function ProxyGroupActionsSheet({
   // The same reason blocks the ping action and every action of the nested
   // sheet: after a revision advance the member ids above are no longer current.
   const pingBlockedReason = pingStatus === "ready" ? undefined : pingSub;
-  const blockedReason = scopeErrorText ?? pingBlockedReason;
+  const blockedReason = scopeError ?? pingBlockedReason;
   const canPing = blockedReason == null && !busy && !scopeBusy;
 
   // The backend freezes the allowed member list at the revision the UI
@@ -85,28 +83,35 @@ export function ProxyGroupActionsSheet({
     try {
       const scope = await bridge.diagnosticScope(group.id, stateRevision);
       if (scope.memberProfileIds.length === 0) {
-        setScopeError({
-          revision: stateRevision,
-          message: t("proxyGroups.ping.noMembers"),
-        });
+        setScopeError(
+          scope.unavailableMembers
+            ? `${t("proxyGroups.ping.noMembers")} · ${t("proxyGroups.ping.skipped", {
+                count: scope.unavailableMembers,
+              })}`
+            : t("proxyGroups.ping.noMembers"),
+        );
         setScopeBusy(false);
         return;
+      }
+      if (scope.unavailableMembers) {
+        notify(t("proxyGroups.ping.skipped", { count: scope.unavailableMembers }));
       }
       setScopeBusy(false);
       setPingOpen(false);
       onClose();
       // The sheets are gone by now: a rejected run must still reach the user.
-      void testProfiles(scope.memberProfileIds, kind).catch((e: unknown) => {
+      void testProfiles(scope.memberProfileIds, kind, {
+        groupId: scope.groupId,
+        expectedRevision: scope.revision,
+      }).catch((e: unknown) => {
         notify(t("store.ping.testFailed", { error: errorMessage(e) }));
       });
     } catch (e) {
-      setScopeError({
-        revision: stateRevision,
-        message:
-          errorCode(e) === "revisionConflict"
-            ? t("proxyGroups.ping.revisionConflict")
-            : t("proxyGroups.ping.scopeFailed", { error: errorMessage(e) }),
-      });
+      setScopeError(
+        errorCode(e) === "revisionConflict"
+          ? t("proxyGroups.ping.revisionConflict")
+          : t("proxyGroups.ping.scopeFailed", { error: errorMessage(e) }),
+      );
       setScopeBusy(false);
     }
   };
@@ -134,7 +139,7 @@ export function ProxyGroupActionsSheet({
       key: "ping",
       icon: "speed",
       label: t("proxyGroups.ping.action"),
-      sub: scopeErrorText ?? pingSub,
+      sub: scopeError ?? pingSub,
       disabled: !canPing,
       onClick: () => setPingOpen(true),
     },
