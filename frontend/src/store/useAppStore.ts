@@ -233,15 +233,29 @@ function latestMeasuredAt(value: Pick<ProfileTest, "pingMeasuredAt" | "speedMeas
  *  A result that landed just before a same-id endpoint edit must not stay
  *  attached to the edited profile; unscoped measurements (no attribution) are
  *  left untouched. */
+interface ScopedMetricRemoval {
+  id: string;
+  metric: "ping" | "speed";
+  /** The stale local entry the removal is based on. */
+  local: ProfileTest;
+}
+
+/** Drop measurements attributed to a state revision older than `revision`.
+ *  A result that landed just before a same-id endpoint edit must not stay
+ *  attached to the edited profile; unscoped measurements (no attribution) are
+ *  left untouched. The returned removals let persistence delete only what this
+ *  instance actually owned. */
 function pruneScopedMeasurements(
   results: Record<string, ProfileTest>,
   revision: number,
-): { results: Record<string, ProfileTest>; changed: boolean } {
+): { results: Record<string, ProfileTest>; changed: boolean; removals: ScopedMetricRemoval[] } {
   let changed = false;
+  const removals: ScopedMetricRemoval[] = [];
   const out: Record<string, ProfileTest> = { ...results };
   for (const [id, value] of Object.entries(out)) {
     let next = value;
     if (value.pingScopeRevision != null && value.pingScopeRevision < revision) {
+      removals.push({ id, metric: "ping", local: value });
       next = {
         ...next,
         ping: null,
@@ -251,6 +265,7 @@ function pruneScopedMeasurements(
       };
     }
     if (value.speedScopeRevision != null && value.speedScopeRevision < revision) {
+      removals.push({ id, metric: "speed", local: value });
       next = {
         ...next,
         speed: null,
@@ -264,7 +279,7 @@ function pruneScopedMeasurements(
       changed = true;
     }
   }
-  return { results: out, changed };
+  return { results: out, changed, removals };
 }
 
 function storedToProfileTests(
@@ -346,6 +361,80 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
     return true;
   } catch (e: unknown) {
     logWarn("failed to persist test results", {}, errorStack(e));
+    return false;
+  }
+}
+
+/** Whether a stored metric is the one a local entry describes (value, timestamp
+ *  and scope attribution all agree). A mismatch means another instance wrote a
+ *  newer measurement that this one must not delete. */
+function storedMetricMatches(
+  stored: StoredProfileTest,
+  local: ProfileTest,
+  metric: "ping" | "speed",
+): boolean {
+  return metric === "ping"
+    ? stored.ping === local.ping &&
+        stored.pingMeasuredAt === (local.pingMeasuredAt ?? null) &&
+        (stored.pingScopeRevision ?? null) === (local.pingScopeRevision ?? null)
+    : stored.speed === local.speed &&
+        stored.speedMeasuredAt === (local.speedMeasuredAt ?? null) &&
+        (stored.speedScopeRevision ?? null) === (local.speedScopeRevision ?? null);
+}
+
+/**
+ * Ownership-preserving persistence for pruned results: re-read the stored map
+ * and apply only the removals this instance owns. A newer external measurement
+ * (another app instance committed at a higher revision) or another profile's
+ * entry is left exactly as stored. Unlike `persistTestResults`, this never
+ * rewrites the whole map from local memory.
+ */
+function persistTestResultsPrune(args: {
+  dropIds?: Map<string, ProfileTest>;
+  metricRemovals?: ScopedMetricRemoval[];
+}): boolean {
+  const storage = availableLocalStorage();
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(TEST_RESULTS_STORAGE_KEY);
+    if (raw === null) return true;
+    const parsed = parseStoredTestResults(raw);
+    if (parsed === null) return false;
+    let changed = false;
+    for (const [id, local] of args.dropIds ?? []) {
+      const stored = parsed[id];
+      if (!stored) continue;
+      if (
+        storedMetricMatches(stored, local, "ping") &&
+        storedMetricMatches(stored, local, "speed")
+      ) {
+        delete parsed[id];
+        changed = true;
+      }
+    }
+    for (const removal of args.metricRemovals ?? []) {
+      const stored = parsed[removal.id];
+      if (!stored || !storedMetricMatches(stored, removal.local, removal.metric)) continue;
+      if (removal.metric === "ping") {
+        stored.ping = null;
+        stored.pingMeasuredAt = null;
+        stored.pingScopeRevision = null;
+      } else {
+        stored.speed = null;
+        stored.speedMeasuredAt = null;
+        stored.speedScopeRevision = null;
+      }
+      changed = true;
+    }
+    if (changed) {
+      storage.setItem(
+        TEST_RESULTS_STORAGE_KEY,
+        JSON.stringify({ v: TEST_RESULTS_STORAGE_VERSION, results: parsed }),
+      );
+    }
+    return true;
+  } catch (e: unknown) {
+    logWarn("failed to prune test results", {}, errorStack(e));
     return false;
   }
 }
@@ -664,11 +753,17 @@ export const useAppStore = create<Store>((set, get) => {
         : s.testResults;
       // Measurements attributed to an older state revision belong to a
       // configuration that no longer exists (a same-id endpoint edit).
-      const { results: testResults, changed: scopedChanged } = pruneScopedMeasurements(
-        baseResults,
-        snapshot.revision,
-      );
-      if (stale || scopedChanged) persistTestResults(testResults);
+      const {
+        results: testResults,
+        changed: scopedChanged,
+        removals,
+      } = pruneScopedMeasurements(baseResults, snapshot.revision);
+      const removedIds = stale
+        ? new Map(Object.entries(s.testResults).filter(([id]) => !ids.has(id)))
+        : undefined;
+      if (stale || scopedChanged) {
+        persistTestResultsPrune({ dropIds: removedIds, metricRemovals: removals });
+      }
       const staleInvalidations = Object.keys(s.pingInvalidatedAt).some((id) => !ids.has(id));
       const pingInvalidatedAt = staleInvalidations
         ? Object.fromEntries(Object.entries(s.pingInvalidatedAt).filter(([id]) => ids.has(id)))
@@ -1181,11 +1276,14 @@ export const useAppStore = create<Store>((set, get) => {
       // Prune storage only for the snapshot actually applied: a superseded
       // hydrate's stale profile set must not delete diagnostics belonging to
       // profiles only the newer generation carries.
-      if (
-        !superseded &&
-        (restoredEntries.length !== Object.keys(storedTestResults).length || prunedRestored.changed)
-      ) {
-        persistTestResults(prunedRestored.results);
+      if (!superseded) {
+        const keptIds = new Set(restoredEntries.map(([id]) => id));
+        const dropIds = new Map(
+          Object.entries(storedTestResults).filter(([id]) => !keptIds.has(id)),
+        );
+        if (dropIds.size || prunedRestored.removals.length) {
+          persistTestResultsPrune({ dropIds, metricRemovals: prunedRestored.removals });
+        }
       }
       if (
         !superseded &&

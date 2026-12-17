@@ -1035,6 +1035,62 @@ mod tests {
         }
     }
 
+    /// Entry-point regression: the TCP probe pauses after its preflight, a
+    /// same-ID edit commits, and the finished probe refuses its own result.
+    #[tokio::test]
+    async fn a_post_probe_revision_change_refuses_the_tcp_result() {
+        let (p, _d) = TestPlatform::new();
+        let prof = vless_at(443);
+        let id = prof.meta().id.clone();
+        let mut state = default_app_state();
+        state.profiles = vec![prof.clone()];
+        state.proxy_groups = vec![group_naming(&prof)];
+        let lock = crate::state::StateWriteLock::new();
+        {
+            let write = lock.lock().await;
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+        let revision = crate::state::try_read_state_snapshot(&p)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let scope = crate::commands::DiagnosticScopeInput {
+            group_id: "pg1".into(),
+            expected_revision: revision,
+        };
+
+        p.block_tcp_ping();
+        let run = run_ping_scoped(&p, &lock, &id, Some(&scope));
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = p.tcp_ping_entered() => {}
+                r = &mut run => panic!("finished before the probe: {r:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        // The probe is measuring the old configuration; edit the same profile.
+        {
+            let write = lock.lock().await;
+            state.profiles[0].meta_mut().remarks = "edited".into();
+            crate::state::write_app_state(&p, &state, &write)
+                .await
+                .unwrap();
+        }
+        p.release_tcp_ping();
+
+        let err = run.await.unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::commands::CommandErrorCode::RevisionConflict,
+            "{err}"
+        );
+    }
+
     /// A probe queued behind other probes starts only after it holds a permit,
     /// and the closure it runs is where the snapshot is reloaded and checked.
     #[tokio::test]
