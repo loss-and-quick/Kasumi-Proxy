@@ -35,6 +35,43 @@ function Scrim({ onClose, leaving }: { onClose: () => void; leaving?: boolean })
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/// Whether an element is actually rendered and focusable (attribute
+/// selectors alone match display:none inputs, e.g. a hidden file picker).
+function isVisible(el: HTMLElement): boolean {
+  if (typeof el.checkVisibility === "function") return el.checkVisibility();
+  return el.offsetParent !== null;
+}
+
+// Confirmation dialogs render at the app root, above every sheet, and own
+// keyboard focus while open: sheets suspend their Tab traps meanwhile.
+let openDialogs = 0;
+
+/** Contain Tab within `root` (a modal surface): wrap at both edges, pull
+ *  focus back when it escaped, and treat the root itself as the backward
+ *  wrap point (a click on the title focuses the root). */
+function trapTabWithin(root: HTMLElement | null, e: React.KeyboardEvent) {
+  if (e.key !== "Tab" || !root) return;
+  const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (n) => !n.closest("[inert]") && isVisible(n),
+  );
+  if (nodes.length === 0) {
+    e.preventDefault();
+    return;
+  }
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  if (!root.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  } else if (e.shiftKey && (document.activeElement === first || document.activeElement === root)) {
+    e.preventDefault();
+    last.focus();
+  }
+}
+
 /** The sheet a component renders inside, for {@link BesideSheet}. */
 const SheetHost = createContext<RefObject<HTMLDivElement | null> | null>(null);
 
@@ -113,41 +150,44 @@ export const Sheet = ({
   // before on close: a dialog that leaves focus behind is unreachable by
   // keyboard. Restoration is tied to `open` only, so a child sheet stacking
   // above and closing again does not steal focus back.
+  // Captured at render (before commit): a descendant's autoFocus, e.g. the
+  // picker's search field, focuses during commit and a passive effect would
+  // only see that input instead of the trigger.
+  const openerRef = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
+  if (open !== wasOpen.current) {
+    wasOpen.current = open;
+    // `document` is absent in server rendering (the frontend tests).
+    openerRef.current =
+      open && typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
   useEffect(() => {
     if (!open) return;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    return () => opener?.focus({ preventScroll: true });
+    return () => {
+      const opener = openerRef.current;
+      if (!opener?.isConnected) return;
+      // A stacked parent is still `inert` at this instant (its stack entry
+      // releases on a later re-render), and focus into an inert subtree is
+      // dropped. Restore after that flush instead, and skip an opener that
+      // was removed meanwhile or is still covered.
+      setTimeout(() => {
+        if (opener.isConnected && !opener.closest("[inert]")) {
+          opener.focus({ preventScroll: true });
+        }
+      }, 0);
+    };
   }, [open]);
-  useEffect(() => {
+  // Focus the dialog itself (it announces its accessible name) before paint,
+  // rather than its first control (usually Close).
+  useLayoutEffect(() => {
     if (!open || !isTop) return;
     const root = sheetRef.current;
     if (root && !root.contains(document.activeElement)) {
-      (root.querySelector<HTMLElement>(FOCUSABLE) ?? root).focus({ preventScroll: true });
+      root.focus({ preventScroll: true });
     }
   }, [open, isTop]);
-
-  // Contain Tab within the top sheet while it is open.
-  const trapTab = (e: React.KeyboardEvent) => {
-    if (!isTop || e.key !== "Tab") return;
-    const root = sheetRef.current;
-    if (!root) return;
-    const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-      (n) => !n.closest("[inert]"),
-    );
-    if (nodes.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = nodes[0];
-    const last = nodes[nodes.length - 1];
-    if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    } else if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    }
-  };
 
   // Escape slides the sheet out like every other close path, but only for the top sheet.
   useEscapeToClose(open && isTop, requestClose);
@@ -169,7 +209,10 @@ export const Sheet = ({
         ref={sheetRef}
         className={`sheet${full ? " full" : ""}${closing ? " leaving" : ""}${!isTop ? " stacked-behind" : ""}`}
         onTransitionEnd={onTransitionEnd}
-        onKeyDown={trapTab}
+        onKeyDown={(e) => {
+          // A confirmation dialog above owns focus while it is open.
+          if (isTop && openDialogs === 0) trapTabWithin(sheetRef.current, e);
+        }}
         role="dialog"
         aria-modal={isTop ? true : undefined}
         aria-labelledby={title !== undefined ? titleId : undefined}
@@ -243,6 +286,26 @@ export const Dialog = ({
   // Escape cancels the dialog (same as the scrim / cancel action).
   useEscapeToClose(open, onClose);
 
+  // Modal ownership over any sheet below: focus enters the dialog, Tab is
+  // contained, and focus returns to whatever held it when it closes.
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogTitleId = useId();
+  useEffect(() => {
+    if (!open) return;
+    openDialogs += 1;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const root = dialogRef.current;
+    (root?.querySelector<HTMLElement>(FOCUSABLE) ?? root)?.focus({ preventScroll: true });
+    return () => {
+      openDialogs -= 1;
+      setTimeout(() => {
+        if (opener?.isConnected && !opener.closest("[inert]")) {
+          opener.focus({ preventScroll: true });
+        }
+      }, 0);
+    };
+  }, [open]);
+
   useEffect(() => {
     if (open) {
       setRender(true);
@@ -263,7 +326,16 @@ export const Dialog = ({
   return (
     <>
       <Scrim onClose={onClose} leaving={closing} />
-      <div className={`dialog${closing ? " leaving" : ""}`} onAnimationEnd={onAnimationEnd}>
+      <div
+        ref={dialogRef}
+        className={`dialog${closing ? " leaving" : ""}`}
+        onAnimationEnd={onAnimationEnd}
+        onKeyDown={(e) => trapTabWithin(dialogRef.current, e)}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={dialogTitleId}
+        tabIndex={-1}
+      >
         {view.icon && (
           <div
             className="dialog-icon"
@@ -275,7 +347,9 @@ export const Dialog = ({
             <Icon name={view.icon} />
           </div>
         )}
-        <div className="dialog-title">{view.title}</div>
+        <div className="dialog-title" id={dialogTitleId}>
+          {view.title}
+        </div>
         <div className="dialog-text">{view.children}</div>
         <div className="dialog-actions">{view.actions}</div>
       </div>
