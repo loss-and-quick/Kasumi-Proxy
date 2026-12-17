@@ -435,41 +435,139 @@ fn resolve_executable(path: &Path) -> std::io::Result<std::path::PathBuf> {
     path.canonicalize()
 }
 
+/// The deepest ancestor that still has to be verified on this platform.
+///
+/// Android's module data lives under `/data/adb`, but `/data` belongs to the
+/// `system` user (uid 1000), so a walk up to `/` can never pass the
+/// root-ownership check there. Paths under `/data/adb` are therefore trusted
+/// from that directory down: `/data/adb` itself must still be root-owned and
+/// not group/other-writable, and every directory below it is checked as usual.
+/// Other platforms (and paths outside `/data/adb`) keep the full walk.
+#[cfg(all(unix, target_os = "android"))]
+fn trust_root() -> Option<&'static Path> {
+    Some(Path::new("/data/adb"))
+}
+#[cfg(all(unix, not(target_os = "android")))]
+fn trust_root() -> Option<&'static Path> {
+    None
+}
+
+/// Where the ancestor walk stops (inclusive), for `canonical` under
+/// `trust_root`. `None` keeps the walk up to `/`. `Path::starts_with` compares
+/// whole components, so `/data/adbfoo` is not under `/data/adb`.
 #[cfg(unix)]
-fn verify_unix_ancestor_dirs(canonical: &Path, strict_root: bool) -> std::io::Result<()> {
+fn ancestor_walk_boundary(
+    canonical: &Path,
+    trust_root: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let root = trust_root?;
+    canonical.starts_with(root).then(|| root.to_path_buf())
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct AncestorMetadata {
+    is_dir: bool,
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn inspect_ancestor(ancestor: &Path) -> std::io::Result<AncestorMetadata> {
     use std::os::unix::fs::MetadataExt;
 
+    let md = std::fs::metadata(ancestor)?;
+    Ok(AncestorMetadata {
+        is_dir: md.is_dir(),
+        uid: md.uid(),
+        mode: md.mode(),
+    })
+}
+
+/// The ownership/writability policy for one ancestor directory. `is_boundary`
+/// marks the trust root that ends the walk: it replaces everything above it, so
+/// it gets no sticky-bit exception and must itself be root-owned and not
+/// group/other-writable.
+#[cfg(unix)]
+fn check_ancestor(
+    meta: AncestorMetadata,
+    strict_root: bool,
+    is_boundary: bool,
+) -> std::io::Result<()> {
+    if !meta.is_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path ancestor is not a directory",
+        ));
+    }
     let euid = unsafe { libc::geteuid() };
+    let trusted_dir_uid =
+        meta.uid == 0 || (!strict_root && cfg!(debug_assertions) && meta.uid == euid);
+    if !trusted_dir_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path ancestor is not owned by a trusted user",
+        ));
+    }
+    let group_writable = meta.mode & 0o020 != 0;
+    let other_writable = meta.mode & 0o002 != 0;
+    if is_boundary {
+        if meta.uid != 0 || group_writable || other_writable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path ancestor trust root is not root-owned or is group/other-writable",
+            ));
+        }
+        return Ok(());
+    }
+    let sticky = meta.mode & 0o1000 != 0;
+    let sticky_owner_ok =
+        meta.uid == 0 || (!strict_root && cfg!(debug_assertions) && meta.uid == euid);
+    let sticky_ok = sticky && sticky_owner_ok;
+    if (group_writable || other_writable) && !sticky_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path ancestor is group/other-writable",
+        ));
+    }
+    Ok(())
+}
+
+/// Walk `canonical`'s ancestors, checking each one, and stop after the trust
+/// boundary. `inspect` supplies the metadata so the boundary policy is testable
+/// without the real `/data/adb`.
+#[cfg(unix)]
+fn verify_ancestor_walk(
+    canonical: &Path,
+    strict_root: bool,
+    boundary: Option<&Path>,
+    mut inspect: impl FnMut(&Path) -> std::io::Result<AncestorMetadata>,
+) -> std::io::Result<()> {
+    // The path itself is the trust root: the caller already checked it, so no
+    // ancestor above it may be inspected.
+    if boundary == Some(canonical) {
+        return Ok(());
+    }
     for ancestor in canonical.ancestors().skip(1) {
-        let dmd = std::fs::metadata(ancestor)?;
-        if !dmd.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "path ancestor is not a directory",
-            ));
-        }
-        let duid = dmd.uid();
-        let dmode = dmd.mode();
-        let trusted_dir_uid = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
-        if !trusted_dir_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "path ancestor is not owned by a trusted user",
-            ));
-        }
-        let group_writable = dmode & 0o020 != 0;
-        let other_writable = dmode & 0o002 != 0;
-        let sticky = dmode & 0o1000 != 0;
-        let sticky_owner_ok = duid == 0 || (!strict_root && cfg!(debug_assertions) && duid == euid);
-        let sticky_ok = sticky && sticky_owner_ok;
-        if (group_writable || other_writable) && !sticky_ok {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "path ancestor is group/other-writable",
-            ));
+        let is_boundary = boundary == Some(ancestor);
+        let meta = inspect(ancestor)?;
+        check_ancestor(meta, strict_root, is_boundary)?;
+        if is_boundary {
+            break;
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_unix_ancestor_dirs(canonical: &Path, strict_root: bool) -> std::io::Result<()> {
+    let boundary = ancestor_walk_boundary(canonical, trust_root());
+    verify_ancestor_walk(
+        canonical,
+        strict_root,
+        boundary.as_deref(),
+        inspect_ancestor,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -3585,6 +3683,214 @@ mod tests {
             result.is_ok(),
             "root-owned Nix store dir {} must be accepted through its sticky ancestor: {result:?}",
             store_bin.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn ancestor_meta(uid: u32, mode: u32) -> AncestorMetadata {
+        AncestorMetadata {
+            is_dir: true,
+            uid,
+            mode,
+        }
+    }
+
+    /// Run the ancestor walk against synthetic metadata, returning the paths it
+    /// inspected. No real directory is needed, so the Android layout can be
+    /// exercised on any host.
+    #[cfg(unix)]
+    fn walk_ancestors(
+        canonical: &str,
+        boundary: Option<&Path>,
+        strict_root: bool,
+        entries: &[(&str, AncestorMetadata)],
+    ) -> (std::io::Result<()>, Vec<String>) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let result = verify_ancestor_walk(Path::new(canonical), strict_root, boundary, |p| {
+            seen.borrow_mut().push(p.display().to_string());
+            let key = p.to_string_lossy();
+            entries
+                .iter()
+                .find(|(path, _)| *path == key.as_ref())
+                .map(|(_, meta)| *meta)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("unexpected ancestor {key}"),
+                    )
+                })
+        });
+        (result, seen.into_inner())
+    }
+
+    /// Regression for #567: on Android `/data` is owned by `system` (uid 1000)
+    /// while the module lives under root-owned `/data/adb`. The walk must stop at
+    /// `/data/adb` (inclusive) and never inspect `/data` or `/`.
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_stops_at_trust_root_under_system_owned_ancestor() {
+        let entries = [
+            ("/", ancestor_meta(0, 0o755)),
+            ("/data", ancestor_meta(1000, 0o771)),
+            ("/data/adb", ancestor_meta(0, 0o700)),
+            ("/data/adb/kasumi-proxy", ancestor_meta(0, 0o755)),
+            ("/data/adb/kasumi-proxy/bin", ancestor_meta(0, 0o755)),
+        ];
+        for strict_root in [false, true] {
+            let (result, seen) = walk_ancestors(
+                "/data/adb/kasumi-proxy/bin/xray",
+                Some(Path::new("/data/adb")),
+                strict_root,
+                &entries,
+            );
+            assert!(
+                result.is_ok(),
+                "trusted chain must be accepted (strict_root={strict_root}): {result:?}"
+            );
+            assert_eq!(
+                seen,
+                [
+                    "/data/adb/kasumi-proxy/bin",
+                    "/data/adb/kasumi-proxy",
+                    "/data/adb",
+                ]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_rejects_writable_component_below_trust_root() {
+        let entries = [
+            ("/data", ancestor_meta(1000, 0o771)),
+            ("/data/adb", ancestor_meta(0, 0o700)),
+            ("/data/adb/kasumi-proxy", ancestor_meta(0, 0o777)),
+        ];
+        let (result, seen) = walk_ancestors(
+            "/data/adb/kasumi-proxy/xray",
+            Some(Path::new("/data/adb")),
+            true,
+            &entries,
+        );
+        assert!(
+            result.is_err(),
+            "a group/other-writable component below the trust root must be rejected"
+        );
+        assert!(!seen.iter().any(|p| p == "/data"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_rejects_foreign_component_below_trust_root() {
+        let entries = [
+            ("/data", ancestor_meta(1000, 0o771)),
+            ("/data/adb", ancestor_meta(0, 0o700)),
+            ("/data/adb/kasumi-proxy", ancestor_meta(1234, 0o755)),
+        ];
+        let (result, _) = walk_ancestors(
+            "/data/adb/kasumi-proxy/xray",
+            Some(Path::new("/data/adb")),
+            true,
+            &entries,
+        );
+        assert!(
+            result.is_err(),
+            "a non-root-owned component below the trust root must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_requires_root_owned_non_writable_trust_root() {
+        for trust_root in [
+            ancestor_meta(1000, 0o700),
+            ancestor_meta(0, 0o775),
+            ancestor_meta(0, 0o757),
+        ] {
+            let entries = [
+                ("/data/adb", trust_root),
+                ("/data/adb/kasumi-proxy", ancestor_meta(0, 0o755)),
+            ];
+            let (result, seen) = walk_ancestors(
+                "/data/adb/kasumi-proxy/xray",
+                Some(Path::new("/data/adb")),
+                true,
+                &entries,
+            );
+            assert!(
+                result.is_err(),
+                "trust root {:?} must be rejected",
+                trust_root
+            );
+            assert_eq!(seen.last().map(String::as_str), Some("/data/adb"));
+            assert!(!seen.iter().any(|p| p == "/data"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_boundary_applies_only_under_trust_root() {
+        let root = Path::new("/data/adb");
+        assert_eq!(
+            ancestor_walk_boundary(
+                Path::new("/data/adb/modules/kasumi-proxy/bin/xray"),
+                Some(root)
+            ),
+            Some(std::path::PathBuf::from("/data/adb"))
+        );
+        assert_eq!(
+            ancestor_walk_boundary(Path::new("/data/adb"), Some(root)),
+            Some(std::path::PathBuf::from("/data/adb"))
+        );
+        assert_eq!(
+            ancestor_walk_boundary(Path::new("/data/adbfoo/bin/xray"), Some(root)),
+            None
+        );
+        assert_eq!(
+            ancestor_walk_boundary(Path::new("/usr/bin/xray"), Some(root)),
+            None
+        );
+        assert_eq!(
+            ancestor_walk_boundary(Path::new("/data/adb/xray"), None),
+            None
+        );
+    }
+
+    /// Outside the trust root the strict walk is unchanged: a foreign ancestor
+    /// is still rejected.
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_outside_trust_root_keeps_strict_policy() {
+        let entries = [
+            ("/", ancestor_meta(0, 0o755)),
+            ("/usr", ancestor_meta(1234, 0o755)),
+            ("/usr/bin", ancestor_meta(0, 0o755)),
+        ];
+        let (result, seen) = walk_ancestors("/usr/bin/xray", None, false, &entries);
+        assert!(result.is_err(), "foreign ancestor must be rejected");
+        assert!(seen.iter().any(|p| p == "/usr"));
+    }
+
+    /// When the path itself is the trust root the caller has already checked it,
+    /// so the walk inspects nothing above it.
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_walk_accepts_path_equal_to_trust_root() {
+        let (result, seen) = walk_ancestors("/data/adb", Some(Path::new("/data/adb")), true, &[]);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(seen.is_empty(), "inspected {seen:?}");
+    }
+
+    #[cfg(all(unix, target_os = "android"))]
+    #[test]
+    fn android_trust_root_covers_module_paths() {
+        assert_eq!(trust_root(), Some(Path::new("/data/adb")));
+        assert_eq!(
+            ancestor_walk_boundary(
+                Path::new("/data/adb/modules/kasumi-proxy/bin/xray"),
+                trust_root()
+            ),
+            Some(std::path::PathBuf::from("/data/adb"))
         );
     }
 
