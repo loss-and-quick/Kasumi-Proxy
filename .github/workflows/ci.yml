@@ -223,6 +223,13 @@ jobs:
           git diff --exit-code -- frontend/src/generated
           BASH
 
+      - name: Android-targeted check
+        # The module runs on Android, where the ancestor trust boundary is a
+        # separate cfg branch from the host build. Type-check kasumi-backend with
+        # its tests for the daemon's real target so that branch cannot rot
+        # unnoticed.
+        run: nix develop .#android --command cargo check -p kasumi-backend --target aarch64-linux-android --tests
+
   # ── Realise the desktop package derivation. The `rust` job only runs cargo in the
   #    devshell, never `nix build .#kasumi-desktop`, so installPhase / wrapper / icon
   #    staging were unchecked on PRs. Path-gated on the nix expressions. ──
