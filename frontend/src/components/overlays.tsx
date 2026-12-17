@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -29,6 +30,10 @@ function Scrim({ onClose, leaving }: { onClose: () => void; leaving?: boolean })
     />
   );
 }
+
+/** Elements a sheet may hand keyboard focus to (the focus-trap cycle). */
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** The sheet a component renders inside, for {@link BesideSheet}. */
 const SheetHost = createContext<RefObject<HTMLDivElement | null> | null>(null);
@@ -67,6 +72,8 @@ export const Sheet = ({
 }) => {
   const t = useT();
   const sheetRef = useRef<HTMLDivElement>(null);
+  // Names the dialog for assistive tech from the visible sheet title.
+  const titleId = useId();
   // Play an exit animation before unmounting so every close path
   // (swipe, close button, scrim) slides out instead of popping.
   const [closing, setClosing] = useState(false);
@@ -102,6 +109,46 @@ export const Sheet = ({
 
   const isTop = useIsTopSheet(sheetId);
 
+  // Focus enters the top sheet when it opens and returns to whatever held it
+  // before on close: a dialog that leaves focus behind is unreachable by
+  // keyboard. Restoration is tied to `open` only, so a child sheet stacking
+  // above and closing again does not steal focus back.
+  useEffect(() => {
+    if (!open) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => opener?.focus({ preventScroll: true });
+  }, [open]);
+  useEffect(() => {
+    if (!open || !isTop) return;
+    const root = sheetRef.current;
+    if (root && !root.contains(document.activeElement)) {
+      (root.querySelector<HTMLElement>(FOCUSABLE) ?? root).focus({ preventScroll: true });
+    }
+  }, [open, isTop]);
+
+  // Contain Tab within the top sheet while it is open.
+  const trapTab = (e: React.KeyboardEvent) => {
+    if (!isTop || e.key !== "Tab") return;
+    const root = sheetRef.current;
+    if (!root) return;
+    const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+      (n) => !n.closest("[inert]"),
+    );
+    if (nodes.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    }
+  };
+
   // Escape slides the sheet out like every other close path, but only for the top sheet.
   useEscapeToClose(open && isTop, requestClose);
 
@@ -122,6 +169,11 @@ export const Sheet = ({
         ref={sheetRef}
         className={`sheet${full ? " full" : ""}${closing ? " leaving" : ""}${!isTop ? " stacked-behind" : ""}`}
         onTransitionEnd={onTransitionEnd}
+        onKeyDown={trapTab}
+        role="dialog"
+        aria-modal={isTop ? true : undefined}
+        aria-labelledby={title !== undefined ? titleId : undefined}
+        tabIndex={-1}
         aria-hidden={!isTop}
         inert={sheetId !== null && !isTop}
         style={
@@ -138,7 +190,9 @@ export const Sheet = ({
         <div className="sheet-grab" onPointerDown={swipe.onPointerDown}>
           <div className="sheet-handle" />
           <div className="sheet-head">
-            <div className="sheet-title">{title}</div>
+            <div className="sheet-title" id={titleId}>
+              {title}
+            </div>
             {headRight}
             <IconBtn
               name="close"
