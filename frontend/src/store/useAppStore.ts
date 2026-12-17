@@ -48,7 +48,7 @@ import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
-import { errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
+import { errorCode, errorMessage, isErrorSaveFailed, isSuperseded, ReportedError } from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
 export interface ToastItem {
@@ -401,7 +401,12 @@ interface Store extends AppState {
   /** The same diagnostics over an explicit set of profiles (proxy-group
    *  members, a bulk selection): ids are deduplicated. A `scope` makes every
    *  probe revalidate that named snapshot in the backend before it runs. */
-  testProfiles: (ids: string[], kind: TestKind, scope?: DiagnosticScopeInput) => Promise<void>;
+  testProfiles: (
+    ids: string[],
+    kind: TestKind,
+    scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
+  ) => Promise<void>;
   // Re-check the running connection now and refresh the active profile's ping.
   probeActive: () => Promise<void>;
   removeUnreachable: (groupId?: string) => Promise<void>;
@@ -894,7 +899,28 @@ export const useAppStore = create<Store>((set, get) => {
           })()
         : {};
     const wasPending = get().service.pendingRestart;
-    set({ service: { ...service, pendingRestart }, uploadRate, downloadRate, ...freshPing });
+    // A status verdict newer than a run's clear supersedes the tombstone: this
+    // is the only path that clears it (a finished batch keeps the watermark so
+    // an older cached frame still cannot revive its ping).
+    const supersedesInvalidation =
+      activeId != null &&
+      latencyMs != null &&
+      get().pingInvalidatedAt[activeId] != null &&
+      latencyCheckedAtMs != null &&
+      latencyCheckedAtMs > (get().pingInvalidatedAt[activeId] ?? 0);
+    let pingInvalidatedAt = get().pingInvalidatedAt;
+    if (supersedesInvalidation && activeId != null) {
+      pingInvalidatedAt = { ...pingInvalidatedAt };
+      delete pingInvalidatedAt[activeId];
+      persistPingInvalidations(pingInvalidatedAt);
+    }
+    set({
+      service: { ...service, pendingRestart },
+      uploadRate,
+      downloadRate,
+      ...freshPing,
+      ...(supersedesInvalidation ? { pingInvalidatedAt } : {}),
+    });
     // The cue also lands as a toast on the flip, so it reaches whichever
     // screen the edit was made from, not only Settings and Overview.
     if (!wasPending && pendingRestart) get().notify(translateCurrent("overview.pendingRestart"));
@@ -1051,9 +1077,6 @@ export const useAppStore = create<Store>((set, get) => {
       const restoredInvalidations = Object.fromEntries(
         Object.entries(storedInvalidations).filter(([id]) => profileIds.has(id)),
       );
-      if (Object.keys(restoredInvalidations).length !== Object.keys(storedInvalidations).length) {
-        persistPingInvalidations(restoredInvalidations);
-      }
       let restoredEntries = Object.entries(storedTestResults).filter(([id]) => profileIds.has(id));
       if (restoredEntries.length > MAX_PERSISTED_TEST_RESULTS) {
         restoredEntries = restoredEntries
@@ -1067,6 +1090,12 @@ export const useAppStore = create<Store>((set, get) => {
       // profiles only the newer generation carries.
       if (!superseded && restoredEntries.length !== Object.keys(storedTestResults).length) {
         persistTestResults(restoredTestResults);
+      }
+      if (
+        !superseded &&
+        Object.keys(restoredInvalidations).length !== Object.keys(storedInvalidations).length
+      ) {
+        persistPingInvalidations(restoredInvalidations);
       }
       if (superseded) {
         // A newer generation already landed (a mutation finishing ahead of
@@ -1430,7 +1459,7 @@ export const useAppStore = create<Store>((set, get) => {
     // port — see ws-bridge realPingAll); each result streams back via the
     // callback the moment it resolves, so we update that one profile and clear
     // its spinner progressively instead of waiting for the whole run.
-    async testProfiles(ids, kind, scope) {
+    async testProfiles(ids, kind, scope, onAdmitted) {
       const speed = kind === "speed";
       if ((speed ? get().speedTesting : get().pinging).size) return;
       const unique = [...new Set(ids)];
@@ -1472,36 +1501,22 @@ export const useAppStore = create<Store>((set, get) => {
       const outcomes = new Map<string, number>();
       const apply = (id: string, value: number) => {
         if (!unique.includes(id)) return;
-        // TCP 0 means the transport produced no measurement, not a 0 ms probe:
-        // count it as failed while the row keeps showing no result.
-        outcomes.set(id, kind === "tcpPing" && value === 0 ? -1 : value);
-        const acceptedPing = !speed && value > 0;
-        set((s) => {
-          const pingInvalidatedAt = { ...s.pingInvalidatedAt };
-          // A real latency supersedes the tombstone; a failed/no-result one does not.
-          if (acceptedPing) delete pingInvalidatedAt[id];
-          return {
-            testResults: withTest(
-              s,
-              id,
-              speed ? { speed: value } : { ping: kind === "tcpPing" ? value || null : value },
-            ),
-            pingInvalidatedAt,
-            ...(speed
-              ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
-              : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
-          };
-        });
-        if (acceptedPing) persistPingInvalidations(get().pingInvalidatedAt);
+        outcomes.set(id, value);
+        set((s) => ({
+          testResults: withTest(s, id, speed ? { speed: value } : { ping: value }),
+          ...(speed
+            ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
+            : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
+        }));
       };
       let runError: unknown = null;
       try {
         const out =
           kind === "tcpPing"
-            ? await bridge.pingAll(unique, apply, scope)
+            ? await bridge.pingAll(unique, apply, scope, onAdmitted)
             : kind === "realPing"
-              ? await bridge.realPingAll(unique, apply, scope)
-              : await bridge.speedTestAll(unique, apply, scope);
+              ? await bridge.realPingAll(unique, apply, scope, onAdmitted)
+              : await bridge.speedTestAll(unique, apply, scope, onAdmitted);
         // Some transports only fill the final record; count those targets too.
         for (const [id, value] of Object.entries(out)) {
           if (!outcomes.has(id)) apply(id, value);
@@ -1512,13 +1527,31 @@ export const useAppStore = create<Store>((set, get) => {
         // the real reason instead of a generic per-target failure.
         runError = e;
       } finally {
-        set(speed ? { speedTesting: new Set() } : { pinging: new Set() });
+        // Clear only this run's targets: a single probe for another profile may
+        // still be pending.
+        const submitted = new Set(unique);
+        set((s) =>
+          speed
+            ? { speedTesting: new Set([...s.speedTesting].filter((x) => !submitted.has(x))) }
+            : { pinging: new Set([...s.pinging].filter((x) => !submitted.has(x))) },
+        );
         // The run is terminal: persist cleared/skipped metrics now so a reload
-        // cannot restore a latency this run no longer stands behind. Earlier
-        // results survived in storage until this point on purpose.
+        // cannot restore a latency this run no longer stands behind.
         persistTestResults(get().testResults);
       }
-      if (runError) throw runError;
+      if (runError) {
+        if (errorCode(runError) === "revisionConflict") {
+          // The named snapshot was rejected: adopt the canonical state (no
+          // replay of the failed run) so a retry validates against it. The
+          // original error survives a failed read.
+          try {
+            applyState(await bridge.readState());
+          } catch {
+            // keep runError
+          }
+        }
+        throw runError;
+      }
       const tested = outcomes.size;
       const failed = [...outcomes.values()].filter((value) => value < 0).length;
       const skipped = unique.length - tested;

@@ -871,3 +871,81 @@ describe("dispatch-bridge scope entry and settling", () => {
     expect(streamed.b).toBe(20);
   });
 });
+
+describe("dispatch-bridge TCP ping sentinels", () => {
+  it("keeps a successful 0 ms ping and uses -1 only for a missing target", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: { revision: 1, state: stateWith([endpointProfile("a")]) },
+        } as unknown as Response_Serialize;
+      }
+      if (cmd.cmd === "ping") return { kind: "ping", value: 0 } as Response_Serialize;
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    expect(await bridge.ping("a")).toBe(0);
+    expect(await bridge.ping("missing")).toBe(-1);
+  });
+});
+
+describe("dispatch-bridge scope/read consistency", () => {
+  it("conflicts when a mutation lands between the scope reply and the batch read", async () => {
+    const dispatched: string[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      dispatched.push(cmd.cmd);
+      if (cmd.cmd === "diagnosticScope") {
+        return {
+          kind: "diagnosticScope",
+          value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+        } as Response_Serialize;
+      }
+      if (cmd.cmd === "readState") {
+        // The scope said revision 3; the state moved on before the read.
+        return {
+          kind: "state",
+          value: { revision: 4, state: stateWith([]) },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await expect(
+      bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 }),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    expect(dispatched).not.toContain("ping");
+  });
+});
+
+describe("dispatch-bridge admission", () => {
+  it("reports admission after the entry checks and before probes", async () => {
+    const order: string[] = [];
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      order.push(cmd.cmd);
+      if (cmd.cmd === "diagnosticScope") {
+        return {
+          kind: "diagnosticScope",
+          value: { groupId: "pg1", revision: 3, memberProfileIds: ["a"], unavailableMembers: 0 },
+        } as Response_Serialize;
+      }
+      if (cmd.cmd === "readState") {
+        return {
+          kind: "state",
+          value: { revision: 3, state: stateWith([endpointProfile("a")]) },
+        } as unknown as Response_Serialize;
+      }
+      if (cmd.cmd === "ping") return { kind: "ping", value: 10 } as Response_Serialize;
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+
+    await bridge.pingAll(["a"], undefined, { groupId: "pg1", expectedRevision: 3 }, () => {
+      order.push("admitted");
+    });
+
+    expect(order).toEqual(["diagnosticScope", "readState", "admitted", "ping"]);
+  });
+});

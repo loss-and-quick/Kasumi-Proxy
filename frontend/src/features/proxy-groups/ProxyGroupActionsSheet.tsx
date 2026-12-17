@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ActionsSheet, BesideSheet, type SheetActionItem } from "../../components";
 import { useT } from "../../i18n";
 import type { ProxyGroup } from "../../lib/bridge";
@@ -9,6 +9,7 @@ import { PingActionsSheet } from "../profiles/PingActionsSheet";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
 import {
+  isCurrentScopeRequest,
   proxyGroupPingPlan,
   proxyGroupPingStatus,
   proxyGroupPingSub,
@@ -55,6 +56,18 @@ export function ProxyGroupActionsSheet({
     blocking: boolean;
     revision: number;
   } | null>(null);
+  // A diagnosticScope reply may land after the sheet closed or moved to
+  // another group: only the mounted, current request may act on it.
+  const mounted = useRef(true);
+  const requestSeq = useRef(0);
+  const currentGroupId = useRef(group.id);
+  currentGroupId.current = group.id;
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
   const scopeNotice = scopeError?.message;
 
   const providerOwned = group.origin.kind === "subscription";
@@ -101,10 +114,21 @@ export function ProxyGroupActionsSheet({
   // open with the reason instead of closing as if the test ran.
   const runScopedTest = async (kind: "tcpPing" | "realPing" | "speed") => {
     if (blockedReason != null || plan.ids.length === 0) return;
+    const request = ++requestSeq.current;
+    const requestedGroupId = group.id;
+    const stillCurrent = () =>
+      isCurrentScopeRequest({
+        mounted: mounted.current,
+        request,
+        currentRequest: requestSeq.current,
+        groupId: requestedGroupId,
+        currentGroupId: currentGroupId.current,
+      });
     setScopeError(null);
     setScopeBusy(true);
     try {
-      const scope = await bridge.diagnosticScope(group.id, stateRevision);
+      const scope = await bridge.diagnosticScope(requestedGroupId, stateRevision);
+      if (!stillCurrent()) return;
       if (scope.memberProfileIds.length === 0) {
         setScopeError({
           blocking: false,
@@ -122,13 +146,18 @@ export function ProxyGroupActionsSheet({
         notify(t("proxyGroups.ping.skipped", { count: scope.unavailableMembers }));
       }
       setScopeBusy(false);
-      setPingOpen(false);
-      onClose();
-      // The sheets are gone by now: a rejected run must still reach the user.
-      void testProfiles(scope.memberProfileIds, kind, {
-        groupId: scope.groupId,
-        expectedRevision: scope.revision,
-      }).catch((e: unknown) => {
+      // The sheets close on admission, not on dispatch: a conflict at the
+      // batch entry leaves them open with the reason. The batch runs on.
+      void testProfiles(
+        scope.memberProfileIds,
+        kind,
+        { groupId: scope.groupId, expectedRevision: scope.revision },
+        () => {
+          if (!stillCurrent()) return;
+          setPingOpen(false);
+          onClose();
+        },
+      ).catch((e: unknown) => {
         notify(
           errorCode(e) === "revisionConflict"
             ? t("proxyGroups.ping.revisionConflict")
@@ -136,6 +165,7 @@ export function ProxyGroupActionsSheet({
         );
       });
     } catch (e) {
+      if (!stillCurrent()) return;
       const conflict = errorCode(e) === "revisionConflict";
       setScopeError({
         blocking: conflict,

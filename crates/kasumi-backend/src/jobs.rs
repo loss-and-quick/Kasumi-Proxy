@@ -81,6 +81,18 @@ fn speed_limiter(limit: usize) -> Arc<Semaphore> {
     limiter(&C, limit)
 }
 
+/// Run a probe only once a concurrency permit is held. The closure reloads and
+/// revalidates its snapshot inside, so a probe queued behind others cannot act
+/// on a scope that went stale while it waited.
+async fn with_probe_permit<T, F, Fut>(permits: Arc<Semaphore>, probe: F) -> Result<T, CommandError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, CommandError>>,
+{
+    let _permit = permits.acquire_owned().await.ok();
+    probe().await
+}
+
 async fn load_profile(
     platform: &dyn Platform,
     state_write: &crate::state::StateWriteLock,
@@ -111,6 +123,30 @@ async fn load_profile(
         state,
         profiles,
     })
+}
+
+/// Load one attempt's snapshot for a core-backed probe. A stale scope is
+/// side-effect-free; an ordinary load failure is this attempt's retained
+/// failure, exactly as before the scope existed.
+async fn load_for_attempt(
+    platform: &dyn Platform,
+    state_write: &crate::state::StateWriteLock,
+    profile_id: &str,
+    scope: Option<&crate::commands::DiagnosticScopeInput>,
+    kind: TestKind,
+) -> Result<Loaded, CommandError> {
+    match load_profile(platform, state_write, profile_id, scope).await {
+        Ok(loaded) => Ok(loaded),
+        Err(e) => {
+            if e.code != crate::commands::CommandErrorCode::RevisionConflict {
+                platform.remove_test_log(profile_id, kind).await;
+                platform
+                    .note_test_failure(profile_id, kind, &e.message)
+                    .await;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// TCP-connect latency to the server the device dials for this profile (no core
@@ -464,30 +500,29 @@ pub async fn run_real_ping_scoped(
             .retained_test_log(profile_id, TestKind::RealPing),
     );
     let _slot = slot.lock().await;
-    let loaded = match load_profile(platform, state_write, profile_id, scope).await {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            // A stale scope never started an attempt and must not touch its log.
-            // Ordinary load failures are the attempt's retained failure.
-            if e.code != crate::commands::CommandErrorCode::RevisionConflict {
-                platform
-                    .remove_test_log(profile_id, TestKind::RealPing)
-                    .await;
-                platform
-                    .note_test_failure(profile_id, TestKind::RealPing, &e.message)
-                    .await;
-            }
-            return Err(e);
-        }
-    };
-    // A log left by an earlier failure describes that run, not this one: drop it up front
-    // so whichever branch below fails writes the truth for this attempt —
-    // [`Platform::note_test_failure`] then only fills in when the attempt produced no
-    // core log of its own.
-    platform
-        .remove_test_log(profile_id, TestKind::RealPing)
-        .await;
-    let result = real_ping(platform, loaded, profile_id).await;
+    // First read also yields the concurrency setting; the authoritative scope
+    // check runs again after the permit is granted.
+    let first =
+        load_for_attempt(platform, state_write, profile_id, scope, TestKind::RealPing).await?;
+    let limit = first.state.settings.ping_concurrency as usize;
+    let result = with_probe_permit(ping_limiter(limit), || async {
+        // A queued probe may have waited past its scope: reload the exact
+        // state+revision and revalidate before touching the log or starting a core.
+        let loaded = if scope.is_some() {
+            load_for_attempt(platform, state_write, profile_id, scope, TestKind::RealPing).await?
+        } else {
+            first
+        };
+        // A log left by an earlier failure describes that run, not this one: drop it up front
+        // so whichever branch below fails writes the truth for this attempt —
+        // [`Platform::note_test_failure`] then only fills in when the attempt produced no
+        // core log of its own.
+        platform
+            .remove_test_log(profile_id, TestKind::RealPing)
+            .await;
+        real_ping(platform, loaded, profile_id).await
+    })
+    .await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::RealPing, &e.message)
@@ -503,11 +538,6 @@ async fn real_ping(
 ) -> Result<Option<i64>, CommandError> {
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    // Hold a concurrency permit for the whole test (released on drop).
-    let _permit = ping_limiter(loaded.state.settings.ping_concurrency as usize)
-        .acquire_owned()
-        .await
-        .ok();
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
@@ -594,22 +624,22 @@ pub async fn run_speed_test_scoped(
             .retained_test_log(profile_id, TestKind::Speed),
     );
     let _slot = slot.lock().await;
-    let loaded = match load_profile(platform, state_write, profile_id, scope).await {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            if e.code != crate::commands::CommandErrorCode::RevisionConflict {
-                platform.remove_test_log(profile_id, TestKind::Speed).await;
-                platform
-                    .note_test_failure(profile_id, TestKind::Speed, &e.message)
-                    .await;
-            }
-            return Err(e);
-        }
-    };
-    // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
-    // failure that raised before a core could write its own.
-    platform.remove_test_log(profile_id, TestKind::Speed).await;
-    let result = speed_test(platform, loaded, profile_id).await;
+    let first = load_for_attempt(platform, state_write, profile_id, scope, TestKind::Speed).await?;
+    let limit = first.state.settings.speed_concurrency as usize;
+    let result = with_probe_permit(speed_limiter(limit), || async {
+        // See [`run_real_ping_scoped`]: a queued speed test revalidates the exact
+        // snapshot once it holds the permit.
+        let loaded = if scope.is_some() {
+            load_for_attempt(platform, state_write, profile_id, scope, TestKind::Speed).await?
+        } else {
+            first
+        };
+        // See [`run_real_ping`]: a stale log from a previous failure must not outlive a
+        // failure that raised before a core could write its own.
+        platform.remove_test_log(profile_id, TestKind::Speed).await;
+        speed_test(platform, loaded, profile_id).await
+    })
+    .await;
     if let Err(e) = &result {
         platform
             .note_test_failure(profile_id, TestKind::Speed, &e.message)
@@ -625,10 +655,6 @@ async fn speed_test(
 ) -> Result<Option<i64>, CommandError> {
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    let _permit = speed_limiter(loaded.state.settings.speed_concurrency as usize)
-        .acquire_owned()
-        .await
-        .ok();
     let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
@@ -874,6 +900,31 @@ mod tests {
             state,
             profiles: vec![profile.clone()],
         }
+    }
+
+    /// A probe queued behind other probes starts only after it holds a permit,
+    /// and the closure it runs is where the snapshot is reloaded and checked.
+    #[tokio::test]
+    async fn a_probe_waits_for_its_permit_before_running() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let run = with_probe_permit(permits.clone(), || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        tokio::pin!(run);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut run)
+                .await
+                .is_err()
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(held);
+        run.await.unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// A test core must never depend on the geo rule-sets only a service start

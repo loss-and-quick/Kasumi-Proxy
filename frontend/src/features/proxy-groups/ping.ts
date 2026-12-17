@@ -84,3 +84,18 @@ export function proxyGroupPingSub(args: {
 }): string {
   return args.blockedReason ?? args.scopeNotice ?? args.pingSub;
 }
+
+/** Whether a late diagnosticScope reply still belongs to the mounted sheet of
+ *  the same group: an older request (or a reply after close / a switch to
+ *  another group) must neither close the current sheet nor start a test. */
+export function isCurrentScopeRequest(args: {
+  mounted: boolean;
+  request: number;
+  currentRequest: number;
+  groupId: string;
+  currentGroupId: string;
+}): boolean {
+  return (
+    args.mounted && args.request === args.currentRequest && args.groupId === args.currentGroupId
+  );
+}

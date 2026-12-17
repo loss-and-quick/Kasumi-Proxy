@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroupMember } from "../../../lib/bridge";
 import {
+  isCurrentScopeRequest,
   pingNotice,
   proxyGroupPingPlan,
   proxyGroupPingStatus,
@@ -106,5 +107,22 @@ describe("ping message priority", () => {
       "old scope failure",
     );
     expect(proxyGroupPingSub({ pingSub: "plan" })).toBe("plan");
+  });
+});
+
+describe("isCurrentScopeRequest", () => {
+  const current = {
+    mounted: true,
+    request: 2,
+    currentRequest: 2,
+    groupId: "A",
+    currentGroupId: "A",
+  };
+
+  it("accepts only the mounted, newest request for the same group", () => {
+    expect(isCurrentScopeRequest(current)).toBe(true);
+    expect(isCurrentScopeRequest({ ...current, mounted: false })).toBe(false);
+    expect(isCurrentScopeRequest({ ...current, currentRequest: 3 })).toBe(false);
+    expect(isCurrentScopeRequest({ ...current, currentGroupId: "B" })).toBe(false);
   });
 });

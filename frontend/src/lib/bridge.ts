@@ -198,6 +198,7 @@ export interface Bridge {
     ids: string[],
     onResult?: BatchProgress,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>>;
   /** Validate a proxy group's members against the persisted state at the
    *  revision the caller resolved them at. A stale revision rejects with a
@@ -209,6 +210,7 @@ export interface Bridge {
     ids: string[],
     onResult?: BatchProgress,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>>;
   // One connectivity check through the running core (not a test core): the live
   // path's round trip and the profile whose core answered — not necessarily the
@@ -219,6 +221,7 @@ export interface Bridge {
     ids: string[],
     onResult?: BatchProgress,
     scope?: DiagnosticScopeInput,
+    onAdmitted?: () => void,
   ): Promise<Record<string, number>>;
   log(input?: { target?: LogTarget; lines?: number }): Promise<string>;
   // The retained core log of a profile's last failed real-ping / speed-test, so the

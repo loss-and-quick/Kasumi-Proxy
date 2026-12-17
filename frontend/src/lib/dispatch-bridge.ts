@@ -24,6 +24,7 @@ import type {
 } from "./bridge";
 import { parseCapabilities, parseServiceStatus } from "./bridge";
 import { profileAddress, profilePort } from "./profile-utils";
+import { assertStableRevision } from "./revision-guard";
 
 // The transport speaks the two concrete serde phases, not the `Serialize |
 // Deserialize` union aliases: a command is what the backend *deserializes*
@@ -119,7 +120,7 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       // longer knows about (and pingAll fans out through this path).
       const state = (await this.readState()).state;
       const p = state.profiles.find((x) => x.meta.id === profileId);
-      if (!p || !profileAddress(p) || profilePort(p) == null) return 0;
+      if (!p || !profileAddress(p) || profilePort(p) == null) return -1;
       return asPing(await dispatch({ cmd: "ping", profileId }));
     },
     async diagnosticScope(groupId, expectedRevision) {
@@ -127,18 +128,25 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
         await dispatch({ cmd: "diagnosticScope", groupId, expectedRevision }),
       );
     },
-    async pingAll(ids, onResult, scope) {
+    async pingAll(ids, onResult, scope, onAdmitted) {
       await requireCurrentScope(scope);
       // TCP-ping needs each profile's address/port, so read fresh state rather than
       // trusting a possibly-stale cache — a stale cache would filter out the
       // requested ids and make the batch finish instantly without testing anything.
-      const state = (await this.readState()).state;
+      const snapshot = await this.readState();
+      // The scope command and this read are two moments: a mutation between them
+      // must conflict even when the batch would filter down to nothing.
+      if (scope) assertStableRevision(scope.expectedRevision, snapshot.revision, snapshot.revision);
+      const state = snapshot.state;
       const out: Record<string, number> = {};
       const want = new Set(ids);
       const profiles = state.profiles.filter(
         (p) => want.has(p.meta.id) && profileAddress(p) && profilePort(p) != null,
       );
       const concurrency = state.settings.pingConcurrency ?? 10;
+      // Admission is past the entry and revision checks: the UI may close its
+      // sheet now, while the probes keep streaming.
+      onAdmitted?.();
       let i = 0;
       // A stale scope ends the run: no further target is scheduled, but every
       // worker already running settles before the batch rejects.
@@ -179,8 +187,9 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async probeConnection() {
       return asProbe(await dispatch({ cmd: "probeConnection" }));
     },
-    async realPingAll(ids, onResult, scope) {
+    async realPingAll(ids, onResult, scope, onAdmitted) {
       await requireCurrentScope(scope);
+      onAdmitted?.();
       const out: Record<string, number> = {};
       // Fire one per profile id straight at the daemon (it loads the profile from
       // disk and bounds how many probe cores run at once); each resolves
@@ -214,8 +223,9 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async speedTest(profileId: string) {
       return asSpeed(await dispatch({ cmd: "speedTest", profileId }));
     },
-    async speedTestAll(ids, onResult, scope) {
+    async speedTestAll(ids, onResult, scope, onAdmitted) {
       await requireCurrentScope(scope);
+      onAdmitted?.();
       const out: Record<string, number> = {};
       // Same as realPingAll: drive the batch off the ids the caller passed, not the
       // cached state — the daemon resolves each profile by id, so a stale cache

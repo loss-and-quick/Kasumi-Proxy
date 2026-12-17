@@ -1840,7 +1840,7 @@ describe("mockBridge batch scope parity", () => {
     ).rejects.toMatchObject({ code: "revisionConflict" });
   });
 
-  it("a mid-batch mutation stops a stale probe", async () => {
+  it("accepts an in-flight result but rejects the next queued stale probe", async () => {
     const { state } = await mockBridge.readState();
     const member = state.profiles[0];
     await mockBridge.mutate({
@@ -1848,13 +1848,18 @@ describe("mockBridge batch scope parity", () => {
       group: groupWith("pg-mid", member.meta.id),
     });
     const current = (await mockBridge.readState()).revision;
+    const scope = { groupId: "pg-mid", expectedRevision: current };
 
-    const run = mockBridge.pingAll([member.meta.id], undefined, {
-      groupId: "pg-mid",
-      expectedRevision: current,
-    });
+    const run = mockBridge.pingAll([member.meta.id], undefined, scope);
+    // Let the pre-probe check pass; the simulated probe is still in flight.
+    await new Promise((r) => setTimeout(r, 100));
     await mockBridge.mutate({ kind: "ensureGroup", id: "g-race", name: "Race", subId: null });
 
-    await expect(run).rejects.toMatchObject({ code: "revisionConflict" });
+    // The started probe returns its result, as production does.
+    await expect(run).resolves.toMatchObject({ [member.meta.id]: expect.any(Number) });
+    // A probe queued after the mutation is refused at entry.
+    await expect(mockBridge.pingAll([member.meta.id], undefined, scope)).rejects.toMatchObject({
+      code: "revisionConflict",
+    });
   });
 });
