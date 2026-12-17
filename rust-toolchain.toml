@@ -4,7 +4,7 @@
 # outside the dev shell. This is the sole place the Rust version is declared — bump it
 # here and every consumer above follows.
 [toolchain]
-channel = "1.95.0"
+channel = "1.98.0"
 components = ["rustfmt", "clippy"]
 # The dev mock bridge runs the domain logic as a `wasm32-unknown-unknown` build of
 # `crates/kasumi-wasm` (frontend/scripts/build-wasm.ts, wired into `predev` / `pretest`).

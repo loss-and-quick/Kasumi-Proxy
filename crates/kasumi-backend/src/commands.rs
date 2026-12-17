@@ -1605,7 +1605,7 @@ mod tests {
             enabled: true,
             outbound_tag: "direct".into(),
             target: None,
-            domain: Some(vec![domain.into()]).filter(|_| !domain.is_empty()),
+            domain: (!domain.is_empty()).then_some(vec![domain.into()]),
             ip: None,
             port: Some("0-65535".into()),
             network: None,

@@ -47,7 +47,7 @@ TUN and policy routing, managed from a clean React UI.
 
 # 1. Install or configure Rust toolchain if not available in chroot
 if ! command -v cargo >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0
     source "$HOME/.cargo/env"
 fi
 
