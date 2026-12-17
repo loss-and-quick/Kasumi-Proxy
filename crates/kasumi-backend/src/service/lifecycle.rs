@@ -805,18 +805,31 @@ impl Service {
         // else in bring_up. The proof gate was raised before the platform
         // start; it releases only after proof + verdict reset on success,
         // or after a confirmed teardown on failure.
-        if let Some((running_control, groups, _)) = &control {
+        if let Some((running_control, groups, health_groups)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
             // window, so the secret's permissions are owner-only for the
             // whole run.
             restrict_runtime_config(running_control.runtime_path()).await;
-            let proof = crate::group_control::apply_and_verify_startup(
+            let mut proof = crate::group_control::apply_and_verify_startup(
                 running_control,
                 groups,
                 self.startup_selection_timeout,
             )
             .await;
+            // A launch that materialized only health obligations has no
+            // Manual selection to prove: the endpoint itself is the
+            // readiness proof, and the port lease must not drop before it
+            // answers. Otherwise a slow control bind would be released
+            // while another allocator could still hand its port out.
+            if proof.is_ok() && groups.is_empty() && !health_groups.is_empty() {
+                proof = crate::group_control::wait_until_control_listening(
+                    &running_control.endpoint_addr(),
+                    self.startup_selection_timeout,
+                    &*self.platform,
+                )
+                .await;
+            }
             if let Err(e) = proof {
                 ks_error!(
                     AREA,

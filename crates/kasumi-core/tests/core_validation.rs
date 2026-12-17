@@ -20,7 +20,7 @@
 //! `KASUMI_SINGBOX_BIN`.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use strum::IntoEnumIterator;
 
 use happ_sub::MergeMode;
-use kasumi_testport::{PortLease, reserve_ports};
+use kasumi_testport::{PortLease, claimed_listener, real_core_suite_guard_blocking, reserve_ports};
 
 use kasumi_core::core::{core_conflict, forced_core};
 use kasumi_core::core_config::build_core_config;
@@ -2472,6 +2472,8 @@ impl Drop for ChildGuard {
 struct EchoWorkerGuard {
     running: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    /// The echo port stays claimed while the worker serves it.
+    _lease: PortLease,
 }
 
 impl Drop for EchoWorkerGuard {
@@ -2722,6 +2724,7 @@ fn spawn_trojan_client(
 /// 2. The same local handshake rejects a different digest with an unrecognized peer certificate error.
 #[test]
 fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
+    let _suite = real_core_suite_guard_blocking();
     let Some(singbox_bin) = find_core("KASUMI_SINGBOX_BIN", "sing-box") else {
         eprintln!("sing-box binary not found: skipping real-core TLS handshake pin test");
         return;
@@ -2749,7 +2752,7 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
     let wrong_hex = "0000000000000000000000000000000000000000000000000000000000000000";
 
     // 1. Benign localhost echo server
-    let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind echo listener");
+    let (echo_listener, echo_lease) = claimed_listener().expect("bind echo listener");
     let echo_port = echo_listener.local_addr().unwrap().port();
     echo_listener
         .set_nonblocking(true)
@@ -2781,6 +2784,7 @@ fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
     let _echo_guard = EchoWorkerGuard {
         running: echo_running,
         handle: Some(echo_thread),
+        _lease: echo_lease,
     };
 
     // 2. Benign localhost TLS Trojan server using the localhost fixture

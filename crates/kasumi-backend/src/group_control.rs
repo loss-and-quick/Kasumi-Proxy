@@ -783,6 +783,45 @@ pub async fn materialize_launch(
     }))
 }
 
+/// Wait until the materialized control endpoint accepts a TCP connection,
+/// retrying until `timeout`. This is the readiness proof for a launch that
+/// materialized only health obligations: with no Manual group there is nothing
+/// to apply or read back, so [`apply_and_verify_startup`] returns immediately
+/// and the endpoint itself must answer before the port lease may drop.
+///
+/// The platform's service state is checked before every attempt: a core that
+/// exits during startup fails fast instead of being waited on for the whole
+/// timeout. A refused connect is retried (the core may still be binding); a
+/// timeout that expires is a failure, never a silent success.
+pub async fn wait_until_control_listening(
+    endpoint: &str,
+    timeout: Duration,
+    platform: &dyn crate::platform::Platform,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let alive = platform
+            .service_state()
+            .await
+            .is_ok_and(|state| state.engine.is_some());
+        if !alive {
+            return Err("the core exited before its control endpoint answered".into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "control endpoint {endpoint} did not answer within {timeout:?}"
+            ));
+        }
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(remaining, tokio::net::TcpStream::connect(endpoint)).await
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+    }
+}
+
 /// Apply every Manual selection and read each one back, retrying until
 /// `timeout` passes: a just-started core may not be listening yet, and a
 /// readback that disagrees is the same kind of not-yet proof. Only a core
@@ -3030,6 +3069,7 @@ mod tests {
     /// then switch the live group to its other member on the same process
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
+        let _suite = kasumi_testport::real_core_suite_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
@@ -3136,6 +3176,7 @@ mod tests {
     /// through a routing rule (the root is a plain profile): startup
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
+        let _suite = kasumi_testport::real_core_suite_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         let _ports = with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
@@ -3323,6 +3364,41 @@ mod tests {
         let released = crate::net::claim_ports(&[port])
             .expect("dropping the launch releases its control port");
         drop(released);
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_waits_for_a_slow_control_bind() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let held = kasumi_testport::HeldPort::reserve_v4().unwrap();
+        let addr = held.addr().to_string();
+        let bind = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let listener = held.into_listener().unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(listener);
+        });
+        let started = std::time::Instant::now();
+        wait_until_control_listening(&addr, Duration::from_secs(2), &platform)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the proof waited for the endpoint to bind instead of returning Ok immediately"
+        );
+        bind.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_fails_when_the_endpoint_never_answers() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let held = kasumi_testport::HeldPort::reserve_v4().unwrap();
+        let addr = held.addr().to_string();
+        let started = std::time::Instant::now();
+        let err = wait_until_control_listening(&addr, Duration::from_millis(200), &platform)
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 
     /// A control whose select always lands just past any deadline: the
@@ -3552,6 +3628,7 @@ mod tests {
     /// must hold is that the collection itself succeeds against the real
     /// core's API shape, for Xray through the observatory service.
     async fn real_core_auto_health(engine: CoreEngine) {
+        let _suite = kasumi_testport::real_core_suite_guard().await;
         let Some(bin) = find_staged_core(engine) else {
             return;
         };
@@ -3809,6 +3886,7 @@ mod tests {
     /// startup proof must still land on the same core.
     #[tokio::test]
     async fn real_core_mixed_auto_manual_health() {
+        let _suite = kasumi_testport::real_core_suite_guard().await;
         let engine = CoreEngine::Xray;
         let Some(bin) = find_staged_core(engine) else {
             return;

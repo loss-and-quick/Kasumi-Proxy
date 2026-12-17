@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use kasumi_testport::{PortLease, reserve_ports};
+use kasumi_testport::{PortLease, claimed_listener, real_core_suite_guard_blocking, reserve_ports};
 
 use kasumi_core::custom_target::Target;
 use kasumi_core::profile::{CustomOrigin, Profile};
@@ -203,11 +203,14 @@ struct MockRelay {
     pub requests_served: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// The relay's port stays claimed while it serves, so a parallel real-core
+    /// test cannot be handed it after releasing its own probe socket.
+    _lease: PortLease,
 }
 
 impl MockRelay {
     pub fn start(node_id: &'static str, initial_healthy: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay port");
+        let (listener, lease) = claimed_listener().expect("bind mock relay port");
         let port = listener.local_addr().unwrap().port();
         listener
             .set_nonblocking(true)
@@ -244,6 +247,7 @@ impl MockRelay {
             requests_served,
             running,
             handle: Some(handle),
+            _lease: lease,
         }
     }
 
@@ -873,6 +877,7 @@ fn test_emitted_config_burst_observatory_retained() {
 
 #[test]
 fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
+    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -962,6 +967,7 @@ fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
 
 #[test]
 fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
+    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1051,6 +1057,7 @@ fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
 
 #[test]
 fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_without_recursion() {
+    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1785,6 +1792,7 @@ fn no_cost_leastload_balancer_is_unchanged() {
 
 #[test]
 fn compiled_config_with_costs_accepted_by_pinned_xray() {
+    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core test",

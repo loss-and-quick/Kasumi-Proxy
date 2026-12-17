@@ -2519,6 +2519,7 @@ dependencies = [
  "http",
  "kasumi-core",
  "kasumi-log",
+ "kasumi-port",
  "kasumi-testport",
  "kasumi-wasm",
  "libc",
@@ -2640,9 +2641,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasumi-port"
+version = "0.0.0"
+
+[[package]]
 name = "kasumi-testport"
 version = "0.0.0"
 dependencies = [
+ "kasumi-port",
  "tokio",
 ]
 

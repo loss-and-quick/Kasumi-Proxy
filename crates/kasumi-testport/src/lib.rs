@@ -7,23 +7,27 @@
 //!   listening refuses connections while still reserving the port, so a refusal
 //!   assertion can run with no probe-and-release window, and the same socket can
 //!   later be put into listen mode for a zero-close handoff.
-//! * [`claim`] / [`PortLease`] is a process-local registry for ports a child
-//!   process is about to bind itself. The lease is held from just before the
-//!   child starts until it is confirmed listening (or the start failed), so
-//!   parallel allocations in the same process never hand out the same port.
+//! * [`claim`] / [`PortLease`] (re-exported from `kasumi-port`) is the
+//!   process-local cooperative registry for ports a child process is about to
+//!   bind itself. The lease is held from just before the child starts until it
+//!   is confirmed listening (or the start failed), so parallel allocations in
+//!   the same process never hand out the same port.
 //!
-//! The registry is per process. Two test binaries (or a test binary and any
-//! other process) share no registry, so a port free in both can still be claimed
-//! twice; the OS bind is the final arbiter and a lost race stays a visible
-//! failure, never a silently shared endpoint. A system-wide allocator would need
-//! OS-level coordination, which is out of scope.
+//! What this cannot cover, and does not promise: the registry only arbitrates
+//! between code that asks it. Raw binders (a plain `bind`), a child's outbound
+//! source-port allocation, and other processes share no view of it, so any of
+//! them can still take a port in the window between a probe's release and the
+//! child's bind. [`real_core_suite_guard`] serializes such tests within one
+//! binary to bound that churn; across processes the OS bind is the final
+//! arbiter and a lost race stays a visible failure, never a silently shared
+//! endpoint.
 
-use std::collections::HashSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Child;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+pub use kasumi_port::{PortLease, claim};
 
 /// A loopback TCP socket bound to an ephemeral port and left non-listening.
 ///
@@ -61,52 +65,39 @@ impl HeldPort {
     }
 }
 
-fn leased_ports() -> &'static Mutex<HashSet<u16>> {
-    static LEASED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    LEASED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// An RAII claim on local ports in this process's registry, released on drop.
-pub struct PortLease {
-    ports: Vec<u16>,
-}
-
-impl PortLease {
-    /// The claimed ports, in claim order.
-    pub fn ports(&self) -> &[u16] {
-        &self.ports
-    }
-
-    /// The first claimed port.
-    pub fn first(&self) -> u16 {
-        self.ports[0]
-    }
-}
-
-impl Drop for PortLease {
-    fn drop(&mut self) {
-        if let Ok(mut leased) = leased_ports().lock() {
-            for port in &self.ports {
-                leased.remove(port);
-            }
+/// Bind an ephemeral loopback listener and claim its port in the registry,
+/// retrying when a parallel allocator already holds it. Keep both the listener
+/// and the lease for as long as the server serves.
+pub fn claimed_listener() -> io::Result<(TcpListener, PortLease)> {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if let Some(lease) = claim(&[port]) {
+            return Ok((listener, lease));
         }
     }
 }
 
-/// Claim `ports` in this process's registry, or `None` when any is already
-/// claimed. The caller must own the ports at this moment (its probe sockets are
-/// still bound); this checks only the registry, not the OS.
-pub fn claim(ports: &[u16]) -> Option<PortLease> {
-    let mut leased = leased_ports()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if ports.iter().any(|port| leased.contains(port)) {
-        return None;
-    }
-    leased.extend(ports.iter().copied());
-    Some(PortLease {
-        ports: ports.to_vec(),
-    })
+/// One guard shared by the real-core tests of a binary. Parallel tests each
+/// hand ports to a child after releasing their probe sockets, and the child's
+/// own outbound connections draw ephemeral source ports, so serializing them
+/// bounds the churn the cooperative registry cannot see. It is a per-process
+/// mutex: it makes no promise across test binaries or other processes.
+///
+/// The tokio mutex lets an async test hold it across awaits; a plain `#[test]`
+/// takes [`real_core_suite_guard_blocking`] instead. Both use the same lock.
+pub async fn real_core_suite_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    suite_lock().lock().await
+}
+
+/// [`real_core_suite_guard`] for a synchronous test (panics inside a runtime).
+pub fn real_core_suite_guard_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+    suite_lock().blocking_lock()
+}
+
+fn suite_lock() -> &'static tokio::sync::Mutex<()> {
+    static SUITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &SUITE
 }
 
 /// Reserve `count` distinct ephemeral loopback ports plus the ports `derive`
@@ -209,41 +200,12 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_excludes_a_second_claim_until_dropped() {
-        let first = claim(&[41010, 41011]).expect("first claim");
-        assert!(claim(&[41011, 41012]).is_none(), "overlap is refused");
-        assert!(claim(&[41012]).is_some());
-        drop(first);
-        assert!(claim(&[41010]).is_some(), "released ports are reusable");
-    }
-
-    #[test]
-    fn concurrent_churners_never_hold_one_port_twice() {
-        // A deliberately tiny port pool with many churners: the registry must
-        // make a second claim of a held port fail, never alias it.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let ports: Vec<u16> = (42000..42008).collect();
-        let held: Vec<AtomicUsize> = ports.iter().map(|_| AtomicUsize::new(0)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    for _ in 0..300 {
-                        for (i, port) in ports.iter().enumerate() {
-                            if let Some(lease) = claim(&[*port]) {
-                                assert_eq!(
-                                    held[i].fetch_add(1, Ordering::SeqCst),
-                                    0,
-                                    "port {port} was held twice at once"
-                                );
-                                std::hint::spin_loop();
-                                held[i].fetch_sub(1, Ordering::SeqCst);
-                                drop(lease);
-                            }
-                        }
-                    }
-                });
-            }
-        });
+    fn a_claimed_listener_stays_claimed_while_bound() {
+        let (listener, lease) = claimed_listener().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(claim(&[port]).is_none(), "a parallel allocator sees it");
+        drop(lease);
+        assert!(claim(&[port]).is_some());
     }
 
     #[test]

@@ -1,0 +1,6 @@
+[package]
+name = "kasumi-port"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process-local cooperative port lease registry shared by the backend and its test binaries."
