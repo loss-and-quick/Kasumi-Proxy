@@ -28,6 +28,10 @@
 # working tree (the in-store $0 copy is read-only).
 # ============================================================
 set -euo pipefail
+# Command substitutions (`d=$(stage_core ...)`) otherwise clear errexit, so a
+# failed download/extract/copy inside stage_core would be swallowed. Bash 3.2
+# (macOS) has no inherit_errexit; keep running there.
+shopt -s inherit_errexit 2>/dev/null || true
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/binary-versions.sh
@@ -37,6 +41,24 @@ ROOT="${PROJECT_ROOT:-$(cd "$HERE/.." && pwd)}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# A relative TMPDIR would make every archive path relative; the 7z branch cds
+# into the destination, so make TMP absolute up front. Prefixing the working
+# directory keeps mktemp's own resolution instead of asking cd to re-resolve it
+# (no CDPATH lookup, no failure on a symlinked TMPDIR after the directory exists).
+case "$TMP" in
+/*) ;;
+# Only a Windows shell treats a drive-letter path as absolute; on Unix it is a
+# relative name and must stay anchored to the working directory. On Windows,
+# prefixing $PWD would name a directory mktemp never created (and the EXIT trap
+# would then remove the wrong path).
+[A-Za-z]:[/\\]*)
+	case "$OSTYPE" in
+	msys* | cygwin* | win32* | mingw*) ;;
+	*) TMP="$PWD/$TMP" ;;
+	esac
+	;;
+*) TMP="$PWD/$TMP" ;;
+esac
 
 need() { command -v "$1" >/dev/null 2>&1 || {
 	echo "❌ missing dependency: $1" >&2
@@ -44,9 +66,21 @@ need() { command -v "$1" >/dev/null 2>&1 || {
 }; }
 need curl
 need jq
-need unzip
 need tar
 need go # geodat2srs is built from source (both modes)
+
+# Windows runners no longer ship unzip (Git for Windows dropped it), but 7-Zip is
+# on PATH there — the portable-zip steps already call `7z`. Keep Unix on unzip
+# (what the Nix devshell and CONTRIBUTING require) and use 7z only as its Windows
+# fallback, so the workflows still invoke this script the same way on both OSes.
+if command -v unzip >/dev/null 2>&1; then
+	ZIP_EXTRACTOR=unzip
+elif command -v 7z >/dev/null 2>&1; then
+	ZIP_EXTRACTOR=7z
+else
+	echo "❌ missing dependency: unzip (or 7z on Windows)" >&2
+	exit 1
+fi
 
 dl() {
 	echo "  ↓ $1" >&2
@@ -56,8 +90,14 @@ dl() {
 extract() { # <archive> <kind:zip|tgz> <destdir>
 	mkdir -p "$3"
 	case "$2" in
-	zip) unzip -o -q "$1" -d "$3" ;;
-	tgz) tar -xzf "$1" -C "$3" ;;
+	zip)
+		case "$ZIP_EXTRACTOR" in
+		unzip) unzip -o -q "$1" -d "$3" || return 1 ;;
+		# Run inside the destination: a native 7z on Git Bash mangles -o<posix-path>.
+		7z) (cd "$3" && 7z x -y "$1" >/dev/null) || return 1 ;;
+		esac
+		;;
+	tgz) tar -xzf "$1" -C "$3" || return 1 ;;
 	*)
 		echo "❌ unknown archive kind: $2" >&2
 		exit 1
@@ -96,11 +136,11 @@ stage_core() { # <core> <arch> <dest> <ext>
 	url="https://github.com/$repo/releases/download/$tag/$file"
 	dir="$TMP/$core-$arch"
 	if [ "$archive" = "raw" ]; then
-		dl "$url" "$dest"
+		dl "$url" "$dest" || return 1
 	else
-		dl "$url" "$dir.ar"
-		extract "$dir.ar" "$archive" "$dir"
-		cp "$(locate "$dir" "$member" "$ext")" "$dest"
+		dl "$url" "$dir.ar" || return 1
+		extract "$dir.ar" "$archive" "$dir" || return 1
+		cp "$(locate "$dir" "$member" "$ext")" "$dest" || return 1
 	fi
 	printf '%s' "$dir"
 }
