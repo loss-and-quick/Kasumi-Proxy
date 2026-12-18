@@ -11,9 +11,9 @@
 //!
 //! ## Residual control-endpoint identity
 //!
-//! The startup proof can show that an endpoint answers the health surface and
-//! knows this launch's group tags; it cannot show that the process answering is
-//! the one this launch started. On sing-box the per-run bearer secret is
+//! The startup proof can show that an endpoint knows this launch's group
+//! tags; it cannot show that the process answering is the one this launch
+//! started. On sing-box the per-run bearer secret is
 //! rewritten into the launch's runtime config, so a stale process holding an
 //! older secret cannot answer it. Xray's loopback gRPC has no launch
 //! authentication, and its group tags come from the compiled config: a stale
