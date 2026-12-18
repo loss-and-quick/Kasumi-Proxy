@@ -37,18 +37,30 @@ pub struct HeldPort {
     /// Held only for its Drop: the bound socket is what reserves the port.
     _socket: tokio::net::TcpSocket,
     addr: SocketAddr,
+    /// The registry claim for `addr`'s port, held for the same lifetime.
+    _lease: PortLease,
 }
 
 impl HeldPort {
-    /// Bind an IPv4 loopback ephemeral port without listening.
+    /// Bind an IPv4 loopback ephemeral port without listening and claim it in
+    /// the registry.
+    ///
+    /// The socket stays bound while the claim is recorded, so the candidate
+    /// cannot be taken in between; a candidate the registry already reserved
+    /// for another launch is dropped and redrawn instead of being retained.
     pub fn reserve_v4() -> io::Result<Self> {
-        let socket = tokio::net::TcpSocket::new_v4()?;
-        socket.bind("127.0.0.1:0".parse().expect("valid loopback addr"))?;
-        let addr = socket.local_addr()?;
-        Ok(Self {
-            _socket: socket,
-            addr,
-        })
+        loop {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind("127.0.0.1:0".parse().expect("valid loopback addr"))?;
+            let addr = socket.local_addr()?;
+            if let Some(lease) = claim(&[addr.port()]) {
+                return Ok(Self {
+                    _socket: socket,
+                    addr,
+                    _lease: lease,
+                });
+            }
+        }
     }
 
     /// The reserved address.
@@ -171,6 +183,10 @@ mod tests {
         assert!(
             TcpStream::connect(addr).is_err(),
             "bound but not listening refuses connections"
+        );
+        assert!(
+            claim(&[held.port()]).is_none(),
+            "the held port is leased for as long as it is bound"
         );
     }
 

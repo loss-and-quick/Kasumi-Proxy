@@ -8,6 +8,24 @@
 //! the judged artifact, its revision and its hash keep describing the
 //! unmaterialized build. Ports and secrets exist only in the running
 //! process — never in saved state, records, logs or status.
+//!
+//! ## Residual control-endpoint identity
+//!
+//! The startup proof can show that an endpoint answers the health surface and
+//! knows this launch's group tags; it cannot show that the process answering is
+//! the one this launch started. On sing-box the per-run bearer secret is
+//! rewritten into the launch's runtime config, so a stale process holding an
+//! older secret cannot answer it. Xray's loopback gRPC has no launch
+//! authentication, and its group tags come from the compiled config: a stale
+//! Xray process running the same config could answer both calls. Distinguishing
+//! them needs the launched PID, which the backend is not given (the pidfile is
+//! platform-internal), and an unprivileged desktop client cannot inspect the
+//! socket owners of a core running under the privileged helper. That residue is
+//! accepted: the port stays leased until the proof, the previous runtime config
+//! is removed before the new launch, and both processes would run the same
+//! config, so a wrong answer misattributes health verdicts to this run rather
+//! than exposing anything new on a loopback endpoint. The OS bind remains the
+//! final arbiter.
 
 use std::time::Duration;
 
@@ -793,10 +811,11 @@ pub async fn materialize_launch(
 /// port accepts one -- so the proof asks the authenticated control surface to
 /// answer health and to recognize every group tag this launch materialized.
 /// A foreign endpoint fails one of those calls even while it accepts TCP. The
-/// platform's service state is observed only to fail fast on a confirmed exit:
-/// an unavailable observation (the helper is unreachable, reconnecting or
-/// restarting) is not proof the core exited and never decides the launch's
-/// fate. Every await, status request included, draws from the one deadline.
+/// platform's service state is only an observation: a failed status request, a
+/// failed PID read or a failed identity check all report no engine, so none of
+/// them is a confirmed exit and none may veto a launch whose control session
+/// answers. A truly dead core still fails the control proof. Every await,
+/// status request included, draws from the one deadline.
 pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
     control: &C,
     expected_groups: &[GroupHealthControl],
@@ -805,22 +824,27 @@ pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_error: Option<String> = None;
+    // The last status report named no engine. That is not proof of exit (a
+    // failed PID read or identity observation looks the same), so it only
+    // shapes the final error; the control proof decides whether the launch
+    // survives.
+    let mut engine_unobserved = false;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             let detail = last_error.as_deref().unwrap_or("no control answer arrived");
+            if engine_unobserved {
+                return Err(format!(
+                    "no running engine is observable and the control session could not be verified within {timeout:?}: {detail}"
+                ));
+            }
             return Err(format!(
                 "control session could not be verified within {timeout:?}: {detail}"
             ));
         }
-        // Only a successful report naming no engine confirms the core exited.
-        // Errors stay inconclusive: a still-failing status request after a
-        // reconnect must not condemn a healthy core and listener.
         match tokio::time::timeout(remaining, platform.service_state()).await {
-            Ok(Ok(state)) if state.engine.is_none() => {
-                return Err("the core exited before its control session answered".into());
-            }
-            Ok(Ok(_)) | Ok(Err(_)) => {}
+            Ok(Ok(state)) => engine_unobserved = state.engine.is_none(),
+            Ok(Err(_)) => {}
             Err(_) => {
                 last_error = Some("the platform status request did not answer in time".into());
             }
@@ -3559,19 +3583,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_confirmed_core_exit_fails_the_proof() {
+    async fn a_missing_engine_observation_does_not_veto_a_healthy_control() {
+        // A failed PID read or identity observation reports no engine too, so
+        // it must not condemn a launch whose control session answers.
         let (platform, _dir) = crate::testutil::TestPlatform::new();
         platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
         let control = HealthControl::new(0, Duration::ZERO, &["member"]);
-        let err = wait_until_control_ready(
+        wait_until_control_ready(
             &control,
             &[health_group("pg1", &["member"])],
             Duration::from_secs(1),
             &platform,
         )
         .await
+        .expect("an unobservable engine is not a confirmed exit");
+    }
+
+    #[tokio::test]
+    async fn no_engine_and_no_control_answer_fails_the_proof() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
+        let control = HealthControl::new(usize::MAX, Duration::ZERO, &["member"]);
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
         .unwrap_err();
-        assert!(err.contains("exited"), "{err}");
+        assert!(err.contains("no running engine is observable"), "{err}");
     }
 
     #[tokio::test]
