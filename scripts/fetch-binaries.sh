@@ -40,11 +40,15 @@ CATALOG="$HERE/binaries.json"
 ROOT="${PROJECT_ROOT:-$(cd "$HERE/.." && pwd)}"
 
 TMP="$(mktemp -d)"
-# A relative TMPDIR would make every archive path relative; the 7z branch cds
-# into the destination, so normalize TMP to an absolute path up front. CDPATH is
-# cleared so an exported one cannot make cd print the path into the capture.
-TMP="$(CDPATH= cd "$TMP" && pwd)"
 trap 'rm -rf "$TMP"' EXIT
+# A relative TMPDIR would make every archive path relative; the 7z branch cds
+# into the destination, so make TMP absolute up front. Prefixing the working
+# directory keeps mktemp's own resolution instead of asking cd to re-resolve it
+# (no CDPATH lookup, no failure on a symlinked TMPDIR after the directory exists).
+case "$TMP" in
+/*) ;;
+*) TMP="$PWD/$TMP" ;;
+esac
 
 need() { command -v "$1" >/dev/null 2>&1 || {
 	echo "❌ missing dependency: $1" >&2
