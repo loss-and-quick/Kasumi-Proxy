@@ -229,6 +229,12 @@ jobs:
         # its tests for the daemon's real target so that branch cannot rot
         # unnoticed.
         run: nix develop .#android --command cargo check -p kasumi-backend --target aarch64-linux-android --tests
+      # The wasm cdylib links against an import the JS host provides
+      # (kasumi-wasm); clippy and the tests run on the host target and never reach
+      # that link, so a toolchain bump could break it unseen. The frontend job
+      # builds it too, but this keeps the toolchain gate complete on its own.
+      - name: Build kasumi-wasm (wasm32)
+        run: nix develop --command cargo build -p kasumi-wasm --target wasm32-unknown-unknown --release
 
   # ── Realise the desktop package derivation. The `rust` job only runs cargo in the
   #    devshell, never `nix build .#kasumi-desktop`, so installPhase / wrapper / icon
