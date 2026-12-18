@@ -3632,6 +3632,17 @@ async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() 
         svc.startup_proof_pending.load(Ordering::SeqCst),
         "hold_closed: the proof gate stays shut after the failed teardown"
     );
+    let held_port = svc
+        .held_port_lease
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("the rejected launch kept its control-port lease")
+        .base();
+    assert!(
+        crate::net::claim_ports(&[held_port]).is_none(),
+        "the cooperative registry still refuses the port a surviving core may hold"
+    );
     let status = svc.current_status().await.unwrap();
     assert_eq!(
         status.service.state,
@@ -3649,6 +3660,20 @@ async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() 
         svc.startup_proof_pending.load(Ordering::SeqCst),
         "a failed watchdog teardown leaves the gate shut"
     );
+    assert!(
+        svc.held_port_lease.lock().unwrap().is_some(),
+        "a failed teardown keeps the reservation"
+    );
+    assert!(crate::net::claim_ports(&[held_port]).is_none());
+
+    // An explicit stop whose teardown fails is no confirmed release either.
+    svc.dispatch(Command::Stop).await.unwrap_err();
+    assert!(svc.startup_proof_pending.load(Ordering::SeqCst));
+    assert!(
+        svc.held_port_lease.lock().unwrap().is_some(),
+        "the failed stop did not lose the reservation"
+    );
+    assert!(crate::net::claim_ports(&[held_port]).is_none());
 
     // A later confirmed stop is the cleanup that releases the gate.
     platform.fail_finalize_stop.store(false, Ordering::SeqCst);
@@ -3657,6 +3682,110 @@ async fn proof_failure_with_failed_teardown_reports_both_and_keeps_core_state() 
         !svc.startup_proof_pending.load(Ordering::SeqCst),
         "the confirmed stop released the held-closed gate"
     );
+    assert!(
+        svc.held_port_lease.lock().unwrap().is_none(),
+        "the confirmed stop released the held lease"
+    );
+    let released = crate::net::claim_ports(&[held_port])
+        .expect("the confirmed stop returned the port to the registry");
+    drop(released);
+}
+
+#[tokio::test]
+async fn a_successful_group_start_leaves_no_held_port_lease() {
+    let (platform, _d) = RecordingPlatform::new();
+    seed_group_active(&platform).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap();
+    assert!(!svc.startup_proof_pending.load(Ordering::SeqCst));
+    assert!(
+        svc.held_port_lease.lock().unwrap().is_none(),
+        "a proven start does not keep its control port reserved"
+    );
+}
+
+#[tokio::test]
+async fn a_new_launch_does_not_reuse_the_port_of_a_rejected_launch() {
+    let (platform, _d) = RecordingPlatform::new();
+    *platform.control_mode.lock().unwrap() = Some(crate::group_control::fake::Mode::WrongReadback);
+    platform.fail_finalize_stop.store(true, Ordering::SeqCst);
+    seed_group_active(&platform).await;
+    let mut svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    Arc::get_mut(&mut svc).unwrap().startup_selection_timeout = Duration::from_millis(1200);
+
+    svc.dispatch(Command::Start { profile_id: None })
+        .await
+        .unwrap_err();
+    let held_port = svc
+        .held_port_lease
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("the rejected launch kept its control-port lease")
+        .base();
+    assert!(
+        crate::net::claim_ports(&[held_port]).is_none(),
+        "the gate-shut launch still owns its control port"
+    );
+
+    // The next start materializes its control endpoint before bring_up can
+    // stop the old core, so the cooperative allocator must hand it another
+    // port while the gate is still shut. The forced candidate makes that
+    // deterministic: without the exclusion the allocator would lease exactly
+    // the port of the unverified core.
+    platform
+        .control_mode
+        .lock()
+        .unwrap()
+        .replace(crate::group_control::fake::Mode::Normal);
+    platform.fail_finalize_stop.store(false, Ordering::SeqCst);
+    crate::net::FORCED_EPHEMERAL_PORT
+        .scope(
+            Some(held_port),
+            svc.dispatch(Command::Start { profile_id: None }),
+        )
+        .await
+        .unwrap();
+
+    let plan = platform.started.lock().unwrap().clone().unwrap();
+    let runtime = plan
+        .launch_config
+        .as_ref()
+        .expect("the new group launch runs from a runtime config");
+    let cfg: serde_json::Value =
+        serde_json::from_str(&read_text(&*platform, runtime).await.unwrap()).unwrap();
+    let new_port = cfg["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ib| ib["tag"] == "api")
+        .and_then(|ib| ib["port"].as_u64())
+        .unwrap() as u16;
+    assert_ne!(
+        new_port, held_port,
+        "the next launch must not be handed the port of an unverified core"
+    );
+
+    assert!(!svc.startup_proof_pending.load(Ordering::SeqCst));
+    assert!(
+        svc.held_port_lease.lock().unwrap().is_none(),
+        "the successful start replaced the held lease"
+    );
+    // The seam itself is real: with the lease gone, the same forced candidate
+    // is handed out, so the assertion above cannot pass for the wrong reason.
+    let reclaimed = crate::net::FORCED_EPHEMERAL_PORT
+        .scope(Some(held_port), crate::net::lease_ephemeral_port(&[]))
+        .await
+        .expect("the released port is leasable again");
+    assert_eq!(
+        reclaimed.base(),
+        held_port,
+        "the seam forces its candidate once nothing holds the port"
+    );
+    drop(reclaimed);
 }
 
 #[tokio::test]

@@ -207,6 +207,14 @@ pub struct Service {
     /// to Connected: until the persisted member is read back, the core may
     /// still be serving its own default member.
     startup_proof_pending: AtomicBool,
+    /// The control-port lease of a launch whose proof failed AND whose
+    /// teardown failed: the core may still be bound to that port, so the
+    /// lease moves here from the bring-up scope instead of dropping with it.
+    /// Released only when the proof gate is confirmed released (a later
+    /// confirmed stop/start/teardown). One slot suffices: a bring-up reaches
+    /// that path only after stopping the previous core, which already
+    /// released whatever was held here.
+    held_port_lease: StdMutex<Option<crate::net::PortLease>>,
     /// The last validated shell projection, keyed by the exact document bytes
     /// it came from, so unchanged status ticks skip the full re-parse.
     shell_cache: Mutex<Option<CachedShell>>,
@@ -335,6 +343,7 @@ impl Service {
             state_error_reported: AtomicBool::new(false),
             startup_selection_timeout: std::time::Duration::from_secs(10),
             startup_proof_pending: AtomicBool::new(false),
+            held_port_lease: StdMutex::new(None),
             shell_cache: Mutex::new(None),
             group_health: StdMutex::new(GroupHealthRuntime::default()),
             user_stop_suppressed: AtomicBool::new(false),
