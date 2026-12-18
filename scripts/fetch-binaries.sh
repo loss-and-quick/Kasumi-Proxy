@@ -77,12 +77,12 @@ extract() { # <archive> <kind:zip|tgz> <destdir>
 	case "$2" in
 	zip)
 		case "$ZIP_EXTRACTOR" in
-		unzip) unzip -o -q "$1" -d "$3" ;;
+		unzip) unzip -o -q "$1" -d "$3" || return 1 ;;
 		# Run inside the destination: a native 7z on Git Bash mangles -o<posix-path>.
-		7z) (cd "$3" && 7z x -y "$1" >/dev/null) ;;
+		7z) (cd "$3" && 7z x -y "$1" >/dev/null) || return 1 ;;
 		esac
 		;;
-	tgz) tar -xzf "$1" -C "$3" ;;
+	tgz) tar -xzf "$1" -C "$3" || return 1 ;;
 	*)
 		echo "❌ unknown archive kind: $2" >&2
 		exit 1
@@ -121,11 +121,11 @@ stage_core() { # <core> <arch> <dest> <ext>
 	url="https://github.com/$repo/releases/download/$tag/$file"
 	dir="$TMP/$core-$arch"
 	if [ "$archive" = "raw" ]; then
-		dl "$url" "$dest"
+		dl "$url" "$dest" || return 1
 	else
-		dl "$url" "$dir.ar"
-		extract "$dir.ar" "$archive" "$dir"
-		cp "$(locate "$dir" "$member" "$ext")" "$dest"
+		dl "$url" "$dir.ar" || return 1
+		extract "$dir.ar" "$archive" "$dir" || return 1
+		cp "$(locate "$dir" "$member" "$ext")" "$dest" || return 1
 	fi
 	printf '%s' "$dir"
 }
