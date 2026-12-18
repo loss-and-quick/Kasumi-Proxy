@@ -47,6 +47,9 @@ trap 'rm -rf "$TMP"' EXIT
 # (no CDPATH lookup, no failure on a symlinked TMPDIR after the directory exists).
 case "$TMP" in
 /*) ;;
+# A drive-letter path is absolute too: prefixing $PWD would name a directory
+# mktemp never created (and the EXIT trap would then remove the wrong path).
+[A-Za-z]:[/\\]*) ;;
 *) TMP="$PWD/$TMP" ;;
 esac
 
