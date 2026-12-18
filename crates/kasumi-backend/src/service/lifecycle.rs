@@ -307,9 +307,9 @@ impl<'a> StartupProofGuard<'a> {
 impl Drop for StartupProofGuard<'_> {
     fn drop(&mut self) {
         if !self.hold_closed {
-            self.service
-                .startup_proof_pending
-                .store(false, Ordering::SeqCst);
+            // A confirmed release also frees any control-port lease kept
+            // from an earlier rejected launch.
+            self.service.release_startup_proof_gate();
         }
     }
 }
@@ -653,7 +653,7 @@ impl Service {
         // The control-port lease must outlive the startup proof (or the
         // teardown of a failed start): it is bound to this scope, never
         // dropped with the materialized config it arrived in.
-        let (launch_config, control, _port_lease) = match launch {
+        let (launch_config, control, mut port_lease) = match launch {
             Some(materialized) => (
                 Some(materialized.config),
                 Some((
@@ -867,6 +867,15 @@ impl Service {
                     Err(stop_err) => {
                         if let Some(guard) = &mut proof_guard {
                             guard.hold_closed();
+                        }
+                        // The core may still hold the control port: hand the
+                        // lease to the service so the cooperative registry
+                        // keeps refusing it until the gate is confirmed
+                        // released. Dropping it here would let the next
+                        // in-process allocation reuse a port a live core may
+                        // still be serving.
+                        if let Some(lease) = port_lease.take() {
+                            *self.held_port_lease.lock().unwrap() = Some(lease);
                         }
                         err(format!(
                             "proxy-group startup selection verification failed: {e}; tearing the core down also failed: {stop_err}"
@@ -1399,8 +1408,12 @@ impl Service {
     /// `note_data_path_stopped`, which also runs after failed teardowns
     /// (the watchdog's reap): the gate tracks whether an unverified core
     /// may still be serving, not whether the baseline was dropped.
+    /// Releasing the gate also drops the control-port lease kept from the
+    /// rejected launch: the port is only free once the core that may have
+    /// held it is confirmed down.
     pub(super) fn release_startup_proof_gate(&self) {
         self.startup_proof_pending.store(false, Ordering::SeqCst);
+        self.held_port_lease.lock().unwrap().take();
     }
 
     /// Drop the running-config baseline: with nothing running there is nothing
