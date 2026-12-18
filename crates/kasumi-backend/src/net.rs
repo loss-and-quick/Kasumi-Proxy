@@ -387,6 +387,14 @@ pub async fn lease_ports(start: u16, span: u16) -> Option<PortLease> {
     kasumi_port::reserve_range(start, span, &used)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: a control-port candidate tried before any OS-assigned bind.
+    /// Task-local, so a parallel test's launch never sees another test's
+    /// candidate, and scoped, so it cannot outlive the test that set it.
+    pub(crate) static FORCED_EPHEMERAL_PORT: Option<u16>;
+}
+
 /// Reserve one OS-assigned loopback port for a listener another process (the
 /// core) will bind itself, skipping `reserved` (semantic inbound/control
 /// ports). The probe listener is dropped only after the lease is recorded, so
@@ -394,6 +402,16 @@ pub async fn lease_ports(start: u16, span: u16) -> Option<PortLease> {
 /// foreign process can still win the bind, which stays a fail-closed start
 /// error rather than a silently shared endpoint.
 pub async fn lease_ephemeral_port(reserved: &[u16]) -> std::io::Result<PortLease> {
+    // A test can name the exact candidate it wants considered first: when the
+    // registry still holds it, the allocator must fall through to the normal
+    // probe instead of handing out a port another owner reserved.
+    #[cfg(test)]
+    if let Some(port) = FORCED_EPHEMERAL_PORT.try_with(|port| *port).unwrap_or(None)
+        && !reserved.contains(&port)
+        && let Some(lease) = kasumi_port::claim(&[port])
+    {
+        return Ok(lease);
+    }
     for _ in 0..32 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

@@ -3726,22 +3726,30 @@ async fn a_new_launch_does_not_reuse_the_port_of_a_rejected_launch() {
         .as_ref()
         .expect("the rejected launch kept its control-port lease")
         .base();
+    assert!(
+        crate::net::claim_ports(&[held_port]).is_none(),
+        "the gate-shut launch still owns its control port"
+    );
 
     // The next start materializes its control endpoint before bring_up can
     // stop the old core, so the cooperative allocator must hand it another
-    // port while the gate is still shut.
+    // port while the gate is still shut. The forced candidate makes that
+    // deterministic: without the exclusion the allocator would lease exactly
+    // the port of the unverified core.
     platform
         .control_mode
         .lock()
         .unwrap()
         .replace(crate::group_control::fake::Mode::Normal);
     platform.fail_finalize_stop.store(false, Ordering::SeqCst);
-    platform.hold_start.store(true, Ordering::SeqCst);
-    let handle = tokio::spawn({
-        let svc = svc.clone();
-        async move { svc.dispatch(Command::Start { profile_id: None }).await }
-    });
-    platform.entered.notified().await;
+    crate::net::FORCED_EPHEMERAL_PORT
+        .scope(
+            Some(held_port),
+            svc.dispatch(Command::Start { profile_id: None }),
+        )
+        .await
+        .unwrap();
+
     let plan = platform.started.lock().unwrap().clone().unwrap();
     let runtime = plan
         .launch_config
@@ -3760,17 +3768,23 @@ async fn a_new_launch_does_not_reuse_the_port_of_a_rejected_launch() {
         new_port, held_port,
         "the next launch must not be handed the port of an unverified core"
     );
-    platform.hold_start.store(false, Ordering::SeqCst);
-    platform.release.notify_one();
-    handle.await.unwrap().unwrap();
 
     assert!(!svc.startup_proof_pending.load(Ordering::SeqCst));
     assert!(
         svc.held_port_lease.lock().unwrap().is_none(),
         "the successful start replaced the held lease"
     );
-    let reclaimed = crate::net::claim_ports(&[held_port])
-        .expect("the successful start returned the old port to the registry");
+    // The seam itself is real: with the lease gone, the same forced candidate
+    // is handed out, so the assertion above cannot pass for the wrong reason.
+    let reclaimed = crate::net::FORCED_EPHEMERAL_PORT
+        .scope(Some(held_port), crate::net::lease_ephemeral_port(&[]))
+        .await
+        .expect("the released port is leasable again");
+    assert_eq!(
+        reclaimed.base(),
+        held_port,
+        "the seam forces its candidate once nothing holds the port"
+    );
     drop(reclaimed);
 }
 
