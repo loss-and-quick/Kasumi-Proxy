@@ -23,9 +23,9 @@
 //! socket owners of a core running under the privileged helper. That residue is
 //! accepted: the port stays leased until the proof, the previous runtime config
 //! is removed before the new launch, and both processes would run the same
-//! config, so a wrong answer misattributes health verdicts to this run rather
-//! than exposing anything new on a loopback endpoint. The OS bind remains the
-//! final arbiter.
+//! config, so a wrong answer misattributes health verdicts to this run and can
+//! route live member selections to the wrong process, rather than exposing
+//! anything new on a loopback endpoint. The OS bind remains the final arbiter.
 
 use std::time::Duration;
 
