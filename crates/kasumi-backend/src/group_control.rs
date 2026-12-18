@@ -808,14 +808,24 @@ pub async fn materialize_launch(
 /// and the run may be published.
 ///
 /// A TCP connect alone would not prove ownership -- any binder that won the
-/// port accepts one -- so the proof asks the authenticated control surface to
-/// answer health and to recognize every group tag this launch materialized.
-/// A foreign endpoint fails one of those calls even while it accepts TCP. The
-/// platform's service state is only an observation: a failed status request, a
-/// failed PID read or a failed identity check all report no engine, so none of
-/// them is a confirmed exit and none may veto a launch whose control session
-/// answers. A truly dead core still fails the control proof. Every await,
-/// status request included, draws from the one deadline.
+/// port accepts one -- so the proof requires the control surface to recognize
+/// every group tag this launch materialized. A foreign endpoint fails that
+/// even while it accepts TCP. Health collection is not part of the proof: a
+/// failing health read is degraded health later, not evidence that the
+/// endpoint belongs to someone else.
+///
+/// Failing to prove identity by the deadline is deliberately fail-closed: the
+/// caller tears the started core down. Publishing instead would adopt an
+/// endpoint nobody can attribute, which is exactly the lost-session blind spot
+/// this gate exists to prevent -- a wrong listener can keep accepting while
+/// health RPCs fail without ever refusing a connection. A start that cannot
+/// prove its own session is lost in preference to a run whose management
+/// channel may belong to another process. The platform's service state is only
+/// an observation: a failed status request, a failed PID read or a failed
+/// identity check all report no engine, so none of them is a confirmed exit
+/// and none may veto a launch whose control session answers. A truly dead core
+/// still fails the control proof. Every await, status request included, draws
+/// from the one deadline.
 pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
     control: &C,
     expected_groups: &[GroupHealthControl],
@@ -842,7 +852,14 @@ pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
                 "control session could not be verified within {timeout:?}: {detail}"
             ));
         }
-        match tokio::time::timeout(remaining, platform.service_state()).await {
+        // The status request is only an observation: cap it to a slice of
+        // the remaining budget so a stalled helper cannot consume the whole
+        // proof window and starve the control attempt that decides the
+        // launch. The absolute deadline still bounds both.
+        let status_budget = (remaining / 4)
+            .clamp(Duration::from_millis(20), Duration::from_millis(500))
+            .min(remaining);
+        match tokio::time::timeout(status_budget, platform.service_state()).await {
             Ok(Ok(state)) => engine_unobserved = state.engine.is_none(),
             Ok(Err(_)) => {}
             Err(_) => {
@@ -853,11 +870,11 @@ pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
         if remaining.is_zero() {
             continue;
         }
-        // Both calls are part of one attempt: health proves the collection
-        // surface exists, and a known group tag proves the endpoint runs this
-        // launch's config rather than another binder's.
+        // Identity is the launch's own group tags: only the core running this
+        // config knows them. Health collection is deliberately not part of the
+        // gate -- a failing health read is degraded health later, not proof
+        // that the endpoint is foreign.
         let attempt = async {
-            control.health().await?;
             for group in expected_groups {
                 control.selected(&group.config_tag).await.map_err(|e| {
                     format!(
@@ -3440,24 +3457,22 @@ mod tests {
         }
     }
 
-    /// A control that answers health only after `fail_until` failed attempts,
-    /// each taking `delay`, and reports `members` once it answers.
-    struct HealthControl {
+    /// A control whose group readback fails for the first `fail_until`
+    /// attempts, each taking `delay`, then recognizes the launch's tag.
+    struct LaunchControl {
         attempts: std::sync::atomic::AtomicUsize,
         fail_until: usize,
         delay: Duration,
-        members: Vec<String>,
         serves_groups: bool,
         group_tag: String,
     }
 
-    impl HealthControl {
-        fn new(fail_until: usize, delay: Duration, members: &[&str]) -> Self {
+    impl LaunchControl {
+        fn new(fail_until: usize, delay: Duration) -> Self {
             Self {
                 attempts: std::sync::atomic::AtomicUsize::new(0),
                 fail_until,
                 delay,
-                members: members.iter().map(|tag| (*tag).to_string()).collect(),
                 serves_groups: true,
                 group_tag: "pg1-tag".into(),
             }
@@ -3465,25 +3480,17 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl ProxyGroupControl for HealthControl {
+    impl ProxyGroupControl for LaunchControl {
         async fn select(&self, _group_tag: &str, _member_tag: &str) -> Result<(), String> {
             Ok(())
         }
 
         async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+            use std::sync::atomic::Ordering;
             assert_eq!(
                 group_tag, self.group_tag,
                 "the proof asks for the materialized config tag, not the group id"
             );
-            if self.serves_groups {
-                Ok(None)
-            } else {
-                Err(format!("unknown group {group_tag}"))
-            }
-        }
-
-        async fn health(&self) -> Result<ControlHealth, String> {
-            use std::sync::atomic::Ordering;
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
@@ -3491,30 +3498,18 @@ mod tests {
             if attempt <= self.fail_until {
                 return Err("the control api is not ready yet".into());
             }
-            Ok(ControlHealth {
-                members: self
-                    .members
-                    .iter()
-                    .map(|tag| {
-                        (
-                            tag.clone(),
-                            MemberHealthObs {
-                                alive: None,
-                                delay_ms: None,
-                                last_error: None,
-                            },
-                        )
-                    })
-                    .collect(),
-                current: Default::default(),
-            })
+            if self.serves_groups {
+                Ok(None)
+            } else {
+                Err(format!("unknown group {group_tag}"))
+            }
         }
     }
 
     #[tokio::test]
     async fn a_health_only_proof_waits_for_a_slow_control_answer() {
         let (platform, _dir) = crate::testutil::TestPlatform::new();
-        let control = HealthControl::new(2, Duration::from_millis(100), &["member"]);
+        let control = LaunchControl::new(2, Duration::from_millis(100));
         let started = std::time::Instant::now();
         wait_until_control_ready(
             &control,
@@ -3533,7 +3528,7 @@ mod tests {
     #[tokio::test]
     async fn a_health_only_proof_fails_when_the_control_never_answers() {
         let (platform, _dir) = crate::testutil::TestPlatform::new();
-        let control = HealthControl::new(usize::MAX, Duration::ZERO, &["member"]);
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
         let started = std::time::Instant::now();
         let err = wait_until_control_ready(
             &control,
@@ -3552,7 +3547,7 @@ mod tests {
         // A foreign binder can accept the TCP connection, but it cannot serve
         // this launch's members: readiness must fail closed, not publish it.
         let (platform, _dir) = crate::testutil::TestPlatform::new();
-        let mut control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let mut control = LaunchControl::new(0, Duration::ZERO);
         control.serves_groups = false;
         let err = wait_until_control_ready(
             &control,
@@ -3571,7 +3566,7 @@ mod tests {
         // core and its control session are healthy: keep the launch.
         let (platform, _dir) = crate::testutil::TestPlatform::new();
         platform.set_service_state(crate::testutil::ServiceStateBehavior::Unavailable);
-        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let control = LaunchControl::new(0, Duration::ZERO);
         wait_until_control_ready(
             &control,
             &[health_group("pg1", &["member"])],
@@ -3588,7 +3583,7 @@ mod tests {
         // it must not condemn a launch whose control session answers.
         let (platform, _dir) = crate::testutil::TestPlatform::new();
         platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
-        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let control = LaunchControl::new(0, Duration::ZERO);
         wait_until_control_ready(
             &control,
             &[health_group("pg1", &["member"])],
@@ -3603,7 +3598,7 @@ mod tests {
     async fn no_engine_and_no_control_answer_fails_the_proof() {
         let (platform, _dir) = crate::testutil::TestPlatform::new();
         platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
-        let control = HealthControl::new(usize::MAX, Duration::ZERO, &["member"]);
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
         let err = wait_until_control_ready(
             &control,
             &[health_group("pg1", &["member"])],
@@ -3616,14 +3611,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stalled_status_request_stays_inside_the_readiness_deadline() {
-        // The status request is part of the readiness decision, so it draws
-        // from the same deadline instead of holding the lifecycle serializer.
+    async fn a_stalled_status_request_leaves_room_for_the_control_proof() {
+        // The status request is only an observation: it is capped to a slice
+        // of the budget, so a stalled helper cannot starve the proof.
         let (platform, _dir) = crate::testutil::TestPlatform::new();
         platform.set_service_state(crate::testutil::ServiceStateBehavior::Stalled(
             Duration::from_secs(5),
         ));
-        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let control = LaunchControl::new(0, Duration::ZERO);
+        let started = std::time::Instant::now();
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .expect("the control proof still runs while the status request stalls");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the stalled status request stayed inside the readiness deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_status_request_with_no_control_answer_times_out() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Stalled(
+            Duration::from_secs(5),
+        ));
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
         let started = std::time::Instant::now();
         let err = wait_until_control_ready(
             &control,
@@ -3636,7 +3653,7 @@ mod tests {
         assert!(err.contains("could not be verified"), "{err}");
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "the stalled status request was bounded by the readiness deadline"
+            "both the status request and the proof stayed inside the deadline"
         );
     }
 
