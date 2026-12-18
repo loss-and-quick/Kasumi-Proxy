@@ -5,8 +5,7 @@
 //!
 //! * [`HeldPort`] owns a bound, non-listening socket. A bound socket that is not
 //!   listening refuses connections while still reserving the port, so a refusal
-//!   assertion can run with no probe-and-release window, and the same socket can
-//!   later be put into listen mode for a zero-close handoff.
+//!   assertion can run with no probe-and-release window.
 //! * [`claim`] / [`PortLease`] (re-exported from `kasumi-port`) is the
 //!   process-local cooperative registry for ports a child process is about to
 //!   bind itself. The lease is held from just before the child starts until it
@@ -35,7 +34,8 @@ pub use kasumi_port::{PortLease, claim};
 /// While it lives the port is reserved: connects are refused (bound but not
 /// listening) and no other binder can take it.
 pub struct HeldPort {
-    socket: tokio::net::TcpSocket,
+    /// Held only for its Drop: the bound socket is what reserves the port.
+    _socket: tokio::net::TcpSocket,
     addr: SocketAddr,
 }
 
@@ -45,7 +45,10 @@ impl HeldPort {
         let socket = tokio::net::TcpSocket::new_v4()?;
         socket.bind("127.0.0.1:0".parse().expect("valid loopback addr"))?;
         let addr = socket.local_addr()?;
-        Ok(Self { socket, addr })
+        Ok(Self {
+            _socket: socket,
+            addr,
+        })
     }
 
     /// The reserved address.
@@ -56,13 +59,6 @@ impl HeldPort {
     /// The reserved port.
     pub fn port(&self) -> u16 {
         self.addr.port()
-    }
-
-    /// Turn the same socket into a listener: no close and rebind in between, so
-    /// the port cannot be taken by anyone else in the handoff. Needs a Tokio
-    /// runtime (the resulting listener is registered with its reactor).
-    pub fn into_listener(self) -> io::Result<tokio::net::TcpListener> {
-        self.socket.listen(1024)
     }
 }
 
@@ -168,14 +164,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_held_port_refuses_and_the_same_socket_can_listen() {
+    async fn a_held_port_refuses_connections_while_reserved() {
         let held = HeldPort::reserve_v4().unwrap();
         let addr = held.addr();
-        assert!(TcpStream::connect(addr).is_err(), "not listening yet");
-        let listener = held.into_listener().unwrap();
-        assert_eq!(listener.local_addr().unwrap(), addr);
-        TcpStream::connect(addr).expect("the listener accepts on the same port");
-        drop(listener);
+        assert_eq!(held.port(), addr.port());
+        assert!(
+            TcpStream::connect(addr).is_err(),
+            "bound but not listening refuses connections"
+        );
     }
 
     #[test]

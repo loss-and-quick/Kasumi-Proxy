@@ -3,11 +3,11 @@ name = "kasumi-testport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Test-only port ownership helpers: a held non-listening socket, the re-exported lease registry, a suite guard and a child-core readiness wait."
+description = "Test-only port ownership helpers: a held non-listening socket, the re-exported lease registry and a child-core readiness wait."
 
 [dependencies]
 kasumi-port = { path = "../kasumi-port" }
-tokio = { version = "1", features = ["net", "sync"] }
+tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "net"] }

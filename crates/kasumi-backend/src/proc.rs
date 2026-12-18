@@ -85,6 +85,9 @@ pub async fn run(argv: &[String], opts: RunOpts) -> std::io::Result<RunResult> {
         Stdio::null()
     });
 
+    // A cancelled `run` future (a bounded status request, say) must not leave
+    // the child running past its deadline.
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let mut stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();

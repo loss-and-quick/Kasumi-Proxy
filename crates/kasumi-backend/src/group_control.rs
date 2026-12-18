@@ -820,7 +820,10 @@ pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
             Ok(Ok(state)) if state.engine.is_none() => {
                 return Err("the core exited before its control session answered".into());
             }
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(_)) | Ok(Err(_)) => {}
+            Err(_) => {
+                last_error = Some("the platform status request did not answer in time".into());
+            }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -3421,6 +3424,7 @@ mod tests {
         delay: Duration,
         members: Vec<String>,
         serves_groups: bool,
+        group_tag: String,
     }
 
     impl HealthControl {
@@ -3431,6 +3435,7 @@ mod tests {
                 delay,
                 members: members.iter().map(|tag| (*tag).to_string()).collect(),
                 serves_groups: true,
+                group_tag: "pg1-tag".into(),
             }
         }
     }
@@ -3442,6 +3447,10 @@ mod tests {
         }
 
         async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+            assert_eq!(
+                group_tag, self.group_tag,
+                "the proof asks for the materialized config tag, not the group id"
+            );
             if self.serves_groups {
                 Ok(None)
             } else {

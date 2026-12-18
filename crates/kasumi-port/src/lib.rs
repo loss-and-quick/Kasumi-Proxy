@@ -80,10 +80,21 @@ pub fn claim(ports: &[u16]) -> Option<PortLease> {
 /// other owner. Exhaustion is the caller's to report, not to mask.
 pub fn reserve_range(start: u16, span: u16, used: &HashSet<u16>) -> Option<PortLease> {
     let mut leased = lock();
-    let mut port = start;
-    while port <= 65000 {
-        if (0..span).all(|i| !used.contains(&(port + i)) && !leased.contains(&(port + i))) {
-            let ports: Vec<u16> = (port..port + span).collect();
+    let span = u32::from(span);
+    if span == 0 {
+        return None;
+    }
+    // Scan in u32 so the last valid start (`u16::MAX - span + 1`) is
+    // reachable without overflowing, and a start near the top is still
+    // served when its span fits.
+    let last_start = u32::from(u16::MAX) + 1 - span;
+    let mut port = u32::from(start);
+    while port <= last_start {
+        if (0..span).all(|i| {
+            let candidate = (port + i) as u16;
+            !used.contains(&candidate) && !leased.contains(&candidate)
+        }) {
+            let ports: Vec<u16> = (0..span).map(|i| (port + i) as u16).collect();
             leased.extend(ports.iter().copied());
             return Some(PortLease { ports });
         }
@@ -122,6 +133,19 @@ mod tests {
     }
 
     #[test]
+    fn reserve_range_serves_a_start_near_the_top_of_the_range() {
+        let top =
+            reserve_range(65534, 2, &HashSet::new()).expect("the last two ports are a valid span");
+        assert_eq!(top.base(), 65534);
+        assert_eq!(top.ports(), &[65534, 65535]);
+        drop(top);
+        assert!(
+            reserve_range(65535, 2, &HashSet::new()).is_none(),
+            "a span that does not fit is exhaustion, not a truncated lease"
+        );
+    }
+
+    #[test]
     fn reserve_range_reports_exhaustion_without_aliasing_a_held_port() {
         // A control port is held while the diagnostic range has nowhere to go:
         // the old fallback would have returned a second guard for it, and
@@ -129,7 +153,7 @@ mod tests {
         let start = 63990u16;
         let span = 2u16;
         let control = claim(&[start]).expect("hold the control port");
-        let used: HashSet<u16> = (start..=65000 + span).collect();
+        let used: HashSet<u16> = (start..=u16::MAX).collect();
         assert!(
             reserve_range(start, span, &used).is_none(),
             "exhaustion is reported, never masked by a fallback claim"
