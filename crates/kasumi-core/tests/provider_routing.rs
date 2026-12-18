@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use kasumi_testport::{PortLease, claimed_listener, real_core_suite_guard_blocking, reserve_ports};
+use kasumi_testport::{PortLease, claimed_listener, reserve_ports};
 
 use kasumi_core::custom_target::Target;
 use kasumi_core::profile::{CustomOrigin, Profile};
@@ -877,7 +877,6 @@ fn test_emitted_config_burst_observatory_retained() {
 
 #[test]
 fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
-    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -967,7 +966,6 @@ fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
 
 #[test]
 fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
-    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1057,7 +1055,6 @@ fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
 
 #[test]
 fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_without_recursion() {
-    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1792,7 +1789,6 @@ fn no_cost_leastload_balancer_is_unchanged() {
 
 #[test]
 fn compiled_config_with_costs_accepted_by_pinned_xray() {
-    let _suite = real_core_suite_guard_blocking();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core test",

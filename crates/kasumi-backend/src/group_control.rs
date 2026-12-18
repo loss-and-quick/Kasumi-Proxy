@@ -783,40 +783,72 @@ pub async fn materialize_launch(
     }))
 }
 
-/// Wait until the materialized control endpoint accepts a TCP connection,
-/// retrying until `timeout`. This is the readiness proof for a launch that
-/// materialized only health obligations: with no Manual group there is nothing
-/// to apply or read back, so [`apply_and_verify_startup`] returns immediately
-/// and the endpoint itself must answer before the port lease may drop.
+/// Prove that `control` is this launch's own control session, retrying until
+/// `timeout`. This is the readiness proof for a launch that materialized only
+/// health obligations: with no Manual group there is nothing to apply or read
+/// back, so the control API itself must answer before the port lease may drop
+/// and the run may be published.
 ///
-/// The platform's service state is checked before every attempt: a core that
-/// exits during startup fails fast instead of being waited on for the whole
-/// timeout. A refused connect is retried (the core may still be binding); a
-/// timeout that expires is a failure, never a silent success.
-pub async fn wait_until_control_listening(
-    endpoint: &str,
+/// A TCP connect alone would not prove ownership -- any binder that won the
+/// port accepts one -- so the proof asks the authenticated control surface to
+/// answer health and to recognize every group tag this launch materialized.
+/// A foreign endpoint fails one of those calls even while it accepts TCP. The
+/// platform's service state is observed only to fail fast on a confirmed exit:
+/// an unavailable observation (the helper is unreachable, reconnecting or
+/// restarting) is not proof the core exited and never decides the launch's
+/// fate. Every await, status request included, draws from the one deadline.
+pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
+    control: &C,
+    expected_groups: &[GroupHealthControl],
     timeout: Duration,
     platform: &dyn crate::platform::Platform,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_error: Option<String> = None;
     loop {
-        let alive = platform
-            .service_state()
-            .await
-            .is_ok_and(|state| state.engine.is_some());
-        if !alive {
-            return Err("the core exited before its control endpoint answered".into());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let detail = last_error.as_deref().unwrap_or("no control answer arrived");
+            return Err(format!(
+                "control session could not be verified within {timeout:?}: {detail}"
+            ));
+        }
+        // Only a successful report naming no engine confirms the core exited.
+        // Errors stay inconclusive: a still-failing status request after a
+        // reconnect must not condemn a healthy core and listener.
+        match tokio::time::timeout(remaining, platform.service_state()).await {
+            Ok(Ok(state)) if state.engine.is_none() => {
+                return Err("the core exited before its control session answered".into());
+            }
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(format!(
-                "control endpoint {endpoint} did not answer within {timeout:?}"
-            ));
+            continue;
         }
-        if let Ok(Ok(_)) =
-            tokio::time::timeout(remaining, tokio::net::TcpStream::connect(endpoint)).await
-        {
-            return Ok(());
+        // Both calls are part of one attempt: health proves the collection
+        // surface exists, and a known group tag proves the endpoint runs this
+        // launch's config rather than another binder's.
+        let attempt = async {
+            control.health().await?;
+            for group in expected_groups {
+                control.selected(&group.config_tag).await.map_err(|e| {
+                    format!(
+                        "the control endpoint does not serve this launch (group {}): {e}",
+                        group.group_id
+                    )
+                })?;
+            }
+            Ok::<(), String>(())
+        };
+        match tokio::time::timeout(remaining, attempt).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_error = Some(e),
+            Err(_) => last_error = Some("the control request timed out".into()),
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
         }
         tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
@@ -3069,7 +3101,6 @@ mod tests {
     /// then switch the live group to its other member on the same process
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
-        let _suite = kasumi_testport::real_core_suite_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
@@ -3176,7 +3207,6 @@ mod tests {
     /// through a routing rule (the root is a plain profile): startup
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
-        let _suite = kasumi_testport::real_core_suite_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
         let _ports = with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
@@ -3366,39 +3396,198 @@ mod tests {
         drop(released);
     }
 
-    #[tokio::test]
-    async fn a_health_only_proof_waits_for_a_slow_control_bind() {
-        let (platform, _dir) = crate::testutil::TestPlatform::new();
-        let held = kasumi_testport::HeldPort::reserve_v4().unwrap();
-        let addr = held.addr().to_string();
-        let bind = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let listener = held.into_listener().unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            drop(listener);
-        });
-        let started = std::time::Instant::now();
-        wait_until_control_listening(&addr, Duration::from_secs(2), &platform)
-            .await
-            .unwrap();
-        assert!(
-            started.elapsed() >= Duration::from_millis(200),
-            "the proof waited for the endpoint to bind instead of returning Ok immediately"
-        );
-        bind.await.unwrap();
+    fn health_group(group_id: &str, member_tags: &[&str]) -> GroupHealthControl {
+        GroupHealthControl {
+            group_id: group_id.into(),
+            name: String::new(),
+            config_tag: format!("{group_id}-tag"),
+            mode: ProxyGroupMode::AutoLatency,
+            members: member_tags
+                .iter()
+                .map(|tag| ManualGroupMemberControl {
+                    key: (*tag).into(),
+                    tag: (*tag).into(),
+                    profile_id: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A control that answers health only after `fail_until` failed attempts,
+    /// each taking `delay`, and reports `members` once it answers.
+    struct HealthControl {
+        attempts: std::sync::atomic::AtomicUsize,
+        fail_until: usize,
+        delay: Duration,
+        members: Vec<String>,
+        serves_groups: bool,
+    }
+
+    impl HealthControl {
+        fn new(fail_until: usize, delay: Duration, members: &[&str]) -> Self {
+            Self {
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+                fail_until,
+                delay,
+                members: members.iter().map(|tag| (*tag).to_string()).collect(),
+                serves_groups: true,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyGroupControl for HealthControl {
+        async fn select(&self, _group_tag: &str, _member_tag: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+            if self.serves_groups {
+                Ok(None)
+            } else {
+                Err(format!("unknown group {group_tag}"))
+            }
+        }
+
+        async fn health(&self) -> Result<ControlHealth, String> {
+            use std::sync::atomic::Ordering;
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if attempt <= self.fail_until {
+                return Err("the control api is not ready yet".into());
+            }
+            Ok(ControlHealth {
+                members: self
+                    .members
+                    .iter()
+                    .map(|tag| {
+                        (
+                            tag.clone(),
+                            MemberHealthObs {
+                                alive: None,
+                                delay_ms: None,
+                                last_error: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                current: Default::default(),
+            })
+        }
     }
 
     #[tokio::test]
-    async fn a_health_only_proof_fails_when_the_endpoint_never_answers() {
+    async fn a_health_only_proof_waits_for_a_slow_control_answer() {
         let (platform, _dir) = crate::testutil::TestPlatform::new();
-        let held = kasumi_testport::HeldPort::reserve_v4().unwrap();
-        let addr = held.addr().to_string();
+        let control = HealthControl::new(2, Duration::from_millis(100), &["member"]);
         let started = std::time::Instant::now();
-        let err = wait_until_control_listening(&addr, Duration::from_millis(200), &platform)
-            .await
-            .unwrap_err();
-        assert!(err.contains("did not answer"), "{err}");
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(2),
+            &platform,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the proof retried until the control api answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_fails_when_the_control_never_answers() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let control = HealthControl::new(usize::MAX, Duration::ZERO, &["member"]);
+        let started = std::time::Instant::now();
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("could not be verified"), "{err}");
         assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_rejects_an_endpoint_that_is_not_this_launch() {
+        // A foreign binder can accept the TCP connection, but it cannot serve
+        // this launch's members: readiness must fail closed, not publish it.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let mut control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        control.serves_groups = false;
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("does not serve this launch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_status_observation_does_not_condemn_the_launch() {
+        // The helper may be unreachable or reconnecting while the newly started
+        // core and its control session are healthy: keep the launch.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Unavailable);
+        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(1),
+            &platform,
+        )
+        .await
+        .expect("an unavailable status request is not proof of exit");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_core_exit_fails_the_proof() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
+        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(1),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exited"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_status_request_stays_inside_the_readiness_deadline() {
+        // The status request is part of the readiness decision, so it draws
+        // from the same deadline instead of holding the lifecycle serializer.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Stalled(
+            Duration::from_secs(5),
+        ));
+        let control = HealthControl::new(0, Duration::ZERO, &["member"]);
+        let started = std::time::Instant::now();
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("could not be verified"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the stalled status request was bounded by the readiness deadline"
+        );
     }
 
     /// A control whose select always lands just past any deadline: the
@@ -3628,7 +3817,6 @@ mod tests {
     /// must hold is that the collection itself succeeds against the real
     /// core's API shape, for Xray through the observatory service.
     async fn real_core_auto_health(engine: CoreEngine) {
-        let _suite = kasumi_testport::real_core_suite_guard().await;
         let Some(bin) = find_staged_core(engine) else {
             return;
         };
@@ -3886,7 +4074,6 @@ mod tests {
     /// startup proof must still land on the same core.
     #[tokio::test]
     async fn real_core_mixed_auto_manual_health() {
-        let _suite = kasumi_testport::real_core_suite_guard().await;
         let engine = CoreEngine::Xray;
         let Some(bin) = find_staged_core(engine) else {
             return;

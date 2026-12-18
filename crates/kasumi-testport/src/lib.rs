@@ -17,10 +17,11 @@
 //! between code that asks it. Raw binders (a plain `bind`), a child's outbound
 //! source-port allocation, and other processes share no view of it, so any of
 //! them can still take a port in the window between a probe's release and the
-//! child's bind. [`real_core_suite_guard`] serializes such tests within one
-//! binary to bound that churn; across processes the OS bind is the final
-//! arbiter and a lost race stays a visible failure, never a silently shared
-//! endpoint.
+//! child's bind. Nothing is serialized to hide that: a process-wide lock held
+//! for a core's lifetime would trade the race for a global bottleneck, and the
+//! registry mutex itself stays limited to bookkeeping. Across processes the OS
+//! bind is the final arbiter and a lost race stays a visible failure, never a
+//! silently shared endpoint.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -76,28 +77,6 @@ pub fn claimed_listener() -> io::Result<(TcpListener, PortLease)> {
             return Ok((listener, lease));
         }
     }
-}
-
-/// One guard shared by the real-core tests of a binary. Parallel tests each
-/// hand ports to a child after releasing their probe sockets, and the child's
-/// own outbound connections draw ephemeral source ports, so serializing them
-/// bounds the churn the cooperative registry cannot see. It is a per-process
-/// mutex: it makes no promise across test binaries or other processes.
-///
-/// The tokio mutex lets an async test hold it across awaits; a plain `#[test]`
-/// takes [`real_core_suite_guard_blocking`] instead. Both use the same lock.
-pub async fn real_core_suite_guard() -> tokio::sync::MutexGuard<'static, ()> {
-    suite_lock().lock().await
-}
-
-/// [`real_core_suite_guard`] for a synchronous test (panics inside a runtime).
-pub fn real_core_suite_guard_blocking() -> tokio::sync::MutexGuard<'static, ()> {
-    suite_lock().blocking_lock()
-}
-
-fn suite_lock() -> &'static tokio::sync::Mutex<()> {
-    static SUITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    &SUITE
 }
 
 /// Reserve `count` distinct ephemeral loopback ports plus the ports `derive`

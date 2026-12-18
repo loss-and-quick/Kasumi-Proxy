@@ -45,6 +45,22 @@ struct IoFaults {
     rename: Option<IoFault>,
 }
 
+/// What [`TestPlatform::service_state`] reports, so a test can drive the
+/// difference between an unavailable observation and a confirmed exit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServiceStateBehavior {
+    /// An engine is running (the ordinary case).
+    #[default]
+    EngineRunning,
+    /// A successful report that names no engine: the core is confirmed gone.
+    EngineGone,
+    /// The status request itself fails, as a helper that is unreachable or
+    /// still reconnecting does: unavailable evidence, not proof of exit.
+    Unavailable,
+    /// The status request stalls for this long before answering.
+    Stalled(std::time::Duration),
+}
+
 fn check_fault(slot: &Option<IoFault>, path: &std::path::Path, op: &str) -> std::io::Result<()> {
     let Some(fault) = slot else {
         return Ok(());
@@ -81,6 +97,7 @@ pub struct TestPlatform {
     tcp_ping_block: AtomicBool,
     tcp_ping_entered: tokio::sync::Notify,
     tcp_ping_release: tokio::sync::Notify,
+    service_state: Mutex<ServiceStateBehavior>,
 }
 
 impl TestPlatform {
@@ -96,6 +113,11 @@ impl TestPlatform {
 
     pub fn release_tcp_ping(&self) {
         self.tcp_ping_release.notify_one();
+    }
+
+    /// Choose what `service_state` reports (running engine by default).
+    pub fn set_service_state(&self, behavior: ServiceStateBehavior) {
+        *self.service_state.lock().unwrap() = behavior;
     }
 
     /// Make `convert_asset` fail (or succeed again), so a test can drive the
@@ -224,6 +246,7 @@ impl TestPlatform {
             tcp_ping_block: AtomicBool::new(false),
             tcp_ping_entered: tokio::sync::Notify::new(),
             tcp_ping_release: tokio::sync::Notify::new(),
+            service_state: Mutex::new(ServiceStateBehavior::default()),
         }
     }
 
@@ -259,6 +282,7 @@ impl TestPlatform {
                 tcp_ping_block: AtomicBool::new(false),
                 tcp_ping_entered: tokio::sync::Notify::new(),
                 tcp_ping_release: tokio::sync::Notify::new(),
+                service_state: Mutex::new(ServiceStateBehavior::default()),
             },
             dir,
         )
@@ -296,6 +320,18 @@ impl Platform for TestPlatform {
         Ok(())
     }
     async fn service_state(&self) -> anyhow::Result<ServiceState> {
+        let behavior = *self.service_state.lock().unwrap();
+        let engine = match behavior {
+            ServiceStateBehavior::EngineRunning => Some(CoreEngine::Xray),
+            ServiceStateBehavior::EngineGone => None,
+            ServiceStateBehavior::Unavailable => {
+                anyhow::bail!("service state unavailable (test)")
+            }
+            ServiceStateBehavior::Stalled(delay) => {
+                tokio::time::sleep(delay).await;
+                Some(CoreEngine::Xray)
+            }
+        };
         Ok(ServiceState {
             // Process-up truth; the Service refines this to Connected/NoInternet.
             state: RunState::Connecting,
@@ -303,7 +339,7 @@ impl Platform for TestPlatform {
             upload_bytes: 1,
             download_bytes: 2,
             uptime_sec: 3,
-            engine: Some(CoreEngine::Xray),
+            engine,
             tether_offload_bypass: false,
         })
     }

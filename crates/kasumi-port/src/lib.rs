@@ -73,21 +73,23 @@ pub fn claim(ports: &[u16]) -> Option<PortLease> {
 /// Reserve `span` consecutive ports from `start` that are in neither `used`
 /// (the caller's OS-level snapshot) nor the registry, and return the lease.
 ///
-/// With none free, `start` is claimed as before: the caller's bind then decides
-/// the outcome instead of the registry inventing a port.
-pub fn reserve_range(start: u16, span: u16, used: &HashSet<u16>) -> PortLease {
+/// `None` means the range is exhausted. It never falls back to `start`: a
+/// fallback span could overlap a port another allocator still holds, and the
+/// registry would then hand out a second guard for one entry whose release is
+/// not independent -- dropping either guard would free the port under the
+/// other owner. Exhaustion is the caller's to report, not to mask.
+pub fn reserve_range(start: u16, span: u16, used: &HashSet<u16>) -> Option<PortLease> {
     let mut leased = lock();
     let mut port = start;
     while port <= 65000 {
         if (0..span).all(|i| !used.contains(&(port + i)) && !leased.contains(&(port + i))) {
-            break;
+            let ports: Vec<u16> = (port..port + span).collect();
+            leased.extend(ports.iter().copied());
+            return Some(PortLease { ports });
         }
         port += 1;
     }
-    let base = if port <= 65000 { port } else { start };
-    let ports: Vec<u16> = (base..base + span).collect();
-    leased.extend(ports.iter().copied());
-    PortLease { ports }
+    None
 }
 
 #[cfg(test)]
@@ -107,16 +109,40 @@ mod tests {
     #[test]
     fn reserve_range_skips_used_and_leased_ports_and_reuses_released_ones() {
         let used = HashSet::from([41001]);
-        let first = reserve_range(41000, 2, &used);
+        let first = reserve_range(41000, 2, &used).expect("a free pair");
         assert_eq!(first.base(), 41002);
         // A second lease anchored on the same start skips the held pair.
-        let second = reserve_range(41000, 2, &used);
+        let second = reserve_range(41000, 2, &used).expect("the next free pair");
         assert_eq!(second.base(), 41004);
         // Dropping the first makes its base free again.
         drop(first);
-        let third = reserve_range(41002, 2, &used);
+        let third = reserve_range(41002, 2, &used).expect("the released pair");
         assert_eq!(third.base(), 41002);
         drop((second, third));
+    }
+
+    #[test]
+    fn reserve_range_reports_exhaustion_without_aliasing_a_held_port() {
+        // A control port is held while the diagnostic range has nowhere to go:
+        // the old fallback would have returned a second guard for it, and
+        // dropping either guard would have freed the port under the other.
+        let start = 63990u16;
+        let span = 2u16;
+        let control = claim(&[start]).expect("hold the control port");
+        let used: HashSet<u16> = (start..=65000 + span).collect();
+        assert!(
+            reserve_range(start, span, &used).is_none(),
+            "exhaustion is reported, never masked by a fallback claim"
+        );
+        assert!(
+            claim(&[start]).is_none(),
+            "the held control port is still owned by its only guard"
+        );
+        drop(control);
+        assert!(
+            claim(&[start]).is_some(),
+            "dropping the real owner releases the port"
+        );
     }
 
     #[test]

@@ -380,7 +380,9 @@ pub use kasumi_port::{PortLease, claim as claim_ports};
 ///
 /// The registry is cooperative and process-local: raw binders, a child's
 /// outbound source ports and other processes are outside it (see `kasumi-port`).
-pub async fn lease_ports(start: u16, span: u16) -> PortLease {
+/// `None` means the range is exhausted; the caller reports that instead of
+/// binding a port the registry could not hand out exclusively.
+pub async fn lease_ports(start: u16, span: u16) -> Option<PortLease> {
     let used = used_ports().await;
     kasumi_port::reserve_range(start, span, &used)
 }

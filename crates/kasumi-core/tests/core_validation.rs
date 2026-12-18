@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use strum::IntoEnumIterator;
 
 use happ_sub::MergeMode;
-use kasumi_testport::{PortLease, claimed_listener, real_core_suite_guard_blocking, reserve_ports};
+use kasumi_testport::{PortLease, claimed_listener, reserve_ports};
 
 use kasumi_core::core::{core_conflict, forced_core};
 use kasumi_core::core_config::build_core_config;
@@ -2724,7 +2724,6 @@ fn spawn_trojan_client(
 /// 2. The same local handshake rejects a different digest with an unrecognized peer certificate error.
 #[test]
 fn singbox_leaf_cert_pin_accepts_matching_digest_and_rejects_different() {
-    let _suite = real_core_suite_guard_blocking();
     let Some(singbox_bin) = find_core("KASUMI_SINGBOX_BIN", "sing-box") else {
         eprintln!("sing-box binary not found: skipping real-core TLS handshake pin test");
         return;

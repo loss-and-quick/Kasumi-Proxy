@@ -818,13 +818,14 @@ impl Service {
             )
             .await;
             // A launch that materialized only health obligations has no
-            // Manual selection to prove: the endpoint itself is the
+            // Manual selection to prove: the control session itself is the
             // readiness proof, and the port lease must not drop before it
-            // answers. Otherwise a slow control bind would be released
-            // while another allocator could still hand its port out.
+            // answers. The proof is tied to this launch's own group tags, so a
+            // foreign binder that won the port cannot stand in for it.
             if proof.is_ok() && groups.is_empty() && !health_groups.is_empty() {
-                proof = crate::group_control::wait_until_control_listening(
-                    &running_control.endpoint_addr(),
+                proof = crate::group_control::wait_until_control_ready(
+                    running_control,
+                    health_groups,
                     self.startup_selection_timeout,
                     &*self.platform,
                 )
