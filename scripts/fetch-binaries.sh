@@ -28,6 +28,10 @@
 # working tree (the in-store $0 copy is read-only).
 # ============================================================
 set -euo pipefail
+# Command substitutions (`d=$(stage_core ...)`) otherwise clear errexit, so a
+# failed download/extract/copy inside stage_core would be swallowed. Bash 3.2
+# (macOS) has no inherit_errexit; keep running there.
+shopt -s inherit_errexit 2>/dev/null || true
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/binary-versions.sh
@@ -36,6 +40,9 @@ CATALOG="$HERE/binaries.json"
 ROOT="${PROJECT_ROOT:-$(cd "$HERE/.." && pwd)}"
 
 TMP="$(mktemp -d)"
+# A relative TMPDIR would make every archive path relative; the 7z branch cds
+# into the destination, so normalize TMP to an absolute path up front.
+TMP="$(cd "$TMP" && pwd)"
 trap 'rm -rf "$TMP"' EXIT
 
 need() { command -v "$1" >/dev/null 2>&1 || {
@@ -44,9 +51,21 @@ need() { command -v "$1" >/dev/null 2>&1 || {
 }; }
 need curl
 need jq
-need unzip
 need tar
 need go # geodat2srs is built from source (both modes)
+
+# Windows runners no longer ship unzip (Git for Windows dropped it), but 7-Zip is
+# on PATH there — the portable-zip steps already call `7z`. Keep Unix on unzip
+# (what the Nix devshell and CONTRIBUTING require) and use 7z only as its Windows
+# fallback, so the workflows still invoke this script the same way on both OSes.
+if command -v unzip >/dev/null 2>&1; then
+	ZIP_EXTRACTOR=unzip
+elif command -v 7z >/dev/null 2>&1; then
+	ZIP_EXTRACTOR=7z
+else
+	echo "❌ missing dependency: unzip (or 7z on Windows)" >&2
+	exit 1
+fi
 
 dl() {
 	echo "  ↓ $1" >&2
@@ -56,7 +75,13 @@ dl() {
 extract() { # <archive> <kind:zip|tgz> <destdir>
 	mkdir -p "$3"
 	case "$2" in
-	zip) unzip -o -q "$1" -d "$3" ;;
+	zip)
+		case "$ZIP_EXTRACTOR" in
+		unzip) unzip -o -q "$1" -d "$3" ;;
+		# Run inside the destination: a native 7z on Git Bash mangles -o<posix-path>.
+		7z) (cd "$3" && 7z x -y "$1" >/dev/null) ;;
+		esac
+		;;
 	tgz) tar -xzf "$1" -C "$3" ;;
 	*)
 		echo "❌ unknown archive kind: $2" >&2
