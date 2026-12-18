@@ -650,7 +650,10 @@ impl Service {
         verb: &str,
         launch: Option<crate::group_control::MaterializedLaunch>,
     ) -> Result<bool, CommandError> {
-        let (launch_config, control) = match launch {
+        // The control-port lease must outlive the startup proof (or the
+        // teardown of a failed start): it is bound to this scope, never
+        // dropped with the materialized config it arrived in.
+        let (launch_config, control, _port_lease) = match launch {
             Some(materialized) => (
                 Some(materialized.config),
                 Some((
@@ -658,8 +661,9 @@ impl Service {
                     materialized.groups,
                     materialized.health_groups,
                 )),
+                Some(materialized.port_lease),
             ),
-            None => (None, None),
+            None => (None, None, None),
         };
         {
             let mut blocked = self.os_proxy_blocked.lock().await;
@@ -801,18 +805,32 @@ impl Service {
         // else in bring_up. The proof gate was raised before the platform
         // start; it releases only after proof + verdict reset on success,
         // or after a confirmed teardown on failure.
-        if let Some((running_control, groups, _)) = &control {
+        if let Some((running_control, groups, health_groups)) = &control {
             // Platforms may rewrite the runtime file in place while
             // tuning it for this host; re-restrict it before the proof
             // window, so the secret's permissions are owner-only for the
             // whole run.
             restrict_runtime_config(running_control.runtime_path()).await;
-            let proof = crate::group_control::apply_and_verify_startup(
+            let mut proof = crate::group_control::apply_and_verify_startup(
                 running_control,
                 groups,
                 self.startup_selection_timeout,
             )
             .await;
+            // A launch that materialized only health obligations has no
+            // Manual selection to prove: the control session itself is the
+            // readiness proof, and the port lease must not drop before it
+            // answers. The proof is tied to this launch's own group tags, so a
+            // foreign binder that won the port cannot stand in for it.
+            if proof.is_ok() && groups.is_empty() && !health_groups.is_empty() {
+                proof = crate::group_control::wait_until_control_ready(
+                    running_control,
+                    health_groups,
+                    self.startup_selection_timeout,
+                    &*self.platform,
+                )
+                .await;
+            }
             if let Err(e) = proof {
                 ks_error!(
                     AREA,

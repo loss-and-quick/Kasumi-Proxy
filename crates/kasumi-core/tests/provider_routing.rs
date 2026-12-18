@@ -18,15 +18,17 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use kasumi_testport::{PortLease, claimed_listener, reserve_ports};
 
 use kasumi_core::custom_target::Target;
 use kasumi_core::profile::{CustomOrigin, Profile};
@@ -183,27 +185,17 @@ fn wait_for_traffic_marker(
     );
 }
 
-/// Serializes the real-core tests that allocate inbound ports by probing
-/// and releasing them: two such tests running in parallel can be handed
-/// the same just-released port, and the second core then dies on bind.
-/// The lock is held for the whole test, core lifetime included.
-static INBOUND_PORT_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn inbound_port_test_guard() -> MutexGuard<'static, ()> {
-    INBOUND_PORT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn allocate_kasumi_inbound_ports() -> (u16, u16, u16) {
-    let l1 = TcpListener::bind("127.0.0.1:0").expect("bind free socks port");
-    let l2 = TcpListener::bind("127.0.0.1:0").expect("bind free http port");
-    let p1 = l1.local_addr().unwrap().port();
-    let p2 = l2.local_addr().unwrap().port();
-    let p3 = force_socks_port(p1, p2);
-    drop(l1);
-    drop(l2);
-    (p1, p2, p3)
+/// Client inbound ports for a real Xray core, leased in the process-local
+/// registry until the returned guard drops. `reserve_ports` keeps the probe
+/// sockets bound while recording the claim, so a parallel test in this binary
+/// cannot be handed the same ports; the caller holds the lease until the core
+/// is confirmed listening (or its start failed). Across test binaries there is
+/// no shared registry: the OS bind stays the final arbiter.
+fn allocate_kasumi_inbound_ports() -> (u16, u16, u16, PortLease) {
+    let (ports, lease) = reserve_ports(2, |p| vec![force_socks_port(p[0], p[1])])
+        .expect("reserve non-colliding client inbound ports");
+    let force = force_socks_port(ports[0], ports[1]);
+    (ports[0], ports[1], force, lease)
 }
 
 struct MockRelay {
@@ -211,11 +203,14 @@ struct MockRelay {
     pub requests_served: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// The relay's port stays claimed while it serves, so a parallel real-core
+    /// test cannot be handed it after releasing its own probe socket.
+    _lease: PortLease,
 }
 
 impl MockRelay {
     pub fn start(node_id: &'static str, initial_healthy: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay port");
+        let (listener, lease) = claimed_listener().expect("bind mock relay port");
         let port = listener.local_addr().unwrap().port();
         listener
             .set_nonblocking(true)
@@ -252,6 +247,7 @@ impl MockRelay {
             requests_served,
             running,
             handle: Some(handle),
+            _lease: lease,
         }
     }
 
@@ -881,7 +877,6 @@ fn test_emitted_config_burst_observatory_retained() {
 
 #[test]
 fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
-    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -895,7 +890,7 @@ fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
         let fallback_relay = MockRelay::start("fallback", true);
         let decoy_port = 1;
 
-        let (socks_port, http_port, force_port) = allocate_kasumi_inbound_ports();
+        let (socks_port, http_port, force_port, _ports) = allocate_kasumi_inbound_ports();
         let settings = AdvancedSettings {
             local_socks_port: Some(socks_port),
             local_http_port: Some(http_port),
@@ -971,7 +966,6 @@ fn test_real_xray_traffic_healthy_default_selected_over_decoy() {
 
 #[test]
 fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
-    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -985,7 +979,7 @@ fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
         let fallback_relay = MockRelay::start("fallback", true);
         let decoy_port = 1;
 
-        let (socks_port, http_port, force_port) = allocate_kasumi_inbound_ports();
+        let (socks_port, http_port, force_port, _ports) = allocate_kasumi_inbound_ports();
         let settings = AdvancedSettings {
             local_socks_port: Some(socks_port),
             local_http_port: Some(http_port),
@@ -1061,7 +1055,6 @@ fn test_real_xray_traffic_fallback_transition_when_primary_fails() {
 
 #[test]
 fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_without_recursion() {
-    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core traffic test",
@@ -1072,7 +1065,7 @@ fn test_real_xray_traffic_unreachable_balancer_without_fallback_terminates_witho
 
     // Without an explicit fallback, an empty balancer selection can re-enter its
     // own loopback instead of closing the connection.
-    let (socks_port, http_port, force_port) = allocate_kasumi_inbound_ports();
+    let (socks_port, http_port, force_port, _ports) = allocate_kasumi_inbound_ports();
     let settings = AdvancedSettings {
         local_socks_port: Some(socks_port),
         local_http_port: Some(http_port),
@@ -1796,7 +1789,6 @@ fn no_cost_leastload_balancer_is_unchanged() {
 
 #[test]
 fn compiled_config_with_costs_accepted_by_pinned_xray() {
-    let _ports = inbound_port_test_guard();
     let Some(xray_bin) = find_xray_binary() else {
         eprintln!(
             "no staged xray binary found in KASUMI_XRAY_BIN or {}: skipping real-core test",
@@ -1842,7 +1834,7 @@ fn compiled_config_with_costs_accepted_by_pinned_xray() {
     });
 
     let profile = custom_profile_from_json(raw);
-    let (socks_port, http_port, force_port) = allocate_kasumi_inbound_ports();
+    let (socks_port, http_port, force_port, _ports) = allocate_kasumi_inbound_ports();
     let settings = AdvancedSettings {
         local_socks_port: Some(socks_port),
         local_http_port: Some(http_port),

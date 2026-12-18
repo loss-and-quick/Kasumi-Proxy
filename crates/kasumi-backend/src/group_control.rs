@@ -8,6 +8,24 @@
 //! the judged artifact, its revision and its hash keep describing the
 //! unmaterialized build. Ports and secrets exist only in the running
 //! process — never in saved state, records, logs or status.
+//!
+//! ## Residual control-endpoint identity
+//!
+//! The startup proof can show that an endpoint knows this launch's group
+//! tags; it cannot show that the process answering is the one this launch
+//! started. On sing-box the per-run bearer secret is
+//! rewritten into the launch's runtime config, so a stale process holding an
+//! older secret cannot answer it. Xray's loopback gRPC has no launch
+//! authentication, and its group tags come from the compiled config: a stale
+//! Xray process running the same config could answer both calls. Distinguishing
+//! them needs the launched PID, which the backend is not given (the pidfile is
+//! platform-internal), and an unprivileged desktop client cannot inspect the
+//! socket owners of a core running under the privileged helper. That residue is
+//! accepted: the port stays leased until the proof, the previous runtime config
+//! is removed before the new launch, and both processes would run the same
+//! config, so a wrong answer misattributes health verdicts to this run and can
+//! route live member selections to the wrong process, rather than exposing
+//! anything new on a loopback endpoint. The OS bind remains the final arbiter.
 
 use std::time::Duration;
 
@@ -211,6 +229,10 @@ pub struct MaterializedLaunch {
     /// Every materialized group's health obligation (Manual and Auto), so
     /// an Auto-only launch still gets a control endpoint to poll.
     pub health_groups: Vec<GroupHealthControl>,
+    /// The control port reservation: held from materialization through the
+    /// startup proof (or teardown of a failed start), so no other in-process
+    /// allocation can hand the core's control port to a sibling launch.
+    pub port_lease: crate::net::PortLease,
 }
 
 impl std::fmt::Debug for MaterializedLaunch {
@@ -475,31 +497,19 @@ pub fn config_has_groups(engine: CoreEngine, config: &serde_json::Value) -> bool
     }
 }
 
-/// An OS-assigned loopback port: probed by binding, then released for the
-/// core to take. The window between release and the core's own bind is the
-/// accepted race of every ephemeral-port handoff; a lost race surfaces as
-/// the core failing to start, never as a silently shared endpoint.
-async fn loopback_ephemeral_port(reserved: &[u16]) -> Result<u16, CommandError> {
-    // Excluding only currently-bound sockets is not enough: the semantic
-    // config's own listener ports (settings-assigned, free at probe time)
-    // are reserved by the launch that is about to bind them, and the
-    // control port must never collide with one.
-    for _ in 0..32 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| err(format!("cannot read the reserved loopback port: {e}")))?
-            .port();
-        drop(listener);
-        if !reserved.contains(&port) {
-            return Ok(port);
-        }
-    }
-    Err(err(
-        "cannot reserve a loopback control port outside the launch's reserved ports",
-    ))
+/// An OS-assigned loopback port for the launch control endpoint, leased in
+/// the process-wide registry: the port stays reserved while the core starts and
+/// is proven reachable, and is released when the lease drops on success, a
+/// failed start or teardown. A foreign process can still take the port between
+/// our probe and the core's bind; that surfaces as a failed start, never as a
+/// silently shared endpoint.
+async fn loopback_ephemeral_port(
+    reserved: &[u16],
+) -> Result<(u16, crate::net::PortLease), CommandError> {
+    let lease = crate::net::lease_ephemeral_port(reserved)
+        .await
+        .map_err(|e| err(format!("cannot reserve a loopback control port: {e}")))?;
+    Ok((lease.base(), lease))
 }
 
 /// The inbound listen ports a semantic config itself will bind: sing-box
@@ -589,7 +599,7 @@ pub async fn materialize_launch(
     validate_health_groups(engine, semantic, health_groups)?;
     let mut reserved: Vec<u16> = reserved_ports.to_vec();
     reserved.extend(config_listener_ports(semantic));
-    let port = loopback_ephemeral_port(&reserved).await?;
+    let (port, port_lease) = loopback_ephemeral_port(&reserved).await?;
     let mut config = semantic.clone();
     let control = match engine {
         CoreEngine::SingBox => {
@@ -787,7 +797,105 @@ pub async fn materialize_launch(
         control,
         groups: groups.to_vec(),
         health_groups: health_groups.to_vec(),
+        port_lease,
     }))
+}
+
+/// Prove that `control` is this launch's own control session, retrying until
+/// `timeout`. This is the readiness proof for a launch that materialized only
+/// health obligations: with no Manual group there is nothing to apply or read
+/// back, so the control API itself must answer before the port lease may drop
+/// and the run may be published.
+///
+/// A TCP connect alone would not prove ownership -- any binder that won the
+/// port accepts one -- so the proof requires the control surface to recognize
+/// every group tag this launch materialized. A foreign endpoint fails that
+/// even while it accepts TCP. Health collection is not part of the proof: a
+/// failing health read is degraded health later, not evidence that the
+/// endpoint belongs to someone else.
+///
+/// Failing to prove identity by the deadline is deliberately fail-closed: the
+/// caller tears the started core down. Publishing instead would adopt an
+/// endpoint nobody can attribute, which is exactly the lost-session blind spot
+/// this gate exists to prevent -- a wrong listener can keep accepting while
+/// health RPCs fail without ever refusing a connection. A start that cannot
+/// prove its own session is lost in preference to a run whose management
+/// channel may belong to another process. The platform's service state is only
+/// an observation: a failed status request, a failed PID read or a failed
+/// identity check all report no engine, so none of them is a confirmed exit
+/// and none may veto a launch whose control session answers. A truly dead core
+/// still fails the control proof. Every await, status request included, draws
+/// from the one deadline.
+pub async fn wait_until_control_ready<C: ProxyGroupControl + ?Sized>(
+    control: &C,
+    expected_groups: &[GroupHealthControl],
+    timeout: Duration,
+    platform: &dyn crate::platform::Platform,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_error: Option<String> = None;
+    // The last status report named no engine. That is not proof of exit (a
+    // failed PID read or identity observation looks the same), so it only
+    // shapes the final error; the control proof decides whether the launch
+    // survives.
+    let mut engine_unobserved = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let detail = last_error.as_deref().unwrap_or("no control answer arrived");
+            if engine_unobserved {
+                return Err(format!(
+                    "no running engine is observable and the control session could not be verified within {timeout:?}: {detail}"
+                ));
+            }
+            return Err(format!(
+                "control session could not be verified within {timeout:?}: {detail}"
+            ));
+        }
+        // The status request is only an observation: cap it to a slice of
+        // the remaining budget so a stalled helper cannot consume the whole
+        // proof window and starve the control attempt that decides the
+        // launch. The absolute deadline still bounds both.
+        let status_budget = (remaining / 4)
+            .clamp(Duration::from_millis(20), Duration::from_millis(500))
+            .min(remaining);
+        match tokio::time::timeout(status_budget, platform.service_state()).await {
+            Ok(Ok(state)) => engine_unobserved = state.engine.is_none(),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                last_error = Some("the platform status request did not answer in time".into());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        // Identity is the launch's own group tags: only the core running this
+        // config knows them. Health collection is deliberately not part of the
+        // gate -- a failing health read is degraded health later, not proof
+        // that the endpoint is foreign.
+        let attempt = async {
+            for group in expected_groups {
+                control.selected(&group.config_tag).await.map_err(|e| {
+                    format!(
+                        "the control endpoint does not serve this launch (group {}): {e}",
+                        group.group_id
+                    )
+                })?;
+            }
+            Ok::<(), String>(())
+        };
+        match tokio::time::timeout(remaining, attempt).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_error = Some(e),
+            Err(_) => last_error = Some("the control request timed out".into()),
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+    }
 }
 
 /// Apply every Manual selection and read each one back, retrying until
@@ -2999,47 +3107,36 @@ mod tests {
         Some((child, launch, groups, dir))
     }
 
-    /// Serializes the real-core tests: each launches a core on probed-and-
-    /// released ephemeral ports, so two running in parallel can be handed
-    /// the same port and the second core dies on bind.
-    static REAL_CORE_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn real_core_port_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        REAL_CORE_PORT_LOCK.lock().await
-    }
-
-    /// Give a state an OS-assigned local port so a test core can run beside
-    /// anything already bound to the defaults on a developer machine.
-    /// Assign ephemeral SOCKS/HTTP ports, probing the derived force/PAC
-    /// ports at the same time so a parallel launch cannot be mid-claim on
-    /// any of them. The listeners are released before returning: the child
-    /// must bind the ports itself, so holding them would refuse the child.
-    fn with_ephemeral_port(state: &mut AppState) {
+    /// Give a state an OS-assigned local port set and lease it until the
+    /// returned guard drops. The probe listeners stay bound while the lease is
+    /// recorded and are dropped only afterwards: the child must bind the ports
+    /// itself, so holding the sockets would refuse it, while the registry keeps
+    /// a parallel allocator from handing the same ports out in between. The
+    /// caller keeps the lease through the core's readiness proof or teardown.
+    fn with_ephemeral_port(state: &mut AppState) -> crate::net::PortLease {
         state.settings.proxy_mode = ProxyMode::ProxyOnly;
         loop {
             let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            state.settings.local_socks_port = Some(socks.local_addr().unwrap().port());
-            state.settings.local_http_port = Some(http.local_addr().unwrap().port());
-            let socks_port = state.settings.local_socks_port.unwrap();
-            let http_port = state.settings.local_http_port.unwrap();
+            let socks_port = socks.local_addr().unwrap().port();
+            let http_port = http.local_addr().unwrap().port();
             // Only listeners this ProxyOnly launch actually binds: the
             // derived force port. (PAC binds only in Pac mode; probing its
             // fixed default port here could retry forever on a busy port.)
-            let derived = [kasumi_core::state::force_socks_port(socks_port, http_port)];
-            let mut reserved = true;
-            for port in derived {
-                if port == socks_port || port == http_port {
-                    continue;
-                }
-                if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-                    reserved = false;
-                    break;
-                }
+            let force_port = kasumi_core::state::force_socks_port(socks_port, http_port);
+            if force_port == socks_port || force_port == http_port {
+                continue;
             }
-            if reserved {
-                return;
-            }
+            let Ok(force) = std::net::TcpListener::bind(("127.0.0.1", force_port)) else {
+                continue;
+            };
+            let Some(lease) = crate::net::claim_ports(&[socks_port, http_port, force_port]) else {
+                continue;
+            };
+            state.settings.local_socks_port = Some(socks_port);
+            state.settings.local_http_port = Some(http_port);
+            drop((socks, http, force));
+            return lease;
         }
     }
 
@@ -3048,9 +3145,8 @@ mod tests {
     /// then switch the live group to its other member on the same process
     /// and read that back too.
     async fn real_core_manual_startup(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let Some((mut child, launch, groups, _dir)) = spawn_real_core(engine, &state, &root).await
         else {
@@ -3155,9 +3251,8 @@ mod tests {
     /// through a routing rule (the root is a plain profile): startup
     /// verifies its persisted member, then a live switch moves it.
     async fn real_core_rule_group_live_switch(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
         let mut state = group_state(engine, ProxyGroupMode::Manual, Some("kb"));
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         if engine == CoreEngine::SingBox {
             // The launch engine follows the root profile; the group must
             // resolve to the same engine or the launch is cross-engine.
@@ -3308,14 +3403,258 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_port_never_lands_on_a_reserved_one() {
-        let first = loopback_ephemeral_port(&[]).await.unwrap();
+        let (first, first_lease) = loopback_ephemeral_port(&[]).await.unwrap();
         for _ in 0..20 {
             assert_ne!(
-                loopback_ephemeral_port(&[first]).await.unwrap(),
+                loopback_ephemeral_port(&[first]).await.unwrap().0,
                 first,
                 "the reserved port is excluded on every draw"
             );
         }
+        drop(first_lease);
+    }
+
+    #[tokio::test]
+    async fn materialized_control_port_stays_leased_until_the_launch_drops() {
+        let state = group_state(CoreEngine::Xray, ProxyGroupMode::Manual, Some("kb"));
+        let (built, groups) = control_groups_for(&state, &ActiveTarget::proxy_group("pg1"));
+        let launch = materialize_launch(
+            CoreEngine::Xray,
+            &built.config,
+            &groups,
+            &[],
+            std::path::Path::new("runtime.json"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let port = launch.port_lease.base();
+        assert!(
+            crate::net::claim_ports(&[port]).is_none(),
+            "the materialized launch keeps its control port reserved"
+        );
+        drop(launch);
+        let released = crate::net::claim_ports(&[port])
+            .expect("dropping the launch releases its control port");
+        drop(released);
+    }
+
+    fn health_group(group_id: &str, member_tags: &[&str]) -> GroupHealthControl {
+        GroupHealthControl {
+            group_id: group_id.into(),
+            name: String::new(),
+            config_tag: format!("{group_id}-tag"),
+            mode: ProxyGroupMode::AutoLatency,
+            members: member_tags
+                .iter()
+                .map(|tag| ManualGroupMemberControl {
+                    key: (*tag).into(),
+                    tag: (*tag).into(),
+                    profile_id: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A control whose group readback fails for the first `fail_until`
+    /// attempts, each taking `delay`, then recognizes the launch's tag.
+    struct LaunchControl {
+        attempts: std::sync::atomic::AtomicUsize,
+        fail_until: usize,
+        delay: Duration,
+        serves_groups: bool,
+        group_tag: String,
+    }
+
+    impl LaunchControl {
+        fn new(fail_until: usize, delay: Duration) -> Self {
+            Self {
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+                fail_until,
+                delay,
+                serves_groups: true,
+                group_tag: "pg1-tag".into(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyGroupControl for LaunchControl {
+        async fn select(&self, _group_tag: &str, _member_tag: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn selected(&self, group_tag: &str) -> Result<Option<String>, String> {
+            use std::sync::atomic::Ordering;
+            assert_eq!(
+                group_tag, self.group_tag,
+                "the proof asks for the materialized config tag, not the group id"
+            );
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if attempt <= self.fail_until {
+                return Err("the control api is not ready yet".into());
+            }
+            if self.serves_groups {
+                Ok(None)
+            } else {
+                Err(format!("unknown group {group_tag}"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_waits_for_a_slow_control_answer() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let control = LaunchControl::new(2, Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(2),
+            &platform,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the proof retried until the control api answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_fails_when_the_control_never_answers() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
+        let started = std::time::Instant::now();
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("could not be verified"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn a_health_only_proof_rejects_an_endpoint_that_is_not_this_launch() {
+        // A foreign binder can accept the TCP connection, but it cannot serve
+        // this launch's members: readiness must fail closed, not publish it.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        let mut control = LaunchControl::new(0, Duration::ZERO);
+        control.serves_groups = false;
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("does not serve this launch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_status_observation_does_not_condemn_the_launch() {
+        // The helper may be unreachable or reconnecting while the newly started
+        // core and its control session are healthy: keep the launch.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Unavailable);
+        let control = LaunchControl::new(0, Duration::ZERO);
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(1),
+            &platform,
+        )
+        .await
+        .expect("an unavailable status request is not proof of exit");
+    }
+
+    #[tokio::test]
+    async fn a_missing_engine_observation_does_not_veto_a_healthy_control() {
+        // A failed PID read or identity observation reports no engine too, so
+        // it must not condemn a launch whose control session answers.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
+        let control = LaunchControl::new(0, Duration::ZERO);
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_secs(1),
+            &platform,
+        )
+        .await
+        .expect("an unobservable engine is not a confirmed exit");
+    }
+
+    #[tokio::test]
+    async fn no_engine_and_no_control_answer_fails_the_proof() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::EngineGone);
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no running engine is observable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_status_request_leaves_room_for_the_control_proof() {
+        // The status request is only an observation: it is capped to a slice
+        // of the budget, so a stalled helper cannot starve the proof.
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Stalled(
+            Duration::from_secs(5),
+        ));
+        let control = LaunchControl::new(0, Duration::ZERO);
+        let started = std::time::Instant::now();
+        wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .expect("the control proof still runs while the status request stalls");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the stalled status request stayed inside the readiness deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_status_request_with_no_control_answer_times_out() {
+        let (platform, _dir) = crate::testutil::TestPlatform::new();
+        platform.set_service_state(crate::testutil::ServiceStateBehavior::Stalled(
+            Duration::from_secs(5),
+        ));
+        let control = LaunchControl::new(usize::MAX, Duration::ZERO);
+        let started = std::time::Instant::now();
+        let err = wait_until_control_ready(
+            &control,
+            &[health_group("pg1", &["member"])],
+            Duration::from_millis(200),
+            &platform,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("could not be verified"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "both the status request and the proof stayed inside the deadline"
+        );
     }
 
     /// A control whose select always lands just past any deadline: the
@@ -3545,13 +3884,11 @@ mod tests {
     /// must hold is that the collection itself succeeds against the real
     /// core's API shape, for Xray through the observatory service.
     async fn real_core_auto_health(engine: CoreEngine) {
-        let _ports = real_core_port_guard().await;
-        let bin = match find_staged_core(engine) {
-            Some(bin) => bin,
-            None => return,
+        let Some(bin) = find_staged_core(engine) else {
+            return;
         };
         let mut state = group_state(engine, ProxyGroupMode::AutoLatency, None);
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let (built, manual) = control_groups_for(&state, &root);
         assert!(manual.is_empty());
@@ -3804,13 +4141,12 @@ mod tests {
     /// startup proof must still land on the same core.
     #[tokio::test]
     async fn real_core_mixed_auto_manual_health() {
-        let _ports = real_core_port_guard().await;
         let engine = CoreEngine::Xray;
         let Some(bin) = find_staged_core(engine) else {
             return;
         };
         let mut state = mixed_auto_manual_state();
-        with_ephemeral_port(&mut state);
+        let _ports = with_ephemeral_port(&mut state);
         let root = ActiveTarget::proxy_group("pg1");
         let (built, manual) = control_groups_for(&state, &root);
         assert_eq!(manual.len(), 1);

@@ -42,5 +42,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 tokio-tungstenite = "0.24"
 
 [dev-dependencies]
+kasumi-testport = { path = "../kasumi-testport" }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

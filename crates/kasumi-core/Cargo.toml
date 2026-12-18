@@ -22,5 +22,6 @@ happ-sub = { workspace = true, features = ["url-crypt", "builtin-url-keys", "inc
 sha2 = "0.10"
 
 [dev-dependencies]
+kasumi-testport = { path = "../kasumi-testport" }
 tempfile = "3"
 happ-sub = { workspace = true, features = ["test-vectors"] }

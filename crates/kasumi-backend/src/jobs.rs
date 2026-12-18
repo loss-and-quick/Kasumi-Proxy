@@ -576,7 +576,9 @@ async fn real_ping(
 ) -> Result<Option<i64>, CommandError> {
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
+    let Some(lease) = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await else {
+        return Err(err("no free test port range is available for the probe"));
+    };
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
     let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)
@@ -706,7 +708,9 @@ async fn speed_test(
 ) -> Result<Option<i64>, CommandError> {
     let engine = resolve_core(&loaded.profile, &loaded.state.settings, &loaded.profiles)
         .map_err(|e| err(e.to_string()))?;
-    let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
+    let Some(lease) = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await else {
+        return Err(err("no free test port range is available for the probe"));
+    };
     let test_port = lease.base();
     let srs_dir = platform.paths().srs_dir.to_string_lossy().into_owned();
     let cfg = build_test_config(platform, engine, &loaded, test_port, &srs_dir)
@@ -2101,7 +2105,9 @@ mod tests {
             );
             assert_eq!(requests.lock().unwrap().len(), before + 2, "{engine:?}");
 
-            let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN).await;
+            let lease = lease_ports(TEST_PORT_BASE, TEST_PORT_SPAN)
+                .await
+                .expect("a free test port range");
             let test_port = lease.base();
             let srs_dir = p.paths().srs_dir.to_string_lossy().into_owned();
             let loaded = loaded_with(&prof, state);

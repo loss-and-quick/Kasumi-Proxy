@@ -252,12 +252,11 @@ async fn cli_status_falls_back_to_the_platform_without_a_daemon() {
         kasumi_backend::Response::Status(s) if s.service.state == RunState::Stopped
     ));
 
-    // A stale wsInfo whose daemon is gone.
-    let dead = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = dead.local_addr().unwrap().port();
-    drop(dead);
+    // A stale wsInfo whose daemon is gone. A bound, non-listening socket
+    // refuses connects while keeping the port, so nothing can start listening
+    // on it during the probe.
+    let dead = kasumi_testport::HeldPort::reserve_v4().unwrap();
+    let port = dead.port();
     let info = WsInfo {
         port,
         token: "t".into(),

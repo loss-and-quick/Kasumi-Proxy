@@ -7108,13 +7108,12 @@ async fn orphaned_group_core_recovers_its_session_cross_process() {
         "no verifiable endpoint loss, no orphan reinstall"
     );
     assert_eq!(platform.start_count(), 0);
-    // Point the recorded runtime endpoint at a dead port (bind-then-drop):
-    // the refused probe verifies the loss, and recovery proceeds.
-    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Point the recorded runtime endpoint at a dead port: a bound,
+    // non-listening socket refuses connects while reserving the port, so the
+    // refusal probe has no probe-and-release window. The held socket lives
+    // until the end of the test.
+    let dead = kasumi_testport::HeldPort::reserve_v4().unwrap();
+    let dead_port = dead.port();
     let runtime_path = platform.paths.runtime_config(artifact.config.engine());
     std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
     std::fs::write(

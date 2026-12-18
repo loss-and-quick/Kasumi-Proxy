@@ -9,6 +9,8 @@ crates/
   kasumi-core/      domain types and logic with no IO: profiles, share links, xray/sing-box config builders, migrations
   kasumi-log/       the logging facade every process shares: one format, area targets, redaction, rotation
   kasumi-backend/   orchestration: the Platform trait, typed Command/Response, lifecycle, jobs, the Service
+  kasumi-port/      cooperative process-local port lease registry shared by the backend and its tests
+  kasumi-testport/  test-only port helpers: a held non-listening socket, the shared lease registry and a child-core readiness wait
   kasumi-daemon/    Android binary: axum HTTP (webroot) + token-gated WebSocket → Service
 src-tauri/          Tauri 2 desktop app (Linux/Windows Platform) + codegen for the frontend
 frontend/           React + TypeScript UI (Vite, Zustand, Biome)

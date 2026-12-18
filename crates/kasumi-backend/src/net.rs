@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kasumi_core::contract::FetchMode;
@@ -369,75 +369,46 @@ pub async fn used_ports() -> HashSet<u16> {
     ports
 }
 
-/// First free local port at or after `start` whose `span` consecutive ports are
-/// all unused (so a test core's socks/http pair never collides).
-pub async fn free_port(start: u16, span: u16) -> u16 {
-    let used = used_ports().await;
-    let mut port = start;
-    while port <= 65000 {
-        if (0..span).all(|i| !used.contains(&(port + i))) {
-            return port;
-        }
-        port += 1;
-    }
-    start
-}
-
-fn leased_ports() -> &'static Mutex<HashSet<u16>> {
-    static L: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    L.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// An RAII reservation of `span` consecutive local ports, released on drop.
-pub struct PortLease {
-    base: u16,
-    span: u16,
-}
-
-impl PortLease {
-    /// The first reserved port; the test core binds `base..base+span`.
-    pub fn base(&self) -> u16 {
-        self.base
-    }
-}
-
-impl Drop for PortLease {
-    fn drop(&mut self) {
-        if let Ok(mut leased) = leased_ports().lock() {
-            for i in 0..self.span {
-                leased.remove(&(self.base + i));
-            }
-        }
-    }
-}
+pub use kasumi_port::{PortLease, claim as claim_ports};
 
 /// Atomically reserve `span` consecutive ports that are both free in
-/// `/proc/net/tcp` AND not already leased by a concurrent in-flight test, then
-/// hold them until the returned guard drops. Two guarantees `free_port` alone
+/// `/proc/net/tcp` AND not already claimed by a concurrent in-flight test, then
+/// hold them until the returned guard drops. Two guarantees a bare probe
 /// can't give once WS commands dispatch concurrently: a port a sibling test is
-/// about to bind is skipped (no TOCTOU collision), and a just-killed core's
-/// TIME_WAIT port — still listed in `/proc` — won't be rebound under it.
-pub async fn lease_ports(start: u16, span: u16) -> PortLease {
+/// about to bind is skipped (no in-process TOCTOU collision), and a just-killed
+/// core's TIME_WAIT port — still listed in `/proc` — won't be rebound under it.
+///
+/// The registry is cooperative and process-local: raw binders, a child's
+/// outbound source ports and other processes are outside it (see `kasumi-port`).
+/// `None` means the range is exhausted; the caller reports that instead of
+/// binding a port the registry could not hand out exclusively.
+pub async fn lease_ports(start: u16, span: u16) -> Option<PortLease> {
     let used = used_ports().await;
-    let base = reserve(&used, &mut leased_ports().lock().unwrap(), start, span);
-    PortLease { base, span }
+    kasumi_port::reserve_range(start, span, &used)
 }
 
-/// Record in `leased` the first `span` consecutive ports from `start` that are in
-/// neither `used` nor `leased`, and return the first. With none free, `start`.
-fn reserve(used: &HashSet<u16>, leased: &mut HashSet<u16>, start: u16, span: u16) -> u16 {
-    let mut port = start;
-    while port <= 65000 {
-        if (0..span).all(|i| !used.contains(&(port + i)) && !leased.contains(&(port + i))) {
-            break;
+/// Reserve one OS-assigned loopback port for a listener another process (the
+/// core) will bind itself, skipping `reserved` (semantic inbound/control
+/// ports). The probe listener is dropped only after the lease is recorded, so
+/// no other in-process allocator can observe the port free in between; a
+/// foreign process can still win the bind, which stays a fail-closed start
+/// error rather than a silently shared endpoint.
+pub async fn lease_ephemeral_port(reserved: &[u16]) -> std::io::Result<PortLease> {
+    for _ in 0..32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        if reserved.contains(&port) {
+            continue;
         }
-        port += 1;
+        if let Some(lease) = kasumi_port::claim(&[port]) {
+            drop(listener);
+            return Ok(lease);
+        }
     }
-    let base = if port <= 65000 { port } else { start };
-    for i in 0..span {
-        leased.insert(base + i);
-    }
-    base
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "no loopback port outside the reserved set could be leased",
+    ))
 }
 
 /// TCP-connect latency probe: round-trip ms to `host:port`, or `None` on
@@ -470,18 +441,6 @@ mod tests {
             timeout > FETCH_BUDGET,
             "the test must exceed the default budget"
         );
-    }
-
-    #[tokio::test]
-    async fn free_port_skips_a_used_port() {
-        // Bind a real listener; its port must be reported used and skipped.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let taken = listener.local_addr().unwrap().port();
-        let used = used_ports().await;
-        assert!(used.contains(&taken), "bound port should show as used");
-        // A span starting on the taken port can't begin there.
-        let p = free_port(taken, 1).await;
-        assert_ne!(p, taken);
     }
 
     #[tokio::test]
@@ -876,27 +835,49 @@ mod tests {
         assert_eq!(res.unwrap().body, b"ok");
     }
 
-    #[test]
-    fn dropping_a_lease_releases_its_ports() {
-        // Far below any lease start, so no sibling test holds them.
-        leased_ports().lock().unwrap().extend([7, 8]);
-        drop(PortLease { base: 7, span: 2 });
-        let leased = leased_ports().lock().unwrap();
-        assert!(!leased.contains(&7) && !leased.contains(&8));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_ephemeral_leases_are_distinct_while_held() {
+        // Churn: every task leases, reports, and only releases once the
+        // collector drops the guard. No two simultaneously held leases may
+        // name one port; the OS bind alone would not catch a same-process
+        // duplicate in the window before the core binds. Reproduce the
+        // constrained case with `unshare -rn` and a tiny
+        // net.ipv4.ip_local_port_range: exhaustion is an error, never an
+        // alias.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let tx = tx.clone();
+            tasks.push(tokio::spawn(async move {
+                // A constrained ephemeral range can legitimately run out
+                // while the others hold their leases: exhaustion is an
+                // error, never a duplicate.
+                if let Ok(lease) = lease_ephemeral_port(&[]).await {
+                    tx.send((lease.base(), lease)).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+        let mut ports = HashSet::new();
+        let mut leases = Vec::new();
+        while let Some((port, lease)) = rx.recv().await {
+            assert!(ports.insert(port), "port {port} was leased twice at once");
+            leases.push(lease);
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(!leases.is_empty(), "at least one lease must succeed");
+        drop(leases);
     }
 
-    // The port scan and the process-wide lease set are left out here: other
-    // processes bind ports and sibling tests lease them while this runs.
-    #[test]
-    fn reserve_skips_used_and_leased_ports_and_reuses_released_ones() {
-        let used = HashSet::from([41001]);
-        let mut leased = HashSet::new();
-        assert_eq!(reserve(&used, &mut leased, 41000, 2), 41002);
-        // A second lease anchored on the same start skips the held pair.
-        assert_eq!(reserve(&used, &mut leased, 41000, 2), 41004);
-        // What dropping the first lease does: its base is free again.
-        leased.remove(&41002);
-        leased.remove(&41003);
-        assert_eq!(reserve(&used, &mut leased, 41000, 2), 41002);
+    #[tokio::test]
+    async fn an_ephemeral_lease_is_never_the_reserved_port() {
+        let held = lease_ephemeral_port(&[]).await.unwrap();
+        let reserved = held.base();
+        for _ in 0..20 {
+            let next = lease_ephemeral_port(&[reserved]).await.unwrap();
+            assert_ne!(next.base(), reserved);
+        }
     }
 }
