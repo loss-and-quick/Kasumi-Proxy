@@ -33,7 +33,7 @@ import { bridge } from "../../lib/bridge-provider";
 import { useAppStore } from "../../store/useAppStore";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
-import { displayMembers, isSubscriptionSourced, runtimeMismatch } from "./labels";
+import { displayMembers, membershipSourceLabel, runtimeMismatch } from "./labels";
 import { ProxyGroupActionsSheet } from "./ProxyGroupActionsSheet";
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
@@ -155,13 +155,7 @@ export function ProxyGroupsManager({
           <>
             {t(group.mode === "manual" ? "proxyGroups.mode.manual" : "proxyGroups.mode.auto")}
             {" · "}
-            {t(
-              group.membership.kind === "explicit"
-                ? "proxyGroups.membership.explicit"
-                : group.membership.kind === "folder"
-                  ? "proxyGroups.membership.folder"
-                  : "proxyGroups.membership.subscription",
-            )}
+            {membershipSourceLabel(group.membership, t) ?? t("proxyGroups.membership.explicit")}
             {group.membership.kind === "explicit" &&
               ` · ${t("proxyGroups.list.members", { count: group.members.length })}`}
             {providerOwned && ` · ${t("proxyGroups.origin.provider")}`}
@@ -307,11 +301,7 @@ function ProxyGroupDetailSheet({
   if (!group) return null;
   const providerOwned = group.origin.kind === "subscription";
   const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === groupId;
-  const members = displayMembers(
-    resolved?.members ?? null,
-    group.members,
-    isSubscriptionSourced(group),
-  );
+  const members = displayMembers(resolved?.members ?? null, group.members);
   const memberName = (key: string | null) => {
     if (!key) return t("proxyGroups.detail.unknownMember");
     const member = members.find((m) => m.key === key);

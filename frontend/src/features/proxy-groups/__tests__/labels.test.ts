@@ -8,8 +8,9 @@ import {
   groupDraftSaveBlocker,
   groupEngineMismatch,
   isPreservedSelection,
-  isSubscriptionSourced,
   membersForSave,
+  membershipSourceLabel,
+  membershipSources,
   memberUnavailableReason,
   memberUnavailableReasons,
   proxyGroupIdFromTag,
@@ -274,7 +275,7 @@ describe("memberUnavailableReasons", () => {
     // (even ones the resolver now deems unavailable) stay listed for
     // removal/diagnosis, resolution entries included.
     const resolved = [member("k-a", "p-a"), member("k-b", "p-b")];
-    expect(displayMembers(resolved, [], false).map((m) => m.key)).toEqual(["k-a", "k-b"]);
+    expect(displayMembers(resolved, []).map((m) => m.key)).toEqual(["k-a", "k-b"]);
     expect(
       memberUnavailableReasons([{ profileId: "p-b", reason: "runs only on SingBox" }]).has("p-b"),
     ).toBe(true);
@@ -290,7 +291,7 @@ describe("isPreservedSelection", () => {
     expect(
       isPreservedSelection(stored, {
         ...stored,
-        membership: { kind: "folder", folderId: "g-main", filter: null },
+        membership: { kind: "dynamic", folderIds: ["g-main"], subIds: [], filter: null },
       }),
     ).toBe(false);
     expect(isPreservedSelection(undefined, stored)).toBe(false);
@@ -300,61 +301,75 @@ describe("isPreservedSelection", () => {
 
 describe("membersForSave", () => {
   const resolved = [member("k-a", "p-new")];
-  const stored = [member("k-a", "p-old"), member("k-b", "p-b")];
+  const stored = [member("k-u", null), member("k-b", "p-b")];
 
-  it("uses the current resolution when it is non-empty", () => {
-    expect(membersForSave(resolved, stored, true)).toEqual(resolved);
-    expect(membersForSave(resolved, stored, false)).toEqual(resolved);
-  });
-
-  it("preserves stored snapshots only when the caller flags a subscription source", () => {
-    expect(membersForSave([], stored, true)).toEqual(stored);
-    // A folder group that genuinely lost its last profile saves empty:
-    // resubmitting the removed profile's id would resurrect it.
-    expect(membersForSave([], stored, false)).toEqual([]);
-    expect(membersForSave(null, stored, false)).toEqual(stored);
+  it("persists the domain resolution, or the draft before one exists", () => {
+    expect(membersForSave(resolved, stored)).toEqual(resolved);
+    expect(membersForSave([], stored)).toEqual([]);
+    expect(membersForSave(null, stored)).toEqual(stored);
   });
 });
 
 describe("displayMembers", () => {
-  const stored = [member("k-a", null), member("k-b", "p-b")];
   const resolved = [member("k-a", "p-a")];
+  const stored = [member("k-u", null)];
 
-  it("shows the resolution when present", () => {
-    expect(displayMembers(resolved, stored, true)).toEqual(resolved);
-    expect(displayMembers(resolved, stored, false)).toEqual(resolved);
-  });
-
-  it("shows retained snapshots as unavailable for an unfetched subscription group", () => {
-    expect(displayMembers([], stored, true)).toEqual(stored);
-  });
-
-  it("shows genuinely empty for a folder group that resolved empty", () => {
-    expect(displayMembers([], stored, false)).toEqual([]);
-    expect(displayMembers(null, stored, false)).toEqual(stored);
+  it("shows the domain resolution, or the stored list before one exists", () => {
+    expect(displayMembers(resolved, stored)).toEqual(resolved);
+    expect(displayMembers([], stored)).toEqual([]);
+    expect(displayMembers(null, stored)).toEqual(stored);
   });
 });
 
-describe("isSubscriptionSourced", () => {
-  it("covers provider-owned groups and user groups reading a subscription", () => {
-    expect(
-      isSubscriptionSourced({
-        origin: { kind: "subscription", subId: "s1" },
-        membership: { kind: "explicit" },
-      }),
-    ).toBe(true);
-    expect(
-      isSubscriptionSourced({
-        origin: { kind: "user" },
-        membership: { kind: "subscription", subId: "s1", filter: null },
-      }),
-    ).toBe(true);
-    expect(
-      isSubscriptionSourced({
-        origin: { kind: "user" },
-        membership: { kind: "folder", folderId: "g-main", filter: null },
-      }),
-    ).toBe(false);
+describe("membership sources", () => {
+  const dynamic = (
+    folderIds: string[],
+    subIds: string[],
+    filter: string | null = null,
+  ): ProxyGroup["membership"] => ({ kind: "dynamic", folderIds, subIds, filter });
+
+  it("reads each dynamic variant, explicit included", () => {
+    expect(membershipSources({ kind: "folder", folderIds: ["g-main"], filter: "NL" })).toEqual({
+      folderIds: ["g-main"],
+      subIds: [],
+      filter: "NL",
+    });
+    expect(membershipSources({ kind: "subscription", subIds: ["s1"] })).toEqual({
+      folderIds: [],
+      subIds: ["s1"],
+      filter: null,
+    });
+    expect(membershipSources({ kind: "explicit" })).toEqual({
+      folderIds: [],
+      subIds: [],
+      filter: null,
+    });
+  });
+
+  it("keeps folders and subscriptions together, deduped, ignoring a blank filter", () => {
+    expect(membershipSources(dynamic(["g1", "g1", ""], ["s1", "s1"], "   "))).toEqual({
+      folderIds: ["g1"],
+      subIds: ["s1"],
+      filter: null,
+    });
+  });
+
+  it("summarizes sources for the group list with counted labels", () => {
+    const t = (key: string, args?: Record<string, string | number>) =>
+      args ? `${key}:${args.count ?? ""}` : key;
+    expect(membershipSourceLabel({ kind: "explicit" }, t)).toBeNull();
+    expect(membershipSourceLabel({ kind: "folder", folderIds: ["g1"] }, t)).toBe(
+      "proxyGroups.membership.folderCount:1",
+    );
+    expect(membershipSourceLabel(dynamic(["g1", "g2"], ["s1"]), t)).toBe(
+      "proxyGroups.membership.folderCount:2 · proxyGroups.membership.subscriptionCount:1",
+    );
+    // A dynamic row with no source never claims the explicit label.
+    expect(membershipSourceLabel(dynamic([], []), t)).toBe("proxyGroups.editor.noSource");
+    // Ids whose folder is gone still count (the backend reports the reference).
+    expect(membershipSourceLabel(dynamic(["g-gone"], []), t)).toBe(
+      "proxyGroups.membership.folderCount:1",
+    );
   });
 });
 

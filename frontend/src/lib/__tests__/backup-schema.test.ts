@@ -30,6 +30,31 @@ describe("BackupSchema", () => {
     expect(parsed.success && parsed.data.profiles).toEqual([flat]);
   });
 
+  it("accepts old and new proxy-group membership shapes and lets the backend migrate them", () => {
+    const group = {
+      id: "pg1",
+      name: "G",
+      engine: "xray",
+      origin: { kind: "user" },
+      mode: "manual",
+      members: [],
+      selectedMemberKey: null,
+    };
+    expect(
+      BackupSchema.safeParse({
+        ...v0Backup,
+        proxyGroups: [
+          { ...group, membership: { kind: "folder", folderId: "g-main", filter: null } },
+          {
+            ...group,
+            id: "pg2",
+            membership: { kind: "dynamic", folderIds: ["g-main"], subIds: ["s1"], filter: "NL" },
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
+
   it("still refuses a document that isn't a backup", () => {
     expect(BackupSchema.safeParse({ profiles: [flat] }).success).toBe(false);
     expect(BackupSchema.safeParse({ ...v0Backup, groups: "Main" }).success).toBe(false);

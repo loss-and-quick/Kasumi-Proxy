@@ -2331,7 +2331,12 @@ export const useAppStore = create<Store>((set, get) => {
       }
       // Narrow to the all-fields phase the importBackup intent carries.
       const { profiles, ...rest } = parsed.data;
-      const parsedState = rest as Omit<AppState_Serialize, "profiles">;
+      // Proxy groups were checked loosely: an older backup's membership shape
+      // is upgraded by the backend's migration, which owns the real typing.
+      const parsedState = {
+        ...rest,
+        proxyGroups: rest.proxyGroups as AppState_Serialize["proxyGroups"],
+      } as Omit<AppState_Serialize, "profiles">;
       // The backend refuses it as well; checking first keeps a running service up.
       if ((parsedState.schemaVersion ?? 0) > SCHEMA_VERSION) {
         get().notify(translateCurrent("store.backup.newerVersion"));
