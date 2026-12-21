@@ -1613,6 +1613,90 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_profile_outside_the_resolution_is_not_routed_by_its_anchor() {
+        for moved_out in [false, true] {
+            let case = if moved_out { "moved" } else { "filtered" };
+            let mut state = default_app_state();
+            state.subscriptions.push(crate::state::Subscription {
+                id: "sA".into(),
+                remarks: "A".into(),
+                url: "https://sA.example/sub".into(),
+                enabled: true,
+                group_id: Some("g-main".into()),
+                ..Default::default()
+            });
+            state.groups.push(crate::state::Group {
+                id: "g-other".into(),
+                name: "Other".into(),
+                sub_id: None,
+            });
+            let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+            let identity = ProfileIdentity::from_profile(&saved);
+            let selected_key = identity.deterministic_key();
+            let mut saved = saved;
+            saved.meta_mut().sub_id = Some("sA".into());
+            saved.meta_mut().group_id = if moved_out {
+                "g-other".into()
+            } else {
+                "g-main".into()
+            };
+            // A runnable member keeps the group non-empty either way.
+            let mut other = profile("other", "vless://u@other.example:443?type=tcp#Other");
+            other.meta_mut().group_id = "g-main".into();
+            other.meta_mut().sub_id = Some("sA".into());
+            state.profiles = vec![saved, other];
+            let mut g = group(
+                "pg1",
+                CoreEngine::Xray,
+                ProxyGroupMode::Manual,
+                vec![ProxyGroupMember {
+                    key: selected_key.clone(),
+                    profile_id: Some("saved".into()),
+                    identity: ProfileIdentity::from_profile(&state.profiles[0]),
+                    source_tag: None,
+                    source_sub_id: Some("sA".into()),
+                    withdrawn: false,
+                }],
+            );
+            g.membership = ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g-main".into()],
+                sub_ids: vec![],
+                filter: (!moved_out).then(|| "^Other".to_string()),
+            };
+            g.selected_member_key = Some(selected_key.clone());
+            state.proxy_groups = vec![g];
+            let rules = vec![rule("r1", RouteTarget::proxy_group("pg1"))];
+            let err = compile_routing_plan(
+                &state,
+                CoreEngine::Xray,
+                Some(&ActiveTarget::proxy_group("pg1")),
+                &rules,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, GroupBuildError::UnavailableMember { ref member_key, .. } if member_key == &selected_key),
+                "{case}: {err:?}"
+            );
+
+            // The anchor persists without the out-of-resolution profile id.
+            crate::proxy_group::fixup_proxy_groups(&mut state);
+            let fixed = &state.proxy_groups[0];
+            assert_eq!(
+                fixed.member_by_key(&selected_key).unwrap().profile_id,
+                None,
+                "{case}"
+            );
+            assert!(
+                fixed
+                    .members
+                    .iter()
+                    .all(|m| m.profile_id.as_deref() != Some("saved")),
+                "{case}: the filtered/moved profile is not routed"
+            );
+        }
+    }
+
+    #[test]
     fn typed_profile_named_like_a_group_never_becomes_a_group() {
         let p = profile("group:pg1", "vless://u@a.example:443?type=tcp#A");
         let mut state = default_app_state();

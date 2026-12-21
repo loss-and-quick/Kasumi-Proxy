@@ -1235,10 +1235,16 @@ fn append_pending_members(
             }
         }
         let mut anchor = member.clone();
-        // A live profile id stays on the anchor: it keeps the key reserved for
-        // that exact profile, so a same-owner identity twin with different
-        // credentials cannot inherit the selection while it is unbuildable.
-        if member_is_unresolved(state, member) {
+        // A live excluded profile id stays on the anchor: it keeps the key
+        // reserved for that exact profile, so a same-owner identity twin with
+        // different credentials cannot inherit the selection while it is
+        // unbuildable. A profile merely filtered out or moved away is not a
+        // member of this resolution: the anchor fails closed without it.
+        let live_excluded = member
+            .profile_id
+            .as_deref()
+            .is_some_and(|id| excluded_ids.contains(id));
+        if !live_excluded {
             anchor.profile_id = None;
         }
         taken_keys.insert(anchor.key.clone());
