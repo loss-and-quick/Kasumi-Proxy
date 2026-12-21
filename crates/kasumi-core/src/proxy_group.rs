@@ -2900,6 +2900,7 @@ mod tests {
         let group = ProxyGroup {
             membership: dynamic(&[], &["sB"], None),
             members: vec![stored_member("stale-key", None, &stale, Some("sA"))],
+            selected_member_key: Some("stale-key".into()),
             ..explicit_group(vec![])
         };
         assert!(

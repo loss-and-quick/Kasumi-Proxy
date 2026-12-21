@@ -1479,6 +1479,20 @@ mod tests {
         state.profiles.push(bad);
         crate::proxy_group::fixup_proxy_groups(&mut state);
         assert_anchor_kept(&state);
+        // The owner twin really matches the saved identity, and is unbuildable
+        // through its chain on this engine: it is excluded, not a candidate.
+        let outcome = resolve_proxy_group_members(&state, &state.proxy_groups[0]).unwrap();
+        assert!(
+            outcome.excluded.iter().any(|e| e.profile_id == "a-bad"),
+            "{outcome:?}"
+        );
+        assert!(
+            state.proxy_groups[0]
+                .members
+                .iter()
+                .all(|m| m.profile_id.as_deref() != Some("a-bad")),
+            "the unbuildable owner twin is not a runnable member"
+        );
         let err = compile(&state).unwrap_err();
         assert!(
             matches!(err, GroupBuildError::UnavailableMember { .. }),
