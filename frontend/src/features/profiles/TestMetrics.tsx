@@ -1,22 +1,28 @@
 import { type ReactNode, useEffect, useRef } from "react";
 import { Ping, Speed, Spinner } from "../../components";
 import type { TestKind } from "../../generated/bindings";
-import { useT } from "../../i18n";
+import { useFormatters, useT } from "../../i18n";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useAppStore } from "../../store/useAppStore";
 
 type Translate = ReturnType<typeof useT>;
+type FormatNumber = ReturnType<typeof useFormatters>["formatNumber"];
 
 /** "now" / "5m ago" / "2h ago", from the shared minute clock and the locale's
  *  own time strings. A future timestamp (clock skew) clamps to "now" instead
  *  of rendering a negative age. */
-function formatAge(now: number, measuredAt: number, t: Translate): string {
+function formatAge(
+  now: number,
+  measuredAt: number,
+  t: Translate,
+  formatNumber: FormatNumber,
+): string {
   const sec = Math.max(0, Math.floor((now - measuredAt) / 1000));
   if (sec < 60) return t("time.now");
   const min = Math.floor(sec / 60);
-  if (min < 60) return t("time.ago", { n: min, unit: t("time.unit.m") });
+  if (min < 60) return t("time.ago", { n: formatNumber(min), unit: t("time.unit.m") });
   const hr = Math.floor(min / 60);
-  return t("time.ago", { n: hr, unit: t("time.unit.h") });
+  return t("time.ago", { n: formatNumber(hr), unit: t("time.unit.h") });
 }
 
 /**
@@ -65,9 +71,12 @@ export function ProfileTestMetrics({
     wasSpeedTesting.current = isSpeedTesting;
   });
   const t = useT();
+  const { formatNumber } = useFormatters();
   const now = useMinuteNow();
-  const pingAge = test?.pingMeasuredAt != null ? formatAge(now, test.pingMeasuredAt, t) : null;
-  const speedAge = test?.speedMeasuredAt != null ? formatAge(now, test.speedMeasuredAt, t) : null;
+  const pingAge =
+    test?.pingMeasuredAt != null ? formatAge(now, test.pingMeasuredAt, t, formatNumber) : null;
+  const speedAge =
+    test?.speedMeasuredAt != null ? formatAge(now, test.speedMeasuredAt, t, formatNumber) : null;
   // Unknown attribution (a legacy stored result) opens nothing: guessing would
   // show another check's log.
   const pingLogKind = test?.pingKind ?? null;

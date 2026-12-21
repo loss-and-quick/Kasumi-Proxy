@@ -211,7 +211,7 @@ describe("ProfileRow", () => {
       },
     });
     // A legacy result without attribution must not guess a log.
-    expect(renderRow(profile)).not.toContain("Show error log");
+    expect(renderRow(profile)).not.toContain("Show latest error log");
 
     seed({
       p1: {
@@ -224,6 +224,6 @@ describe("ProfileRow", () => {
         pingKind: "realPing",
       },
     });
-    expect(renderRow(profile)).toContain("Show error log");
+    expect(renderRow(profile)).toContain("Show latest error log");
   });
 });

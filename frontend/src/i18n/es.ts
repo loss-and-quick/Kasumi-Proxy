@@ -652,9 +652,9 @@ const es = {
   "logs.clearFailed": "No se pudieron borrar los registros",
   "logs.clearFailedReason": "No se pudieron borrar los registros: {error}",
   "logs.loadFailed": "No se pudo leer el registro: {error}",
-  "testlog.open": "Ver registro de error",
-  "testlog.titlePing": "Registro de comprobación de ping",
-  "testlog.titleSpeed": "Registro de prueba de velocidad",
+  "testlog.open": "Ver el último registro de error",
+  "testlog.titlePing": "Último registro de comprobación de ping",
+  "testlog.titleSpeed": "Último registro de prueba de velocidad",
   "testlog.rerun": "Repetir comprobación",
   "testlog.empty": "No hay registro de esta comprobación: tuvo éxito o aún no se ha ejecutado.",
   // backup

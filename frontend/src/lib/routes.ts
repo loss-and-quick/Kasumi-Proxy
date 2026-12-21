@@ -62,6 +62,22 @@ export const isCatchAll = (catchAll: CatchAllRules, blockId: string, ruleId: str
   catchAll[blockId]?.includes(ruleId) ?? false;
 
 /**
+ * Whether the catch-all marker may claim redundancy. The backend's verdict
+ * describes the saved order, so while a reorder is only projected (the rows on
+ * screen differ from the saved ids) it falls back to the plain warning rather
+ * than pairing the verdict with a different row.
+ */
+export function catchAllRedundantOnScreen(
+  redundant: boolean,
+  savedIds: readonly string[],
+  shownIds: readonly string[],
+): boolean {
+  const sameOrder =
+    shownIds.length === savedIds.length && shownIds.every((id, index) => id === savedIds[index]);
+  return redundant && sameOrder;
+}
+
+/**
  * Where a route stops being reachable: the index of the block holding the first
  * enabled catch-all rule (every later block and the final outbound never see
  * traffic), or -1 when the end of the route is reached.

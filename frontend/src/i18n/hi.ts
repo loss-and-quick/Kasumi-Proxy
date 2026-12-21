@@ -621,9 +621,9 @@ const hi = {
   "logs.clearFailed": "लॉग साफ़ नहीं हो सके",
   "logs.clearFailedReason": "लॉग साफ़ नहीं हो सके: {error}",
   "logs.loadFailed": "लॉग पढ़ा नहीं जा सका: {error}",
-  "testlog.open": "त्रुटि लॉग दिखाएँ",
-  "testlog.titlePing": "पिंग जाँच लॉग",
-  "testlog.titleSpeed": "स्पीड टेस्ट लॉग",
+  "testlog.open": "नवीनतम त्रुटि लॉग दिखाएँ",
+  "testlog.titlePing": "नवीनतम पिंग जाँच लॉग",
+  "testlog.titleSpeed": "नवीनतम स्पीड टेस्ट लॉग",
   "testlog.rerun": "जाँच दोबारा चलाएँ",
   "testlog.empty": "इस जाँच का कोई लॉग नहीं — यह सफल रही या अभी तक नहीं चली।",
   // backup

@@ -652,9 +652,9 @@ const pt = {
   "logs.clearFailed": "Falha ao limpar os logs",
   "logs.clearFailedReason": "Falha ao limpar os logs: {error}",
   "logs.loadFailed": "Não foi possível ler o log: {error}",
-  "testlog.open": "Ver registro de erro",
-  "testlog.titlePing": "Registro da verificação de ping",
-  "testlog.titleSpeed": "Registro do teste de velocidade",
+  "testlog.open": "Ver o último registro de erro",
+  "testlog.titlePing": "Último registro da verificação de ping",
+  "testlog.titleSpeed": "Último registro do teste de velocidade",
   "testlog.rerun": "Repetir verificação",
   "testlog.empty": "Sem registro para esta verificação — ela passou ou ainda não foi executada.",
   // backup

@@ -704,9 +704,9 @@ const ar = {
   "logs.clearFailed": "تعذر مسح السجلات",
   "logs.clearFailedReason": "تعذر مسح السجلات: {error}",
   "logs.loadFailed": "تعذرت قراءة السجل: {error}",
-  "testlog.open": "عرض سجل الخطأ",
-  "testlog.titlePing": "سجل فحص البينغ",
-  "testlog.titleSpeed": "سجل اختبار السرعة",
+  "testlog.open": "عرض أحدث سجل خطأ",
+  "testlog.titlePing": "أحدث سجل فحص البينغ",
+  "testlog.titleSpeed": "أحدث سجل اختبار السرعة",
   "testlog.rerun": "إعادة الفحص",
   "testlog.empty": "لا يوجد سجل لهذا الفحص — نجح أو لم يُشغَّل بعد.",
   // backup

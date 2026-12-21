@@ -18,7 +18,7 @@ import {
 } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
-import type { RuleBlock } from "../../lib/routes";
+import { catchAllRedundantOnScreen, type RuleBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
@@ -84,7 +84,14 @@ export function RuleList({
   const catchAllIds = useAppStore((s) => s.catchAllRules[block.id]);
   // Markers are read from the order on screen, not the canonical one.
   const catchAllIndex = orderedRules.findIndex((r) => catchAllIds?.includes(r.id) ?? false);
-  const catchAllRedundant = useAppStore((s) => s.redundantCatchAll[block.id] ?? false);
+  const savedCatchAllRedundant = useAppStore((s) => s.redundantCatchAll[block.id] ?? false);
+  // A projected drop reorders the rows before the backend confirms it, so the
+  // saved redundancy verdict only holds while both orders agree.
+  const catchAllRedundant = catchAllRedundantOnScreen(
+    savedCatchAllRedundant,
+    rules.map((r) => r.id),
+    orderedRules.map((r) => r.id),
+  );
 
   return (
     <>

@@ -650,9 +650,9 @@ const en = {
   "logs.clearFailedReason": "Couldn't clear the logs: {error}",
   "logs.loadFailed": "Couldn't read the log: {error}",
   // test-core error log (tap an `err` ping / speed result)
-  "testlog.open": "Show error log",
-  "testlog.titlePing": "Ping check log",
-  "testlog.titleSpeed": "Speed test log",
+  "testlog.open": "Show latest error log",
+  "testlog.titlePing": "Latest ping check log",
+  "testlog.titleSpeed": "Latest speed test log",
   "testlog.rerun": "Re-run check",
   "testlog.empty": "No log for this check — it passed or hasn't run yet.",
   // backup

@@ -226,14 +226,14 @@ describe("ProxyGroupMemberRow", () => {
         <ProxyGroupMemberRow member={member({})} />
       </I18nProvider>,
     );
-    expect(details).toContain("Show error log");
+    expect(details).toContain("Show latest error log");
 
     const editor = renderToStaticMarkup(
       <I18nProvider>
         <ProxyGroupMemberRow member={member({})} onSelectDraft={() => {}} />
       </I18nProvider>,
     );
-    expect(editor).toContain("Show error log");
+    expect(editor).toContain("Show latest error log");
 
     // A legacy result with no attribution must not open another run's log.
     useAppStore.setState({ testResults: { "p-b": testResult({ ping: -1 }) } });
@@ -242,6 +242,6 @@ describe("ProxyGroupMemberRow", () => {
         <ProxyGroupMemberRow member={member({})} />
       </I18nProvider>,
     );
-    expect(unknown).not.toContain("Show error log");
+    expect(unknown).not.toContain("Show latest error log");
   });
 });

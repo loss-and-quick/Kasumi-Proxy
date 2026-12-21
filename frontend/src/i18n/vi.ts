@@ -633,9 +633,9 @@ const vi = {
   "logs.clearFailed": "Không thể xóa nhật ký",
   "logs.clearFailedReason": "Không thể xóa nhật ký: {error}",
   "logs.loadFailed": "Không thể đọc nhật ký: {error}",
-  "testlog.open": "Xem nhật ký lỗi",
-  "testlog.titlePing": "Nhật ký kiểm tra ping",
-  "testlog.titleSpeed": "Nhật ký kiểm tra tốc độ",
+  "testlog.open": "Xem nhật ký lỗi mới nhất",
+  "testlog.titlePing": "Nhật ký kiểm tra ping mới nhất",
+  "testlog.titleSpeed": "Nhật ký kiểm tra tốc độ mới nhất",
   "testlog.rerun": "Chạy lại kiểm tra",
   "testlog.empty": "Không có nhật ký cho lần kiểm tra này — nó đã thành công hoặc chưa chạy.",
   // backup

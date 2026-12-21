@@ -703,9 +703,9 @@ const ru = {
   "logs.clearFailed": "Не удалось очистить логи",
   "logs.clearFailedReason": "Не удалось очистить логи: {error}",
   "logs.loadFailed": "Не удалось прочитать лог: {error}",
-  "testlog.open": "Показать лог ошибки",
-  "testlog.titlePing": "Лог проверки пинга",
-  "testlog.titleSpeed": "Лог теста скорости",
+  "testlog.open": "Показать последний лог ошибки",
+  "testlog.titlePing": "Последний лог проверки пинга",
+  "testlog.titleSpeed": "Последний лог теста скорости",
   "testlog.rerun": "Повторить проверку",
   "testlog.empty": "Логов нет — проверка прошла или ещё не запускалась.",
   // backup
