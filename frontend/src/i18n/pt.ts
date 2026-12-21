@@ -653,6 +653,7 @@ const pt = {
   "logs.clearFailedReason": "Falha ao limpar os logs: {error}",
   "logs.loadFailed": "Não foi possível ler o log: {error}",
   "testlog.open": "Ver o último registro de erro",
+  "testlog.realPingLookup": "Registro do Real Ping",
   "testlog.titlePing": "Último registro da verificação de ping",
   "testlog.titleSpeed": "Último registro do teste de velocidade",
   "testlog.rerun": "Repetir verificação",

@@ -703,6 +703,9 @@ export const useAppStore = create<Store>((set, get) => {
     >,
     /** The check behind a ping patch; ignored for speed patches. */
     kind?: TestKind,
+    /** When the ping was measured, if the caller knows better than the
+     *  receipt time (a status verdict carries the backend's check time). */
+    measuredAt?: number,
   ): Record<string, ProfileTest> => {
     const prev = s.testResults[id] ?? {
       ping: null,
@@ -718,7 +721,7 @@ export const useAppStore = create<Store>((set, get) => {
     const now = Date.now();
     const nextEntry: ProfileTest = { ...prev, ...patch };
     if ("ping" in patch) {
-      nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
+      nextEntry.pingMeasuredAt = patch.ping === null ? null : (measuredAt ?? now);
       nextEntry.pingRestored = false;
       nextEntry.pingKind = patch.ping != null && isPingTestKind(kind) ? kind : null;
       nextEntry.pingScopeRevision = patch.ping === null ? null : (patch.pingScopeRevision ?? null);
@@ -932,10 +935,21 @@ export const useAppStore = create<Store>((set, get) => {
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
     return bridge
       .mutate(intent)
-      .then(async (snapshot) => {
+      .then((snapshot) => {
         applyState(snapshot);
         if (notifyRouting) {
-          await notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
+          // The notice is a follow-up to the write, not part of it: it waits
+          // for route-assignment resolution, which can stall indefinitely on a
+          // live transport. Keeping it out of the returned promise means the
+          // caller's admission (and any list-edit lock) ends with the
+          // acknowledged snapshot; a late notice still evaluates the newest
+          // assignments when they finally land.
+          void notifyRoutingIfUntouched(
+            intent,
+            prevRouteId,
+            prevActiveRoute,
+            assignmentsSettled,
+          ).catch((e: unknown) => logWarn("routing notice failed", {}, errorStack(e)));
         }
         return currentAppState();
       })
@@ -1075,16 +1089,29 @@ export const useAppStore = create<Store>((set, get) => {
             ) {
               return {};
             }
-            if (!activeTest) {
-              return { testResults: withTest(get(), activeId, { ping: latencyMs }) };
-            }
-            if (activeTest.pingRestored) {
-              const measuredAt = activeTest.pingMeasuredAt ?? 0;
-              return latencyCheckedAtMs != null && latencyCheckedAtMs > measuredAt
-                ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
+            // The verdict time is the measurement time: a status frame is
+            // often cached, so stamping the receipt time would make an old
+            // check look fresh. Apply any verdict newer than what is stored,
+            // even when the latency is unchanged, and promote a restored
+            // value the same way.
+            const measuredAt = activeTest?.pingMeasuredAt ?? 0;
+            if (latencyCheckedAtMs != null) {
+              return latencyCheckedAtMs > measuredAt
+                ? {
+                    testResults: withTest(
+                      get(),
+                      activeId,
+                      { ping: latencyMs },
+                      undefined,
+                      latencyCheckedAtMs,
+                    ),
+                  }
                 : {};
             }
-            return activeTest.ping !== latencyMs
+            // An older daemon sends no verdict time: fall back to the value,
+            // never promoting a restored one on a bare cached frame.
+            if (activeTest?.pingRestored) return {};
+            return activeTest?.ping !== latencyMs
               ? { testResults: withTest(get(), activeId, { ping: latencyMs }) }
               : {};
           })()

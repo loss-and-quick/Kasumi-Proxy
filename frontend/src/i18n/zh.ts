@@ -608,6 +608,7 @@ const zh = {
   "logs.clearFailedReason": "清空日志失败：{error}",
   "logs.loadFailed": "无法读取日志：{error}",
   "testlog.open": "查看最新错误日志",
+  "testlog.realPingLookup": "Real Ping 日志",
   "testlog.titlePing": "最新 Ping 检测日志",
   "testlog.titleSpeed": "最新测速日志",
   "testlog.rerun": "重新检测",

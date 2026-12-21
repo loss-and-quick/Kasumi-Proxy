@@ -210,8 +210,12 @@ describe("ProfileRow", () => {
         speedRestored: false,
       },
     });
-    // A legacy result without attribution must not guess a log.
-    expect(renderRow(profile)).not.toContain("Show latest error log");
+    // A legacy result without attribution must not guess a log, but the
+    // independently retained Real Ping log stays reachable through its own
+    // labeled lookup.
+    const legacyHtml = renderRow(profile);
+    expect(legacyHtml).not.toContain("Show latest error log");
+    expect(legacyHtml).toContain("Real Ping log");
 
     seed({
       p1: {
@@ -224,6 +228,24 @@ describe("ProfileRow", () => {
         pingKind: "realPing",
       },
     });
-    expect(renderRow(profile)).toContain("Show latest error log");
+    const attributedHtml = renderRow(profile);
+    expect(attributedHtml).toContain("Show latest error log");
+    // An attributed failure opens its own log; no second, ambiguous action.
+    expect(attributedHtml).not.toContain("Real Ping log");
+
+    // A passing value has no log to open either way.
+    seed({
+      p1: {
+        ping: 42,
+        speed: null,
+        pingMeasuredAt: Date.now(),
+        speedMeasuredAt: null,
+        pingRestored: true,
+        speedRestored: false,
+      },
+    });
+    const passingHtml = renderRow(profile);
+    expect(passingHtml).not.toContain("Show latest error log");
+    expect(passingHtml).not.toContain("Real Ping log");
   });
 });

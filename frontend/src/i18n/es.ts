@@ -653,6 +653,7 @@ const es = {
   "logs.clearFailedReason": "No se pudieron borrar los registros: {error}",
   "logs.loadFailed": "No se pudo leer el registro: {error}",
   "testlog.open": "Ver el último registro de error",
+  "testlog.realPingLookup": "Registro de Real Ping",
   "testlog.titlePing": "Último registro de comprobación de ping",
   "testlog.titleSpeed": "Último registro de prueba de velocidad",
   "testlog.rerun": "Repetir comprobación",

@@ -651,6 +651,7 @@ const en = {
   "logs.loadFailed": "Couldn't read the log: {error}",
   // test-core error log (tap an `err` ping / speed result)
   "testlog.open": "Show latest error log",
+  "testlog.realPingLookup": "Real Ping log",
   "testlog.titlePing": "Latest ping check log",
   "testlog.titleSpeed": "Latest speed test log",
   "testlog.rerun": "Re-run check",

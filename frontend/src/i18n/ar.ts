@@ -705,6 +705,7 @@ const ar = {
   "logs.clearFailedReason": "تعذر مسح السجلات: {error}",
   "logs.loadFailed": "تعذرت قراءة السجل: {error}",
   "testlog.open": "عرض أحدث سجل خطأ",
+  "testlog.realPingLookup": "سجل Real Ping",
   "testlog.titlePing": "أحدث سجل فحص البينغ",
   "testlog.titleSpeed": "أحدث سجل اختبار السرعة",
   "testlog.rerun": "إعادة الفحص",

@@ -634,6 +634,7 @@ const vi = {
   "logs.clearFailedReason": "Không thể xóa nhật ký: {error}",
   "logs.loadFailed": "Không thể đọc nhật ký: {error}",
   "testlog.open": "Xem nhật ký lỗi mới nhất",
+  "testlog.realPingLookup": "Nhật ký Real Ping",
   "testlog.titlePing": "Nhật ký kiểm tra ping mới nhất",
   "testlog.titleSpeed": "Nhật ký kiểm tra tốc độ mới nhất",
   "testlog.rerun": "Chạy lại kiểm tra",

@@ -704,6 +704,7 @@ const ru = {
   "logs.clearFailedReason": "Не удалось очистить логи: {error}",
   "logs.loadFailed": "Не удалось прочитать лог: {error}",
   "testlog.open": "Показать последний лог ошибки",
+  "testlog.realPingLookup": "Лог Real Ping",
   "testlog.titlePing": "Последний лог проверки пинга",
   "testlog.titleSpeed": "Последний лог теста скорости",
   "testlog.rerun": "Повторить проверку",

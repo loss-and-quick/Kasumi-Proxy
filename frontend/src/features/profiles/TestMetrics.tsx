@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import { Ping, Speed, Spinner } from "../../components";
+import { Icon, Ping, Speed, Spinner } from "../../components";
 import type { TestKind } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { useMinuteNow } from "../../lib/useMinuteNow";
@@ -138,6 +138,29 @@ export function ProfileTestMetrics({
               text={pingAge}
               title={test?.pingRestored ? t("profiles.ping.storedResult") : undefined}
             />
+          )}
+          {/* A restored failure from before the check kind was recorded has
+              no attribution, so the value itself stays inert. The Real Ping
+              log is retained independently of that value, so offer it as a
+              separately labeled lookup instead of guessing the origin. */}
+          {!isPinging && onShowTestLog && !pingLogKind && test?.ping != null && test.ping < 0 && (
+            <button
+              type="button"
+              className="btn-reset"
+              onClick={() => onShowTestLog("realPing")}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                fontSize: 11,
+                color: "var(--on-surface-variant)",
+                textDecoration: "underline",
+                textUnderlineOffset: 2,
+              }}
+            >
+              <Icon name="subject" style={{ fontSize: 12 }} />
+              {t("testlog.realPingLookup")}
+            </button>
           )}
         </div>
       )}

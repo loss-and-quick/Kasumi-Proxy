@@ -622,6 +622,7 @@ const hi = {
   "logs.clearFailedReason": "लॉग साफ़ नहीं हो सके: {error}",
   "logs.loadFailed": "लॉग पढ़ा नहीं जा सका: {error}",
   "testlog.open": "नवीनतम त्रुटि लॉग दिखाएँ",
+  "testlog.realPingLookup": "Real Ping लॉग",
   "testlog.titlePing": "नवीनतम पिंग जाँच लॉग",
   "testlog.titleSpeed": "नवीनतम स्पीड टेस्ट लॉग",
   "testlog.rerun": "जाँच दोबारा चलाएँ",
