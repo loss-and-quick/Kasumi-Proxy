@@ -294,15 +294,13 @@ fn unique_source_ids(ids: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// The subscription sources of `membership` with no profiles in state yet
-/// (a restored backup before their first refresh): their stored members
-/// cannot be resolved, so they are preserved instead of dropped. A source
-/// that fetched but happens to offer nothing is indistinguishable from an
-/// unfetched one; keeping its old snapshots is the safe direction.
-pub(crate) fn pending_sub_ids<'a>(
-    state: &'a AppState,
-    membership: &'a ProxyGroupMembership,
-) -> Vec<&'a str> {
+/// The subscription sources that cannot be resolved yet because no profile of
+/// theirs is in state (a restored backup before their first refresh): their
+/// stored members are preserved instead of dropped. A source that fetched but
+/// happens to offer nothing is indistinguishable from an unfetched one;
+/// keeping its old snapshots is the safe direction.
+pub(crate) fn pending_sub_ids<'a>(state: &'a AppState, group: &'a ProxyGroup) -> Vec<&'a str> {
+    let membership = &group.membership;
     let mut ids = membership.unique_sub_ids();
     // A folder can be owned by a subscription the group does not list
     // directly: its profiles arrive with that subscription, so an empty
@@ -314,6 +312,19 @@ pub(crate) fn pending_sub_ids<'a>(
             .find(|g| g.id == folder)
             .and_then(|g| g.sub_id.as_deref())
             && !ids.contains(&owner)
+        {
+            ids.push(owner);
+        }
+    }
+    // An ordinary folder can receive a subscription's profiles without the
+    // folder record naming it. A stored member still knows its owner, so a
+    // backup restored without those profiles keeps the member (and its key)
+    // while that subscription exists but has not fetched.
+    for member in &group.members {
+        if let Some(owner) = member.source_sub_id.as_deref()
+            && !ids.contains(&owner)
+            && member_is_unresolved(state, member)
+            && state.subscriptions.iter().any(|s| s.id == owner)
         {
             ids.push(owner);
         }
@@ -909,7 +920,7 @@ fn resolve_dynamic(
     // selection. Ownership is per source: a member whose source already
     // fetched is released so it can rebind, while the still-pending ones stay
     // reserved.
-    let pending_subs = pending_sub_ids(state, &group.membership);
+    let pending_subs = pending_sub_ids(state, group);
     let reserved_unresolved: HashSet<&str> = if pending_subs.is_empty() {
         HashSet::new()
     } else {
@@ -937,62 +948,19 @@ fn resolve_dynamic(
         }
     }
     truncated |= compatible.len() > MAX_PROXY_GROUP_MEMBERS;
-    // Keep the Manual selection inside the cap: when its live candidate sorts
-    // past the limit, it replaces the lowest-priority (last) candidate
-    // instead of being truncated away. Deterministic: the sorted tail is the
-    // first to go, never a reordering of the kept prefix.
-    let selected_member = group
-        .selected_member_key
-        .as_deref()
-        .and_then(|key| group.member_by_key(key));
-    let selected_pos = selected_member.and_then(|selected| {
-        // A live stored profile id is authoritative, even after a move.
-        compatible
-            .iter()
-            .position(|p| selected.profile_id.as_deref() == Some(p.meta().id.as_str()))
-            .or_else(|| {
-                let owner = selected.source_sub_id.as_deref();
-                compatible.iter().position(|p| {
-                    selected.identity.matches_profile(p)
-                        // An ownership-bound selection only identifies the
-                        // twin from its own subscription; provider-tagged and
-                        // legacy/unowned records keep the old identity match.
-                        && (selected.source_tag.is_some()
-                            || owner.is_none()
-                            || p.meta().sub_id.as_deref() == owner)
-                })
-            })
-    });
-    let runnable: Vec<&Profile> = match selected_pos {
-        Some(pos) if pos >= MAX_PROXY_GROUP_MEMBERS => {
-            let mut kept: Vec<&Profile> = compatible
-                .iter()
-                .take(MAX_PROXY_GROUP_MEMBERS - 1)
-                .copied()
-                .collect();
-            kept.push(compatible[pos]);
-            kept
-        }
-        _ => compatible
-            .iter()
-            .take(MAX_PROXY_GROUP_MEMBERS)
-            .copied()
-            .collect(),
-    };
-    // Keys held by live profiles stay reserved for them for the whole
-    // allocation: a twin added by a source change must never take one and
-    // redirect the existing profile's Manual selection. The set shrinks as its
-    // owners claim their keys.
+    // Keys for the full compatible order, under the group's claim rules:
+    // every profile that can keep a stored key claims it first (its own
+    // reserved key, then an eligible identity match, the selected snapshot
+    // preferred), and only then are fresh deterministic keys generated. A key
+    // held by a live profile stays reserved for it throughout, so a twin can
+    // never take it and redirect the Manual selection.
     let mut reserved_live: HashSet<&str> = reserved_keys.values().copied().collect();
     let mut seen_keys: HashSet<String> = reserved_unresolved
         .iter()
         .map(|k| (*k).to_string())
         .collect();
-    // Every profile that can keep a stored key claims it before any fresh key
-    // is generated, so the saved owner's match is reserved first and another
-    // subscription's twin cannot take it in the meantime.
-    let mut claimed_keys: Vec<Option<String>> = Vec::with_capacity(runnable.len());
-    for profile in &runnable {
+    let mut claimed_keys: Vec<Option<String>> = Vec::with_capacity(compatible.len());
+    for profile in &compatible {
         let identity = ProfileIdentity::from_profile(profile);
         // A previously stored member with the same identity keeps its key, so
         // a Manual selection survives a refresh that reorders or re-creates.
@@ -1050,27 +1018,48 @@ fn resolve_dynamic(
             None => claimed_keys.push(None),
         }
     }
-    let mut members = Vec::with_capacity(runnable.len());
-    for (profile, claimed) in runnable.into_iter().zip(claimed_keys) {
-        let identity = ProfileIdentity::from_profile(profile);
-        let key = claimed.unwrap_or_else(|| {
-            // Identity twins (same endpoint and name) still get distinct keys
-            // by occurrence order, which is deterministic after the sort
-            // above, and never a key another live profile owns.
-            let base = identity.deterministic_key();
-            let mut key = base.clone();
-            let mut n = 2u32;
-            while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
-                key = format!("{base}-{n}");
-                n += 1;
-            }
-            seen_keys.insert(key.clone());
-            key
-        });
+    let all_keys: Vec<String> = compatible
+        .iter()
+        .zip(claimed_keys)
+        .map(|(profile, claimed)| {
+            claimed.unwrap_or_else(|| {
+                // Identity twins (same endpoint and name) still get distinct
+                // keys by occurrence order, which is deterministic after the
+                // sort above, and never a key another live profile owns.
+                let base = ProfileIdentity::from_profile(profile).deterministic_key();
+                let mut key = base.clone();
+                let mut n = 2u32;
+                while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
+                    key = format!("{base}-{n}");
+                    n += 1;
+                }
+                seen_keys.insert(key.clone());
+                key
+            })
+        })
+        .collect();
+    // Keep the Manual selection inside the cap: protect the candidate that
+    // actually reclaims the selected key under those rules, not merely the
+    // first identity match. When it sorts past the limit it replaces the
+    // lowest-priority (last) candidate. Deterministic: the sorted tail is the
+    // first to go, never a reordering of the kept prefix.
+    let selected_pos = group
+        .selected_member_key
+        .as_deref()
+        .and_then(|key| all_keys.iter().position(|k| k == key));
+    let kept: Vec<usize> = match selected_pos {
+        Some(pos) if pos >= MAX_PROXY_GROUP_MEMBERS => (0..MAX_PROXY_GROUP_MEMBERS - 1)
+            .chain(std::iter::once(pos))
+            .collect(),
+        _ => (0..compatible.len().min(MAX_PROXY_GROUP_MEMBERS)).collect(),
+    };
+    let mut members = Vec::with_capacity(kept.len());
+    for index in kept {
+        let profile = compatible[index];
         members.push(ProxyGroupMember {
-            key,
+            key: all_keys[index].clone(),
             profile_id: Some(profile.meta().id.clone()),
-            identity,
+            identity: ProfileIdentity::from_profile(profile),
             source_tag: None,
             // A profile admitted through a folder still belongs to its
             // subscription: ownership must not depend on the membership kind.
@@ -2652,6 +2641,112 @@ mod tests {
             "a compatible candidate past the raw cap is included"
         );
         assert!(!outcome.truncated);
+    }
+
+    #[test]
+    fn the_cap_protects_the_candidate_that_can_reclaim_the_selected_key() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&base);
+        let selected_key = identity.deterministic_key();
+        // Unrelated compatible profiles fill the cap.
+        state.profiles = (0..MAX_PROXY_GROUP_MEMBERS)
+            .map(|i| {
+                let mut p = profile(
+                    &format!("f{i:02}"),
+                    &format!("vless://u@a{i:02}.example:443?type=tcp#Filler {i:02}"),
+                );
+                p.meta_mut().group_id = "g-main".into();
+                p
+            })
+            .collect();
+        // The first identity match belongs to another subscription and cannot
+        // claim the saved key; the owner's twin sorts past the cap.
+        let mut foreign = base.clone();
+        foreign.meta_mut().id = "m-foreign".into();
+        foreign.meta_mut().group_id = "g-main".into();
+        foreign.meta_mut().sub_id = Some("sB".into());
+        let mut owner = base.clone();
+        owner.meta_mut().id = "z-owner".into();
+        owner.meta_mut().group_id = "g-main".into();
+        owner.meta_mut().sub_id = Some("sA".into());
+        state.profiles.push(foreign);
+        state.profiles.push(owner);
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &[], None),
+            members: vec![ProxyGroupMember {
+                key: selected_key.clone(),
+                profile_id: Some("gone".into()),
+                identity,
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+            }],
+            selected_member_key: Some(selected_key.clone()),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert_eq!(outcome.members.len(), MAX_PROXY_GROUP_MEMBERS);
+        let selected = outcome
+            .members
+            .iter()
+            .find(|m| m.key == selected_key)
+            .unwrap();
+        assert_eq!(
+            selected.profile_id.as_deref(),
+            Some("z-owner"),
+            "the cap keeps the owner that can reclaim the key, not the first identity match"
+        );
+    }
+
+    #[test]
+    fn a_member_owner_absent_from_membership_is_still_pending() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        // An ordinary folder, not owned by sA: it can still receive sA's profiles.
+        state.groups.push(crate::state::Group {
+            id: "g-plain".into(),
+            name: "Plain".into(),
+            sub_id: None,
+        });
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&base);
+        let pending_key = identity.deterministic_key();
+        let mut b = base.clone();
+        b.meta_mut().id = "b".into();
+        b.meta_mut().group_id = "g-main".into();
+        b.meta_mut().sub_id = Some("sB".into());
+        state.profiles = vec![b];
+        let group = ProxyGroup {
+            membership: dynamic(&["g-plain"], &["sB"], None),
+            members: vec![ProxyGroupMember {
+                key: pending_key.clone(),
+                profile_id: None,
+                identity,
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+            }],
+            selected_member_key: Some(pending_key.clone()),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        let twin = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("b"))
+            .unwrap();
+        assert_ne!(
+            twin.key, pending_key,
+            "the listed twin must not take the pending owner's key"
+        );
+        assert!(
+            outcome.members.iter().any(|m| m.key == pending_key),
+            "the restored member is preserved for its unfetched owner"
+        );
     }
 
     #[test]

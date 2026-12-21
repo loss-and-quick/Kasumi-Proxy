@@ -999,7 +999,7 @@ fn compile_group(
     }
     let mut members: Vec<CompiledGroupMember> = Vec::with_capacity(outcome.members.len());
     let mut seen_keys: HashSet<&str> = HashSet::new();
-    let pending_subs = crate::proxy_group::pending_sub_ids(state, &group.membership);
+    let pending_subs = crate::proxy_group::pending_sub_ids(state, group);
     for member in &outcome.members {
         // Withdrawn historical rows stay in saved state for display and
         // re-offer matching, but never enter a build: a selected survivor
