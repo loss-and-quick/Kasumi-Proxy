@@ -744,6 +744,39 @@ pub fn run_mutation_in_memory(
     Ok(next)
 }
 
+/// Drop a removed folder or subscription id from every proxy group's source
+/// lists, so a mixed group keeps its other valid sources instead of a dangling
+/// reference.
+fn prune_membership_sources(state: &mut AppState, folder: Option<&str>, sub: Option<&str>) {
+    for group in &mut state.proxy_groups {
+        match &mut group.membership {
+            ProxyGroupMembership::Folder { folder_ids, .. } => {
+                if let Some(id) = folder {
+                    folder_ids.retain(|g| g != id);
+                }
+            }
+            ProxyGroupMembership::Subscription { sub_ids, .. } => {
+                if let Some(id) = sub {
+                    sub_ids.retain(|s| s != id);
+                }
+            }
+            ProxyGroupMembership::Dynamic {
+                folder_ids,
+                sub_ids,
+                ..
+            } => {
+                if let Some(id) = folder {
+                    folder_ids.retain(|g| g != id);
+                }
+                if let Some(id) = sub {
+                    sub_ids.retain(|s| s != id);
+                }
+            }
+            ProxyGroupMembership::Explicit => {}
+        }
+    }
+}
+
 /// Apply one [`MutationIntent`] to `state` in place. Pure: no I/O. Invariants that
 /// span the edit (dangling `active_id`, orphaned-group profiles) are left to the
 /// write-side middleware chain, which runs after this.
@@ -845,15 +878,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             state.profiles.retain(|p| p.meta().group_id != *id);
             // A proxy group names folders by id: a removed folder must not keep
             // disabling a group that still has other valid sources.
-            for group in &mut state.proxy_groups {
-                match &mut group.membership {
-                    ProxyGroupMembership::Folder { folder_ids, .. }
-                    | ProxyGroupMembership::Dynamic { folder_ids, .. } => {
-                        folder_ids.retain(|g| g != id);
-                    }
-                    _ => {}
-                }
-            }
+            prune_membership_sources(state, Some(id), None);
             // A subscription left pointing at the removed group would stamp its
             // next fetch with a group nobody lists, and its profiles would vanish.
             for sub in &mut state.subscriptions {
@@ -1074,17 +1099,15 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             state.subscriptions.retain(|s| s.id != *id);
             // Proxy groups name subscriptions by id: a removed subscription
             // must not keep disabling a group that still has other sources.
-            for pg in &mut state.proxy_groups {
-                match &mut pg.membership {
-                    ProxyGroupMembership::Subscription { sub_ids, .. }
-                    | ProxyGroupMembership::Dynamic { sub_ids, .. } => {
-                        sub_ids.retain(|s| s != id);
-                    }
-                    _ => {}
-                }
-            }
+            // The folder its deletion removes is pruned the same way.
+            let removed_group = if *delete_group {
+                group.filter(|g| owned_group_is_empty(state, id, g))
+            } else {
+                None
+            };
+            prune_membership_sources(state, removed_group.as_deref(), Some(id));
             remove_provider_routing(state, id);
-            if *delete_group && let Some(g) = group.filter(|g| owned_group_is_empty(state, id, g)) {
+            if let Some(g) = removed_group {
                 state.groups.retain(|x| x.id != g);
             }
             // A group this subscription made is an ordinary one from now on.
@@ -3257,6 +3280,31 @@ mod tests {
         );
         assert!(!s.groups.iter().any(|g| g.id == "gs"));
         assert!(s.profiles.is_empty());
+    }
+
+    #[test]
+    fn remove_sub_with_its_group_prunes_that_folder_from_mixed_groups() {
+        let mut s = base();
+        owned_group(&mut s, "gs", "S", "s1");
+        s.subscriptions = vec![mksub("s1", Some("gs"))];
+        let mut group = pg_value("pg", 0);
+        group.membership = ProxyGroupMembership::Dynamic {
+            folder_ids: vec!["gs".into(), "g-main".into()],
+            sub_ids: vec!["s1".into()],
+            filter: None,
+        };
+        s.proxy_groups = vec![group];
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveSub {
+                id: "s1".into(),
+                delete_group: true,
+            },
+        );
+        assert!(!s.groups.iter().any(|g| g.id == "gs"));
+        let membership = &s.proxy_groups[0].membership;
+        assert_eq!(membership.folder_ids(), ["g-main"]);
+        assert!(membership.sub_ids().is_empty());
     }
 
     #[test]

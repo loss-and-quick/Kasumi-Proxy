@@ -303,16 +303,28 @@ pub(crate) fn pending_sub_ids<'a>(
     state: &'a AppState,
     membership: &'a ProxyGroupMembership,
 ) -> Vec<&'a str> {
-    membership
-        .unique_sub_ids()
-        .into_iter()
-        .filter(|id| {
-            !state
-                .profiles
-                .iter()
-                .any(|p| p.meta().sub_id.as_deref() == Some(*id))
-        })
-        .collect()
+    let mut ids = membership.unique_sub_ids();
+    // A folder can be owned by a subscription the group does not list
+    // directly: its profiles arrive with that subscription, so an empty
+    // folder is pending while the owner has none.
+    for folder in membership.unique_folder_ids() {
+        if let Some(owner) = state
+            .groups
+            .iter()
+            .find(|g| g.id == folder)
+            .and_then(|g| g.sub_id.as_deref())
+            && !ids.contains(&owner)
+        {
+            ids.push(owner);
+        }
+    }
+    ids.retain(|id| {
+        !state
+            .profiles
+            .iter()
+            .any(|p| p.meta().sub_id.as_deref() == Some(*id))
+    });
+    ids
 }
 
 /// Whether a stored member can still be waiting on a pending source: it was
@@ -3236,6 +3248,55 @@ mod tests {
         validate_proxy_group(&state, &group, None).unwrap();
         let errors = proxy_group_target_errors(&state);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn folder_owner_pending_protects_the_deterministic_key_from_a_listed_twin() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        // The folder is owned by sA, which the group never lists directly.
+        state.groups.push(crate::state::Group {
+            id: "g-owned".into(),
+            name: "Owned".into(),
+            sub_id: Some("sA".into()),
+        });
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&base);
+        let pending_key = identity.deterministic_key();
+        // B is directly listed and fetched, with the same identity.
+        let mut b = base.clone();
+        b.meta_mut().id = "b".into();
+        b.meta_mut().group_id = "g-main".into();
+        b.meta_mut().sub_id = Some("sB".into());
+        state.profiles = vec![b];
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g-owned"], &["sB"], None),
+            ..explicit_group(vec![])
+        };
+        group.members = vec![ProxyGroupMember {
+            key: pending_key.clone(),
+            profile_id: None,
+            identity,
+            source_tag: None,
+            source_sub_id: None,
+            withdrawn: false,
+        }];
+        group.selected_member_key = Some(pending_key.clone());
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        let twin = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("b"))
+            .unwrap();
+        assert_ne!(
+            twin.key, pending_key,
+            "the twin must not regenerate the pending member's deterministic key"
+        );
+        assert!(
+            outcome.members.iter().any(|m| m.key == pending_key),
+            "the pending member keeps its key"
+        );
     }
 
     #[test]
