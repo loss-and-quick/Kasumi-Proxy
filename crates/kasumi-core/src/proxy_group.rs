@@ -1018,6 +1018,10 @@ fn resolve_dynamic(
             None => claimed_keys.push(None),
         }
     }
+    // Per-base next suffix: duplicates of one identity continue where the
+    // previous one stopped instead of retrying from -2, so generating keys for
+    // many identical profiles stays linear.
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
     let all_keys: Vec<String> = compatible
         .iter()
         .zip(claimed_keys)
@@ -1028,11 +1032,12 @@ fn resolve_dynamic(
                 // sort above, and never a key another live profile owns.
                 let base = ProfileIdentity::from_profile(profile).deterministic_key();
                 let mut key = base.clone();
-                let mut n = 2u32;
+                let mut n = *next_suffix.get(&base).unwrap_or(&2);
                 while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
                     key = format!("{base}-{n}");
                     n += 1;
                 }
+                next_suffix.insert(base, n);
                 seen_keys.insert(key.clone());
                 key
             })
@@ -2646,13 +2651,13 @@ mod tests {
     #[test]
     fn the_cap_protects_the_candidate_that_can_reclaim_the_selected_key() {
         let mut state = default_app_state();
-        state.subscriptions.push(subscription("sA"));
-        state.subscriptions.push(subscription("sB"));
+        state.subscriptions.push(subscription("s1"));
         let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
         let identity = ProfileIdentity::from_profile(&base);
         let selected_key = identity.deterministic_key();
-        // Unrelated compatible profiles fill the cap.
-        state.profiles = (0..MAX_PROXY_GROUP_MEMBERS)
+        // 63 unrelated compatible profiles sort first, so the twins sit at the
+        // cap boundary: `a` at MAX-1, `z` just past it.
+        state.profiles = (0..MAX_PROXY_GROUP_MEMBERS - 1)
             .map(|i| {
                 let mut p = profile(
                     &format!("f{i:02}"),
@@ -2662,28 +2667,37 @@ mod tests {
                 p
             })
             .collect();
-        // The first identity match belongs to another subscription and cannot
-        // claim the saved key; the owner's twin sorts past the cap.
-        let mut foreign = base.clone();
-        foreign.meta_mut().id = "m-foreign".into();
-        foreign.meta_mut().group_id = "g-main".into();
-        foreign.meta_mut().sub_id = Some("sB".into());
-        let mut owner = base.clone();
-        owner.meta_mut().id = "z-owner".into();
-        owner.meta_mut().group_id = "g-main".into();
-        owner.meta_mut().sub_id = Some("sA".into());
-        state.profiles.push(foreign);
-        state.profiles.push(owner);
+        // Same owner: `a` is live and holds the authoritative key `ka`, while
+        // `z` is the only candidate that can reclaim the selected key `ks`.
+        let mut a = base.clone();
+        a.meta_mut().id = "a".into();
+        a.meta_mut().group_id = "g-main".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut z = a.clone();
+        z.meta_mut().id = "z".into();
+        state.profiles.push(a);
+        state.profiles.push(z);
         let group = ProxyGroup {
             membership: dynamic(&["g-main"], &[], None),
-            members: vec![ProxyGroupMember {
-                key: selected_key.clone(),
-                profile_id: Some("gone".into()),
-                identity,
-                source_tag: None,
-                source_sub_id: Some("sA".into()),
-                withdrawn: false,
-            }],
+            members: vec![
+                ProxyGroupMember {
+                    key: "ka".into(),
+                    profile_id: Some("a".into()),
+                    identity: identity.clone(),
+                    source_tag: None,
+                    source_sub_id: Some("s1".into()),
+                    withdrawn: false,
+                },
+                ProxyGroupMember {
+                    key: selected_key.clone(),
+                    // The selected member's old id no longer exists.
+                    profile_id: Some("ks-old".into()),
+                    identity,
+                    source_tag: None,
+                    source_sub_id: Some("s1".into()),
+                    withdrawn: false,
+                },
+            ],
             selected_member_key: Some(selected_key.clone()),
             ..explicit_group(vec![])
         };
@@ -2693,12 +2707,62 @@ mod tests {
             .members
             .iter()
             .find(|m| m.key == selected_key)
-            .unwrap();
-        assert_eq!(
-            selected.profile_id.as_deref(),
-            Some("z-owner"),
-            "the cap keeps the owner that can reclaim the key, not the first identity match"
+            .expect("the selected key is kept");
+        assert_eq!(selected.profile_id.as_deref(), Some("z"));
+        assert!(
+            outcome
+                .members
+                .iter()
+                .all(|m| m.key != selected_key || m.profile_id.as_deref() != Some("a")),
+            "the live twin never takes the selected key"
         );
+    }
+
+    #[test]
+    fn many_identical_profiles_generate_distinct_keys_in_bounded_time() {
+        const COUNT: usize = 16_384;
+        let mut state = default_app_state();
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&base);
+        state.profiles = (0..COUNT)
+            .map(|i| {
+                let mut p = base.clone();
+                p.meta_mut().id = format!("p{i:05}");
+                p.meta_mut().group_id = "g-main".into();
+                p
+            })
+            .collect();
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &[], None),
+            members: vec![ProxyGroupMember {
+                key: "sel".into(),
+                profile_id: None,
+                identity,
+                source_tag: None,
+                source_sub_id: None,
+                withdrawn: false,
+            }],
+            selected_member_key: Some("sel".into()),
+            ..explicit_group(vec![])
+        };
+        let start = std::time::Instant::now();
+        let first = resolve_proxy_group_members(&state, &group).unwrap();
+        let elapsed = start.elapsed();
+        // A quadratic suffix retry over 16k twins takes many seconds even in
+        // debug builds; the linear allocation finishes far sooner. The bound
+        // is a blow-up guard, not a benchmark.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "resolution took {elapsed:?}"
+        );
+        assert_eq!(first.members.len(), MAX_PROXY_GROUP_MEMBERS);
+        let keys: HashSet<&str> = first.members.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys.len(), first.members.len(), "keys are distinct");
+        assert!(keys.contains("sel"), "the selection keeps its key");
+        let second = resolve_proxy_group_members(&state, &group).unwrap();
+        let first_keys: Vec<&str> = first.members.iter().map(|m| m.key.as_str()).collect();
+        let second_keys: Vec<&str> = second.members.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(first_keys, second_keys, "keys are deterministic");
     }
 
     #[test]
