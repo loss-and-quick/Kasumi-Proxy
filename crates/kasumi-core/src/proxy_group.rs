@@ -331,7 +331,11 @@ pub(crate) fn member_is_pending_snapshot(
     pending: &[&str],
     member: &ProxyGroupMember,
 ) -> bool {
-    member_is_unresolved(state, member) && member_source_pending(member, pending)
+    // No pending source means nothing is preserved for later: an unresolved
+    // member is then unavailable, exactly as append_pending_members treats it.
+    !pending.is_empty()
+        && member_is_unresolved(state, member)
+        && member_source_pending(member, pending)
 }
 
 /// Whether a stored member currently points at no profile in state.

@@ -1339,6 +1339,44 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolved_member_without_a_pending_source_still_fails_closed() {
+        let a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        let gone = profile("gone", "vless://u@gone.example:443?type=tcp#Gone");
+        let mut state = default_app_state();
+        state.profiles = vec![a.clone()];
+        let mut g = group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![
+                member("k-a", &a),
+                ProxyGroupMember {
+                    key: "k-gone".into(),
+                    profile_id: None,
+                    identity: ProfileIdentity::from_profile(&gone),
+                    source_tag: None,
+                    source_sub_id: None,
+                    withdrawn: false,
+                },
+            ],
+        );
+        g.selected_member_key = Some("k-a".into());
+        state.proxy_groups = vec![g];
+        let rules = vec![rule("r1", RouteTarget::proxy_group("pg1"))];
+        let err = compile_routing_plan(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &rules,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::UnavailableMember { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn typed_profile_named_like_a_group_never_becomes_a_group() {
         let p = profile("group:pg1", "vless://u@a.example:443?type=tcp#A");
         let mut state = default_app_state();
