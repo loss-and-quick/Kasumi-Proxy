@@ -5,7 +5,7 @@
 // ============================================================
 
 import { useState } from "react";
-import { Icon, ListRow, SectionLabel, Sheet } from "../../components";
+import { Icon, ListRow, routeOrderKey, SectionLabel, Sheet, useListWrite } from "../../components";
 import { useFormatters, useT } from "../../i18n";
 import { routeBlocks, routesUsing, sameBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
@@ -35,6 +35,8 @@ export function AddBlockSheet({
   const saveRoute = useAppStore((s) => s.saveRoute);
   const addRuleBlock = useAppStore((s) => s.addRuleBlock);
   const [query, setQuery] = useState("");
+  // Held until a route write answers, so a drop cannot overtake it.
+  const { locked, run: runWrite } = useListWrite(routeOrderKey(routeId));
 
   const route = routes.find((r) => r.id === routeId);
   if (!route) return null;
@@ -47,18 +49,20 @@ export function AddBlockSheet({
   const insertExisting = (blockId: string) => {
     const blocks = [...routeBlocks(route)];
     blocks.splice(index, 0, { blockId, enabled: true });
-    void saveRoute({ ...route, blocks });
-    onClose();
+    if (runWrite(() => saveRoute({ ...route, blocks }))) onClose();
   };
 
   return (
     <Sheet open title={t("routes.block.add")} onClose={onClose}>
       <ListRow
+        disabled={locked}
         icon="add_circle"
         title={t("routes.block.newEmpty")}
         sub={t("routes.block.newEmptySub")}
-        onClick={async () =>
-          onCreated(await addRuleBlock(t("routes.block.newName"), [], { routeId, index }))
+        onClick={() =>
+          runWrite(async () => {
+            onCreated(await addRuleBlock(t("routes.block.newName"), [], { routeId, index }));
+          })
         }
       />
 
@@ -81,6 +85,7 @@ export function AddBlockSheet({
             return (
               <ListRow
                 key={block.id}
+                disabled={locked}
                 icon="layers"
                 title={block.name}
                 sub={
@@ -102,20 +107,22 @@ export function AddBlockSheet({
       {BLOCK_TEMPLATES.map((template) => (
         <ListRow
           key={template.id}
+          disabled={locked}
           icon={template.icon}
           title={t(template.nameKey)}
           sub={t(template.hintKey)}
-          onClick={async () => {
+          onClick={() => {
             const name = t(template.nameKey);
             const rules = templateRules(template, t);
             // Added before: put that block in rather than a second copy.
             const same = ruleBlocks.find((b) => sameBlock(b, { name, rules }));
             if (same && inRoute.has(same.id)) onClose();
             else if (same) insertExisting(same.id);
-            else {
-              await addRuleBlock(name, rules, { routeId, index });
-              onClose();
-            }
+            else
+              runWrite(async () => {
+                await addRuleBlock(name, rules, { routeId, index });
+                onClose();
+              });
           }}
         />
       ))}

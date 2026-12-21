@@ -15,9 +15,11 @@ import {
   Icon,
   IconBtn,
   ListRow,
+  routeOrderKey,
   Sortable,
   Switch,
   useSortableSensors,
+  useTransientOrder,
 } from "../../components";
 import type { Route, RouteTarget } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
@@ -108,27 +110,38 @@ export function RoutesCard() {
   const [pickingFinal, setPickingFinal] = useState(false);
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
+  // The pending order is scoped to the route it was dropped in, so switching
+  // routes never shows (or saves) another route's order.
+  const refs = route ? routeBlocks(route) : [];
+  const order = useTransientOrder(refs, (ref) => ref.blockId, routeOrderKey(route?.id ?? ""));
   if (!route) return null;
 
   const active = profiles.find((p) => p.meta.id === activeId);
   const activeRoute = activeRouteId ? routes.find((r) => r.id === activeRouteId) : undefined;
-  const refs = routeBlocks(route);
-  const deadFrom = catchAllBlockIndex(route, catchAllRules);
+  const { locked, items: orderedRefs } = order;
+  // Reachability is read from the order on screen, so a row moved above the
+  // catch-all is not still labelled unreachable.
+  const deadFrom = catchAllBlockIndex({ ...route, blocks: [...orderedRefs] }, catchAllRules);
   const finalReachable = deadFrom < 0;
   const finalFallback = fallbackText(
     routeTargetForRule({ target: route.finalTarget, outboundTag: routeFinal(route) }, labels),
   );
 
-  const update = (patch: Partial<Route>) => void saveRoute({ ...route, ...patch });
+  const update = (patch: Partial<Route>) => saveRoute({ ...route, ...patch });
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
+    // A drop while another write is on its way would be built from stale refs.
+    if (locked) return;
+    // Canonical indices: a second drop while one is pending is refused instead
+    // of being compounded onto the relative reorder already on its way.
     const from = refs.findIndex((r) => r.blockId === active.id);
     const to = refs.findIndex((r) => r.blockId === over.id);
     if (from < 0 || to < 0) return;
     const next = [...refs];
     const [moved] = next.splice(from, 1);
+    if (!moved) return;
     next.splice(to, 0, moved);
-    update({ blocks: next });
+    order.move(from, to, () => update({ blocks: next }));
   };
 
   // The typed final target; the legacy string is only read when a route
@@ -146,6 +159,9 @@ export function RoutesCard() {
       className="route-insert"
       title={t("routes.block.insertHere")}
       aria-label={t("routes.block.insertHere")}
+      // The index means a place in the shown chain; while a drop is projected
+      // it is not yet a canonical index.
+      disabled={locked}
       onClick={() => setAddAt(index)}
     >
       <Icon name="add" />
@@ -161,12 +177,14 @@ export function RoutesCard() {
           name="account_tree"
           sm
           title={t("routes.graph.open")}
+          disabled={locked}
           onClick={() => setGraphOpen(true)}
         />
         <IconBtn
           name="swap_vert"
           sm
           title={t("routes.share.title")}
+          disabled={locked}
           onClick={() => setShareOpen(true)}
         />
       </div>
@@ -205,6 +223,7 @@ export function RoutesCard() {
               )}
             </>
           }
+          disabled={locked}
           onClick={() => setRouteSheet({ routeId: route.id })}
           right={<Icon name="chevron_right" style={{ color: "var(--on-surface-faint)" }} />}
         />
@@ -218,10 +237,10 @@ export function RoutesCard() {
         {refs.length === 0 && <div className="route-empty">{t("routes.chain.empty")}</div>}
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
           <SortableContext
-            items={refs.map((r) => r.blockId)}
+            items={orderedRefs.map((r) => r.blockId)}
             strategy={verticalListSortingStrategy}
           >
-            {refs.map((ref, index) => {
+            {orderedRefs.map((ref, index) => {
               const block = ruleBlocks.find((b) => b.id === ref.blockId);
               if (!block) return null;
               const shared = routesUsing(routes, block.id).filter((r) => r.id !== route.id);
@@ -230,7 +249,7 @@ export function RoutesCard() {
               return (
                 <div key={ref.blockId} className={`route-step${on && !dead ? "" : " muted"}`}>
                   {index > 0 && insertButton(index)}
-                  <Sortable id={ref.blockId}>
+                  <Sortable id={ref.blockId} disabled={locked}>
                     {(bindings) => (
                       <ListRow
                         drag={{ bindings, label: t("routes.block.reorder") }}
@@ -255,17 +274,22 @@ export function RoutesCard() {
                             )}
                           </>
                         }
+                        disabled={locked}
                         onClick={() => setBlockSheet(block.id)}
                         right={
                           <Switch
                             on={on}
-                            onChange={(enabled) =>
-                              update({
-                                blocks: refs.map((r) =>
-                                  r.blockId === ref.blockId ? { ...r, enabled } : r,
-                                ),
-                              })
-                            }
+                            disabled={locked}
+                            onChange={(enabled) => {
+                              if (locked) return;
+                              // No drop can be pending here, so these are the
+                              // canonical refs (an absolute upsert would otherwise
+                              // carry the old order).
+                              const blocks = refs.map((r) =>
+                                r.blockId === ref.blockId ? { ...r, enabled } : r,
+                              );
+                              order.run(() => update({ blocks }));
+                            }}
                             label={block.name}
                           />
                         }
@@ -296,6 +320,7 @@ export function RoutesCard() {
             className="select-trigger"
             aria-haspopup="dialog"
             aria-expanded={pickingFinal}
+            disabled={locked}
             onClick={() => setPickingFinal(true)}
           >
             <span className="select-value picker-trigger-value">
@@ -316,6 +341,7 @@ export function RoutesCard() {
         variant="tonal"
         sm
         icon="add"
+        disabled={locked}
         onClick={() => setAddAt(refs.length)}
         style={{ marginTop: 12 }}
       >
@@ -363,7 +389,7 @@ export function RoutesCard() {
           <TargetPickerSheet
             title={t("routes.final.title")}
             value={finalTarget}
-            onPick={(target) => void setRouteFinalTarget(route.id, target)}
+            onPick={(target) => order.run(() => setRouteFinalTarget(route.id, target))}
             onClose={() => setPickingFinal(false)}
           />
         )}

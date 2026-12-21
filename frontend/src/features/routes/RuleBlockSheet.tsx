@@ -6,7 +6,17 @@
 // ============================================================
 
 import { lazy, Suspense, useState } from "react";
-import { Btn, confirm, Field, Icon, IconBtn, Sheet } from "../../components";
+import {
+  Btn,
+  confirm,
+  Field,
+  Icon,
+  IconBtn,
+  routeOrderKey,
+  ruleOrderKey,
+  Sheet,
+  useListWrite,
+} from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { routeBlocks, routesUsing } from "../../lib/routes";
@@ -55,21 +65,35 @@ export function RuleBlockSheet({
   const route = routes.find((r) => r.id === routeId);
   const usedIn = block ? routesUsing(routes, block.id) : [];
   const elsewhere = usedIn.filter((r) => r.id !== routeId);
+  const rules = useListWrite(ruleOrderKey(blockId ?? ""));
+  const routeOrder = useListWrite(routeOrderKey(routeId ?? ""));
+  // Deleting a shared block removes a step from every route containing it.
+  const deletion = useListWrite(
+    ruleOrderKey(blockId ?? ""),
+    ...usedIn.map((r) => routeOrderKey(r.id)),
+  );
 
   if (!block) return null;
 
   const saveRule = (rule: RoutingRule) => {
-    if (block.rules.some((r) => r.id === rule.id)) void updateRoutingRule(block.id, rule.id, rule);
-    else void addRoutingRule(block.id, rule);
+    rules.run(() =>
+      block.rules.some((r) => r.id === rule.id)
+        ? updateRoutingRule(block.id, rule.id, rule)
+        : addRoutingRule(block.id, rule),
+    );
   };
 
   const takeOutOfRoute = () => {
     if (!route) return;
-    void saveRoute({
-      ...route,
-      blocks: routeBlocks(route).filter((ref) => ref.blockId !== block.id),
-    });
-    onClose();
+    if (
+      routeOrder.run(() =>
+        saveRoute({
+          ...route,
+          blocks: routeBlocks(route).filter((ref) => ref.blockId !== block.id),
+        }),
+      )
+    )
+      onClose();
   };
 
   const deleteBlock = async () => {
@@ -84,8 +108,15 @@ export function RuleBlockSheet({
       confirmLabel: t("routes.block.delete"),
     });
     if (!ok) return;
-    void removeRuleBlock(block.id);
-    onClose();
+    // A route may have started using the block while confirmation was open.
+    const current = routesUsing(useAppStore.getState().routes, block.id);
+    if (
+      deletion.run(
+        () => removeRuleBlock(block.id),
+        current.map((r) => routeOrderKey(r.id)),
+      )
+    )
+      onClose();
   };
 
   // The rule editor and import sheets sit beside this one, not inside it: a
@@ -101,6 +132,7 @@ export function RuleBlockSheet({
             name="swap_vert"
             sm
             title={t("settings.routingImportExport")}
+            disabled={rules.locked}
             onClick={() => setIoOpen(true)}
           />
         }
@@ -110,7 +142,11 @@ export function RuleBlockSheet({
           mono={false}
           label={t("routes.block.name")}
           value={block.name}
-          onChange={(name) => name.trim() && void renameRuleBlock(block.id, name.trim())}
+          readOnly={rules.locked}
+          onChange={(name) => {
+            if (name.trim() && name.trim() !== block.name)
+              rules.run(() => renameRuleBlock(block.id, name.trim()));
+          }}
         />
         {elsewhere.length > 0 && (
           <div className="route-shared-note">
@@ -125,7 +161,10 @@ export function RuleBlockSheet({
                   sm
                   icon="content_copy"
                   style={{ marginTop: 4, marginLeft: -8 }}
-                  onClick={async () => onForked(await forkRuleBlock(block.id, route.id))}
+                  disabled={routeOrder.locked || rules.locked}
+                  onClick={() =>
+                    routeOrder.run(async () => onForked(await forkRuleBlock(block.id, route.id)))
+                  }
                 >
                   {t("routes.block.fork", { route: routeName(route, t) })}
                 </Btn>
@@ -142,11 +181,16 @@ export function RuleBlockSheet({
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
           {route && (
-            <Btn variant="outline" icon="close" onClick={takeOutOfRoute}>
+            <Btn
+              variant="outline"
+              icon="close"
+              disabled={routeOrder.locked}
+              onClick={takeOutOfRoute}
+            >
               {t("routes.block.removeFromRoute")}
             </Btn>
           )}
-          <Btn variant="error" icon="delete" onClick={deleteBlock}>
+          <Btn variant="error" icon="delete" disabled={deletion.locked} onClick={deleteBlock}>
             {t("routes.block.delete")}
           </Btn>
         </div>
@@ -159,7 +203,7 @@ export function RuleBlockSheet({
             rule={ruleSheet.rule}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
-            onDelete={(id) => void removeRoutingRule(block.id, id)}
+            onDelete={(id) => rules.run(() => removeRoutingRule(block.id, id))}
           />
         </Suspense>
       )}

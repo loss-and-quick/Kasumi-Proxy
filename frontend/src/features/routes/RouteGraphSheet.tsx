@@ -23,7 +23,14 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import { useEffect, useMemo } from "react";
-import { Icon, ListRow, MiddleEllipsis, Sheet } from "../../components";
+import {
+  Icon,
+  ListRow,
+  MiddleEllipsis,
+  routeOrderKey,
+  Sheet,
+  useListWrite,
+} from "../../components";
 import { useFormatters, useT } from "../../i18n";
 import { PROXY_OUTBOUND, refEnabled, routeBlocks } from "../../lib/routes";
 import { useIsWide } from "../../lib/useIsWide";
@@ -108,6 +115,8 @@ export function RouteGraphSheet({
   const groups = useAppStore((s) => s.groups);
   const saveRoute = useAppStore((s) => s.saveRoute);
   const notify = useAppStore((s) => s.notify);
+  // Held until a route write answers, so a drop cannot overtake it.
+  const { locked, run: runWrite } = useListWrite(routeOrderKey(selectedId));
 
   const selected = routes.find((r) => r.id === selectedId);
   const refs = useMemo(() => (selected ? routeBlocks(selected) : []), [selected]);
@@ -299,7 +308,7 @@ export function RouteGraphSheet({
       at = i + 1;
     }
     rest.splice(at, 0, moved);
-    void saveRoute({ ...selected, blocks: rest });
+    runWrite(() => saveRoute({ ...selected, blocks: rest }));
   };
 
   const onEdgesDelete = (deleted: Edge[]) => {
@@ -308,7 +317,7 @@ export function RouteGraphSheet({
       deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
     );
     if (gone.size)
-      void saveRoute({ ...selected, blocks: refs.filter((r) => !gone.has(r.blockId)) });
+      runWrite(() => saveRoute({ ...selected, blocks: refs.filter((r) => !gone.has(r.blockId)) }));
   };
 
   const outside = ruleBlocks.filter((b) => !refs.some((r) => r.blockId === b.id));
@@ -335,9 +344,9 @@ export function RouteGraphSheet({
             onInit={(flow) => setTimeout(() => void flow.fitView({ padding: 0.12 }), 320)}
             minZoom={0.2}
             nodesDraggable={false}
-            nodesConnectable={isWide}
-            elementsSelectable={isWide}
-            deleteKeyCode={isWide ? ["Backspace", "Delete"] : null}
+            nodesConnectable={isWide && !locked}
+            elementsSelectable={isWide && !locked}
+            deleteKeyCode={isWide && !locked ? ["Backspace", "Delete"] : null}
             onConnect={onConnect}
             onEdgesDelete={onEdgesDelete}
             onNodeClick={(_, node) => {
@@ -358,14 +367,17 @@ export function RouteGraphSheet({
             {outside.map((b) => (
               <ListRow
                 key={b.id}
+                disabled={locked}
                 icon="layers"
                 title={b.name}
                 sub={t("routes.block.rules", { count: b.rules.length })}
                 onClick={() =>
-                  void saveRoute({
-                    ...selected,
-                    blocks: [...refs, { blockId: b.id, enabled: true }],
-                  })
+                  runWrite(() =>
+                    saveRoute({
+                      ...selected,
+                      blocks: [...refs, { blockId: b.id, enabled: true }],
+                    }),
+                  )
                 }
               />
             ))}
