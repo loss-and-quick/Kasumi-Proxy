@@ -2908,6 +2908,8 @@ describe("useAppStore", () => {
       p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
     });
     await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated" });
+    // The notice is detached from the write: let it run before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // Also when prevRouteId points to a route missing from state (prevActiveRoute undefined),
@@ -2920,6 +2922,7 @@ describe("useAppStore", () => {
       p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
     });
     await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated 2" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
   });
 
