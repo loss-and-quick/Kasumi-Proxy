@@ -1020,6 +1020,9 @@ fn compile_group(
                 key: member.key.clone(),
             });
         }
+        // A preserved selected anchor whose owner already fetched is
+        // deliberately not skipped above: it stays UnavailableMember until the
+        // owner re-offers the identity, so the selection never moves to a twin.
         let Some(profile_id) = member.profile_id.clone() else {
             return Err(GroupBuildError::UnavailableMember {
                 id: group.id.clone(),
@@ -1374,6 +1377,128 @@ mod tests {
             matches!(err, GroupBuildError::UnavailableMember { .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_fetched_owner_anchor_never_redirects_the_manual_selection_to_a_twin() {
+        let mut state = default_app_state();
+        for id in ["sA", "sB"] {
+            state.subscriptions.push(crate::state::Subscription {
+                id: id.into(),
+                remarks: id.into(),
+                url: format!("https://{id}.example/sub"),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        state.groups.push(crate::state::Group {
+            id: "g-plain".into(),
+            name: "Plain".into(),
+            sub_id: None,
+        });
+        let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&saved);
+        let selected_key = identity.deterministic_key();
+        // The destination has an unrelated sA profile...
+        let mut unrelated = profile("a-other", "vless://u@other.example:443?type=tcp#Other");
+        unrelated.meta_mut().group_id = "g-plain".into();
+        unrelated.meta_mut().sub_id = Some("sA".into());
+        // ...and a compatible sB twin of the saved identity.
+        let mut twin = saved.clone();
+        twin.meta_mut().id = "b-twin".into();
+        twin.meta_mut().group_id = "g-main".into();
+        twin.meta_mut().sub_id = Some("sB".into());
+        state.profiles = vec![unrelated, twin];
+        let mut g = group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![ProxyGroupMember {
+                key: selected_key.clone(),
+                profile_id: None,
+                identity: identity.clone(),
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+            }],
+        );
+        g.membership = ProxyGroupMembership::Dynamic {
+            folder_ids: vec!["g-plain".into()],
+            sub_ids: vec!["sB".into()],
+            filter: None,
+        };
+        g.selected_member_key = Some(selected_key.clone());
+        state.proxy_groups = vec![g];
+        let rules = vec![rule("r1", RouteTarget::proxy_group("pg1"))];
+        let compile = |state: &AppState| {
+            compile_routing_plan(
+                state,
+                CoreEngine::Xray,
+                Some(&ActiveTarget::proxy_group("pg1")),
+                &rules,
+            )
+        };
+        let assert_anchor_kept = |state: &AppState| {
+            let fixed = &state.proxy_groups[0];
+            assert_eq!(
+                fixed.selected_member_key.as_deref(),
+                Some(selected_key.as_str())
+            );
+            assert_eq!(
+                fixed.member_by_key(&selected_key).unwrap().profile_id,
+                None,
+                "the anchor stays an unresolved snapshot"
+            );
+            assert!(
+                fixed
+                    .members
+                    .iter()
+                    .filter(|m| m.profile_id.as_deref() == Some("b-twin"))
+                    .all(|m| m.key != selected_key),
+                "the foreign twin never takes the selected key"
+            );
+        };
+
+        // Fail closed on the saved selection instead of routing to the twin.
+        let err = compile(&state).unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::UnavailableMember { ref member_key, .. } if member_key == &selected_key),
+            "{err:?}"
+        );
+        crate::proxy_group::fixup_proxy_groups(&mut state);
+        assert_anchor_kept(&state);
+
+        // An unbuildable owner twin keeps the anchor too: no redirect.
+        let hop = profile("hop", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        let mut bad = saved.clone();
+        bad.meta_mut().id = "a-bad".into();
+        bad.meta_mut().group_id = "g-plain".into();
+        bad.meta_mut().sub_id = Some("sA".into());
+        bad.meta_mut().via = Some("hop".into());
+        state.profiles.push(hop);
+        state.profiles.push(bad);
+        crate::proxy_group::fixup_proxy_groups(&mut state);
+        assert_anchor_kept(&state);
+        let err = compile(&state).unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::UnavailableMember { .. }),
+            "{err:?}"
+        );
+
+        // The owner finally offers a buildable identity: the selection recovers.
+        let mut own = saved.clone();
+        own.meta_mut().id = "a-own".into();
+        own.meta_mut().group_id = "g-plain".into();
+        own.meta_mut().sub_id = Some("sA".into());
+        state.profiles.push(own);
+        crate::proxy_group::fixup_proxy_groups(&mut state);
+        let plan = compile(&state).unwrap();
+        let root = plan.groups.root().unwrap();
+        assert_eq!(
+            root.initial_member_key.as_deref(),
+            Some(selected_key.as_str())
+        );
+        assert_eq!(root.initial_member().unwrap().profile_id, "a-own");
     }
 
     #[test]

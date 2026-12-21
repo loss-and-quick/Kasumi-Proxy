@@ -395,10 +395,11 @@ fn source_reaches_group(state: &AppState, group: &ProxyGroup, owner: &str) -> bo
 }
 
 /// Whether an unresolved selected member may still be reclaimed by its own
-/// source: the source still exists and reaches the group, and no live profile
-/// of it already proves the saved identity dead (an unbuildable twin). Its key
-/// is then reserved against fresh allocation, so a same-identity twin from
-/// another source cannot take over the Manual selection in the meantime.
+/// source: the source still exists and reaches the group. Its key is then
+/// reserved against fresh allocation, so a same-identity twin from another
+/// source cannot take over the Manual selection in the meantime. The anchor is
+/// kept even when the owner's matching profile is unbuildable: that must fail
+/// closed on the saved selection, never redirect to a compatible foreign twin.
 fn selected_member_is_restorable(
     state: &AppState,
     group: &ProxyGroup,
@@ -407,17 +408,7 @@ fn selected_member_is_restorable(
     let Some(owner) = member.source_sub_id.as_deref() else {
         return false;
     };
-    if !state.subscriptions.iter().any(|s| s.id == owner)
-        || !source_reaches_group(state, group, owner)
-    {
-        return false;
-    }
-    let by_id = crate::chain::index_profiles(state.profiles.iter());
-    !state.profiles.iter().any(|p| {
-        p.meta().sub_id.as_deref() == Some(owner)
-            && member.identity.matches_profile(p)
-            && member_incompatibility_indexed(p, &by_id, group.engine).is_some()
-    })
+    state.subscriptions.iter().any(|s| s.id == owner) && source_reaches_group(state, group, owner)
 }
 
 /// Who owns a proxy group. Subscription-owned groups are reconciled by the
@@ -1161,6 +1152,9 @@ fn resolve_dynamic(
 /// the resolved ones, under the same member cap:
 /// - only genuinely unresolved members whose source is still pending, never
 ///   a live removed/excluded one;
+/// - the selected anchor is kept while its owner can still reclaim it, even
+///   when the owner's matching profile is unbuildable: the selection fails
+///   closed instead of moving to a foreign twin;
 /// - an identity twin that already resolved does not cancel the pending
 ///   member (its key was reserved, so the Manual selection stays on it);
 /// - the Manual selection always fits: it displaces the last other member.
@@ -1205,36 +1199,40 @@ fn append_pending_members(
                 .as_deref()
                 .is_some_and(|id| taken_ids.contains(id))
             || !member_is_unresolved(state, member)
-            || !(member_source_pending(member, pending_subs) || selected_preserved)
         {
             continue;
         }
-        let identity = &member.identity;
-        // An ownership-tagged member only judges profiles from its recorded
-        // subscription: a twin from another source can neither kill it as
-        // excluded nor satisfy it as resolved.
-        let owner = member.source_sub_id.as_deref();
-        let matching: Vec<&Profile> = state
-            .profiles
-            .iter()
-            .filter(|p| identity.matches_profile(p))
-            .filter(|p| owner.is_none() || p.meta().sub_id.as_deref() == owner)
-            .collect();
-        if !matching.is_empty() {
-            // An excluded twin means this member is dead, not pending.
-            if matching
-                .iter()
-                .any(|p| excluded_ids.contains(p.meta().id.as_str()))
-            {
+        if !selected_preserved {
+            if !member_source_pending(member, pending_subs) {
                 continue;
             }
-            // A live profile outside every source was removed: drop it. A
-            // resolved twin is fine: the pending member keeps its own key.
-            if !matching
+            let identity = &member.identity;
+            // An ownership-tagged member only judges profiles from its recorded
+            // subscription: a twin from another source can neither kill it as
+            // excluded nor satisfy it as resolved.
+            let owner = member.source_sub_id.as_deref();
+            let matching: Vec<&Profile> = state
+                .profiles
                 .iter()
-                .any(|p| resolved_ids.contains(p.meta().id.as_str()))
-            {
-                continue;
+                .filter(|p| identity.matches_profile(p))
+                .filter(|p| owner.is_none() || p.meta().sub_id.as_deref() == owner)
+                .collect();
+            if !matching.is_empty() {
+                // An excluded twin means this member is dead, not pending.
+                if matching
+                    .iter()
+                    .any(|p| excluded_ids.contains(p.meta().id.as_str()))
+                {
+                    continue;
+                }
+                // A live profile outside every source was removed: drop it. A
+                // resolved twin is fine: the pending member keeps its own key.
+                if !matching
+                    .iter()
+                    .any(|p| resolved_ids.contains(p.meta().id.as_str()))
+                {
+                    continue;
+                }
             }
         }
         let mut unresolved = member.clone();
