@@ -178,24 +178,24 @@ pub fn fixup_dangling_via(state: &mut AppState) {
                 protect(pid, &vias, &mut protected, &mut stack);
             }
         }
-        use crate::proxy_group::ProxyGroupMembership;
         let compiled_filter = group
             .membership
             .filter()
             .and_then(|f| crate::sub_apply::compile_subscription_filter(f).ok());
-        let candidates: Vec<&Profile> = match &group.membership {
-            ProxyGroupMembership::Folder { folder_id, .. } => state
-                .profiles
-                .iter()
-                .filter(|p| p.meta().group_id == *folder_id)
-                .collect(),
-            ProxyGroupMembership::Subscription { sub_id, .. } => state
-                .profiles
-                .iter()
-                .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
-                .collect(),
-            ProxyGroupMembership::Explicit => Vec::new(),
-        };
+        // Every source of the group's live union, each profile once.
+        let folder_ids = group.membership.unique_folder_ids();
+        let sub_ids = group.membership.unique_sub_ids();
+        let mut seen = HashSet::new();
+        let candidates: Vec<&Profile> = state
+            .profiles
+            .iter()
+            .filter(|p| {
+                let meta = p.meta();
+                let in_folder = folder_ids.contains(&meta.group_id.as_str());
+                let in_sub = meta.sub_id.as_deref().is_some_and(|s| sub_ids.contains(&s));
+                (in_folder || in_sub) && seen.insert(meta.id.as_str())
+            })
+            .collect();
         for p in candidates {
             if compiled_filter
                 .as_ref()

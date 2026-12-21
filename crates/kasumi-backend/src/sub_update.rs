@@ -4741,6 +4741,7 @@ mod tests {
                 identity: ProfileIdentity::from_profile(&profile),
                 source_tag: None,
                 withdrawn: false,
+                source_sub_id: None,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,

@@ -1925,6 +1925,14 @@ export type ProxyGroupMember_Deserialize = {
 	/**  Provider outbound tag this member was imported from, when any. */
 	sourceTag?: string | null,
 	/**
+	 *  The subscription source this member was resolved from, when the group
+	 *  reads one. Kept on an unresolved member (its profile is not in state
+	 *  yet) so a restored multi-source group knows which source is still
+	 *  pending: a fetched source may rebind its key, a pending one keeps it
+	 *  reserved instead of handing it to an identity twin.
+	 */
+	sourceSubId?: string | null,
+	/**
 	 *  Subscription-origin only: the provider no longer offers this member,
 	 *  so its identity snapshot no longer resolves against any profile (the
 	 *  server outbound can still be there for other purposes). Re-offering
@@ -1952,6 +1960,14 @@ export type ProxyGroupMember_Serialize = {
 	/**  Provider outbound tag this member was imported from, when any. */
 	sourceTag?: string | null,
 	/**
+	 *  The subscription source this member was resolved from, when the group
+	 *  reads one. Kept on an unresolved member (its profile is not in state
+	 *  yet) so a restored multi-source group knows which source is still
+	 *  pending: a fetched source may rebind its key, a pending one keeps it
+	 *  reserved instead of handing it to an identity twin.
+	 */
+	sourceSubId?: string | null,
+	/**
 	 *  Subscription-origin only: the provider no longer offers this member,
 	 *  so its identity snapshot no longer resolves against any profile (the
 	 *  server outbound can still be there for other purposes). Re-offering
@@ -1967,26 +1983,58 @@ export type ProxyGroupMembership = ProxyGroupMembership_Serialize | ProxyGroupMe
 /**  How a proxy group's members are determined. */
 export type ProxyGroupMembership_Deserialize =
 /**  An authored member list stored on the group. */
-({ kind: "explicit" }) & { filter?: never; folderId?: never; subId?: never } |
+({ kind: "explicit" }) & { filter?: never; folderIds?: never; subIds?: never } |
 /**
- *  Profiles in an organizational folder ([`Group`](crate::state::Group)),
- *  optionally filtered by a name regex over the profile search text.
+ *  Profiles in one or more organizational folders
+ *  ([`Group`](crate::state::Group)), optionally filtered by a shared name
+ *  regex over the profile search text.
  */
-({ kind: "folder"; folderId: string; filter?: string | null }) & { subId?: never } |
-/**  Profiles owned by one subscription, optionally filtered the same way. */
-({ kind: "subscription"; subId: string; filter?: string | null }) & { folderId?: never };
+({ kind: "folder"; folderIds?: string[]; filter?: string | null }) & { subIds?: never } |
+/**
+ *  Profiles owned by one or more subscriptions, optionally filtered the
+ *  same way.
+ */
+({ kind: "subscription"; subIds?: string[]; filter?: string | null }) & { folderIds?: never } |
+/**
+ *  A live union of several folders AND subscriptions under one shared
+ *  filter. A profile reachable from several sources joins the member list
+ *  once.
+ *
+ *  Documents written before multi-source support carry the legacy
+ *  single-source encoding (`kind: "folder"` with `folderId`, or
+ *  `kind: "subscription"` with `subId`); the v6→v7 state migration
+ *  rewrites the id into the list, so an old saved state or backup keeps
+ *  its members and Manual selection.
+ */
+{ kind: "dynamic"; folderIds?: string[]; subIds?: string[]; filter?: string | null };
 
 /**  How a proxy group's members are determined. */
 export type ProxyGroupMembership_Serialize =
 /**  An authored member list stored on the group. */
-({ kind: "explicit" }) & { filter?: never; folderId?: never; subId?: never } |
+({ kind: "explicit" }) & { filter?: never; folderIds?: never; subIds?: never } |
 /**
- *  Profiles in an organizational folder ([`Group`](crate::state::Group)),
- *  optionally filtered by a name regex over the profile search text.
+ *  Profiles in one or more organizational folders
+ *  ([`Group`](crate::state::Group)), optionally filtered by a shared name
+ *  regex over the profile search text.
  */
-({ kind: "folder"; folderId: string; filter?: string | null }) & { subId?: never } |
-/**  Profiles owned by one subscription, optionally filtered the same way. */
-({ kind: "subscription"; subId: string; filter?: string | null }) & { folderId?: never };
+({ kind: "folder"; folderIds?: string[]; filter?: string | null }) & { subIds?: never } |
+/**
+ *  Profiles owned by one or more subscriptions, optionally filtered the
+ *  same way.
+ */
+({ kind: "subscription"; subIds?: string[]; filter?: string | null }) & { folderIds?: never } |
+/**
+ *  A live union of several folders AND subscriptions under one shared
+ *  filter. A profile reachable from several sources joins the member list
+ *  once.
+ *
+ *  Documents written before multi-source support carry the legacy
+ *  single-source encoding (`kind: "folder"` with `folderId`, or
+ *  `kind: "subscription"` with `subId`); the v6→v7 state migration
+ *  rewrites the id into the list, so an old saved state or backup keeps
+ *  its members and Manual selection.
+ */
+{ kind: "dynamic"; folderIds?: string[]; subIds?: string[]; filter?: string | null };
 
 /**
  *  Manual selection is persisted as a member key; AutoLatency has no desired

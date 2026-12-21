@@ -696,6 +696,7 @@ mod tests {
                 identity: crate::proxy_group::ProfileIdentity::from_profile(&s2_profile),
                 source_tag: Some("Zed".into()),
                 withdrawn: false,
+                source_sub_id: None,
             }],
             selected_member_key: None,
             probe_url: Some("https://probe.example/check".into()),

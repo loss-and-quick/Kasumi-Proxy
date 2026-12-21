@@ -1591,6 +1591,7 @@ mod tests {
             identity: ProfileIdentity::from_profile(prof),
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
         };
         let mut state = default_app_state();
         state.profiles = vec![m1.clone(), m2.clone()];

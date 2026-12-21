@@ -1635,6 +1635,7 @@ fn group_active_state() -> kasumi_core::state::AppState {
         identity: ProfileIdentity::from_profile(prof),
         source_tag: None,
         withdrawn: false,
+        source_sub_id: None,
     };
     let mut state = default_app_state();
     state.profiles = vec![a.clone(), b.clone()];
@@ -2853,6 +2854,7 @@ async fn a_structural_group_edit_skips_the_live_switch_and_keeps_restart_semanti
             identity: ProfileIdentity::from_profile(&c),
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
         });
     group.selected_member_key = Some("kb".into());
     svc.dispatch(Command::Mutate {
@@ -3945,6 +3947,7 @@ async fn a_restart_into_an_unavailable_rule_group_member_leaves_the_core_untouch
             identity: ProfileIdentity::from_profile(&naive),
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
         }],
         selected_member_key: Some("k1".into()),
         probe_url: None,

@@ -1344,11 +1344,19 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         }
         match &mut group.membership {
             crate::proxy_group::ProxyGroupMembership::Explicit => {}
-            crate::proxy_group::ProxyGroupMembership::Folder { folder_id, .. } => {
-                follow(&groups, folder_id);
+            crate::proxy_group::ProxyGroupMembership::Folder { folder_ids, .. } => {
+                folder_ids.iter_mut().for_each(|id| follow(&groups, id));
             }
-            crate::proxy_group::ProxyGroupMembership::Subscription { sub_id, .. } => {
-                follow(&subs, sub_id);
+            crate::proxy_group::ProxyGroupMembership::Subscription { sub_ids, .. } => {
+                sub_ids.iter_mut().for_each(|id| follow(&subs, id));
+            }
+            crate::proxy_group::ProxyGroupMembership::Dynamic {
+                folder_ids,
+                sub_ids,
+                ..
+            } => {
+                folder_ids.iter_mut().for_each(|id| follow(&groups, id));
+                sub_ids.iter_mut().for_each(|id| follow(&subs, id));
             }
         }
         for member in &mut group.members {
@@ -1356,6 +1364,13 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                 .profile_id
                 .iter_mut()
                 .for_each(|p| follow(&profiles, p));
+            // Ownership of an unresolved member follows the same subscription
+            // merge: a kept source would otherwise look pending forever and the
+            // member's Manual selection would be lost before its first fetch.
+            member
+                .source_sub_id
+                .iter_mut()
+                .for_each(|s| follow(&subs, s));
         }
         if group.mode == ProxyGroupMode::AutoLatency {
             group.selected_member_key = None;
@@ -3449,6 +3464,7 @@ mod tests {
             },
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
         };
         let group = |id: &str| ProxyGroup {
             id: id.into(),
@@ -3504,6 +3520,97 @@ mod tests {
     }
 
     #[test]
+    fn merge_backup_remaps_member_source_ownership_to_the_kept_subscription() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut s = base();
+        s.subscriptions.push(Subscription {
+            id: "s-new".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut incoming = default_app_state();
+        incoming.subscriptions.push(Subscription {
+            id: "s-old".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup".into(),
+            name: "Backup".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec![],
+                sub_ids: vec!["s-old".into()],
+                filter: None,
+            },
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: None,
+                identity: ProfileIdentity {
+                    protocol: crate::profile::Protocol::Trojan,
+                    address: "a.com".into(),
+                    port: Some(443),
+                    remarks: "A".into(),
+                },
+                source_tag: None,
+                source_sub_id: Some("s-old".into()),
+                withdrawn: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+        let mut next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.membership.unique_sub_ids(), ["s-new"]);
+        let kept = group
+            .member_by_key("k1")
+            .expect("unresolved member survives");
+        assert_eq!(kept.source_sub_id.as_deref(), Some("s-new"));
+        assert_eq!(kept.profile_id, None);
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+
+        // First fetch of the merged subscription rebinds the selection.
+        let mut fetched = crate::share::parse_share_link("trojan://pw@a.com:443#A", None).unwrap();
+        fetched.meta_mut().id = "a-new".into();
+        fetched.meta_mut().group_id = "g-main".into();
+        fetched.meta_mut().sub_id = Some("s-new".into());
+        next.profiles.push(fetched);
+        crate::state::apply_write_fixups(&mut next);
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+        assert_eq!(
+            group.selected_member().unwrap().profile_id.as_deref(),
+            Some("a-new")
+        );
+    }
+
+    #[test]
     fn rename_after_backup_restore_preserves_unresolved_subscription_member() {
         use crate::proxy_group::{
             ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
@@ -3533,6 +3640,7 @@ mod tests {
                 identity: identity.clone(),
                 source_tag: Some("a".into()),
                 withdrawn: false,
+                source_sub_id: None,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
@@ -3612,6 +3720,7 @@ mod tests {
                 identity: identity.clone(),
                 source_tag: None,
                 withdrawn: false,
+                source_sub_id: None,
             });
             assert!(
                 run_mutation_in_memory(

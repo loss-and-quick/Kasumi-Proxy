@@ -204,18 +204,40 @@ pub enum ProxyGroupMembership {
     /// An authored member list stored on the group.
     #[default]
     Explicit,
-    /// Profiles in an organizational folder ([`Group`](crate::state::Group)),
-    /// optionally filtered by a name regex over the profile search text.
+    /// Profiles in one or more organizational folders
+    /// ([`Group`](crate::state::Group)), optionally filtered by a shared name
+    /// regex over the profile search text.
     #[serde(rename_all = "camelCase")]
     Folder {
-        folder_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folder_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<String>,
     },
-    /// Profiles owned by one subscription, optionally filtered the same way.
+    /// Profiles owned by one or more subscriptions, optionally filtered the
+    /// same way.
     #[serde(rename_all = "camelCase")]
     Subscription {
-        sub_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
+    /// A live union of several folders AND subscriptions under one shared
+    /// filter. A profile reachable from several sources joins the member list
+    /// once.
+    ///
+    /// Documents written before multi-source support carry the legacy
+    /// single-source encoding (`kind: "folder"` with `folderId`, or
+    /// `kind: "subscription"` with `subId`); the v6→v7 state migration
+    /// rewrites the id into the list, so an old saved state or backup keeps
+    /// its members and Manual selection.
+    #[serde(rename_all = "camelCase")]
+    Dynamic {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folder_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<String>,
     },
@@ -225,15 +247,86 @@ impl ProxyGroupMembership {
     pub fn filter(&self) -> Option<&str> {
         match self {
             Self::Explicit => None,
-            Self::Folder { filter, .. } | Self::Subscription { filter, .. } => {
-                filter.as_deref().filter(|f| !f.trim().is_empty())
-            }
+            Self::Folder { filter, .. }
+            | Self::Subscription { filter, .. }
+            | Self::Dynamic { filter, .. } => filter.as_deref().filter(|f| !f.trim().is_empty()),
         }
     }
 
     pub fn is_dynamic(&self) -> bool {
         !matches!(self, Self::Explicit)
     }
+
+    /// Stored folder sources, in order (`&[]` for an explicit or
+    /// subscription-only membership).
+    pub fn folder_ids(&self) -> &[String] {
+        match self {
+            Self::Folder { folder_ids, .. } | Self::Dynamic { folder_ids, .. } => folder_ids,
+            Self::Subscription { .. } | Self::Explicit => &[],
+        }
+    }
+
+    /// Stored subscription sources, in order.
+    pub fn sub_ids(&self) -> &[String] {
+        match self {
+            Self::Subscription { sub_ids, .. } | Self::Dynamic { sub_ids, .. } => sub_ids,
+            Self::Folder { .. } | Self::Explicit => &[],
+        }
+    }
+
+    /// Distinct, non-empty folder ids in stored order.
+    pub fn unique_folder_ids(&self) -> Vec<&str> {
+        unique_source_ids(self.folder_ids())
+    }
+
+    /// Distinct, non-empty subscription ids in stored order.
+    pub fn unique_sub_ids(&self) -> Vec<&str> {
+        unique_source_ids(self.sub_ids())
+    }
+}
+
+/// Distinct, non-empty source ids in stored order.
+fn unique_source_ids(ids: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty() && seen.insert(*id))
+        .collect()
+}
+
+/// The subscription sources of `membership` with no profiles in state yet
+/// (a restored backup before their first refresh): their stored members
+/// cannot be resolved, so they are preserved instead of dropped. A source
+/// that fetched but happens to offer nothing is indistinguishable from an
+/// unfetched one; keeping its old snapshots is the safe direction.
+fn pending_sub_ids<'a>(state: &'a AppState, membership: &'a ProxyGroupMembership) -> Vec<&'a str> {
+    membership
+        .unique_sub_ids()
+        .into_iter()
+        .filter(|id| {
+            !state
+                .profiles
+                .iter()
+                .any(|p| p.meta().sub_id.as_deref() == Some(*id))
+        })
+        .collect()
+}
+
+/// Whether a stored member can still be waiting on a pending source: it was
+/// resolved from one of them, or (pre-ownership data) from an unknown source.
+fn member_source_pending(member: &ProxyGroupMember, pending: &[&str]) -> bool {
+    member
+        .source_sub_id
+        .as_deref()
+        .is_none_or(|source| pending.contains(&source))
+}
+
+/// Whether a stored member currently points at no profile in state.
+fn member_is_unresolved(state: &AppState, member: &ProxyGroupMember) -> bool {
+    member
+        .profile_id
+        .as_ref()
+        .is_none_or(|id| !state.profiles.iter().any(|p| p.meta().id == *id))
 }
 
 /// Who owns a proxy group. Subscription-owned groups are reconciled by the
@@ -278,6 +371,13 @@ pub struct ProxyGroupMember {
     /// Provider outbound tag this member was imported from, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
+    /// The subscription source this member was resolved from, when the group
+    /// reads one. Kept on an unresolved member (its profile is not in state
+    /// yet) so a restored multi-source group knows which source is still
+    /// pending: a fetched source may rebind its key, a pending one keeps it
+    /// reserved instead of handing it to an identity twin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sub_id: Option<String>,
     /// Subscription-origin only: the provider no longer offers this member,
     /// so its identity snapshot no longer resolves against any profile (the
     /// server outbound can still be there for other purposes). Re-offering
@@ -627,39 +727,37 @@ pub(crate) fn resolve_proxy_group_members_inner(
 ) -> Result<ResolvedProxyGroupMembers, String> {
     match &group.membership {
         ProxyGroupMembership::Explicit => Ok(resolve_explicit(state, group, include_unavailable)),
-        ProxyGroupMembership::Folder { folder_id, filter } => {
-            if !state.groups.iter().any(|g| g.id == *folder_id) {
-                return Err(format!("folder not found: {folder_id}"));
+        _ => {
+            let filter = group.membership.filter();
+            let folder_ids = group.membership.unique_folder_ids();
+            let sub_ids = group.membership.unique_sub_ids();
+            if folder_ids.is_empty() && sub_ids.is_empty() {
+                return Err("proxy group has no membership source".into());
             }
+            for id in &folder_ids {
+                if !state.groups.iter().any(|g| g.id == *id) {
+                    return Err(format!("folder not found: {id}"));
+                }
+            }
+            for id in &sub_ids {
+                if !state.subscriptions.iter().any(|s| s.id == *id) {
+                    return Err(format!("subscription not found: {id}"));
+                }
+            }
+            // The live union of every source, each profile once: a profile
+            // can match its folder and its subscription at the same time.
+            let mut seen = HashSet::new();
             let candidates: Vec<&Profile> = state
                 .profiles
                 .iter()
-                .filter(|p| p.meta().group_id == *folder_id)
+                .filter(|p| {
+                    let meta = p.meta();
+                    let in_folder = folder_ids.contains(&meta.group_id.as_str());
+                    let in_sub = meta.sub_id.as_deref().is_some_and(|s| sub_ids.contains(&s));
+                    (in_folder || in_sub) && seen.insert(meta.id.as_str())
+                })
                 .collect();
-            resolve_dynamic(
-                state,
-                group,
-                candidates,
-                filter.as_deref(),
-                include_unavailable,
-            )
-        }
-        ProxyGroupMembership::Subscription { sub_id, filter } => {
-            if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
-                return Err(format!("subscription not found: {sub_id}"));
-            }
-            let candidates: Vec<&Profile> = state
-                .profiles
-                .iter()
-                .filter(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
-                .collect();
-            resolve_dynamic(
-                state,
-                group,
-                candidates,
-                filter.as_deref(),
-                include_unavailable,
-            )
+            resolve_dynamic(state, group, candidates, filter, include_unavailable)
         }
     }
 }
@@ -758,7 +856,7 @@ fn resolve_dynamic(
             .cmp(&ProfileIdentity::from_profile(b))
             .then_with(|| a.meta().id.cmp(&b.meta().id))
     });
-    let truncated = candidates.len() > MAX_PROXY_GROUP_MEMBERS;
+    let mut truncated = candidates.len() > MAX_PROXY_GROUP_MEMBERS;
     // Keys belonging to profile ids that still exist anywhere in the state
     // stay reserved for them, even when the current source no longer lists
     // that profile: identity twins share a snapshot, and the fallback must
@@ -776,11 +874,77 @@ fn resolve_dynamic(
                 .then_some((id, m.key.as_str()))
         })
         .collect();
+    // While a subscription source has no profiles in state yet, its stored
+    // members cannot be re-resolved. Reserve their keys so a look-alike from
+    // another source can never claim one and silently redirect a Manual
+    // selection. Ownership is per source: a member whose source already
+    // fetched is released so it can rebind, while the still-pending ones stay
+    // reserved.
+    let pending_subs = pending_sub_ids(state, &group.membership);
+    let reserved_unresolved: HashSet<&str> = if pending_subs.is_empty() {
+        HashSet::new()
+    } else {
+        group
+            .members
+            .iter()
+            .filter(|m| member_is_unresolved(state, m) && member_source_pending(m, &pending_subs))
+            .map(|m| m.key.as_str())
+            .collect()
+    };
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
+    // Keep the Manual selection inside the cap: when its live candidate sorts
+    // past the limit, it replaces the lowest-priority (last) candidate
+    // instead of being truncated away. Deterministic: the sorted tail is the
+    // first to go, never a reordering of the kept prefix.
+    let selected_member = group
+        .selected_member_key
+        .as_deref()
+        .and_then(|key| group.member_by_key(key));
+    let selected_pos = selected_member.and_then(|selected| {
+        // A live stored profile id is authoritative, even after a move.
+        candidates
+            .iter()
+            .position(|p| selected.profile_id.as_deref() == Some(p.meta().id.as_str()))
+            .or_else(|| {
+                let owner = selected.source_sub_id.as_deref();
+                candidates.iter().position(|p| {
+                    selected.identity.matches_profile(p)
+                        // An ownership-bound selection only identifies the
+                        // twin from its own subscription; provider-tagged and
+                        // legacy/unowned records keep the old identity match.
+                        && (selected.source_tag.is_some()
+                            || owner.is_none()
+                            || p.meta().sub_id.as_deref() == owner)
+                })
+            })
+    });
+    let ordered: Vec<&Profile> = match selected_pos {
+        Some(pos)
+            if pos >= MAX_PROXY_GROUP_MEMBERS
+                && member_incompatibility_indexed(candidates[pos], &by_id, group.engine)
+                    .is_none() =>
+        {
+            let mut kept: Vec<&Profile> = candidates
+                .iter()
+                .take(MAX_PROXY_GROUP_MEMBERS - 1)
+                .copied()
+                .collect();
+            kept.push(candidates[pos]);
+            kept
+        }
+        _ => candidates
+            .iter()
+            .take(MAX_PROXY_GROUP_MEMBERS)
+            .copied()
+            .collect(),
+    };
     let mut members = Vec::new();
     let mut excluded = Vec::new();
-    let by_id = crate::chain::index_profiles(state.profiles.iter());
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    for profile in candidates.into_iter().take(MAX_PROXY_GROUP_MEMBERS) {
+    let mut seen_keys: HashSet<String> = reserved_unresolved
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    for profile in ordered {
         if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine) {
             excluded.push(ExcludedProxyGroupMember {
                 profile_id: profile.meta().id.clone(),
@@ -803,12 +967,29 @@ fn resolve_dynamic(
                     .members
                     .iter()
                     .find(|m| {
-                        m.identity == identity
-                            && !seen_keys.contains(&m.key)
-                            && !m
-                                .profile_id
+                        if m.identity != identity
+                            || seen_keys.contains(&m.key)
+                            || reserved_unresolved.contains(m.key.as_str())
+                            || m.profile_id
                                 .as_ref()
                                 .is_some_and(|id| reserved_keys.contains_key(id.as_str()))
+                        {
+                            return false;
+                        }
+                        // Provider members keep their tag-based identity
+                        // semantics.
+                        if m.source_tag.is_some() {
+                            return true;
+                        }
+                        match m.source_sub_id.as_deref() {
+                            // An ownership-bound member only rebinds to a
+                            // profile of its own source: an identity twin from
+                            // another subscription must not steal the key
+                            // (and the Manual selection).
+                            Some(owner) => profile.meta().sub_id.as_deref() == Some(owner),
+                            // Legacy/unowned records keep the old fallback.
+                            None => true,
+                        }
                     })
                     .map(|m| m.key.clone())
             });
@@ -825,9 +1006,23 @@ fn resolve_dynamic(
             profile_id: Some(profile.meta().id.clone()),
             identity,
             source_tag: None,
+            source_sub_id: profile
+                .meta()
+                .sub_id
+                .as_ref()
+                .filter(|sub| group.membership.sub_ids().iter().any(|id| id == *sub))
+                .cloned(),
             withdrawn: false,
         });
     }
+    append_pending_members(
+        state,
+        group,
+        &pending_subs,
+        &excluded,
+        &mut members,
+        &mut truncated,
+    );
     Ok(ResolvedProxyGroupMembers {
         unavailable: if include_unavailable {
             unavailable_profiles(state, group.engine, &by_id)
@@ -838,6 +1033,95 @@ fn resolve_dynamic(
         excluded,
         truncated,
     })
+}
+
+/// Keep the stored members of a not-yet-fetched subscription visible beside
+/// the resolved ones, under the same member cap:
+/// - only genuinely unresolved members whose source is still pending, never
+///   a live removed/excluded one;
+/// - an identity twin that already resolved does not cancel the pending
+///   member (its key was reserved, so the Manual selection stays on it);
+/// - the Manual selection always fits: it displaces the last other member.
+fn append_pending_members(
+    state: &AppState,
+    group: &ProxyGroup,
+    pending_subs: &[&str],
+    excluded: &[ExcludedProxyGroupMember],
+    members: &mut Vec<ProxyGroupMember>,
+    truncated: &mut bool,
+) {
+    if pending_subs.is_empty() {
+        return;
+    }
+    let mut taken_keys: HashSet<String> = members.iter().map(|m| m.key.clone()).collect();
+    let taken_ids: HashSet<String> = members
+        .iter()
+        .filter_map(|m| m.profile_id.clone())
+        .chain(excluded.iter().map(|e| e.profile_id.clone()))
+        .collect();
+    let excluded_ids: HashSet<&str> = excluded.iter().map(|e| e.profile_id.as_str()).collect();
+    let resolved_ids: HashSet<&str> = members
+        .iter()
+        .filter_map(|m| m.profile_id.as_deref())
+        .collect();
+    let mut pending: Vec<ProxyGroupMember> = Vec::new();
+    for member in &group.members {
+        if taken_keys.contains(&member.key)
+            || member
+                .profile_id
+                .as_deref()
+                .is_some_and(|id| taken_ids.contains(id))
+            || !member_is_unresolved(state, member)
+            || !member_source_pending(member, pending_subs)
+        {
+            continue;
+        }
+        let identity = &member.identity;
+        let matching: Vec<&Profile> = state
+            .profiles
+            .iter()
+            .filter(|p| identity.matches_profile(p))
+            .collect();
+        if !matching.is_empty() {
+            // An excluded twin means this member is dead, not pending.
+            if matching
+                .iter()
+                .any(|p| excluded_ids.contains(p.meta().id.as_str()))
+            {
+                continue;
+            }
+            // A live profile outside every source was removed: drop it. A
+            // resolved twin is fine: the pending member keeps its own key.
+            if !matching
+                .iter()
+                .any(|p| resolved_ids.contains(p.meta().id.as_str()))
+            {
+                continue;
+            }
+        }
+        let mut unresolved = member.clone();
+        unresolved.profile_id = None;
+        taken_keys.insert(unresolved.key.clone());
+        pending.push(unresolved);
+    }
+    let selected = group.selected_member_key.as_deref();
+    for member in pending {
+        if members.len() < MAX_PROXY_GROUP_MEMBERS {
+            members.push(member);
+            continue;
+        }
+        if selected == Some(member.key.as_str())
+            && let Some(pos) = members
+                .iter()
+                .rposition(|m| Some(m.key.as_str()) != selected)
+        {
+            members.remove(pos);
+            members.push(member);
+            *truncated = true;
+        } else {
+            *truncated = true;
+        }
+    }
 }
 
 /// The live profile a member resolves to. A stored profile id that still
@@ -934,6 +1218,50 @@ fn validate_member_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One source list of a dynamic membership: non-empty ids, no repeats.
+fn checked_source_ids<'a>(kind: &str, ids: &'a [String]) -> Result<Vec<&'a str>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id.as_str();
+        if id.trim().is_empty() {
+            return Err(format!("proxy group {kind} source cannot be empty"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate proxy group {kind} source: {id}"));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// Validate a dynamic membership's sources: at least one, each listed once,
+/// and every folder/subscription still present in the state.
+fn validate_membership_sources(
+    state: &AppState,
+    membership: &ProxyGroupMembership,
+) -> Result<(), String> {
+    if !membership.is_dynamic() {
+        return Ok(());
+    }
+    let folder_ids = checked_source_ids("folder", membership.folder_ids())?;
+    let sub_ids = checked_source_ids("subscription", membership.sub_ids())?;
+    if folder_ids.is_empty() && sub_ids.is_empty() {
+        return Err("proxy group needs at least one folder or subscription source".into());
+    }
+    for id in folder_ids {
+        if !state.groups.iter().any(|g| g.id == id) {
+            return Err(format!("folder not found: {id}"));
+        }
+    }
+    for id in sub_ids {
+        if !state.subscriptions.iter().any(|s| s.id == id) {
+            return Err(format!("subscription not found: {id}"));
+        }
+    }
+    Ok(())
+}
+
 /// Structural validation of one group against a state, for a mutation about
 /// to persist it. `previous` is the stored copy being replaced, if any: a
 /// Manual selection left dangling by removing its member stays acceptable
@@ -979,39 +1307,26 @@ pub fn validate_proxy_group(
     if let Some(filter) = group.membership.filter() {
         validate_membership_filter(filter)?;
     }
+    validate_membership_sources(state, &group.membership)?;
     match &group.origin {
         ProxyGroupOrigin::User => {}
         ProxyGroupOrigin::Subscription { sub_id, .. } => {
             if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
                 return Err(format!("subscription not found: {sub_id}"));
             }
-            let dynamic_other = match &group.membership {
-                ProxyGroupMembership::Explicit => false,
-                ProxyGroupMembership::Folder { .. } => true,
-                ProxyGroupMembership::Subscription {
-                    sub_id: member_sub, ..
-                } => member_sub != sub_id,
-            };
-            if dynamic_other {
+            // A provider-owned group may only read its own subscription:
+            // never a folder, another subscription, or a mix of them.
+            let own_membership = !group.membership.is_dynamic()
+                || (group.membership.folder_ids().is_empty()
+                    && !group.membership.sub_ids().is_empty()
+                    && group.membership.sub_ids().iter().all(|id| id == sub_id));
+            if !own_membership {
                 return Err(
                     "subscription-owned proxy group must use explicit or its own subscription membership"
                         .into(),
                 );
             }
         }
-    }
-    match &group.membership {
-        ProxyGroupMembership::Folder { folder_id, .. } => {
-            if !state.groups.iter().any(|g| g.id == *folder_id) {
-                return Err(format!("folder not found: {folder_id}"));
-            }
-        }
-        ProxyGroupMembership::Subscription { sub_id, .. } => {
-            if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
-                return Err(format!("subscription not found: {sub_id}"));
-            }
-        }
-        ProxyGroupMembership::Explicit => {}
     }
     if group.mode == ProxyGroupMode::AutoLatency && group.selected_member_key.is_some() {
         return Err("auto-latency proxy group cannot have a selected member".into());
@@ -1166,23 +1481,65 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
             ));
         }
         match &group.membership {
-            ProxyGroupMembership::Folder { folder_id, .. } => {
-                if !state.groups.iter().any(|g| g.id == *folder_id) {
-                    errors.push(format!(
-                        "proxy group \"{}\" membership folder not found: {folder_id}",
-                        group.id
-                    ));
-                }
-            }
-            ProxyGroupMembership::Subscription { sub_id, .. } => {
-                if !state.subscriptions.iter().any(|s| s.id == *sub_id) {
-                    errors.push(format!(
-                        "proxy group \"{}\" membership subscription not found: {sub_id}",
-                        group.id
-                    ));
-                }
-            }
             ProxyGroupMembership::Explicit => {}
+            _ => {
+                let folder_ids = group.membership.folder_ids();
+                let sub_ids = group.membership.sub_ids();
+                if folder_ids.is_empty() && sub_ids.is_empty() {
+                    errors.push(format!(
+                        "proxy group \"{}\" membership has no source",
+                        group.id
+                    ));
+                }
+                for id in folder_ids {
+                    if id.trim().is_empty() {
+                        errors.push(format!(
+                            "proxy group \"{}\" membership folder source is empty",
+                            group.id
+                        ));
+                    } else if !state.groups.iter().any(|g| g.id == *id) {
+                        errors.push(format!(
+                            "proxy group \"{}\" membership folder not found: {id}",
+                            group.id
+                        ));
+                    }
+                }
+                for id in sub_ids {
+                    if id.trim().is_empty() {
+                        errors.push(format!(
+                            "proxy group \"{}\" membership subscription source is empty",
+                            group.id
+                        ));
+                    } else if !state.subscriptions.iter().any(|s| s.id == *id) {
+                        errors.push(format!(
+                            "proxy group \"{}\" membership subscription not found: {id}",
+                            group.id
+                        ));
+                    }
+                }
+                let distinct =
+                    |ids: &[String]| ids.iter().collect::<HashSet<_>>().len() == ids.len();
+                if !distinct(folder_ids) {
+                    errors.push(format!(
+                        "proxy group \"{}\" has duplicate folder sources",
+                        group.id
+                    ));
+                }
+                if !distinct(sub_ids) {
+                    errors.push(format!(
+                        "proxy group \"{}\" has duplicate subscription sources",
+                        group.id
+                    ));
+                }
+                if let ProxyGroupOrigin::Subscription { sub_id, .. } = &group.origin
+                    && (!folder_ids.is_empty() || sub_ids.iter().any(|id| id != sub_id))
+                {
+                    errors.push(format!(
+                        "proxy group \"{}\" subscription origin may only read its own subscription",
+                        group.id
+                    ));
+                }
+            }
         }
         if let Some(filter) = group.membership.filter()
             && let Err(e) = validate_membership_filter(filter)
@@ -1478,33 +1835,10 @@ pub fn fixup_proxy_groups(state: &mut AppState) {
         {
             match resolve_proxy_group_members_inner(state, &group, false) {
                 Ok(outcome) => {
-                    // A subscription source with no profiles in state yet (a
-                    // fresh restore before its first refresh) must not wipe
-                    // the saved members: their keys/identities stay as
-                    // unresolved restore data until the resolver can match
-                    // them (a Manual selection naming a suffixed twin key
-                    // would otherwise dangle once the profile returns alone).
-                    // Only genuinely unresolved members (their profiles are not
-                    // in state at all) are preserved: a live profile that left
-                    // the subscription is dropped by this resolution, and
-                    // preserving it would keep stale membership alive across
-                    // repeated fixups.
-                    let all_unresolved = group.members.iter().all(|m| {
-                        m.profile_id
-                            .as_ref()
-                            .is_none_or(|id| !state.profiles.iter().any(|p| p.meta().id == *id))
-                    });
-                    let preserve_unfetched = matches!(
-                        &group.membership,
-                        ProxyGroupMembership::Subscription { sub_id, .. }
-                        if !group.members.is_empty()
-                            && outcome.members.is_empty()
-                            && all_unresolved
-                            && !state.profiles.iter().any(|p| p.meta().sub_id.as_deref() == Some(sub_id.as_str()))
-                    );
-                    if !preserve_unfetched {
-                        group.members = outcome.members;
-                    }
+                    // Resolution already keeps pending subscription members
+                    // (bounded, selection reserved) and drops removed or
+                    // excluded ones: one policy for the editor and the store.
+                    group.members = outcome.members;
                 }
                 Err(_) => {
                     // Explicit members still re-resolve by identity even when a
@@ -1862,6 +2196,7 @@ fn reconcile_provider_group(
             identity,
             source_tag: Some(entry.source_tag.clone()),
             withdrawn: false,
+            source_sub_id: None,
         });
     }
     // Members the provider stopped offering stay listed, unavailable, so a
@@ -2011,6 +2346,7 @@ mod tests {
             identity: ProfileIdentity::from_profile(p),
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
         }
     }
 
@@ -2092,8 +2428,9 @@ mod tests {
             .collect();
         state.profiles[0].meta_mut().remarks = "special one".into();
         let group = ProxyGroup {
-            membership: ProxyGroupMembership::Folder {
-                folder_id: "g-main".into(),
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g-main".into()],
+                sub_ids: vec![],
                 filter: Some("(?i)Node".into()),
             },
             ..explicit_group(vec![])
@@ -2102,6 +2439,630 @@ mod tests {
         assert_eq!(outcome.members.len(), MAX_PROXY_GROUP_MEMBERS);
         assert!(outcome.truncated);
         assert!(outcome.members.iter().all(|m| m.profile_id.is_some()));
+    }
+
+    fn subscription(id: &str) -> crate::state::Subscription {
+        crate::state::Subscription {
+            id: id.into(),
+            remarks: id.into(),
+            url: format!("https://{id}.example/sub"),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        }
+    }
+
+    fn dynamic(
+        folder_ids: &[&str],
+        sub_ids: &[&str],
+        filter: Option<&str>,
+    ) -> ProxyGroupMembership {
+        ProxyGroupMembership::Dynamic {
+            folder_ids: folder_ids.iter().map(|s| (*s).to_string()).collect(),
+            sub_ids: sub_ids.iter().map(|s| (*s).to_string()).collect(),
+            filter: filter.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn legacy_single_source_membership_migrates_into_the_multi_source_model() {
+        // A saved state or backup written before multi-source support.
+        let mut group = explicit_group(vec![]);
+        group.membership = ProxyGroupMembership::Folder {
+            folder_ids: vec!["g-main".into()],
+            filter: Some("(?i)Node".into()),
+        };
+        group.selected_member_key = Some("k1".into());
+        let mut state = default_app_state();
+        state.proxy_groups = vec![group.clone()];
+        let mut doc = serde_json::to_value(&state).unwrap();
+        doc["schemaVersion"] = serde_json::json!(6);
+        doc["proxyGroups"][0]["membership"] = serde_json::json!({
+            "kind": "folder", "folderId": "g-main", "filter": "(?i)Node"
+        });
+        crate::migrate::migrate_app_state(&mut doc);
+        let migrated: AppState = serde_json::from_value(doc).unwrap();
+        assert_eq!(migrated.proxy_groups[0].membership, group.membership);
+        assert_eq!(
+            migrated.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k1"),
+            "the Manual selection survives the migration"
+        );
+        // The canonical form round-trips through the plural fields.
+        let canonical = dynamic(&["g-main", "g2"], &["s1"], Some("NL"));
+        let json = serde_json::to_value(&canonical).unwrap();
+        assert_eq!(json["kind"], "dynamic");
+        assert_eq!(json["folderIds"], serde_json::json!(["g-main", "g2"]));
+        assert_eq!(json["subIds"], serde_json::json!(["s1"]));
+        assert_eq!(
+            serde_json::from_value::<ProxyGroupMembership>(json).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn mixed_sources_resolve_as_one_live_union_without_duplicates() {
+        let mut state = default_app_state();
+        state.groups.push(crate::state::Group {
+            id: "g2".into(),
+            name: "Two".into(),
+            sub_id: None,
+        });
+        state.subscriptions.push(subscription("s1"));
+        let mut in_folder = profile("a", "vless://u@a.example:443?type=tcp#NL one");
+        in_folder.meta_mut().group_id = "g2".into();
+        // In a source folder AND the source subscription: must join once.
+        let mut in_both = profile("b", "vless://u@b.example:443?type=tcp#DE two");
+        in_both.meta_mut().group_id = "g-main".into();
+        in_both.meta_mut().sub_id = Some("s1".into());
+        let mut filtered_out = profile("c", "vless://u@c.example:443?type=tcp#US three");
+        filtered_out.meta_mut().group_id = "g-main".into();
+        filtered_out.meta_mut().sub_id = Some("s1".into());
+        state.profiles = vec![in_folder, in_both, filtered_out];
+        let group = ProxyGroup {
+            membership: dynamic(&["g2", "g-main"], &["s1"], Some("(?i)^(NL|DE)")),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        let mut ids: Vec<&str> = outcome
+            .members
+            .iter()
+            .map(|m| m.profile_id.as_deref().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            ["a", "b"],
+            "union, shared filter, one entry per profile"
+        );
+        let keys: HashSet<&str> = outcome.members.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            keys.len(),
+            outcome.members.len(),
+            "member keys are distinct"
+        );
+    }
+
+    #[test]
+    fn changing_sources_keeps_stable_member_keys_and_the_selection() {
+        let mut state = default_app_state();
+        state.groups.push(crate::state::Group {
+            id: "g2".into(),
+            name: "Two".into(),
+            sub_id: None,
+        });
+        let mut a = profile("a", "vless://u@a.example:443?type=tcp#A");
+        a.meta_mut().group_id = "g2".into();
+        let mut b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        b.meta_mut().group_id = "g-main".into();
+        state.profiles = vec![a, b];
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g2"], &[], None),
+            ..explicit_group(vec![])
+        };
+        group.members = resolve_proxy_group_members(&state, &group).unwrap().members;
+        group.selected_member_key = Some(group.members[0].key.clone());
+        let selected = group.selected_member_key.clone().unwrap();
+        let key_a = group.members[0].key.clone();
+        // Add a second folder: the old member keeps its key, the new one joins.
+        group.membership = dynamic(&["g2", "g-main"], &[], None);
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert_eq!(outcome.members.len(), 2);
+        let kept = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("a"))
+            .unwrap();
+        assert_eq!(kept.key, key_a, "the existing member key is preserved");
+        assert_eq!(
+            group.selected_member_key.as_deref(),
+            Some(selected.as_str())
+        );
+        assert!(outcome.members.iter().any(|m| m.key == selected));
+    }
+
+    #[test]
+    fn unfetched_subscription_selection_survives_mixed_source_fixups() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        let mut in_folder = profile("f", "vless://u@f.example:443?type=tcp#Folder");
+        in_folder.meta_mut().group_id = "g-main".into();
+        let gone = profile("gone", "vless://u@gone.example:443?type=tcp#Gone");
+        state.profiles = vec![in_folder];
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g-main"], &["s1"], None),
+            ..explicit_group(vec![])
+        };
+        group.members = vec![ProxyGroupMember {
+            key: "sub-key".into(),
+            profile_id: Some("gone".into()),
+            identity: ProfileIdentity::from_profile(&gone),
+            source_tag: None,
+            withdrawn: false,
+            source_sub_id: None,
+        }];
+        group.selected_member_key = Some("sub-key".into());
+        state.proxy_groups = vec![group];
+
+        // Backup restore: the folder source resolves a member, the
+        // subscription is not fetched yet.
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert!(
+            fixed
+                .members
+                .iter()
+                .any(|m| m.profile_id.as_deref() == Some("f")),
+            "the fetched source still resolves"
+        );
+        let kept = fixed
+            .member_by_key("sub-key")
+            .expect("selection member kept");
+        assert_eq!(kept.profile_id, None, "kept unresolved, not redirected");
+        assert_eq!(fixed.selected_member_key.as_deref(), Some("sub-key"));
+
+        // Edit (rename) validates the preserved selection as a listed member.
+        let mut edited = fixed.clone();
+        edited.name = "Renamed".into();
+        validate_proxy_group(&state, &edited, Some(fixed)).unwrap();
+
+        // Refetch: the provider re-creates the profile under a new id.
+        let mut fetched = gone.clone();
+        fetched.meta_mut().id = "sub-new".into();
+        fetched.meta_mut().group_id = "g-main".into();
+        fetched.meta_mut().sub_id = Some("s1".into());
+        state.profiles.push(fetched);
+        fixup_proxy_groups(&mut state);
+        let refreshed = &state.proxy_groups[0];
+        assert_eq!(refreshed.selected_member_key.as_deref(), Some("sub-key"));
+        assert_eq!(
+            refreshed.selected_member().unwrap().profile_id.as_deref(),
+            Some("sub-new"),
+            "the selection follows the re-created profile, not a look-alike"
+        );
+    }
+
+    #[test]
+    fn unfetched_preservation_skips_removed_and_excluded_members() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        // Live but unbuildable on this Xray group, and live outside every source.
+        let h = profile("h", "hysteria2://pw@h.example:443?hysteria2port=443#H");
+        let mut removed = profile("removed", "vless://u@rem.example:443?type=tcp#Removed");
+        removed.meta_mut().group_id = "g-other".into();
+        state.profiles = vec![h.clone(), removed.clone()];
+        let never_seen = profile("never", "vless://u@never.example:443?type=tcp#Never");
+        let stored = |key: &str, profile_id: Option<&str>, p: &Profile| ProxyGroupMember {
+            key: key.into(),
+            profile_id: profile_id.map(str::to_string),
+            identity: ProfileIdentity::from_profile(p),
+            source_tag: None,
+            withdrawn: false,
+            source_sub_id: None,
+        };
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &["s1"], None),
+            members: vec![
+                stored("excl", Some("h"), &h),
+                stored("removed", None, &removed),
+                stored("kept", None, &never_seen),
+            ],
+            ..explicit_group(vec![])
+        };
+        state.proxy_groups = vec![group];
+        let outcome = resolve_proxy_group_members(&state, &state.proxy_groups[0]).unwrap();
+        assert!(
+            outcome.excluded.iter().any(|e| e.profile_id == "h"),
+            "the excluded profile is reported as excluded"
+        );
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        let keys: Vec<&str> = fixed.members.iter().map(|m| m.key.as_str()).collect();
+        assert!(
+            !keys.contains(&"excl"),
+            "an excluded live profile is not kept: {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"removed"),
+            "a removed profile is not kept: {keys:?}"
+        );
+        assert!(
+            keys.contains(&"kept"),
+            "a truly unfetched member is kept: {keys:?}"
+        );
+    }
+
+    fn stored_member(
+        key: &str,
+        profile_id: Option<&str>,
+        p: &Profile,
+        source_sub_id: Option<&str>,
+    ) -> ProxyGroupMember {
+        ProxyGroupMember {
+            key: key.into(),
+            profile_id: profile_id.map(str::to_string),
+            identity: ProfileIdentity::from_profile(p),
+            source_tag: None,
+            source_sub_id: source_sub_id.map(str::to_string),
+            withdrawn: false,
+        }
+    }
+
+    #[test]
+    fn two_subscriptions_fetch_in_either_order_without_redirecting_the_selection() {
+        for first in ["s1", "s2"] {
+            let mut state = default_app_state();
+            state.subscriptions.push(subscription("s1"));
+            state.subscriptions.push(subscription("s2"));
+            let mut folder = profile("f", "vless://u@f.example:443?type=tcp#Folder");
+            folder.meta_mut().group_id = "g-main".into();
+            state.profiles = vec![folder];
+            let owner = profile("owner", "vless://u@twin.example:443?type=tcp#Twin");
+            let mut group = ProxyGroup {
+                membership: dynamic(&["g-main"], &["s1", "s2"], None),
+                ..explicit_group(vec![])
+            };
+            group.members = vec![
+                stored_member("k1", Some("gone1"), &owner, Some("s1")),
+                stored_member("k2", Some("gone2"), &owner, Some("s2")),
+            ];
+            group.selected_member_key = Some("k1".into());
+            state.proxy_groups = vec![group];
+
+            // First refresh offers an identity twin under one source.
+            let mut twin = owner.clone();
+            twin.meta_mut().id = format!("{first}-twin");
+            twin.meta_mut().group_id = "g-main".into();
+            twin.meta_mut().sub_id = Some(first.into());
+            state.profiles.push(twin.clone());
+            fixup_proxy_groups(&mut state);
+            let fixed = &state.proxy_groups[0];
+            assert_eq!(fixed.selected_member_key.as_deref(), Some("k1"), "{first}");
+            if first == "s2" {
+                // s1 is still pending: its key must not move to the s2 twin.
+                assert_eq!(fixed.member_by_key("k1").unwrap().profile_id, None);
+                let twin_member = fixed
+                    .members
+                    .iter()
+                    .find(|m| m.profile_id.as_deref() == Some(twin.meta().id.as_str()))
+                    .unwrap();
+                assert_ne!(twin_member.key, "k1");
+            }
+
+            // Second refresh brings the selected member's own source.
+            let owner_sub = if first == "s1" { "s2" } else { "s1" };
+            let mut own = owner.clone();
+            own.meta_mut().id = "owner-new".into();
+            own.meta_mut().group_id = "g-main".into();
+            own.meta_mut().sub_id = Some(owner_sub.into());
+            state.profiles.push(own);
+            fixup_proxy_groups(&mut state);
+            let fixed = &state.proxy_groups[0];
+            assert_eq!(fixed.selected_member_key.as_deref(), Some("k1"), "{first}");
+            // Once the selected member's own source is fetched its key rebinds
+            // there; the other source's twin never takes it.
+            let expected = if first == "s1" {
+                "s1-twin"
+            } else {
+                "owner-new"
+            };
+            assert_eq!(
+                fixed.selected_member().unwrap().profile_id.as_deref(),
+                Some(expected),
+                "the selection stays on its own source ({first})"
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_binds_recreated_identity_twins_to_their_own_subscription() {
+        // Both subscriptions re-created the same server under new ids before a
+        // fixup: the stored member's source ownership decides, not id order.
+        for (s1_id, s2_id) in [("z-s1", "a-s2"), ("a-s1", "z-s2")] {
+            let mut state = default_app_state();
+            state.subscriptions.push(subscription("s1"));
+            state.subscriptions.push(subscription("s2"));
+            let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+            let identity = ProfileIdentity::from_profile(&base);
+            let mut s1_profile = base.clone();
+            s1_profile.meta_mut().id = s1_id.into();
+            s1_profile.meta_mut().sub_id = Some("s1".into());
+            s1_profile.meta_mut().group_id = "g-main".into();
+            let mut s2_profile = base.clone();
+            s2_profile.meta_mut().id = s2_id.into();
+            s2_profile.meta_mut().sub_id = Some("s2".into());
+            s2_profile.meta_mut().group_id = "g-main".into();
+            assert_eq!(
+                ProfileIdentity::from_profile(&s1_profile),
+                ProfileIdentity::from_profile(&s2_profile)
+            );
+            state.profiles = vec![s1_profile, s2_profile];
+            let mut group = ProxyGroup {
+                membership: dynamic(&[], &["s1", "s2"], None),
+                ..explicit_group(vec![])
+            };
+            group.members = vec![
+                ProxyGroupMember {
+                    key: "k1".into(),
+                    profile_id: None,
+                    identity: identity.clone(),
+                    source_tag: None,
+                    source_sub_id: Some("s1".into()),
+                    withdrawn: false,
+                },
+                ProxyGroupMember {
+                    key: "k2".into(),
+                    profile_id: None,
+                    identity,
+                    source_tag: None,
+                    source_sub_id: Some("s2".into()),
+                    withdrawn: false,
+                },
+            ];
+            group.selected_member_key = Some("k1".into());
+            state.proxy_groups = vec![group];
+            fixup_proxy_groups(&mut state);
+            let fixed = &state.proxy_groups[0];
+            assert_eq!(
+                fixed.member_by_key("k1").unwrap().profile_id.as_deref(),
+                Some(s1_id),
+                "k1 stays with s1 ({s1_id} vs {s2_id})"
+            );
+            assert_eq!(
+                fixed.member_by_key("k2").unwrap().profile_id.as_deref(),
+                Some(s2_id),
+                "k2 stays with s2 ({s1_id} vs {s2_id})"
+            );
+            assert_eq!(
+                fixed.selected_member().unwrap().profile_id.as_deref(),
+                Some(s1_id)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_members_stay_within_the_member_cap_and_reserve_the_selection() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        state.profiles = (0..MAX_PROXY_GROUP_MEMBERS)
+            .map(|i| {
+                let mut p = profile(
+                    &format!("p{i}"),
+                    &format!("vless://u@a{i}.example:443?type=tcp#Node {i}"),
+                );
+                p.meta_mut().group_id = "g-main".into();
+                p
+            })
+            .collect();
+        let pending = profile("pend", "vless://u@pending.example:443?type=tcp#Pending");
+        let other = profile("other", "vless://u@other.example:443?type=tcp#Other");
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g-main"], &["s1"], None),
+            members: vec![
+                stored_member("sel-key", None, &pending, Some("s1")),
+                stored_member("other-key", None, &other, Some("s1")),
+            ],
+            selected_member_key: Some("sel-key".into()),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert!(outcome.truncated);
+        assert_eq!(outcome.members.len(), MAX_PROXY_GROUP_MEMBERS);
+        assert!(outcome.members.iter().any(|m| m.key == "sel-key"));
+        assert!(
+            !outcome.members.iter().any(|m| m.key == "other-key"),
+            "a non-selected pending member yields to the cap"
+        );
+        let keys: HashSet<&str> = outcome.members.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            keys.len(),
+            outcome.members.len(),
+            "no duplicate member keys"
+        );
+
+        // The persisted fixup stays valid and saveable.
+        group.members = outcome.members;
+        state.proxy_groups = vec![group.clone()];
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert_eq!(fixed.members.len(), MAX_PROXY_GROUP_MEMBERS);
+        validate_proxy_group(&state, fixed, Some(&group)).unwrap();
+    }
+
+    #[test]
+    fn selected_live_member_beyond_the_cap_displaces_the_sorted_tail() {
+        let mut state = default_app_state();
+        state.profiles = (0..MAX_PROXY_GROUP_MEMBERS + 1)
+            .map(|i| {
+                let mut p = profile(
+                    &format!("p{i:02}"),
+                    &format!("vless://u@a{i:02}.example:443?type=tcp#Node {i:02}"),
+                );
+                p.meta_mut().group_id = "g-main".into();
+                p
+            })
+            .collect();
+        // The selected member's profile sorts last, past the cap.
+        let selected = state
+            .profiles
+            .iter()
+            .max_by(|a, b| ProfileIdentity::from_profile(a).cmp(&ProfileIdentity::from_profile(b)))
+            .unwrap()
+            .clone();
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g-main"], &[], None),
+            members: vec![stored_member(
+                "sel-key",
+                Some(selected.meta().id.as_str()),
+                &selected,
+                None,
+            )],
+            selected_member_key: Some("sel-key".into()),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert!(outcome.truncated);
+        assert_eq!(outcome.members.len(), MAX_PROXY_GROUP_MEMBERS);
+        let chosen = outcome
+            .members
+            .iter()
+            .find(|m| m.key == "sel-key")
+            .expect("the selected member survives the cap");
+        assert_eq!(
+            chosen.profile_id.as_deref(),
+            Some(selected.meta().id.as_str())
+        );
+        // The deterministic policy drops the sorted tail (the 64th), not the
+        // selection.
+        let sorted_tail = state
+            .profiles
+            .iter()
+            .filter(|p| p.meta().id != selected.meta().id)
+            .max_by(|a, b| ProfileIdentity::from_profile(a).cmp(&ProfileIdentity::from_profile(b)))
+            .unwrap();
+        assert!(
+            !outcome
+                .members
+                .iter()
+                .any(|m| m.profile_id.as_deref() == Some(sorted_tail.meta().id.as_str())),
+            "the lowest-priority non-selected candidate is the one dropped"
+        );
+
+        // The persisted group stays saveable and routable.
+        group.members = outcome.members;
+        state.proxy_groups = vec![group.clone()];
+        validate_proxy_group(&state, &group, None).unwrap();
+        let errors = proxy_group_target_errors(&state);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn selected_beyond_cap_binds_its_own_subscription_twin() {
+        // Two subscriptions re-create the same ProfileIdentity. Whichever twin
+        // sorts first, the selected member owned by s1 must map to s1 and fit
+        // under the cap.
+        for (s1_id, s2_id) in [("z-s1", "a-s2"), ("a-s1", "z-s2")] {
+            let mut state = default_app_state();
+            state.subscriptions.push(subscription("s1"));
+            state.subscriptions.push(subscription("s2"));
+            let base = profile("base", "vless://u@z.example:443?type=tcp#Twin");
+            let identity = ProfileIdentity::from_profile(&base);
+            let mut profiles: Vec<Profile> = (0..MAX_PROXY_GROUP_MEMBERS - 1)
+                .map(|i| {
+                    let mut p = profile(
+                        &format!("f{i:02}"),
+                        &format!("vless://u@a{i:02}.example:443?type=tcp#Node {i:02}"),
+                    );
+                    p.meta_mut().group_id = "g-main".into();
+                    p
+                })
+                .collect();
+            let mut s1_profile = base.clone();
+            s1_profile.meta_mut().id = s1_id.into();
+            s1_profile.meta_mut().sub_id = Some("s1".into());
+            s1_profile.meta_mut().group_id = "g-main".into();
+            let mut s2_profile = base.clone();
+            s2_profile.meta_mut().id = s2_id.into();
+            s2_profile.meta_mut().sub_id = Some("s2".into());
+            s2_profile.meta_mut().group_id = "g-main".into();
+            assert_eq!(
+                ProfileIdentity::from_profile(&s1_profile),
+                ProfileIdentity::from_profile(&s2_profile)
+            );
+            profiles.push(s1_profile);
+            profiles.push(s2_profile);
+            state.profiles = profiles;
+            let mut group = ProxyGroup {
+                membership: dynamic(&["g-main"], &["s1", "s2"], None),
+                ..explicit_group(vec![])
+            };
+            group.members = vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: None,
+                identity,
+                source_tag: None,
+                source_sub_id: Some("s1".into()),
+                withdrawn: false,
+            }];
+            group.selected_member_key = Some("k1".into());
+            let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+            assert_eq!(outcome.members.len(), MAX_PROXY_GROUP_MEMBERS);
+            assert!(outcome.truncated);
+            let chosen = outcome
+                .members
+                .iter()
+                .find(|m| m.key == "k1")
+                .unwrap_or_else(|| panic!("selection kept ({s1_id} vs {s2_id})"));
+            assert_eq!(
+                chosen.profile_id.as_deref(),
+                Some(s1_id),
+                "the selection binds its own subscription ({s1_id} vs {s2_id})"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_sources_are_validated() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        let base = explicit_group(vec![]);
+        let with = |membership: ProxyGroupMembership| ProxyGroup {
+            membership,
+            ..base.clone()
+        };
+        let err =
+            validate_proxy_group(&state, &with(dynamic(&["g-gone"], &[], None)), None).unwrap_err();
+        assert!(err.contains("folder not found: g-gone"), "{err}");
+        let err =
+            validate_proxy_group(&state, &with(dynamic(&[], &["s-gone"], None)), None).unwrap_err();
+        assert!(err.contains("subscription not found: s-gone"), "{err}");
+        let err = validate_proxy_group(
+            &state,
+            &with(dynamic(&["g-main", "g-main"], &[], None)),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        let err = validate_proxy_group(&state, &with(dynamic(&[], &[], None)), None).unwrap_err();
+        assert!(err.contains("at least one"), "{err}");
+        assert!(
+            validate_proxy_group(&state, &with(dynamic(&["g-main"], &["s1"], None)), None).is_ok()
+        );
+
+        // A provider-owned group may only read its own subscription.
+        let mut provider = with(dynamic(&["g-main"], &[], None));
+        provider.origin = ProxyGroupOrigin::Subscription {
+            sub_id: "s1".into(),
+            source_tag: None,
+        };
+        let err = validate_proxy_group(&state, &provider, None).unwrap_err();
+        assert!(err.contains("own subscription"), "{err}");
+        provider.membership = dynamic(&[], &["s1"], None);
+        assert!(validate_proxy_group(&state, &provider, None).is_ok());
+        state.subscriptions.push(subscription("s2"));
+        provider.membership = dynamic(&[], &["s1", "s2"], None);
+        let err = validate_proxy_group(&state, &provider, None).unwrap_err();
+        assert!(err.contains("own subscription"), "{err}");
     }
 
     #[test]
@@ -2205,8 +3166,9 @@ mod tests {
         state.profiles = vec![a.clone()];
         let folder_group = ProxyGroup {
             id: "pg-f".into(),
-            membership: ProxyGroupMembership::Folder {
-                folder_id: "g2".into(),
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g2".into()],
+                sub_ids: vec![],
                 filter: None,
             },
             ..explicit_group(vec![])
@@ -2388,6 +3350,7 @@ mod tests {
             identity: ProfileIdentity::from_profile(p),
             source_tag: Some(key.into()),
             withdrawn: false,
+            source_sub_id: None,
         };
         state.proxy_groups = vec![explicit_group(vec![
             unresolved("k-custom", &custom),
@@ -2447,16 +3410,18 @@ mod tests {
         let mut state = default_app_state();
         let folder_group = ProxyGroup {
             id: "pg-f".into(),
-            membership: ProxyGroupMembership::Folder {
-                folder_id: "g-gone".into(),
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g-gone".into()],
+                sub_ids: vec![],
                 filter: None,
             },
             ..explicit_group(vec![])
         };
         let sub_group = ProxyGroup {
             id: "pg-s".into(),
-            membership: ProxyGroupMembership::Subscription {
-                sub_id: "s-gone".into(),
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec![],
+                sub_ids: vec!["s-gone".into()],
                 filter: Some("[invalid".into()),
             },
             ..explicit_group(vec![])

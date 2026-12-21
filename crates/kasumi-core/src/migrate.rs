@@ -31,6 +31,7 @@ const MIGRATIONS: &[MigrationStep] = &[
     migrate_v3_to_v4,
     migrate_v4_to_v5,
     migrate_v5_to_v6,
+    migrate_v6_to_v7,
 ];
 
 /// The schema version the current code writes (the length of the ladder).
@@ -292,6 +293,54 @@ fn migrate_v5_to_v6(v: &mut Value) {
             if let Some(target) = typed_for_tag(&tag) {
                 route.insert("finalTarget".into(), target);
             }
+        }
+    }
+}
+
+/// Fold one legacy single source id into its list form, dropping empties and
+/// repeats while keeping order.
+fn fold_source_ids(membership: &mut Map<String, Value>, single: &str, list: &str) {
+    let mut ids: Vec<Value> = membership
+        .remove(list)
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    match membership.remove(single) {
+        Some(Value::String(id)) => ids.insert(0, Value::String(id)),
+        Some(Value::Array(more)) => {
+            for id in more.into_iter().rev() {
+                ids.insert(0, id);
+            }
+        }
+        _ => {}
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| {
+        id.as_str()
+            .is_some_and(|id| !id.is_empty() && seen.insert(id.to_string()))
+    });
+    if !ids.is_empty() {
+        membership.insert(list.into(), Value::Array(ids));
+    }
+}
+
+/// v6 → v7: a proxy group's membership can read several folders and/or
+/// subscriptions under one shared filter. A single-source group keeps its
+/// kind and its source as the one element of the new list; its members and
+/// Manual selection are not touched, so an old state or backup restores
+/// intact.
+fn migrate_v6_to_v7(v: &mut Value) {
+    let Some(groups) = v.get_mut("proxyGroups").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for membership in groups
+        .iter_mut()
+        .filter_map(|group| group.get_mut("membership"))
+        .filter_map(Value::as_object_mut)
+    {
+        match membership.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "folder" => fold_source_ids(membership, "folderId", "folderIds"),
+            "subscription" => fold_source_ids(membership, "subId", "subIds"),
+            _ => {}
         }
     }
 }
@@ -721,8 +770,8 @@ mod tests {
             }]
         });
         migrate_app_state(&mut doc);
-        assert_eq!(SCHEMA_VERSION, 6);
-        assert_eq!(doc["schemaVersion"], json!(6));
+        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(doc["schemaVersion"], json!(SCHEMA_VERSION));
         assert_eq!(doc["profiles"][0]["transport"]["kind"], "ws");
         assert!(doc["profiles"][0]["meta"].is_object());
 
@@ -744,7 +793,7 @@ mod tests {
             { "id": "c", "remarks": "", "url": "https://sub.example.org/s/3" },
         ]));
         migrate_app_state(&mut doc);
-        assert_eq!(doc["schemaVersion"], json!(6));
+        assert_eq!(doc["schemaVersion"], json!(SCHEMA_VERSION));
         let manual: Vec<&Value> = doc["subscriptions"]
             .as_array()
             .unwrap()
@@ -967,7 +1016,7 @@ mod tests {
                 "settings": { "singboxStack": legacy, "tunMtu": 9000 },
             });
             migrate_app_state(&mut doc);
-            assert_eq!(doc["schemaVersion"], json!(6));
+            assert_eq!(doc["schemaVersion"], json!(SCHEMA_VERSION));
             assert!(doc["settings"].get("singboxStack").is_none(), "{legacy}");
             assert_eq!(doc["settings"]["tunMtu"], json!(9000));
         }
@@ -988,7 +1037,7 @@ mod tests {
             { "id": "work", "name": "Work", "finalOutbound": "direct" },
         ]);
         migrate_app_state(&mut doc);
-        assert_eq!(doc["schemaVersion"], json!(6));
+        assert_eq!(doc["schemaVersion"], json!(SCHEMA_VERSION));
         assert_eq!(
             doc["activeTarget"],
             json!({ "kind": "profile", "id": "p1" })
@@ -1019,6 +1068,52 @@ mod tests {
             crate::proxy_group::RouteTarget::profile("p1")
         );
         assert_eq!(state.proxy_groups.len(), 0);
+    }
+
+    #[test]
+    fn v6_to_v7_folds_single_source_membership_into_the_multi_source_model() {
+        let mut doc = serde_json::to_value(crate::state::default_app_state()).unwrap();
+        doc["schemaVersion"] = json!(6);
+        doc["proxyGroups"] = json!([
+            {
+                "id": "pg-f", "name": "F", "engine": "xray", "mode": "manual",
+                "membership": { "kind": "folder", "folderId": "g-main", "filter": "NL" },
+                "members": [], "selectedMemberKey": "k1"
+            },
+            {
+                "id": "pg-s", "name": "S", "engine": "sing-box", "mode": "manual",
+                "membership": { "kind": "subscription", "subId": "s1" },
+                "members": [], "selectedMemberKey": null
+            },
+            {
+                "id": "pg-e", "name": "E", "engine": "xray", "mode": "manual",
+                "membership": { "kind": "explicit" },
+                "members": [], "selectedMemberKey": null
+            }
+        ]);
+        migrate_app_state(&mut doc);
+        assert_eq!(
+            doc["proxyGroups"][0]["membership"],
+            json!({
+                "kind": "folder", "folderIds": ["g-main"], "filter": "NL"
+            })
+        );
+        assert_eq!(
+            doc["proxyGroups"][1]["membership"],
+            json!({
+                "kind": "subscription", "subIds": ["s1"]
+            })
+        );
+        assert_eq!(
+            doc["proxyGroups"][2]["membership"],
+            json!({ "kind": "explicit" })
+        );
+        let state: crate::state::AppState = serde_json::from_value(doc).unwrap();
+        // Members and the Manual selection are untouched by the reshape.
+        assert_eq!(
+            state.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k1")
+        );
     }
 
     #[test]
