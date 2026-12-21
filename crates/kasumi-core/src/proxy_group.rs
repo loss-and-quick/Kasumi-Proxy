@@ -1234,10 +1234,15 @@ fn append_pending_members(
                 }
             }
         }
-        let mut unresolved = member.clone();
-        unresolved.profile_id = None;
-        taken_keys.insert(unresolved.key.clone());
-        pending.push(unresolved);
+        let mut anchor = member.clone();
+        // A live profile id stays on the anchor: it keeps the key reserved for
+        // that exact profile, so a same-owner identity twin with different
+        // credentials cannot inherit the selection while it is unbuildable.
+        if member_is_unresolved(state, member) {
+            anchor.profile_id = None;
+        }
+        taken_keys.insert(anchor.key.clone());
+        pending.push(anchor);
     }
     for member in pending {
         if members.len() < MAX_PROXY_GROUP_MEMBERS {
@@ -3244,51 +3249,79 @@ mod tests {
     fn a_selected_anchor_survives_its_live_unbuildable_owner() {
         let mut state = default_app_state();
         state.subscriptions.push(subscription("sA"));
-        state.subscriptions.push(subscription("sB"));
         let hop = profile("hop", "hysteria2://pw@h.example:443?hysteria2port=443#H");
         let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
         let identity = ProfileIdentity::from_profile(&saved);
         let selected_key = identity.deterministic_key();
-        let mut bad = saved.clone();
-        bad.meta_mut().id = "a-bad".into();
-        bad.meta_mut().group_id = "g-main".into();
-        bad.meta_mut().sub_id = Some("sA".into());
-        bad.meta_mut().via = Some("hop".into());
-        let mut twin = saved.clone();
-        twin.meta_mut().id = "b-twin".into();
-        twin.meta_mut().group_id = "g-main".into();
-        twin.meta_mut().sub_id = Some("sB".into());
-        state.profiles = vec![hop, bad, twin];
-        let mut group = ProxyGroup {
-            membership: dynamic(&["g-main"], &["sA", "sB"], None),
+        let mut original = saved.clone();
+        original.meta_mut().id = "a-orig".into();
+        original.meta_mut().group_id = "g-main".into();
+        original.meta_mut().sub_id = Some("sA".into());
+        original.meta_mut().via = Some("hop".into());
+        // Same-subscription identity twin, also unbuildable at first.
+        let mut twin = original.clone();
+        twin.meta_mut().id = "a-twin".into();
+        state.profiles = vec![hop, original, twin];
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &["sA"], None),
             members: vec![stored_member(
                 &selected_key,
-                Some("a-bad"),
+                Some("a-orig"),
                 &saved,
                 Some("sA"),
             )],
             selected_member_key: Some(selected_key.clone()),
             ..explicit_group(vec![])
         };
-        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
-        assert!(outcome.excluded.iter().any(|e| e.profile_id == "a-bad"));
-        let twin_member = outcome
-            .members
-            .iter()
-            .find(|m| m.profile_id.as_deref() == Some("b-twin"))
-            .unwrap();
-        assert_ne!(twin_member.key, selected_key);
-        group.members = outcome.members;
         state.proxy_groups = vec![group];
+
         fixup_proxy_groups(&mut state);
-        let fixed = &state.proxy_groups[0];
-        let anchor = fixed.member_by_key(&selected_key).expect("anchor kept");
-        assert_eq!(anchor.profile_id, None);
-        // The owner's profile becomes buildable: the selection recovers.
+        assert_eq!(
+            state.proxy_groups[0]
+                .member_by_key(&selected_key)
+                .expect("anchor kept")
+                .profile_id
+                .as_deref(),
+            Some("a-orig"),
+            "the live profile stays on the anchor and keeps its key reserved"
+        );
+
+        // Repair only the twin: it must not inherit the selected credentials.
         state
             .profiles
             .iter_mut()
-            .find(|p| p.meta().id == "a-bad")
+            .find(|p| p.meta().id == "a-twin")
+            .unwrap()
+            .meta_mut()
+            .via = None;
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert_eq!(
+            fixed.selected_member_key.as_deref(),
+            Some(selected_key.as_str())
+        );
+        assert_eq!(
+            fixed
+                .member_by_key(&selected_key)
+                .unwrap()
+                .profile_id
+                .as_deref(),
+            Some("a-orig")
+        );
+        assert!(
+            fixed
+                .members
+                .iter()
+                .filter(|m| m.profile_id.as_deref() == Some("a-twin"))
+                .all(|m| m.key != selected_key),
+            "the same-owner twin never takes the selected key"
+        );
+
+        // The original becomes buildable: the selection recovers to it.
+        state
+            .profiles
+            .iter_mut()
+            .find(|p| p.meta().id == "a-orig")
             .unwrap()
             .meta_mut()
             .via = None;
@@ -3299,7 +3332,7 @@ mod tests {
                 .unwrap()
                 .profile_id
                 .as_deref(),
-            Some("a-bad")
+            Some("a-orig")
         );
     }
 

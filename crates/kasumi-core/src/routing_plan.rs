@@ -1446,10 +1446,9 @@ mod tests {
                 fixed.selected_member_key.as_deref(),
                 Some(selected_key.as_str())
             );
-            assert_eq!(
-                fixed.member_by_key(&selected_key).unwrap().profile_id,
-                None,
-                "the anchor stays an unresolved snapshot"
+            assert!(
+                fixed.member_by_key(&selected_key).is_some(),
+                "the anchor stays listed"
             );
             assert!(
                 fixed
@@ -1469,6 +1468,14 @@ mod tests {
         );
         crate::proxy_group::fixup_proxy_groups(&mut state);
         assert_anchor_kept(&state);
+        assert_eq!(
+            state.proxy_groups[0]
+                .member_by_key(&selected_key)
+                .unwrap()
+                .profile_id,
+            None,
+            "an unresolved anchor stores no profile id"
+        );
 
         // An unbuildable owner twin keeps the anchor too: no redirect.
         let hop = profile("hop", "hysteria2://pw@h.example:443?hysteria2port=443#H");
@@ -1495,16 +1502,22 @@ mod tests {
             outcome.excluded.iter().any(|e| e.profile_id == "a-bad"),
             "{outcome:?}"
         );
-        assert!(
+        assert_eq!(
             state.proxy_groups[0]
-                .members
-                .iter()
-                .all(|m| m.profile_id.as_deref() != Some("a-bad")),
-            "the unbuildable owner twin is not a runnable member"
+                .member_by_key(&selected_key)
+                .unwrap()
+                .profile_id
+                .as_deref(),
+            Some("a-bad"),
+            "the live unbuildable profile keeps the anchor's reservation"
         );
         let err = compile(&state).unwrap_err();
         assert!(
-            matches!(err, GroupBuildError::UnavailableMember { .. }),
+            matches!(
+                err,
+                GroupBuildError::IncompatibleMember { .. }
+                    | GroupBuildError::UnavailableMember { .. }
+            ),
             "{err:?}"
         );
 
