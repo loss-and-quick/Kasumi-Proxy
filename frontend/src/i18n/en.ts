@@ -687,7 +687,11 @@ const en = {
   "proxyGroups.title": "Proxy groups",
   "proxyGroups.list.hint":
     "A proxy group runs several profiles as one target: Manual picks the member, Auto follows the fastest. Groups can be the active target or a rule's destination.",
-  "proxyGroups.list.reorder": "Reorder proxy group",
+  "proxyGroups.list.noResults": "No matching proxy groups",
+  "proxyGroups.list.search": "Search group names",
+  "proxyGroups.list.bestPing": "Lowest measured member ping",
+  "testlog.tcpFailed":
+    "TCP check failed. This check does not start a test core or produce a core log.",
   "proxyGroups.list.open": "Open {name}",
   "proxyGroups.list.members": plural("count", { one: "# member", other: "# members" }),
   "proxyGroups.list.active": "Active target",
@@ -714,6 +718,7 @@ const en = {
   "proxyGroups.origin.provider": "From subscription",
   "proxyGroups.origin.user": "Yours",
   "proxyGroups.mode.manual": "Manual",
+  "proxyGroups.mode.autoShort": "Auto",
   "proxyGroups.mode.auto": "Auto (lowest latency)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

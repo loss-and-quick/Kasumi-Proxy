@@ -390,6 +390,8 @@ export default function Profiles({
               onCreateConsumed={consumeProxyGroupCreate}
               onSheetOpenChange={setProxyGroupSheetOpen}
               active={proxyGroupsActive}
+              query={query}
+              sort={sort}
             />
           </Suspense>
         </div>

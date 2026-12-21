@@ -6,14 +6,19 @@
 // the draft selection radio; in the detail view — the live switch button.
 // ============================================================
 
-import { useId } from "react";
-import { Btn, EmojiLead, Icon, IconBtn, Ping } from "../../components";
-import type { ProxyGroupRuntimeStatus } from "../../generated/bindings";
+import { lazy, Suspense, useId, useState } from "react";
+import { BesideSheet, Btn, EmojiLead, Icon, IconBtn, Ping } from "../../components";
+import type { ProxyGroupRuntimeStatus, TestKind } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import type { ProxyGroupMember } from "../../lib/bridge";
+import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import { ProfileTestMetrics } from "../profiles/TestMetrics";
 import { memberUnavailableReason, runtimeMismatch } from "./labels";
+
+const TestLogSheet = lazy(() =>
+  import("../profiles/TestLogSheet").then((module) => ({ default: module.TestLogSheet })),
+);
 
 export function ProxyGroupMemberRow({
   member,
@@ -47,7 +52,12 @@ export function ProxyGroupMemberRow({
   const t = useT();
   const fallbackRadioName = useId();
   const labels = useProfileLabels();
-  const profileLabel = member.profileId ? labels.get(member.profileId) : undefined;
+  const profileId = member.profileId;
+  const profileLabel = profileId ? labels.get(profileId) : undefined;
+  const [log, setLog] = useState<{ id: string; kind: TestKind } | null>(null);
+  const logProfile = useAppStore((s) =>
+    log && log.id === profileId ? s.profiles.find((p) => p.meta.id === log.id) : undefined,
+  );
   const unavailable = memberUnavailableReason(member);
   const health = runtime?.members?.find((m) => m.memberKey === member.key);
   const isEffective = runtime?.mode === "manual" && runtime.effectiveMemberKey === member.key;
@@ -127,8 +137,24 @@ export function ProxyGroupMemberRow({
             hideWhenEmpty
             label={t("proxyGroups.member.testResult")}
             align="start"
+            layout="inline"
             className="lr-sub"
+            onShowTestLog={
+              profileId && profileLabel ? (kind) => setLog({ id: profileId, kind }) : undefined
+            }
           />
+        )}
+        {log && logProfile && (
+          <BesideSheet>
+            <Suspense fallback={null}>
+              <TestLogSheet
+                profile={logProfile}
+                kind={log.kind}
+                showRerun={false}
+                onClose={() => setLog(null)}
+              />
+            </Suspense>
+          </BesideSheet>
         )}
         {excludedReason && (
           <div className="lr-sub" style={{ color: "var(--warn)" }}>

@@ -135,7 +135,11 @@ export function ProfileRow({
           padding: "0 8px",
         }}
       >
-        <ProfileTestMetrics profileId={profile.meta.id} onShowTestLog={onShowTestLog} />
+        <ProfileTestMetrics
+          profileId={profile.meta.id}
+          layout="stack"
+          onShowTestLog={onShowTestLog}
+        />
       </div>
       {!bulkMode && (
         <RowActions

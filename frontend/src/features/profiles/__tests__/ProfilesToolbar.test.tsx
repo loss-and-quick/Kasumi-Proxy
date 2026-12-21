@@ -72,14 +72,15 @@ describe("ProfilesToolbar group navigation", () => {
     expect(inProxyGroups).toContain('aria-label="New proxy group"');
     expect(inProxyGroups).not.toContain('aria-label="New"');
     expect(inProxyGroups).toContain('aria-pressed="true"');
-    // Sort chips are not offered for proxy groups.
-    expect(inProxyGroups).not.toContain("Name");
-    // Neither are the other profile controls: they would act on the ordinary
-    // group picked underneath the proxy-groups section.
-    expect(inProxyGroups).not.toContain('aria-label="Search"');
+    // Search and the name/ping sort are shared with the proxy-groups list.
+    expect(inProxyGroups).toContain('aria-label="Search"');
+    expect(inProxyGroups).toContain("Search group names");
+    expect(inProxyGroups).toContain(">Name<");
+    expect(inProxyGroups).toContain(">Ping<");
+    // Profile-only actions stay out: they would act on the ordinary group
+    // picked underneath the proxy-groups section.
     expect(inProxyGroups).not.toContain('aria-label="Ping all"');
     expect(inProxyGroups).not.toContain('aria-label="Bulk"');
-    expect(inProxyGroups).not.toContain("Search name or address");
   });
 
   it("really disables the section chips while a sheet covers the toolbar", () => {

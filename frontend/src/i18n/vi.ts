@@ -668,7 +668,11 @@ const vi = {
   "proxyGroups.title": "Nhóm proxy",
   "proxyGroups.list.hint":
     "Nhóm proxy chạy nhiều hồ sơ như một đích duy nhất: Manual chọn thành viên, Auto theo thành viên nhanh nhất. Nhóm có thể là đích đang hoạt động hoặc đích của quy tắc.",
-  "proxyGroups.list.reorder": "Sắp xếp lại nhóm proxy",
+  "proxyGroups.list.noResults": "Không có nhóm proxy phù hợp",
+  "proxyGroups.list.search": "Tìm theo tên nhóm",
+  "proxyGroups.list.bestPing": "Ping thấp nhất đo được trong nhóm",
+  "testlog.tcpFailed":
+    "Kiểm tra TCP thất bại. Kiểm tra này không khởi chạy lõi thử nghiệm nên không có nhật ký lõi.",
   "proxyGroups.list.open": "Mở {name}",
   "proxyGroups.list.members": plural("count", { one: "# thành viên", other: "# thành viên" }),
   "proxyGroups.list.active": "Đích đang hoạt động",
@@ -695,6 +699,7 @@ const vi = {
   "proxyGroups.origin.provider": "Từ gói đăng ký",
   "proxyGroups.origin.user": "Của bạn",
   "proxyGroups.mode.manual": "Thủ công",
+  "proxyGroups.mode.autoShort": "Tự động",
   "proxyGroups.mode.auto": "Tự động (độ trễ thấp nhất)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

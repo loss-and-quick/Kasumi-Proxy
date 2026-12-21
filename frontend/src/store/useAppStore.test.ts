@@ -1713,6 +1713,7 @@ describe("useAppStore", () => {
 
     statusListener?.({ ...running, latencyMs: 73 });
     expect(useAppStore.getState().testResults.p1.ping).toBe(73);
+    expect(useAppStore.getState().testResults.p1.pingKind).toBeNull();
     // A frame without a verdict (check off, or not landed yet) keeps the last value.
     statusListener?.(running);
     expect(useAppStore.getState().testResults.p1.ping).toBe(73);
@@ -4058,6 +4059,7 @@ describe("useAppStore", () => {
         speedMeasuredAt: null,
         pingRestored: false,
         speedRestored: false,
+        pingKind: "tcpPing" as const,
         pingScopeRevision: 3,
         speedScopeRevision: null,
       };
@@ -4071,6 +4073,7 @@ describe("useAppStore", () => {
               speed: null,
               pingMeasuredAt: 10,
               speedMeasuredAt: null,
+              pingKind: "tcpPing",
               pingScopeRevision: 3,
               speedScopeRevision: null,
             },
@@ -4089,10 +4092,13 @@ describe("useAppStore", () => {
       await useAppStore.getState().refreshState();
 
       expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+      // The stale ping's log attribution goes with it.
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
-        results?: Record<string, { ping: number | null }>;
+        results?: Record<string, { ping: number | null; pingKind?: string | null }>;
       };
       expect(stored.results?.p1?.ping ?? null).toBeNull();
+      expect(stored.results?.p1?.pingKind ?? null).toBeNull();
 
       // A reload cannot bring it back either.
       bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 4));
@@ -4230,6 +4236,94 @@ describe("useAppStore", () => {
       const p1Result = useAppStore.getState().testResults.p1;
       expect(p1Result?.ping).toBe(0);
       expect(p1Result?.pingMeasuredAt).toEqual(expect.any(Number));
+      // A 0 ms TCP result is still a measurement.
+      expect(p1Result?.pingKind).toBe("tcpPing");
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, { pingKind?: string | null }>;
+      };
+      expect(stored.results?.p1?.pingKind).toBe("tcpPing");
+    });
+
+    it("attributes each ping to the check that produced it, across reload", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+
+      bridge.ping.mockResolvedValueOnce(-1);
+      await useAppStore.getState().testProfile("p1", "tcpPing");
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("tcpPing");
+
+      bridge.realPing.mockResolvedValueOnce(-2);
+      await useAppStore.getState().testProfile("p1", "realPing");
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("realPing");
+
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("realPing");
+    });
+
+    it("restores a legacy ping with no kind as unknown instead of guessing one", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: {
+              ping: 123,
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_000,
+              speedMeasuredAt: null,
+            },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(123);
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
+    });
+
+    it("clearing a ping also clears its log kind from memory and storage", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: {
+          p1: {
+            ping: 99,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+            pingKind: "tcpPing",
+          },
+        },
+        pingInvalidatedAt: {},
+        toasts: [],
+      });
+      bridge.realPingAll = vi.fn(
+        async (_ids: string[], _apply?: unknown, _scope?: unknown, onAdmitted?: () => void) => {
+          onAdmitted?.();
+          return {};
+        },
+      );
+
+      await useAppStore.getState().testProfiles(["p1"], "realPing", {
+        groupId: "pg1",
+        expectedRevision: 1,
+      });
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, unknown>;
+      };
+      expect(stored.results?.p1).toBeUndefined();
     });
 
     it("prunes removed profiles from persisted results after headless sub apply", async () => {
@@ -5109,6 +5203,8 @@ describe("single ping sentinels and best selection", () => {
     await useAppStore.getState().testProfile("c1", "tcpPing");
 
     expect(useAppStore.getState().testResults.c1?.ping).toBeNull();
+    // A local skip has no result, so it carries no log kind either.
+    expect(useAppStore.getState().testResults.c1?.pingKind ?? null).toBeNull();
     bridge.mutate.mockClear();
     await useAppStore.getState().removeUnreachable();
     expect(bridge.mutate).not.toHaveBeenCalled();
@@ -5238,11 +5334,17 @@ describe("cross-instance scoped prune", () => {
     const p1 = makeVless({ meta: { id: "p1" } });
     const p2 = makeVless({ meta: { id: "p2" } });
     const p3 = makeVless({ meta: { id: "p3" } });
-    const metric = (ping: number, measuredAt: number, scopeRevision: number | null) => ({
+    const metric = (
+      ping: number,
+      measuredAt: number,
+      scopeRevision: number | null,
+      pingKind: "tcpPing" | "realPing" | null = null,
+    ) => ({
       ping,
       speed: null,
       pingMeasuredAt: measuredAt,
       speedMeasuredAt: null,
+      pingKind,
       pingScopeRevision: scopeRevision,
       speedScopeRevision: null,
     });
@@ -5252,35 +5354,43 @@ describe("cross-instance scoped prune", () => {
       JSON.stringify({
         v: 2,
         results: {
-          p1: metric(500, 5000, 5),
+          p1: metric(500, 5000, 5, "realPing"),
           p2: { ping: 42, speed: null, pingMeasuredAt: 4000, speedMeasuredAt: null },
-          p3: metric(100, 1000, 3),
+          p3: metric(100, 1000, 3, "tcpPing"),
+          // Same value, age and scope as the local p4, but a different log
+          // attribution: another instance's newer result, not ours to delete.
+          p4: metric(100, 1000, 3, "realPing"),
         },
       }),
     );
+    const p4 = makeVless({ meta: { id: "p4" } });
     useAppStore.setState({
-      profiles: [p1, p2, p3],
+      profiles: [p1, p2, p3, p4],
       testResults: {
         p1: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
-        p3: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
+        p3: { ...metric(100, 1000, 3, "tcpPing"), pingRestored: false, speedRestored: false },
+        p4: { ...metric(100, 1000, 3, "tcpPing"), pingRestored: false, speedRestored: false },
       },
       stateRevision: 3,
       toasts: [],
     });
     try {
-      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3, p4] }), 5));
       await useAppStore.getState().refreshState();
 
       const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
-        results: Record<string, { ping: number | null }>;
+        results: Record<string, { ping: number | null; pingKind?: string | null }>;
       };
       // The fresher external measurement and the unrelated id survive.
       expect(stored.results.p1.ping).toBe(500);
       expect(stored.results.p2.ping).toBe(42);
       // The locally owned stale metric is the only one removed.
       expect(stored.results.p3?.ping ?? null).toBeNull();
+      // A differing log attribution means it is not the local entry either.
+      expect(stored.results.p4?.ping).toBe(100);
+      expect(stored.results.p4?.pingKind).toBe("realPing");
 
-      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3, p4] }), 5));
       await useAppStore.getState().hydrate();
       expect(useAppStore.getState().testResults.p1?.ping).toBe(500);
     } finally {

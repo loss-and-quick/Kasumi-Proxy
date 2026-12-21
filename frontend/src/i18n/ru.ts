@@ -744,7 +744,11 @@ const ru = {
   "proxyGroups.title": "Прокси-группы",
   "proxyGroups.list.hint":
     "Прокси-группа запускает несколько профилей как одну цель: в Manual выбирается участник, в Auto — самый быстрый. Группа может быть активной целью или назначением правила.",
-  "proxyGroups.list.reorder": "Изменить порядок группы",
+  "proxyGroups.list.noResults": "Подходящие прокси-группы не найдены",
+  "proxyGroups.list.search": "Искать по названию группы",
+  "proxyGroups.list.bestPing": "Лучший измеренный пинг участников",
+  "testlog.tcpFailed":
+    "Проверка TCP не удалась. При этой проверке тестовое ядро не запускается и не создаёт лог.",
   "proxyGroups.list.open": "Открыть «{name}»",
   "proxyGroups.list.members": plural("count", {
     one: "# участник",
@@ -781,6 +785,7 @@ const ru = {
   "proxyGroups.origin.provider": "От подписки",
   "proxyGroups.origin.user": "Ваша",
   "proxyGroups.mode.manual": "Вручную",
+  "proxyGroups.mode.autoShort": "Авто",
   "proxyGroups.mode.auto": "Авто (мин. задержка)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

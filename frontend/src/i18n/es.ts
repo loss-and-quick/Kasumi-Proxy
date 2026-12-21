@@ -687,7 +687,11 @@ const es = {
   "proxyGroups.title": "Grupos proxy",
   "proxyGroups.list.hint":
     "Un grupo proxy ejecuta varios perfiles como un solo destino: Manual elige el miembro y Auto sigue al más rápido. El grupo puede ser el destino activo o el de una regla.",
-  "proxyGroups.list.reorder": "Reordenar grupo proxy",
+  "proxyGroups.list.noResults": "No hay grupos proxy coincidentes",
+  "proxyGroups.list.search": "Buscar por nombre de grupo",
+  "proxyGroups.list.bestPing": "Menor ping medido entre los miembros",
+  "testlog.tcpFailed":
+    "Falló la prueba TCP. Esta prueba no inicia un núcleo de prueba ni genera un registro del núcleo.",
   "proxyGroups.list.open": "Abrir {name}",
   "proxyGroups.list.members": plural("count", { one: "# miembro", other: "# miembros" }),
   "proxyGroups.list.active": "Destino activo",
@@ -715,6 +719,7 @@ const es = {
   "proxyGroups.origin.provider": "De la suscripción",
   "proxyGroups.origin.user": "Tuyo",
   "proxyGroups.mode.manual": "Manual",
+  "proxyGroups.mode.autoShort": "Auto",
   "proxyGroups.mode.auto": "Automático (menor latencia)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

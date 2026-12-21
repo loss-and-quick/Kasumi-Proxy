@@ -74,6 +74,8 @@ export interface ProfileTest {
   speedMeasuredAt: number | null; // epoch ms when speed was measured
   pingRestored: boolean; // true when ping loaded from a previous session
   speedRestored: boolean; // true when speed loaded from a previous session
+  /** Only on-demand checks have a corresponding test log or failure detail. */
+  pingKind?: Exclude<TestKind, "speed"> | null;
   /** State revision the ping was measured at, when the run was scoped. An
    *  optional field: documents written before it restore as unscoped. */
   pingScopeRevision?: number | null;
@@ -97,6 +99,7 @@ interface StoredProfileTest {
   speed: number | null;
   pingMeasuredAt: number | null;
   speedMeasuredAt: number | null;
+  pingKind?: ProfileTest["pingKind"];
   pingScopeRevision?: number | null;
   speedScopeRevision?: number | null;
 }
@@ -108,6 +111,10 @@ interface StoredTestResults {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+function isPingTestKind(value: unknown): value is NonNullable<ProfileTest["pingKind"]> {
+  return value === "tcpPing" || value === "realPing";
 }
 
 function isMeasuredAt(value: unknown): value is number | null {
@@ -123,11 +130,14 @@ function isStoredProfileTest(value: unknown): value is StoredProfileTest {
   const speedMeasuredAtOk = isMeasuredAt(r.speedMeasuredAt);
   const pingScopeOk = r.pingScopeRevision == null || isFiniteNumber(r.pingScopeRevision);
   const speedScopeOk = r.speedScopeRevision == null || isFiniteNumber(r.speedScopeRevision);
+  const pingKindOk = r.pingKind == null || isPingTestKind(r.pingKind);
   if (!pingOk || !speedOk || !pingMeasuredAtOk || !speedMeasuredAtOk) return false;
-  if (!pingScopeOk || !speedScopeOk) return false;
+  if (!pingScopeOk || !speedScopeOk || !pingKindOk) return false;
   // A value and its timestamp must agree: measured value => timestamp, no value => no timestamp.
   if ((r.ping === null) !== (r.pingMeasuredAt === null)) return false;
   if ((r.speed === null) !== (r.speedMeasuredAt === null)) return false;
+  // The log kind describes the ping that produced it: no ping, no kind.
+  if (r.ping === null && r.pingKind != null) return false;
   return true;
 }
 
@@ -206,6 +216,7 @@ function parseStoredTestResults(raw: string): Record<string, StoredProfileTest> 
       speed: value.speed,
       pingMeasuredAt: value.pingMeasuredAt,
       speedMeasuredAt: value.speedMeasuredAt,
+      pingKind: value.pingKind ?? null,
       pingScopeRevision: value.pingScopeRevision ?? null,
       speedScopeRevision: value.speedScopeRevision ?? null,
     };
@@ -261,6 +272,7 @@ function pruneScopedMeasurements(
         ping: null,
         pingMeasuredAt: null,
         pingRestored: false,
+        pingKind: null,
         pingScopeRevision: null,
       };
     }
@@ -294,6 +306,7 @@ function storedToProfileTests(
       speedMeasuredAt: value.speedMeasuredAt,
       pingRestored: value.pingMeasuredAt !== null,
       speedRestored: value.speedMeasuredAt !== null,
+      ...(value.pingKind != null ? { pingKind: value.pingKind } : {}),
       ...(value.pingScopeRevision != null ? { pingScopeRevision: value.pingScopeRevision } : {}),
       ...(value.speedScopeRevision != null ? { speedScopeRevision: value.speedScopeRevision } : {}),
     };
@@ -352,6 +365,7 @@ export function persistTestResults(results: Record<string, ProfileTest>): boolea
         speed: v.speed,
         pingMeasuredAt: v.pingMeasuredAt,
         speedMeasuredAt: v.speedMeasuredAt,
+        ...(v.pingKind != null ? { pingKind: v.pingKind } : {}),
         ...(v.pingScopeRevision != null ? { pingScopeRevision: v.pingScopeRevision } : {}),
         ...(v.speedScopeRevision != null ? { speedScopeRevision: v.speedScopeRevision } : {}),
       };
@@ -376,6 +390,7 @@ function storedMetricMatches(
   return metric === "ping"
     ? stored.ping === local.ping &&
         stored.pingMeasuredAt === (local.pingMeasuredAt ?? null) &&
+        (stored.pingKind ?? null) === (local.pingKind ?? null) &&
         (stored.pingScopeRevision ?? null) === (local.pingScopeRevision ?? null)
     : stored.speed === local.speed &&
         stored.speedMeasuredAt === (local.speedMeasuredAt ?? null) &&
@@ -418,6 +433,7 @@ function persistTestResultsPrune(args: {
       if (removal.metric === "ping") {
         stored.ping = null;
         stored.pingMeasuredAt = null;
+        stored.pingKind = null;
         stored.pingScopeRevision = null;
       } else {
         stored.speed = null;
@@ -685,6 +701,8 @@ export const useAppStore = create<Store>((set, get) => {
     patch: Partial<
       Pick<ProfileTest, "ping" | "speed" | "pingScopeRevision" | "speedScopeRevision">
     >,
+    /** The check behind a ping patch; ignored for speed patches. */
+    kind?: TestKind,
   ): Record<string, ProfileTest> => {
     const prev = s.testResults[id] ?? {
       ping: null,
@@ -693,6 +711,7 @@ export const useAppStore = create<Store>((set, get) => {
       speedMeasuredAt: null,
       pingRestored: false,
       speedRestored: false,
+      pingKind: null,
       pingScopeRevision: null,
       speedScopeRevision: null,
     };
@@ -701,6 +720,7 @@ export const useAppStore = create<Store>((set, get) => {
     if ("ping" in patch) {
       nextEntry.pingMeasuredAt = patch.ping === null ? null : now;
       nextEntry.pingRestored = false;
+      nextEntry.pingKind = patch.ping != null && isPingTestKind(kind) ? kind : null;
       nextEntry.pingScopeRevision = patch.ping === null ? null : (patch.pingScopeRevision ?? null);
     }
     if ("speed" in patch) {
@@ -1611,11 +1631,6 @@ export const useAppStore = create<Store>((set, get) => {
       }));
     },
 
-    // One diagnostic on one profile. tcp-ping and real-ping write `meta.ping`;
-    // speed-test writes `meta.speed`. Only the core-backed tests (real-ping /
-    // speed-test) can fail with a surfaced error → the infra-failure sentinel
-    // (-2 → "err") plus a toast; tcp-ping just drops its spinner (its `0`/unreachable
-    // result already maps to null/"✗").
     async testProfile(id, kind) {
       const speed = kind === "speed";
       if ((speed ? get().speedTesting : get().pinging).has(id)) return;
@@ -1626,7 +1641,7 @@ export const useAppStore = create<Store>((set, get) => {
       );
       const finish = (value: number | null) =>
         set((s) => ({
-          testResults: withTest(s, id, speed ? { speed: value } : { ping: value }),
+          testResults: withTest(s, id, speed ? { speed: value } : { ping: value }, kind),
           ...(speed
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }
             : { pinging: new Set([...s.pinging].filter((x) => x !== id)) }),
@@ -1638,7 +1653,6 @@ export const useAppStore = create<Store>((set, get) => {
             : kind === "realPing"
               ? await bridge.realPing(id)
               : await bridge.speedTest(id);
-        // tcp-ping treats 0 as "no result" (→ null); the core tests keep their value.
         // A 0 ms TCP result is a real sub-millisecond probe; a missing or
         // invalid target arrives as the local-skip sentinel and has no result.
         // Neither is unreachability (-1), so cleanup cannot delete the profile.
@@ -1701,6 +1715,7 @@ export const useAppStore = create<Store>((set, get) => {
                     ping: null,
                     pingMeasuredAt: null,
                     pingRestored: false,
+                    pingKind: null,
                     pingScopeRevision: null,
                   };
             }
@@ -1743,6 +1758,7 @@ export const useAppStore = create<Store>((set, get) => {
             speed
               ? { speed: value, speedScopeRevision: scope?.expectedRevision ?? null }
               : { ping: value, pingScopeRevision: scope?.expectedRevision ?? null },
+            kind,
           ),
           ...(speed
             ? { speedTesting: new Set([...s.speedTesting].filter((x) => x !== id)) }

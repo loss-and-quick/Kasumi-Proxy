@@ -18,8 +18,9 @@ type MockState = {
   settings: Record<string, unknown>;
   activeId: null;
   version: number;
+  stateRevision: number;
+  testResults: Record<string, unknown>;
   setActiveTarget: () => void;
-  reorderProxyGroups: () => void;
 };
 
 vi.mock("../../../store/useAppStore", () => {
@@ -35,8 +36,9 @@ vi.mock("../../../store/useAppStore", () => {
     settings: {},
     activeId: null,
     version: 1,
+    stateRevision: 0,
+    testResults: {},
     setActiveTarget: () => {},
-    reorderProxyGroups: () => {},
   };
   const useAppStore = (selector: (s: MockState) => unknown) => selector(state);
   (useAppStore as unknown as { __state: MockState }).__state = state;
@@ -98,6 +100,30 @@ describe("ProxyGroupsManager", () => {
     expect(html).toContain('title="More"');
     // The overflow sheet owns "use"; the row no longer carries its own play button.
     expect(html).not.toContain('title="Use as active target"');
+  });
+
+  it("shows the compact auto mode and ranks only available members' measurements", () => {
+    const member = (id: string, withdrawn = false) => ({
+      key: id,
+      profileId: id,
+      withdrawn,
+      sourceTag: null,
+      identity: { protocol: "trojan" as const, address: "node.example", port: 443, remarks: id },
+    });
+    state.proxyGroups = [group({ mode: "autoLatency", members: [member("a"), member("b", true)] })];
+    state.testResults = { a: { ping: 42 }, b: { ping: 1 } };
+    const html = render();
+    expect(html).toContain("Auto ·");
+    expect(html).not.toContain("Auto (lowest latency)");
+    expect(html).toContain("42 ms");
+    expect(html).not.toContain(">1 ms<");
+    state.testResults = {};
+  });
+
+  it("does not make the group rows draggable", () => {
+    state.proxyGroups = [group(), group({ id: "pg2", name: "Second" })];
+    const html = render();
+    expect(html).not.toContain("lr-drag");
   });
 
   it("shows the shared empty state (and still no create button) when there are none", () => {
