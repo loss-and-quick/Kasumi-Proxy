@@ -301,15 +301,16 @@ fn unique_source_ids(ids: &[String]) -> Vec<&str> {
 /// keeping its old snapshots is the safe direction.
 pub(crate) fn pending_sub_ids<'a>(state: &'a AppState, group: &'a ProxyGroup) -> Vec<&'a str> {
     let membership = &group.membership;
+    let folder_ids = membership.unique_folder_ids();
     let mut ids = membership.unique_sub_ids();
     // A folder can be owned by a subscription the group does not list
     // directly: its profiles arrive with that subscription, so an empty
     // folder is pending while the owner has none.
-    for folder in membership.unique_folder_ids() {
+    for folder in &folder_ids {
         if let Some(owner) = state
             .groups
             .iter()
-            .find(|g| g.id == folder)
+            .find(|g| g.id == *folder)
             .and_then(|g| g.sub_id.as_deref())
             && !ids.contains(&owner)
         {
@@ -319,14 +320,18 @@ pub(crate) fn pending_sub_ids<'a>(state: &'a AppState, group: &'a ProxyGroup) ->
     // An ordinary folder can receive a subscription's profiles without the
     // folder record naming it. A stored member still knows its owner, so a
     // backup restored without those profiles keeps the member (and its key)
-    // while that subscription exists but has not fetched.
-    for member in &group.members {
-        if let Some(owner) = member.source_sub_id.as_deref()
-            && !ids.contains(&owner)
-            && member_is_unresolved(state, member)
-            && state.subscriptions.iter().any(|s| s.id == owner)
-        {
-            ids.push(owner);
+    // while that subscription exists but has not fetched. Only a membership
+    // with folders can receive those profiles: a subscription-only member
+    // whose source was removed must not be re-inferred from its old snapshot.
+    if !folder_ids.is_empty() {
+        for member in &group.members {
+            if let Some(owner) = member.source_sub_id.as_deref()
+                && !ids.contains(&owner)
+                && member_is_unresolved(state, member)
+                && state.subscriptions.iter().any(|s| s.id == owner)
+            {
+                ids.push(owner);
+            }
         }
     }
     ids.retain(|id| {
@@ -367,6 +372,52 @@ fn member_is_unresolved(state: &AppState, member: &ProxyGroupMember) -> bool {
         .profile_id
         .as_ref()
         .is_none_or(|id| !state.profiles.iter().any(|p| p.meta().id == *id))
+}
+
+/// Whether `owner` can still supply profiles to `group`: it is listed
+/// directly, owns a listed folder, or the membership has an ordinary folder
+/// that can receive its profiles.
+fn source_reaches_group(state: &AppState, group: &ProxyGroup, owner: &str) -> bool {
+    let membership = &group.membership;
+    if membership.unique_sub_ids().contains(&owner) {
+        return true;
+    }
+    let folder_ids = membership.unique_folder_ids();
+    if folder_ids.iter().any(|folder| {
+        state
+            .groups
+            .iter()
+            .any(|g| g.id == *folder && g.sub_id.as_deref() == Some(owner))
+    }) {
+        return true;
+    }
+    !folder_ids.is_empty()
+}
+
+/// Whether an unresolved selected member may still be reclaimed by its own
+/// source: the source still exists and reaches the group, and no live profile
+/// of it already proves the saved identity dead (an unbuildable twin). Its key
+/// is then reserved against fresh allocation, so a same-identity twin from
+/// another source cannot take over the Manual selection in the meantime.
+fn selected_member_is_restorable(
+    state: &AppState,
+    group: &ProxyGroup,
+    member: &ProxyGroupMember,
+) -> bool {
+    let Some(owner) = member.source_sub_id.as_deref() else {
+        return false;
+    };
+    if !state.subscriptions.iter().any(|s| s.id == owner)
+        || !source_reaches_group(state, group, owner)
+    {
+        return false;
+    }
+    let by_id = crate::chain::index_profiles(state.profiles.iter());
+    !state.profiles.iter().any(|p| {
+        p.meta().sub_id.as_deref() == Some(owner)
+            && member.identity.matches_profile(p)
+            && member_incompatibility_indexed(p, &by_id, group.engine).is_some()
+    })
 }
 
 /// Who owns a proxy group. Subscription-owned groups are reconciled by the
@@ -931,6 +982,17 @@ fn resolve_dynamic(
             .map(|m| m.key.as_str())
             .collect()
     };
+    // A selected snapshot whose source already fetched other profiles keeps
+    // its key reserved too: the owner may still refresh the saved identity,
+    // and no twin from another source may take the key before that.
+    let reserved_selected: Option<&str> = group
+        .selected_member_key
+        .as_deref()
+        .and_then(|key| group.member_by_key(key))
+        .filter(|m| {
+            member_is_unresolved(state, m) && selected_member_is_restorable(state, group, m)
+        })
+        .map(|m| m.key.as_str());
     let by_id = crate::chain::index_profiles(state.profiles.iter());
     // The cap counts compatible candidates only: an incompatible profile must
     // not take a slot from a compatible one further down the order. It is
@@ -1033,7 +1095,10 @@ fn resolve_dynamic(
                 let base = ProfileIdentity::from_profile(profile).deterministic_key();
                 let mut key = base.clone();
                 let mut n = *next_suffix.get(&base).unwrap_or(&2);
-                while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
+                while seen_keys.contains(&key)
+                    || reserved_live.contains(key.as_str())
+                    || reserved_selected == Some(key.as_str())
+                {
                     key = format!("{base}-{n}");
                     n += 1;
                 }
@@ -1107,7 +1172,17 @@ fn append_pending_members(
     members: &mut Vec<ProxyGroupMember>,
     truncated: &mut bool,
 ) {
-    if pending_subs.is_empty() {
+    let selected = group.selected_member_key.as_deref();
+    // The selected snapshot stays listed while its source can still reclaim
+    // it, even when that source already fetched unrelated profiles: losing the
+    // record would let a same-identity twin take its key for good.
+    let preserved_selected: Option<&str> = selected
+        .and_then(|key| group.member_by_key(key))
+        .filter(|m| {
+            member_is_unresolved(state, m) && selected_member_is_restorable(state, group, m)
+        })
+        .map(|m| m.key.as_str());
+    if pending_subs.is_empty() && preserved_selected.is_none() {
         return;
     }
     let mut taken_keys: HashSet<String> = members.iter().map(|m| m.key.clone()).collect();
@@ -1123,13 +1198,14 @@ fn append_pending_members(
         .collect();
     let mut pending: Vec<ProxyGroupMember> = Vec::new();
     for member in &group.members {
+        let selected_preserved = preserved_selected == Some(member.key.as_str());
         if taken_keys.contains(&member.key)
             || member
                 .profile_id
                 .as_deref()
                 .is_some_and(|id| taken_ids.contains(id))
             || !member_is_unresolved(state, member)
-            || !member_source_pending(member, pending_subs)
+            || !(member_source_pending(member, pending_subs) || selected_preserved)
         {
             continue;
         }
@@ -1166,7 +1242,6 @@ fn append_pending_members(
         taken_keys.insert(unresolved.key.clone());
         pending.push(unresolved);
     }
-    let selected = group.selected_member_key.as_deref();
     for member in pending {
         if members.len() < MAX_PROXY_GROUP_MEMBERS {
             members.push(member);
@@ -2814,6 +2889,43 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_subscription_owner_is_not_reinferred_for_subscription_only_membership() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        let mut b = profile("b", "vless://u@b.example:443?type=tcp#B");
+        b.meta_mut().group_id = "g-main".into();
+        b.meta_mut().sub_id = Some("sB".into());
+        state.profiles = vec![b];
+        let stale = profile("stale", "vless://u@stale.example:443?type=tcp#Stale");
+        // sA was removed from the membership; only its saved member remains.
+        let group = ProxyGroup {
+            membership: dynamic(&[], &["sB"], None),
+            members: vec![stored_member("stale-key", None, &stale, Some("sA"))],
+            ..explicit_group(vec![])
+        };
+        assert!(
+            !pending_sub_ids(&state, &group).contains(&"sA"),
+            "a subscription-only membership must not infer a removed owner"
+        );
+        state.proxy_groups = vec![group];
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert!(
+            fixed.member_by_key("stale-key").is_none(),
+            "the removed source's member is not reintroduced"
+        );
+        // The same result as a membership created with only sB from the start.
+        let mut baseline = fixed.clone();
+        baseline.members.clear();
+        let expected = resolve_proxy_group_members(&state, &baseline).unwrap();
+        let keys = |members: &[ProxyGroupMember]| {
+            members.iter().map(|m| m.key.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&fixed.members), keys(&expected.members));
+    }
+
+    #[test]
     fn changing_sources_keeps_stable_member_keys_and_the_selection() {
         let mut state = default_app_state();
         state.groups.push(crate::state::Group {
@@ -2944,6 +3056,86 @@ mod tests {
             .find(|m| m.profile_id.as_deref() == Some("a-s2"))
             .unwrap();
         assert_ne!(twin_member.key, saved_key, "the twin gets a distinct key");
+    }
+
+    #[test]
+    fn a_selected_snapshot_survives_a_fetched_owner_and_is_later_reclaimed() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        // The selected member came from sA through an ordinary folder.
+        state.groups.push(crate::state::Group {
+            id: "g-plain".into(),
+            name: "Plain".into(),
+            sub_id: None,
+        });
+        let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&saved);
+        let selected_key = identity.deterministic_key();
+        // The destination already has an unrelated sA profile, so sA counts as
+        // fetched even though the selected identity is missing...
+        let mut unrelated = profile("a-other", "vless://u@other.example:443?type=tcp#Other");
+        unrelated.meta_mut().group_id = "g-plain".into();
+        unrelated.meta_mut().sub_id = Some("sA".into());
+        // ...and a compatible sB twin of the selected identity.
+        let mut twin = saved.clone();
+        twin.meta_mut().id = "b-twin".into();
+        twin.meta_mut().group_id = "g-main".into();
+        twin.meta_mut().sub_id = Some("sB".into());
+        state.profiles = vec![unrelated, twin];
+        let group = ProxyGroup {
+            membership: dynamic(&["g-plain"], &["sB"], None),
+            members: vec![stored_member(&selected_key, None, &saved, Some("sA"))],
+            selected_member_key: Some(selected_key.clone()),
+            ..explicit_group(vec![])
+        };
+        state.proxy_groups = vec![group.clone()];
+
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert_eq!(
+            fixed.selected_member_key.as_deref(),
+            Some(selected_key.as_str())
+        );
+        assert_eq!(
+            fixed.member_by_key(&selected_key).unwrap().profile_id,
+            None,
+            "the selected snapshot survives its fetched owner"
+        );
+        let twin_member = fixed
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("b-twin"))
+            .unwrap();
+        assert_ne!(
+            twin_member.key, selected_key,
+            "the foreign twin never takes the selected key"
+        );
+
+        // A later refresh of sA offers the saved identity: the selection is
+        // reclaimed by its own source, not redirected to the twin.
+        let mut own = saved.clone();
+        own.meta_mut().id = "a-own".into();
+        own.meta_mut().group_id = "g-plain".into();
+        own.meta_mut().sub_id = Some("sA".into());
+        state.profiles.push(own);
+        fixup_proxy_groups(&mut state);
+        let refreshed = &state.proxy_groups[0];
+        assert_eq!(
+            refreshed.selected_member_key.as_deref(),
+            Some(selected_key.as_str())
+        );
+        assert_eq!(
+            refreshed.selected_member().unwrap().profile_id.as_deref(),
+            Some("a-own")
+        );
+        // Reclaimed: the saved member is no longer an unresolved snapshot.
+        assert!(
+            refreshed
+                .members
+                .iter()
+                .all(|m| m.key != selected_key || m.profile_id.as_deref() == Some("a-own"))
+        );
     }
 
     #[test]
