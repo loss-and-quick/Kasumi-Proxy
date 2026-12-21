@@ -37,6 +37,14 @@ Every read distinguishes them, and no reader collapses one into the other:
 future stamp to the current one, so a document written by a newer build would otherwise
 be rewritten into a shape this build only half understands.
 
+## Upgrading and rolling back
+
+`app-state.json` is stamped with the schema version of the build that saved it. After the
+first successful save by a newer build, an older build cannot read that state (it reports
+`SchemaTooNew` instead of guessing), so rolling the binary back needs a state copy the old
+build can read, taken **before** upgrading. Restoring that copy brings back the old
+configuration and loses everything the newer build changed after it was taken.
+
 Errors are typed (`kasumi_core::state::StateReadError`) and carry a code
 (`Unreadable`, `NotJson`, `WrongShape`, `SchemaMalformed`, `SchemaTooNew`,
 `MissingCompanion`). Callers match the code; nothing classifies an error by substring.
