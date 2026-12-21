@@ -142,26 +142,32 @@ export function ProfileTestMetrics({
           {/* A restored failure from before the check kind was recorded has
               no attribution, so the value itself stays inert. The Real Ping
               log is retained independently of that value, so offer it as a
-              separately labeled lookup instead of guessing the origin. */}
-          {!isPinging && onShowTestLog && !pingLogKind && test?.ping != null && test.ping < 0 && (
-            <button
-              type="button"
-              className="btn-reset"
-              onClick={() => onShowTestLog("realPing")}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 3,
-                fontSize: 11,
-                color: "var(--on-surface-variant)",
-                textDecoration: "underline",
-                textUnderlineOffset: 2,
-              }}
-            >
-              <Icon name="subject" style={{ fontSize: 12 }} />
-              {t("testlog.realPingLookup")}
-            </button>
-          )}
+              separately labeled lookup instead of guessing the origin. A
+              fresh failure is not offered: its own run is the latest log. */}
+          {!isPinging &&
+            onShowTestLog &&
+            !pingLogKind &&
+            test?.pingRestored &&
+            test.ping != null &&
+            test.ping < 0 && (
+              <button
+                type="button"
+                className="btn-reset"
+                onClick={() => onShowTestLog("realPing")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: 11,
+                  color: "var(--on-surface-variant)",
+                  textDecoration: "underline",
+                  textUnderlineOffset: 2,
+                }}
+              >
+                <Icon name="description" style={{ fontSize: 12 }} />
+                {t("testlog.realPingLookup")}
+              </button>
+            )}
         </div>
       )}
       {hasSpeed && (

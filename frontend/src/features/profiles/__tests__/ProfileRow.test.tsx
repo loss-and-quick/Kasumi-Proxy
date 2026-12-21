@@ -210,9 +210,24 @@ describe("ProfileRow", () => {
         speedRestored: false,
       },
     });
-    // A legacy result without attribution must not guess a log, but the
-    // independently retained Real Ping log stays reachable through its own
-    // labeled lookup.
+    // A fresh failure without attribution must not guess a log, and it has
+    // its own run's log anyway: no separate Real Ping lookup.
+    const freshHtml = renderRow(profile);
+    expect(freshHtml).not.toContain("Show latest error log");
+    expect(freshHtml).not.toContain("Real Ping log");
+
+    // A restored legacy failure has no run of its own; the independently
+    // retained Real Ping log stays reachable through its own labeled lookup.
+    seed({
+      p1: {
+        ping: -1,
+        speed: null,
+        pingMeasuredAt: Date.now(),
+        speedMeasuredAt: null,
+        pingRestored: true,
+        speedRestored: false,
+      },
+    });
     const legacyHtml = renderRow(profile);
     expect(legacyHtml).not.toContain("Show latest error log");
     expect(legacyHtml).toContain("Real Ping log");

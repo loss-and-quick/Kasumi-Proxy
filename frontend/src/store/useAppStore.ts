@@ -888,9 +888,25 @@ export const useAppStore = create<Store>((set, get) => {
   ): Promise<void> => {
     if (!ROUTING_KINDS.has(intent.kind) || !isServiceUp(get().service.state)) return;
     await routeAssignmentsPromise;
+    // The service can stop while assignments resolve; a notice about a path
+    // that no longer runs would be false.
+    if (!isServiceUp(get().service.state)) return;
     if (!routingEditTouchesRunningPath(intent, prevRouteId, prevActiveRoute, assignmentsSettled)) {
       get().notify(translateCurrent("store.routingEditNoRestart"));
     }
+  };
+  // The notice is a follow-up to the write, not part of it: route-assignment
+  // resolution can stall on a live transport, and awaiting it would hold the
+  // caller's admission (and any list-edit lock) indefinitely.
+  const announceRoutingIfUntouched = (
+    intent: MutationIntent,
+    prevRouteId: string | undefined,
+    prevActiveRoute: Route | undefined,
+    assignmentsSettled: boolean,
+  ): void => {
+    void notifyRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled).catch(
+      (e: unknown) => logWarn("routing notice failed", {}, errorStack(e)),
+    );
   };
   // A failed write may still have committed — only its reply may have been
   // lost — so the in-memory slice is not evidence of backend state. Re-read
@@ -944,12 +960,7 @@ export const useAppStore = create<Store>((set, get) => {
           // caller's admission (and any list-edit lock) ends with the
           // acknowledged snapshot; a late notice still evaluates the newest
           // assignments when they finally land.
-          void notifyRoutingIfUntouched(
-            intent,
-            prevRouteId,
-            prevActiveRoute,
-            assignmentsSettled,
-          ).catch((e: unknown) => logWarn("routing notice failed", {}, errorStack(e)));
+          announceRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
         }
         return currentAppState();
       })
@@ -2223,7 +2234,7 @@ export const useAppStore = create<Store>((set, get) => {
           }
         }
       }
-      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
+      announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
     updateRoutingRule(blockId, id, rulePatch) {
       const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
@@ -2256,7 +2267,7 @@ export const useAppStore = create<Store>((set, get) => {
         finalIntent = { kind: "upsertRoute", route: { ...route, blocks: refs } };
         await mutate(finalIntent, { notifyRouting: false });
       }
-      await notifyRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
+      announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
       return id;
     },
     renameRuleBlock(id, name) {

@@ -3160,6 +3160,49 @@ describe("useAppStore", () => {
     );
   });
 
+  it("keeps the untouched-route notice quiet when the service stops while assignments resolve", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const rDefault = newRoute(DEFAULT_ROUTE_ID, "Default");
+    const rWork = newRoute("r-work", "Work");
+    bridge.readState.mockResolvedValue(
+      snap(makeState({ profiles: [p1], routes: [rDefault, rWork], activeId: "p1" })),
+    );
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    let releaseRoutes!: (v: Record<string, { routeId: string; reason: "default" }>) => void;
+    let refreshStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+    bridge.resolveRoutes.mockImplementationOnce(() => {
+      refreshStarted();
+      return new Promise((resolve) => {
+        releaseRoutes = resolve;
+      });
+    });
+    useAppStore.setState({ toasts: [] });
+
+    // The edit's snapshot starts a refresh; the service stops while it is in flight.
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work 2" });
+    await started;
+    useAppStore.setState((s) => ({ service: { ...s.service, state: "stopped" } }));
+
+    releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
   it("saveSubscription stops or switches when the running service profile is removed even if activeId stayed unchanged", async () => {
     const config = (id: string): Profile => {
       const p = emptyProfile("custom", "gs");
@@ -3276,19 +3319,23 @@ describe("useAppStore", () => {
       domain: ["ads.example"],
     });
 
-    // Even while the refresh the first mutation reply started is still pending, both
-    // upsertRoutingRule and reorderRoutingRules must be dispatched without blocking on
-    // routeAssignmentsPromise.
-    await vi.waitFor(() =>
-      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
-        "upsertRoutingRule",
-        "reorderRoutingRules",
-      ]),
-    );
+    // The write admits without waiting for the notice: addRoutingRule resolves
+    // even while the refresh stays pending, so a list-edit lock cannot be held
+    // by route resolution.
+    await addPromise;
+    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+      "upsertRoutingRule",
+      "reorderRoutingRules",
+    ]);
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
 
     releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
-    await addPromise;
-    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
   });
 
   it("moveProfiles detaches subId unless moving into the subscription's effective group", async () => {
