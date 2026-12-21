@@ -197,6 +197,22 @@ export function membersForSave(
   return currentResolved ? [...currentResolved] : [...draftMembers];
 }
 
+/** The draft patch for picking a member row: the key and its member snapshot
+ *  travel together. A row that exists only in the dynamic resolution is
+ *  otherwise stored as a key with no draft member, and the next resolution
+ *  reserves that key without a claimant. */
+export function selectDraftMember(
+  draftMembers: readonly ProxyGroupMember[],
+  member: ProxyGroupMember,
+): Pick<ProxyGroup, "members" | "selectedMemberKey"> {
+  return {
+    members: draftMembers.some((m) => m.key === member.key)
+      ? [...draftMembers]
+      : [...draftMembers, member],
+    selectedMemberKey: member.key,
+  };
+}
+
 /** A membership's sources in one shape, whatever dynamic variant stored
  *  them. */
 export interface MembershipSources {

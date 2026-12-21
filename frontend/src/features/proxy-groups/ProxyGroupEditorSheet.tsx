@@ -27,6 +27,7 @@ import {
   membersForSave,
   membershipSources,
   memberUnavailableReasons,
+  selectDraftMember,
   unavailableReasonText,
 } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
@@ -533,7 +534,7 @@ export function ProxyGroupEditorSheet({
             onSelectDraft={
               providerOwned || draft.mode !== "manual"
                 ? undefined
-                : () => set({ selectedMemberKey: member.key })
+                : () => set(selectDraftMember(draft.members, member))
             }
             onRemove={
               providerOwned || membershipKind !== "explicit"

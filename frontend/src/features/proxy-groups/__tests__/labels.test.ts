@@ -16,6 +16,7 @@ import {
   proxyGroupIdFromTag,
   proxyGroupReferences,
   runtimeMismatch,
+  selectDraftMember,
   unavailableReasonText,
 } from "../labels";
 
@@ -307,6 +308,22 @@ describe("membersForSave", () => {
     expect(membersForSave(resolved, stored)).toEqual(resolved);
     expect(membersForSave([], stored)).toEqual([]);
     expect(membersForSave(null, stored)).toEqual(stored);
+  });
+});
+
+describe("selectDraftMember", () => {
+  it("adds a preview-only member together with its key", () => {
+    const preview = member("k-preview", "p-preview");
+    const patch = selectDraftMember([], preview);
+    expect(patch.selectedMemberKey).toBe("k-preview");
+    expect(patch.members).toEqual([preview]);
+  });
+
+  it("keeps an existing member once and still selects it", () => {
+    const existing = member("k-a", "p-a");
+    const patch = selectDraftMember([existing], member("k-a", "p-a"));
+    expect(patch.selectedMemberKey).toBe("k-a");
+    expect(patch.members).toHaveLength(1);
   });
 });
 
