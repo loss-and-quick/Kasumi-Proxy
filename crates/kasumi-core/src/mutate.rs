@@ -1305,6 +1305,15 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             id.clone_from(kept);
         }
     };
+    // Two incoming sources can merge into the same kept one, so a remapped
+    // list drops the repeats while keeping first-occurrence order.
+    let follow_all = |map: &std::collections::HashMap<String, String>, ids: &mut Vec<String>| {
+        let mut seen = std::collections::HashSet::new();
+        ids.retain_mut(|id| {
+            follow(map, id);
+            seen.insert(id.clone())
+        });
+    };
 
     for g in &mut incoming.groups {
         g.sub_id.iter_mut().for_each(|s| follow(&subs, s));
@@ -1345,18 +1354,18 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
         match &mut group.membership {
             crate::proxy_group::ProxyGroupMembership::Explicit => {}
             crate::proxy_group::ProxyGroupMembership::Folder { folder_ids, .. } => {
-                folder_ids.iter_mut().for_each(|id| follow(&groups, id));
+                follow_all(&groups, folder_ids);
             }
             crate::proxy_group::ProxyGroupMembership::Subscription { sub_ids, .. } => {
-                sub_ids.iter_mut().for_each(|id| follow(&subs, id));
+                follow_all(&subs, sub_ids);
             }
             crate::proxy_group::ProxyGroupMembership::Dynamic {
                 folder_ids,
                 sub_ids,
                 ..
             } => {
-                folder_ids.iter_mut().for_each(|id| follow(&groups, id));
-                sub_ids.iter_mut().for_each(|id| follow(&subs, id));
+                follow_all(&groups, folder_ids);
+                follow_all(&subs, sub_ids);
             }
         }
         for member in &mut group.members {
@@ -3890,6 +3899,90 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("exceeds the limit"), "{err}");
+    }
+
+    #[test]
+    fn merge_backup_deduplicates_remapped_proxy_group_sources() {
+        use crate::proxy_group::{
+            ProxyGroup, ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin,
+        };
+        let group = |id: &str, membership: ProxyGroupMembership| ProxyGroup {
+            id: id.into(),
+            name: id.into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership,
+            members: vec![],
+            selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        let sub = |id: &str| Subscription {
+            id: id.into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut s = base();
+        s.subscriptions.push(sub("s-kept"));
+        let mut incoming = default_app_state();
+        // Two incoming folders share the kept folder's name, and two incoming
+        // subscriptions share the kept subscription's URL: both remap onto one.
+        incoming.groups = vec![
+            Group {
+                id: "g-a".into(),
+                name: "Main".into(),
+                sub_id: None,
+            },
+            Group {
+                id: "g-b".into(),
+                name: "Main".into(),
+                sub_id: None,
+            },
+        ];
+        incoming.subscriptions = vec![sub("s-a"), sub("s-b")];
+        incoming.proxy_groups = vec![
+            group(
+                "pg-folder",
+                ProxyGroupMembership::Folder {
+                    folder_ids: vec!["g-a".into(), "g-b".into()],
+                    filter: None,
+                },
+            ),
+            group(
+                "pg-sub",
+                ProxyGroupMembership::Subscription {
+                    sub_ids: vec!["s-a".into(), "s-b".into()],
+                    filter: None,
+                },
+            ),
+            group(
+                "pg-dyn",
+                ProxyGroupMembership::Dynamic {
+                    folder_ids: vec!["g-a".into(), "g-b".into()],
+                    sub_ids: vec!["s-a".into(), "s-b".into()],
+                    filter: None,
+                },
+            ),
+        ];
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let find = |id: &str| next.proxy_groups.iter().find(|g| g.id == id).unwrap();
+        let kept = vec!["g-main".to_string()];
+        let kept_sub = vec!["s-kept".to_string()];
+        assert_eq!(find("pg-folder").membership.folder_ids().to_vec(), kept);
+        assert_eq!(find("pg-sub").membership.sub_ids().to_vec(), kept_sub);
+        assert_eq!(find("pg-dyn").membership.folder_ids().to_vec(), kept);
+        assert_eq!(find("pg-dyn").membership.sub_ids().to_vec(), kept_sub);
     }
 
     #[test]
