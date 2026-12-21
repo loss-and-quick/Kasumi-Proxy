@@ -4137,6 +4137,88 @@ mod tests {
     }
 
     #[test]
+    fn merge_backup_prefers_the_selected_unresolved_snapshot_after_fetch() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let identity = ProfileIdentity::from_profile(&p("trojan://pw@a.com:443#A"));
+        let member = |key: &str| ProxyGroupMember {
+            key: key.into(),
+            profile_id: None,
+            identity: identity.clone(),
+            source_tag: None,
+            source_sub_id: Some("s-old".into()),
+            withdrawn: false,
+        };
+        let sub = |id: &str| Subscription {
+            id: id.into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut s = base();
+        s.subscriptions.push(sub("s-kept"));
+        let mut incoming = default_app_state();
+        incoming.subscriptions.push(sub("s-old"));
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup".into(),
+            name: "Backup".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Subscription {
+                sub_ids: vec!["s-old".into()],
+                filter: None,
+            },
+            // Two unresolved snapshots of the same identity, the second one
+            // selected: the merge cannot tell them apart by profile id.
+            members: vec![member("k-first"), member("k-selected")],
+            selected_member_key: Some("k-selected".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+        let mut next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.members.len(), 2, "both unresolved snapshots survive");
+        assert_eq!(group.selected_member_key.as_deref(), Some("k-selected"));
+
+        // First fetch of the merged subscription resolves the shared identity.
+        let mut fetched = p("trojan://pw@a.com:443#A");
+        fetched.meta_mut().id = "a-new".into();
+        fetched.meta_mut().group_id = "g-main".into();
+        fetched.meta_mut().sub_id = Some("s-kept".into());
+        next.profiles.push(fetched);
+        crate::state::apply_write_fixups(&mut next);
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.selected_member_key.as_deref(), Some("k-selected"));
+        assert_eq!(
+            group
+                .selected_member()
+                .and_then(|m| m.profile_id.as_deref()),
+            Some("a-new"),
+            "the selected snapshot wins the first fetch, not the first stored"
+        );
+    }
+
+    #[test]
     fn merge_backup_remaps_legacy_group_targets_without_typed_field() {
         use crate::proxy_group::{ProxyGroupMode, RouteTarget};
         // Current group pg-cur; the backup's pg-old matches it by name+engine.

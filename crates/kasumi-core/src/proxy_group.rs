@@ -869,7 +869,7 @@ fn resolve_dynamic(
             .cmp(&ProfileIdentity::from_profile(b))
             .then_with(|| a.meta().id.cmp(&b.meta().id))
     });
-    let mut truncated = candidates.len() > MAX_PROXY_GROUP_MEMBERS;
+    let mut truncated = false;
     // Keys belonging to profile ids that still exist anywhere in the state
     // stay reserved for them, even when the current source no longer lists
     // that profile: identity twins share a snapshot, and the fallback must
@@ -905,6 +905,22 @@ fn resolve_dynamic(
             .collect()
     };
     let by_id = crate::chain::index_profiles(state.profiles.iter());
+    // The cap counts compatible candidates only: an incompatible profile must
+    // not take a slot from a compatible one further down the order. It is
+    // still reported as excluded.
+    let mut excluded = Vec::new();
+    let mut compatible: Vec<&Profile> = Vec::with_capacity(candidates.len());
+    for profile in candidates {
+        match member_incompatibility_indexed(profile, &by_id, group.engine) {
+            Some(reason) => excluded.push(ExcludedProxyGroupMember {
+                profile_id: profile.meta().id.clone(),
+                reason: reason.describe(),
+                structured: Some(reason),
+            }),
+            None => compatible.push(profile),
+        }
+    }
+    truncated |= compatible.len() > MAX_PROXY_GROUP_MEMBERS;
     // Keep the Manual selection inside the cap: when its live candidate sorts
     // past the limit, it replaces the lowest-priority (last) candidate
     // instead of being truncated away. Deterministic: the sorted tail is the
@@ -915,12 +931,12 @@ fn resolve_dynamic(
         .and_then(|key| group.member_by_key(key));
     let selected_pos = selected_member.and_then(|selected| {
         // A live stored profile id is authoritative, even after a move.
-        candidates
+        compatible
             .iter()
             .position(|p| selected.profile_id.as_deref() == Some(p.meta().id.as_str()))
             .or_else(|| {
                 let owner = selected.source_sub_id.as_deref();
-                candidates.iter().position(|p| {
+                compatible.iter().position(|p| {
                     selected.identity.matches_profile(p)
                         // An ownership-bound selection only identifies the
                         // twin from its own subscription; provider-tagged and
@@ -931,39 +947,22 @@ fn resolve_dynamic(
                 })
             })
     });
-    let ordered: Vec<&Profile> = match selected_pos {
-        Some(pos)
-            if pos >= MAX_PROXY_GROUP_MEMBERS
-                && member_incompatibility_indexed(candidates[pos], &by_id, group.engine)
-                    .is_none() =>
-        {
-            let mut kept: Vec<&Profile> = candidates
+    let runnable: Vec<&Profile> = match selected_pos {
+        Some(pos) if pos >= MAX_PROXY_GROUP_MEMBERS => {
+            let mut kept: Vec<&Profile> = compatible
                 .iter()
                 .take(MAX_PROXY_GROUP_MEMBERS - 1)
                 .copied()
                 .collect();
-            kept.push(candidates[pos]);
+            kept.push(compatible[pos]);
             kept
         }
-        _ => candidates
+        _ => compatible
             .iter()
             .take(MAX_PROXY_GROUP_MEMBERS)
             .copied()
             .collect(),
     };
-    let mut excluded = Vec::new();
-    let mut runnable: Vec<&Profile> = Vec::with_capacity(ordered.len());
-    for profile in ordered {
-        if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine) {
-            excluded.push(ExcludedProxyGroupMember {
-                profile_id: profile.meta().id.clone(),
-                reason: reason.describe(),
-                structured: Some(reason),
-            });
-            continue;
-        }
-        runnable.push(profile);
-    }
     // Keys held by live profiles stay reserved for them for the whole
     // allocation: a twin added by a source change must never take one and
     // redirect the existing profile's Manual selection. The set shrinks as its
@@ -988,35 +987,42 @@ fn resolve_dynamic(
             .filter(|k| !seen_keys.contains(**k))
             .map(|k| (*k).to_string())
             .or_else(|| {
+                let eligible = |m: &&ProxyGroupMember| {
+                    if m.identity != identity
+                        || seen_keys.contains(&m.key)
+                        || reserved_unresolved.contains(m.key.as_str())
+                        || reserved_live.contains(m.key.as_str())
+                        || m.profile_id
+                            .as_ref()
+                            .is_some_and(|id| reserved_keys.contains_key(id.as_str()))
+                    {
+                        return false;
+                    }
+                    // Provider members keep their tag-based identity
+                    // semantics.
+                    if m.source_tag.is_some() {
+                        return true;
+                    }
+                    match m.source_sub_id.as_deref() {
+                        // An ownership-bound member only rebinds to a
+                        // profile of its own source: an identity twin from
+                        // another subscription must not steal the key
+                        // (and the Manual selection).
+                        Some(owner) => profile.meta().sub_id.as_deref() == Some(owner),
+                        // Legacy/unowned records keep the old fallback.
+                        None => true,
+                    }
+                };
+                // Several unresolved snapshots can share one identity; the
+                // selected one must win the first fetch, not the first in
+                // storage order.
+                let selected = group.selected_member_key.as_deref();
                 group
                     .members
                     .iter()
-                    .find(|m| {
-                        if m.identity != identity
-                            || seen_keys.contains(&m.key)
-                            || reserved_unresolved.contains(m.key.as_str())
-                            || reserved_live.contains(m.key.as_str())
-                            || m.profile_id
-                                .as_ref()
-                                .is_some_and(|id| reserved_keys.contains_key(id.as_str()))
-                        {
-                            return false;
-                        }
-                        // Provider members keep their tag-based identity
-                        // semantics.
-                        if m.source_tag.is_some() {
-                            return true;
-                        }
-                        match m.source_sub_id.as_deref() {
-                            // An ownership-bound member only rebinds to a
-                            // profile of its own source: an identity twin from
-                            // another subscription must not steal the key
-                            // (and the Manual selection).
-                            Some(owner) => profile.meta().sub_id.as_deref() == Some(owner),
-                            // Legacy/unowned records keep the old fallback.
-                            None => true,
-                        }
-                    })
+                    .filter(|m| eligible(m))
+                    .find(|m| selected == Some(m.key.as_str()))
+                    .or_else(|| group.members.iter().find(|m| eligible(m)))
                     .map(|m| m.key.clone())
             });
         match stored_key {
@@ -2587,6 +2593,49 @@ mod tests {
             outcome.members.len(),
             "member keys are distinct"
         );
+    }
+
+    #[test]
+    fn the_member_cap_counts_only_compatible_candidates() {
+        let mut state = default_app_state();
+        let mut profiles: Vec<Profile> = (0..MAX_PROXY_GROUP_MEMBERS)
+            .map(|i| {
+                let mut p = profile(
+                    &format!("c{i:02}"),
+                    &format!("vless://u@b{i:02}.example:443?type=tcp#Node {i:02}"),
+                );
+                p.meta_mut().group_id = "g-main".into();
+                p
+            })
+            .collect();
+        // Sorts first by address and cannot build on Xray: a missing chain hop.
+        let mut broken = profile("broken", "vless://u@a000.example:443?type=tcp#Broken");
+        broken.meta_mut().group_id = "g-main".into();
+        broken.meta_mut().via = Some("missing-hop".into());
+        profiles.push(broken);
+        state.profiles = profiles;
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &[], None),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert!(
+            outcome.excluded.iter().any(|e| e.profile_id == "broken"),
+            "the incompatible candidate is still reported"
+        );
+        assert_eq!(
+            outcome.members.len(),
+            MAX_PROXY_GROUP_MEMBERS,
+            "the cap is filled with compatible candidates"
+        );
+        assert!(
+            outcome
+                .members
+                .iter()
+                .any(|m| m.profile_id.as_deref() == Some("c63")),
+            "a compatible candidate past the raw cap is included"
+        );
+        assert!(!outcome.truncated);
     }
 
     #[test]
