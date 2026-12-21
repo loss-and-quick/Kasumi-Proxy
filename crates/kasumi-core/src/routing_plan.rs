@@ -999,12 +999,19 @@ fn compile_group(
     }
     let mut members: Vec<CompiledGroupMember> = Vec::with_capacity(outcome.members.len());
     let mut seen_keys: HashSet<&str> = HashSet::new();
+    let pending_subs = crate::proxy_group::pending_sub_ids(state, &group.membership);
     for member in &outcome.members {
         // Withdrawn historical rows stay in saved state for display and
         // re-offer matching, but never enter a build: a selected survivor
         // must not fail the whole group over a member the provider withdrew.
         // Currently-offered members that fail to resolve still error below.
         if member.withdrawn {
+            continue;
+        }
+        // A snapshot preserved for a not-yet-fetched source is not runnable
+        // here: it must not block the group while its selected profile may
+        // already have recovered elsewhere.
+        if crate::proxy_group::member_is_pending_snapshot(state, &pending_subs, member) {
             continue;
         }
         if !seen_keys.insert(member.key.as_str()) {
@@ -1037,6 +1044,11 @@ fn compile_group(
             key: member.key.clone(),
             tag: profile_id.clone(),
             profile_id,
+        });
+    }
+    if members.is_empty() {
+        return Err(GroupBuildError::EmptyGroup {
+            id: group.id.clone(),
         });
     }
     let (initial_member_key, probe_url, probe_interval) = match group.mode {
@@ -1252,6 +1264,78 @@ mod tests {
         assert_eq!(root.initial_member().unwrap().profile_id, "b");
         assert_eq!(plan.destinations[0].outbound(), "group:pg1");
         assert_eq!(plan.root.outbound(), "group:pg1");
+    }
+
+    #[test]
+    fn pending_members_do_not_block_a_recovered_group_but_never_replace_its_selection() {
+        let mut state = default_app_state();
+        state.subscriptions.push(crate::state::Subscription {
+            id: "s1".into(),
+            remarks: "S".into(),
+            url: "https://s1.example/sub".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut live = profile("live", "vless://u@live.example:443?type=tcp#Live");
+        live.meta_mut().group_id = "g-main".into();
+        let gone = profile("gone", "vless://u@gone.example:443?type=tcp#Gone");
+        state.profiles = vec![live];
+        let mut g = group("pg1", CoreEngine::Xray, ProxyGroupMode::Manual, vec![]);
+        g.membership = ProxyGroupMembership::Dynamic {
+            folder_ids: vec!["g-main".into()],
+            sub_ids: vec!["s1".into()],
+            filter: None,
+        };
+        // A snapshot preserved for the not-yet-fetched subscription.
+        g.members = vec![ProxyGroupMember {
+            key: "pending".into(),
+            profile_id: None,
+            identity: ProfileIdentity::from_profile(&gone),
+            source_tag: None,
+            source_sub_id: Some("s1".into()),
+            withdrawn: false,
+        }];
+        let outcome = resolve_proxy_group_members(&state, &g).unwrap();
+        assert!(outcome.members.iter().any(|m| m.key == "pending"));
+        let live_key = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.is_some())
+            .unwrap()
+            .key
+            .clone();
+        g.members = outcome.members;
+        g.selected_member_key = Some(live_key.clone());
+        state.proxy_groups = vec![g];
+        let rules = vec![rule("r1", RouteTarget::proxy_group("pg1"))];
+        let plan = compile_routing_plan(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &rules,
+        )
+        .unwrap();
+        let root = plan.groups.root().unwrap();
+        assert_eq!(root.initial_member_key.as_deref(), Some(live_key.as_str()));
+        assert_eq!(
+            root.members.len(),
+            1,
+            "the preserved snapshot is not a runnable member"
+        );
+
+        // A selection naming the preserved snapshot is not substituted.
+        state.proxy_groups[0].selected_member_key = Some("pending".into());
+        let err = compile_routing_plan(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &rules,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::MissingInitialSelection { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]

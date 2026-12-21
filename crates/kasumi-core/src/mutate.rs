@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::{CustomOrigin, Profile};
 use crate::proxy_group::{
-    ActiveTarget, ProxyGroup, ProxyGroupMode, RouteTarget, validate_active_target,
-    validate_proxy_group, validate_route_target,
+    ActiveTarget, ProxyGroup, ProxyGroupMembership, ProxyGroupMode, RouteTarget,
+    validate_active_target, validate_proxy_group, validate_route_target,
 };
 use crate::route::{
     DEFAULT_ROUTE_ID, Route, RouteBlockRef, RoutePackage, RuleBlock, fold_legacy_rules_avoiding,
@@ -843,6 +843,17 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             }
             state.groups.retain(|g| g.id != *id);
             state.profiles.retain(|p| p.meta().group_id != *id);
+            // A proxy group names folders by id: a removed folder must not keep
+            // disabling a group that still has other valid sources.
+            for group in &mut state.proxy_groups {
+                match &mut group.membership {
+                    ProxyGroupMembership::Folder { folder_ids, .. }
+                    | ProxyGroupMembership::Dynamic { folder_ids, .. } => {
+                        folder_ids.retain(|g| g != id);
+                    }
+                    _ => {}
+                }
+            }
             // A subscription left pointing at the removed group would stamp its
             // next fetch with a group nobody lists, and its profiles would vanish.
             for sub in &mut state.subscriptions {
@@ -1061,6 +1072,17 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 .and_then(|s| s.group_id.clone());
             state.profiles = remove_profiles_by_sub_id(&state.profiles, id, group.as_deref());
             state.subscriptions.retain(|s| s.id != *id);
+            // Proxy groups name subscriptions by id: a removed subscription
+            // must not keep disabling a group that still has other sources.
+            for pg in &mut state.proxy_groups {
+                match &mut pg.membership {
+                    ProxyGroupMembership::Subscription { sub_ids, .. }
+                    | ProxyGroupMembership::Dynamic { sub_ids, .. } => {
+                        sub_ids.retain(|s| s != id);
+                    }
+                    _ => {}
+                }
+            }
             remove_provider_routing(state, id);
             if *delete_group && let Some(g) = group.filter(|g| owned_group_is_empty(state, id, g)) {
                 state.groups.retain(|x| x.id != g);
@@ -1381,6 +1403,38 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                 .iter_mut()
                 .for_each(|s| follow(&subs, s));
         }
+        // Two incoming snapshots can merge onto the same kept profile. Keep
+        // the one the group selects, so the Manual selection still names a
+        // stored member once the source is fetched; otherwise keep the first.
+        let selected = group.selected_member_key.as_deref();
+        let mut kept: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut drop = vec![false; group.members.len()];
+        for (i, member) in group.members.iter().enumerate() {
+            let Some(profile_id) = member.profile_id.clone() else {
+                continue;
+            };
+            match kept.get(&profile_id).copied() {
+                None => {
+                    kept.insert(profile_id, i);
+                }
+                Some(j) => {
+                    let kept_selected = selected == Some(group.members[j].key.as_str());
+                    let new_selected = selected == Some(member.key.as_str());
+                    if new_selected && !kept_selected {
+                        drop[j] = true;
+                        kept.insert(profile_id, i);
+                    } else {
+                        drop[i] = true;
+                    }
+                }
+            }
+        }
+        let mut index = 0;
+        group.members.retain(|_| {
+            let keep = !drop[index];
+            index += 1;
+            keep
+        });
         if group.mode == ProxyGroupMode::AutoLatency {
             group.selected_member_key = None;
         }
@@ -3151,6 +3205,44 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_source_drops_it_from_proxy_group_membership() {
+        use crate::proxy_group::{ProxyGroupMembership, ProxyGroupMode, ProxyGroupOrigin};
+
+        let mut s = base();
+        s.subscriptions = vec![mksub("s1", Some("g-main"))];
+        s.proxy_groups = vec![ProxyGroup {
+            id: "pg1".into(),
+            name: "G".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g2".into()],
+                sub_ids: vec!["s1".into()],
+                filter: None,
+            },
+            members: vec![],
+            selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        apply_mutation(
+            &mut s,
+            &MutationIntent::RemoveSub {
+                id: "s1".into(),
+                delete_group: false,
+            },
+        );
+        assert!(
+            s.proxy_groups[0].membership.sub_ids().is_empty(),
+            "the removed subscription is no longer a source"
+        );
+        assert_eq!(s.proxy_groups[0].membership.unique_folder_ids(), ["g2"]);
+        apply_mutation(&mut s, &MutationIntent::RemoveGroup { id: "g2".into() });
+        assert!(s.proxy_groups[0].membership.folder_ids().is_empty());
+    }
+
+    #[test]
     fn remove_sub_takes_its_own_empty_group() {
         let mut s = base();
         owned_group(&mut s, "gs", "S", "s1");
@@ -3983,6 +4075,65 @@ mod tests {
         assert_eq!(find("pg-sub").membership.sub_ids().to_vec(), kept_sub);
         assert_eq!(find("pg-dyn").membership.folder_ids().to_vec(), kept);
         assert_eq!(find("pg-dyn").membership.sub_ids().to_vec(), kept_sub);
+    }
+
+    #[test]
+    fn merge_backup_keeps_the_selected_snapshot_when_members_share_a_profile() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let member = |key: &str, pid: &str| ProxyGroupMember {
+            key: key.into(),
+            profile_id: Some(pid.into()),
+            identity: ProfileIdentity {
+                protocol: crate::profile::Protocol::Trojan,
+                address: "a.com".into(),
+                port: Some(443),
+                remarks: "A".into(),
+            },
+            source_tag: None,
+            source_sub_id: None,
+            withdrawn: false,
+        };
+        let mut s = base();
+        s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p-kept", "g-main")];
+        let mut incoming = default_app_state();
+        // Both incoming profiles merge into the kept one by identity.
+        incoming.profiles = vec![
+            with_id("trojan://pw@a.com:443#A", "p-a", "g-main"),
+            with_id("trojan://pw@a.com:443#A", "p-b", "g-main"),
+        ];
+        incoming.proxy_groups = vec![ProxyGroup {
+            id: "pg-backup".into(),
+            name: "Backup".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![member("k-a", "p-a"), member("k-b", "p-b")],
+            selected_member_key: Some("k-b".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        }];
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.members.len(), 1, "one snapshot per kept profile");
+        assert_eq!(group.members[0].key, "k-b", "the selected snapshot wins");
+        assert_eq!(group.members[0].profile_id.as_deref(), Some("p-kept"));
+        assert_eq!(group.selected_member_key.as_deref(), Some("k-b"));
     }
 
     #[test]

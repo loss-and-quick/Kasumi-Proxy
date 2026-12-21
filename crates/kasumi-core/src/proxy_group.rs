@@ -299,7 +299,10 @@ fn unique_source_ids(ids: &[String]) -> Vec<&str> {
 /// cannot be resolved, so they are preserved instead of dropped. A source
 /// that fetched but happens to offer nothing is indistinguishable from an
 /// unfetched one; keeping its old snapshots is the safe direction.
-fn pending_sub_ids<'a>(state: &'a AppState, membership: &'a ProxyGroupMembership) -> Vec<&'a str> {
+pub(crate) fn pending_sub_ids<'a>(
+    state: &'a AppState,
+    membership: &'a ProxyGroupMembership,
+) -> Vec<&'a str> {
     membership
         .unique_sub_ids()
         .into_iter()
@@ -319,6 +322,16 @@ fn member_source_pending(member: &ProxyGroupMember, pending: &[&str]) -> bool {
         .source_sub_id
         .as_deref()
         .is_none_or(|source| pending.contains(&source))
+}
+
+/// Whether a stored member is a snapshot preserved for a source that has not
+/// fetched yet, rather than a runnable member or a removed one.
+pub(crate) fn member_is_pending_snapshot(
+    state: &AppState,
+    pending: &[&str],
+    member: &ProxyGroupMember,
+) -> bool {
+    member_is_unresolved(state, member) && member_source_pending(member, pending)
 }
 
 /// Whether a stored member currently points at no profile in state.
@@ -938,17 +951,8 @@ fn resolve_dynamic(
             .copied()
             .collect(),
     };
-    let mut members = Vec::new();
     let mut excluded = Vec::new();
-    // Keys held by live profiles stay reserved for them for the whole
-    // allocation: a twin added by a source change must never take one and
-    // redirect the existing profile's Manual selection. Each profile can still
-    // reclaim its own key; the set shrinks as its owners are processed.
-    let mut reserved_live: HashSet<&str> = reserved_keys.values().copied().collect();
-    let mut seen_keys: HashSet<String> = reserved_unresolved
-        .iter()
-        .map(|k| (*k).to_string())
-        .collect();
+    let mut runnable: Vec<&Profile> = Vec::with_capacity(ordered.len());
     for profile in ordered {
         if let Some(reason) = member_incompatibility_indexed(profile, &by_id, group.engine) {
             excluded.push(ExcludedProxyGroupMember {
@@ -958,6 +962,22 @@ fn resolve_dynamic(
             });
             continue;
         }
+        runnable.push(profile);
+    }
+    // Keys held by live profiles stay reserved for them for the whole
+    // allocation: a twin added by a source change must never take one and
+    // redirect the existing profile's Manual selection. The set shrinks as its
+    // owners claim their keys.
+    let mut reserved_live: HashSet<&str> = reserved_keys.values().copied().collect();
+    let mut seen_keys: HashSet<String> = reserved_unresolved
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    // Every profile that can keep a stored key claims it before any fresh key
+    // is generated, so the saved owner's match is reserved first and another
+    // subscription's twin cannot take it in the meantime.
+    let mut claimed_keys: Vec<Option<String>> = Vec::with_capacity(runnable.len());
+    for profile in &runnable {
         let identity = ProfileIdentity::from_profile(profile);
         // A previously stored member with the same identity keeps its key, so
         // a Manual selection survives a refresh that reorders or re-creates.
@@ -999,37 +1019,40 @@ fn resolve_dynamic(
                     })
                     .map(|m| m.key.clone())
             });
-        let key = match stored_key {
+        match stored_key {
             Some(key) => {
+                seen_keys.insert(key.clone());
                 reserved_live.remove(key.as_str());
-                key
+                claimed_keys.push(Some(key));
             }
-            None => {
-                // Identity twins (same endpoint and name) still get distinct
-                // keys by occurrence order, which is deterministic after the
-                // sort above, and never a key another live profile owns.
-                let base = identity.deterministic_key();
-                let mut key = base.clone();
-                let mut n = 2u32;
-                while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
-                    key = format!("{base}-{n}");
-                    n += 1;
-                }
-                key
+            None => claimed_keys.push(None),
+        }
+    }
+    let mut members = Vec::with_capacity(runnable.len());
+    for (profile, claimed) in runnable.into_iter().zip(claimed_keys) {
+        let identity = ProfileIdentity::from_profile(profile);
+        let key = claimed.unwrap_or_else(|| {
+            // Identity twins (same endpoint and name) still get distinct keys
+            // by occurrence order, which is deterministic after the sort
+            // above, and never a key another live profile owns.
+            let base = identity.deterministic_key();
+            let mut key = base.clone();
+            let mut n = 2u32;
+            while seen_keys.contains(&key) || reserved_live.contains(key.as_str()) {
+                key = format!("{base}-{n}");
+                n += 1;
             }
-        };
-        seen_keys.insert(key.clone());
+            seen_keys.insert(key.clone());
+            key
+        });
         members.push(ProxyGroupMember {
             key,
             profile_id: Some(profile.meta().id.clone()),
             identity,
             source_tag: None,
-            source_sub_id: profile
-                .meta()
-                .sub_id
-                .as_ref()
-                .filter(|sub| group.membership.sub_ids().iter().any(|id| id == *sub))
-                .cloned(),
+            // A profile admitted through a folder still belongs to its
+            // subscription: ownership must not depend on the membership kind.
+            source_sub_id: profile.meta().sub_id.clone(),
             withdrawn: false,
         });
     }
@@ -2649,6 +2672,105 @@ mod tests {
                 .filter(|m| m.key == stored_key)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn a_saved_owner_key_is_reserved_before_a_twin_can_take_it() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        state.subscriptions.push(subscription("s2"));
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&base);
+        let saved_key = identity.deterministic_key();
+        // The saved member's profile is gone (recreated); the s2 twin sorts
+        // first and would take the deterministic key by generation.
+        let mut twin = base.clone();
+        twin.meta_mut().id = "a-s2".into();
+        twin.meta_mut().sub_id = Some("s2".into());
+        twin.meta_mut().group_id = "g-main".into();
+        let mut owner = base.clone();
+        owner.meta_mut().id = "z-s1".into();
+        owner.meta_mut().sub_id = Some("s1".into());
+        owner.meta_mut().group_id = "g-main".into();
+        state.profiles = vec![twin, owner];
+        let group = ProxyGroup {
+            membership: dynamic(&[], &["s1", "s2"], None),
+            members: vec![ProxyGroupMember {
+                key: saved_key.clone(),
+                profile_id: Some("gone".into()),
+                identity,
+                source_tag: None,
+                source_sub_id: Some("s1".into()),
+                withdrawn: false,
+            }],
+            selected_member_key: Some(saved_key.clone()),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        let owner_member = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("z-s1"))
+            .unwrap();
+        assert_eq!(owner_member.key, saved_key, "the saved owner keeps its key");
+        let twin_member = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("a-s2"))
+            .unwrap();
+        assert_ne!(twin_member.key, saved_key, "the twin gets a distinct key");
+    }
+
+    #[test]
+    fn folder_admitted_profiles_keep_their_subscription_ownership() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("s1"));
+        state.subscriptions.push(subscription("s2"));
+        let mut a = profile("a", "vless://u@owner.example:443?type=tcp#Owner");
+        a.meta_mut().group_id = "g-main".into();
+        a.meta_mut().sub_id = Some("s1".into());
+        let mut twin = a.clone();
+        twin.meta_mut().id = "z-twin".into();
+        twin.meta_mut().sub_id = Some("s2".into());
+        state.profiles = vec![a.clone(), twin];
+        let mut group = ProxyGroup {
+            // s1 is admitted through the folder only, never named directly.
+            membership: dynamic(&["g-main"], &[], None),
+            ..explicit_group(vec![])
+        };
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        let owner = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("a"))
+            .unwrap();
+        assert_eq!(
+            owner.source_sub_id.as_deref(),
+            Some("s1"),
+            "a folder-admitted profile keeps its subscription ownership"
+        );
+
+        // The owner is unfetched on restore: the s2 twin must not inherit its
+        // saved key through the identity fallback.
+        group.members = vec![ProxyGroupMember {
+            key: "saved".into(),
+            profile_id: None,
+            identity: owner.identity.clone(),
+            source_tag: None,
+            source_sub_id: Some("s1".into()),
+            withdrawn: false,
+        }];
+        group.selected_member_key = Some("saved".into());
+        state.proxy_groups = vec![group];
+        state.profiles.retain(|p| p.meta().id != "a");
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert!(
+            fixed
+                .member_by_key("saved")
+                .is_none_or(|m| m.profile_id.is_none()),
+            "the foreign twin never takes the saved key"
         );
     }
 
