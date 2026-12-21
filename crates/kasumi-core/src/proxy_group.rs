@@ -321,14 +321,16 @@ pub(crate) fn pending_sub_ids<'a>(state: &'a AppState, group: &'a ProxyGroup) ->
     // folder record naming it. A stored member still knows its owner, so a
     // backup restored without those profiles keeps the member (and its key)
     // while that subscription exists but has not fetched. Only a membership
-    // with folders can receive those profiles: a subscription-only member
-    // whose source was removed must not be re-inferred from its old snapshot.
+    // with folders can receive those profiles, and only an owner the
+    // membership actually admits: a subscription-only member whose source was
+    // removed, or an owner fetching into an unlisted folder, is not pending.
     if !folder_ids.is_empty() {
         for member in &group.members {
             if let Some(owner) = member.source_sub_id.as_deref()
                 && !ids.contains(&owner)
                 && member_is_unresolved(state, member)
                 && state.subscriptions.iter().any(|s| s.id == owner)
+                && source_reaches_group(state, group, owner)
             {
                 ids.push(owner);
             }
@@ -2842,9 +2844,11 @@ mod tests {
     #[test]
     fn a_member_owner_absent_from_membership_is_still_pending() {
         let mut state = default_app_state();
-        state.subscriptions.push(subscription("sA"));
+        // sA fetches into the ordinary folder without being listed there.
+        let mut a = subscription("sA");
+        a.group_id = Some("g-plain".into());
+        state.subscriptions.push(a);
         state.subscriptions.push(subscription("sB"));
-        // An ordinary folder, not owned by sA: it can still receive sA's profiles.
         state.groups.push(crate::state::Group {
             id: "g-plain".into(),
             name: "Plain".into(),
@@ -3175,6 +3179,52 @@ mod tests {
         assert!(
             !source_reaches_group(&state, &group, "sA"),
             "sA fetches into g-a, not a listed folder"
+        );
+        let outcome = resolve_proxy_group_members(&state, &group).unwrap();
+        assert!(outcome.members.iter().all(|m| m.key != selected_key));
+        let twin_member = outcome
+            .members
+            .iter()
+            .find(|m| m.profile_id.as_deref() == Some("other-twin"))
+            .unwrap();
+        assert_ne!(twin_member.key, selected_key);
+        group.members = outcome.members;
+        state.proxy_groups = vec![group];
+        fixup_proxy_groups(&mut state);
+        assert!(state.proxy_groups[0].member_by_key(&selected_key).is_none());
+    }
+
+    #[test]
+    fn an_unfetched_owner_outside_the_listed_folders_is_not_pending() {
+        let mut state = default_app_state();
+        let mut a = subscription("sA");
+        a.group_id = Some("g-a".into());
+        let mut other = subscription("sOther");
+        other.group_id = Some("g-other".into());
+        state.subscriptions = vec![a, other];
+        state.groups.push(crate::state::Group {
+            id: "g-other".into(),
+            name: "Other".into(),
+            sub_id: Some("sOther".into()),
+        });
+        let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&saved);
+        let selected_key = identity.deterministic_key();
+        let mut twin = saved.clone();
+        twin.meta_mut().id = "other-twin".into();
+        twin.meta_mut().group_id = "g-other".into();
+        twin.meta_mut().sub_id = Some("sOther".into());
+        // sA has no profiles yet, but it fetches into g-a, which is not listed.
+        state.profiles = vec![twin];
+        let mut group = ProxyGroup {
+            membership: dynamic(&["g-other"], &[], None),
+            members: vec![stored_member(&selected_key, None, &saved, Some("sA"))],
+            selected_member_key: Some(selected_key.clone()),
+            ..explicit_group(vec![])
+        };
+        assert!(
+            !pending_sub_ids(&state, &group).contains(&"sA"),
+            "an owner fetching into an unlisted folder is not pending"
         );
         let outcome = resolve_proxy_group_members(&state, &group).unwrap();
         assert!(outcome.members.iter().all(|m| m.key != selected_key));
