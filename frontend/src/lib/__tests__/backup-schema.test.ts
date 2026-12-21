@@ -55,8 +55,13 @@ describe("BackupSchema", () => {
     ).toBe(true);
   });
 
-  it("refuses a malformed outer proxy-group record", () => {
+  it("refuses a malformed outer proxy-group record or membership", () => {
+    const group = { id: "pg1", name: "G", engine: "xray", mode: "manual" };
     expect(BackupSchema.safeParse({ ...v0Backup, proxyGroups: [null] }).success).toBe(false);
+    expect(
+      BackupSchema.safeParse({ ...v0Backup, proxyGroups: [{ ...group, membership: "folder" }] })
+        .success,
+    ).toBe(false);
   });
 
   it("keeps a legacy membership's single-source keys for the backend migration", () => {
