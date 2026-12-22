@@ -6,10 +6,12 @@ import type { AppState } from "../bridge";
 import { applyMutation, buildRouteShare, parseRoutePackage } from "../kasumi-wasm";
 import { emptyProfile, type ProfileOf } from "../profile-utils";
 import {
+  blockPlacement,
   catchAllBlockIndex,
   catchAllRedundantOnScreen,
   DEFAULT_ROUTE_ID,
   newRoute,
+  placementAt,
   type RuleBlock,
 } from "../routes";
 
@@ -218,5 +220,19 @@ describe("routes", () => {
     );
     expect(asProfile.nodes.some((n) => n.id === "out:profile:group:foo")).toBe(true);
     expect(asProfile.nodes.some((n) => n.id === "out:proxyGroup:foo")).toBe(false);
+  });
+
+  it("addresses an insertion by the stable id now at that index", () => {
+    expect(placementAt(["a", "b"], 0)).toEqual({ kind: "before", id: "a" });
+    expect(placementAt(["a", "b"], 1)).toEqual({ kind: "before", id: "b" });
+    // Past the end (or an empty chain) is the end, never an index.
+    expect(placementAt(["a"], 1)).toEqual({ kind: "end" });
+    expect(placementAt([], 0)).toEqual({ kind: "end" });
+  });
+
+  it("maps a rule placement onto the block chain", () => {
+    expect(blockPlacement({ kind: "before", id: "b1" })).toEqual({ kind: "before", id: "b1" });
+    expect(blockPlacement({ kind: "after", id: "b1" })).toEqual({ kind: "after", id: "b1" });
+    expect(blockPlacement({ kind: "append" })).toEqual({ kind: "end" });
   });
 });

@@ -3257,14 +3257,14 @@ describe("useAppStore", () => {
     expect(bridge.stop).not.toHaveBeenCalled();
   });
 
-  it("addRoutingRule issues reorderRoutingRules immediately after upsertRoutingRule while resolveRoutes is pending", async () => {
+  it("addRoutingRule lands above a catch-all in one write while resolveRoutes is pending", async () => {
     const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
     const catchAllRule = {
       id: "r-all",
       remarks: "All",
       enabled: true,
       outboundTag: "direct",
-      domain: ["example.com"],
+      port: "0-65535",
     };
     const bWork = { id: "b-work", name: "Work", rules: [catchAllRule] };
     const rDefault = {
@@ -3308,7 +3308,6 @@ describe("useAppStore", () => {
       },
     );
     bridge.resolveRoutes.mockReturnValueOnce(pendingRoutes);
-    bridge.catchAllRules.mockResolvedValueOnce([false]);
     useAppStore.setState({
       catchAllRules: { "b-work": ["r-all"] },
       toasts: [],
@@ -3327,10 +3326,7 @@ describe("useAppStore", () => {
     // even while the refresh stays pending, so a list-edit lock cannot be held
     // by route resolution.
     await addPromise;
-    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
-      "upsertRoutingRule",
-      "reorderRoutingRules",
-    ]);
+    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual(["createRoutingRule"]);
     expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
 
     releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
@@ -3468,6 +3464,193 @@ describe("useAppStore", () => {
     const notice = useAppStore.getState().toasts.at(-1)?.msg ?? "";
     expect(notice).toContain("Couldn't save");
     expect(notice).toContain("cannot read state");
+  });
+
+  it("addRoutingRule appends a rule that itself matches everything", async () => {
+    useAppStore.setState({
+      ruleBlocks: [
+        {
+          id: "b1",
+          name: "B",
+          rules: [
+            { id: "all", remarks: "All", enabled: true, outboundTag: "proxy", port: "0-65535" },
+          ],
+        },
+      ],
+      catchAllRules: { b1: ["all"] },
+      toasts: [],
+    });
+    await useAppStore.getState().addRoutingRule("b1", {
+      id: "new",
+      remarks: "New",
+      enabled: true,
+      outboundTag: "block",
+      port: "0-65535",
+    });
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["all", "new"]);
+  });
+
+  it("updateRoutingRule edits in place and never moves the rule", async () => {
+    useAppStore.setState({
+      ruleBlocks: [
+        {
+          id: "b1",
+          name: "B",
+          rules: [
+            { id: "r1", remarks: "one", enabled: true, outboundTag: "proxy" },
+            { id: "all", remarks: "All", enabled: true, outboundTag: "proxy", port: "0-65535" },
+          ],
+        },
+      ],
+      toasts: [],
+    });
+    bridge.mutate.mockClear();
+    await useAppStore.getState().updateRoutingRule("b1", "r1", { remarks: "edited" });
+    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual(["editRoutingRule"]);
+    const rules = useAppStore.getState().ruleBlocks[0].rules;
+    expect(rules.map((r) => r.id)).toEqual(["r1", "all"]);
+    expect(rules[0].remarks).toBe("edited");
+  });
+
+  it("placeRouteBlock sends one conditional write at the rendered revision", async () => {
+    const route = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b1", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    useAppStore.setState({
+      routes: [route],
+      ruleBlocks: [
+        { id: "b1", name: "B", rules: [] },
+        { id: "b2", name: "C", rules: [] },
+      ],
+      stateRevision: 11,
+      toasts: [],
+    });
+    bridge.mutateAtRevision.mockResolvedValue(
+      snap(
+        makeState({
+          routes: [{ ...route, blocks: [{ blockId: "b2", enabled: true }, ...route.blocks] }],
+        }),
+        12,
+      ),
+    );
+    await useAppStore
+      .getState()
+      .placeRouteBlock(DEFAULT_ROUTE_ID, "b2", { kind: "before", id: "b1" }, 11);
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(11, {
+      kind: "placeRouteBlock",
+      routeId: DEFAULT_ROUTE_ID,
+      blockId: "b2",
+      placement: { kind: "before", id: "b1" },
+    });
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().stateRevision).toBe(12);
+  });
+
+  it("a conditional route-block conflict re-reads canonical state and never replays", async () => {
+    const { CommandFailure } = await import("./errors");
+    const conflict = new CommandFailure("revisionConflict", "state changed concurrently");
+    useAppStore.setState({ routes: [], ruleBlocks: [], stateRevision: 5, toasts: [] });
+    bridge.mutateAtRevision.mockRejectedValue(conflict);
+    bridge.readState.mockResolvedValue(snap(makeState({}), 9));
+
+    await expect(
+      useAppStore.getState().removeRouteBlock(DEFAULT_ROUTE_ID, "b1", 5),
+    ).rejects.toThrow("state changed concurrently");
+
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().stateRevision).toBe(9);
+  });
+
+  it("addRuleBlock places a new block in one write and leaves no orphan when the anchor is gone", async () => {
+    const route = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b1", enabled: true }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    useAppStore.setState({
+      routes: [route],
+      ruleBlocks: [{ id: "b1", name: "B", rules: [] }],
+      stateRevision: 3,
+      toasts: [],
+    });
+    bridge.mutate.mockClear();
+    bridge.mutateAtRevision.mockClear();
+    // The emulated backend applies the intent; the revision check is the store's.
+    bridge.mutateAtRevision.mockImplementation(async (_revision, intent) => bridge.mutate(intent));
+    bridge.readState.mockResolvedValue(
+      snap(makeState({ routes: [route], ruleBlocks: [{ id: "b1", name: "B", rules: [] }] }), 3),
+    );
+
+    await useAppStore.getState().addRuleBlock("Placed", [], {
+      routeId: DEFAULT_ROUTE_ID,
+      placement: { kind: "after", id: "b1" },
+      expectedRevision: 3,
+    });
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().routes[0].blocks).toHaveLength(2);
+    expect(useAppStore.getState().routes[0].blocks[1].blockId).not.toBe("b1");
+
+    // A stale index is an anchor that no longer exists: the write is rejected
+    // whole, so no block appears in the state.
+    bridge.mutateAtRevision.mockClear();
+    await expect(
+      useAppStore.getState().addRuleBlock("Orphan", [], {
+        routeId: DEFAULT_ROUTE_ID,
+        placement: { kind: "before", id: "gone" },
+        expectedRevision: 3,
+      }),
+    ).rejects.toBeTruthy();
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    // The rejected intent left nothing behind: the canonical re-read shows no
+    // block for the failed create.
+    expect(useAppStore.getState().ruleBlocks.map((b) => b.name)).toEqual(["B"]);
+  });
+
+  it("forkRuleBlock swaps the route reference in one write and keeps its enabled flag", async () => {
+    const route = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [{ blockId: "b1", enabled: false }],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    useAppStore.setState({
+      routes: [route],
+      ruleBlocks: [
+        {
+          id: "b1",
+          name: "B",
+          rules: [{ id: "r1", remarks: "r1", enabled: true, outboundTag: "proxy" }],
+        },
+      ],
+      toasts: [],
+    });
+    bridge.mutate.mockClear();
+    const id = await useAppStore.getState().forkRuleBlock("b1", DEFAULT_ROUTE_ID);
+    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+      "forkRuleBlockInRoute",
+    ]);
+    expect(useAppStore.getState().routes[0].blocks).toEqual([{ blockId: id, enabled: false }]);
+    // The shared source stays for the other routes; only the copy is new.
+    const blocks = useAppStore.getState().ruleBlocks;
+    expect(blocks.find((b) => b.id === "b1")?.rules.map((r) => r.id)).toEqual(["r1"]);
+    expect(blocks.find((b) => b.id === id)?.rules[0].id).not.toBe("r1");
   });
 
   it("a legacy failed write keeps the existing save-failed notice", async () => {

@@ -19,7 +19,7 @@ import {
 } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
-import { routeBlocks, routesUsing } from "../../lib/routes";
+import { routesUsing } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { routeName } from "./labels";
 import { RuleList } from "./RuleList";
@@ -54,7 +54,9 @@ export function RuleBlockSheet({
   const renameRuleBlock = useAppStore((s) => s.renameRuleBlock);
   const removeRuleBlock = useAppStore((s) => s.removeRuleBlock);
   const forkRuleBlock = useAppStore((s) => s.forkRuleBlock);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const removeRouteBlock = useAppStore((s) => s.removeRouteBlock);
+  // The revision this sheet was rendered from: structural writes are conditional on it.
+  const revision = useAppStore((s) => s.stateRevision);
   const addRoutingRule = useAppStore((s) => s.addRoutingRule);
   const updateRoutingRule = useAppStore((s) => s.updateRoutingRule);
   const removeRoutingRule = useAppStore((s) => s.removeRoutingRule);
@@ -76,24 +78,19 @@ export function RuleBlockSheet({
   if (!block) return null;
 
   const saveRule = (rule: RoutingRule) => {
+    // What the sheet was opened for decides: an edit of a rule deleted meanwhile
+    // is rejected by the backend, not turned into a create that brings it back.
     rules.run(() =>
-      block.rules.some((r) => r.id === rule.id)
-        ? updateRoutingRule(block.id, rule.id, rule)
-        : addRoutingRule(block.id, rule),
+      ruleSheet?.rule ? updateRoutingRule(block.id, rule.id, rule) : addRoutingRule(block.id, rule),
     );
   };
 
   const takeOutOfRoute = () => {
     if (!route) return;
-    if (
-      routeOrder.run(() =>
-        saveRoute({
-          ...route,
-          blocks: routeBlocks(route).filter((ref) => ref.blockId !== block.id),
-        }),
-      )
-    )
+    void routeOrder.run(async () => {
+      await removeRouteBlock(route.id, block.id, revision);
       onClose();
+    });
   };
 
   const deleteBlock = async () => {
@@ -110,13 +107,14 @@ export function RuleBlockSheet({
     if (!ok) return;
     // A route may have started using the block while confirmation was open.
     const current = routesUsing(useAppStore.getState().routes, block.id);
-    if (
-      deletion.run(
-        () => removeRuleBlock(block.id),
-        current.map((r) => routeOrderKey(r.id)),
-      )
-    )
-      onClose();
+    // Close only once the write answered: a rejected delete keeps the sheet open.
+    void deletion.run(
+      async () => {
+        await removeRuleBlock(block.id);
+        onClose();
+      },
+      current.map((r) => routeOrderKey(r.id)),
+    );
   };
 
   // The rule editor and import sheets sit beside this one, not inside it: a
@@ -163,7 +161,9 @@ export function RuleBlockSheet({
                   style={{ marginTop: 4, marginLeft: -8 }}
                   disabled={routeOrder.locked || rules.locked}
                   onClick={() =>
-                    routeOrder.run(async () => onForked(await forkRuleBlock(block.id, route.id)))
+                    void routeOrder.run(async () =>
+                      onForked(await forkRuleBlock(block.id, route.id, revision)),
+                    )
                   }
                 >
                   {t("routes.block.fork", { route: routeName(route, t) })}

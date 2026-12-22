@@ -31,6 +31,7 @@ import {
   Sheet,
   useListWrite,
 } from "../../components";
+import type { BlockPlacement } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { PROXY_OUTBOUND, refEnabled, routeBlocks } from "../../lib/routes";
 import { useIsWide } from "../../lib/useIsWide";
@@ -113,7 +114,10 @@ export function RouteGraphSheet({
   const activeTarget = useAppStore((s) => s.activeTarget);
   const profiles = useAppStore((s) => s.profiles);
   const groups = useAppStore((s) => s.groups);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const placeRouteBlock = useAppStore((s) => s.placeRouteBlock);
+  const removeRouteBlock = useAppStore((s) => s.removeRouteBlock);
+  // The revision the graph was rendered from: chain writes are conditional on it.
+  const stateRevision = useAppStore((s) => s.stateRevision);
   const notify = useAppStore((s) => s.notify);
   // Held until a route write answers, so a drop cannot overtake it.
   const { locked, run: runWrite } = useListWrite(routeOrderKey(selectedId));
@@ -291,33 +295,44 @@ export function RouteGraphSheet({
   }, [graph, setNodes, setEdges]);
 
   // A link from the selected route's start or one of its blocks to a block puts
-  // that block right after it (moving it if it was further along).
+  // that block right after it (moving it if it was further along). The route is
+  // read now, not from the render that started the gesture, and only the
+  // addressed block changes: no captured edge list is shipped back.
   const onConnect = (c: Connection) => {
     if (!selected || !c.target.startsWith("block:")) return;
     const blockId = c.target.slice("block:".length);
-    const rest = refs.filter((r) => r.blockId !== blockId);
-    const moved = refs.find((r) => r.blockId === blockId) ?? { blockId, enabled: true };
-    let at: number;
-    if (c.source === routeNodeId(selected.id)) at = 0;
-    else {
-      const i = rest.findIndex((r) => blockNodeId(r.blockId) === c.source);
-      if (i < 0) {
+    const current = useAppStore.getState().routes.find((r) => r.id === selected.id);
+    const currentRefs = current ? routeBlocks(current) : [];
+    let placement: BlockPlacement;
+    if (c.source === routeNodeId(selected.id)) {
+      placement = currentRefs.length
+        ? { kind: "before", id: currentRefs[0].blockId }
+        : { kind: "end" };
+    } else {
+      const source = currentRefs.find((r) => blockNodeId(r.blockId) === c.source);
+      if (!source) {
         notify(t("routes.graph.connectHint", { route: routeName(selected, t) }));
         return;
       }
-      at = i + 1;
+      placement = { kind: "after", id: source.blockId };
     }
-    rest.splice(at, 0, moved);
-    runWrite(() => saveRoute({ ...selected, blocks: rest }));
+    void runWrite(() => placeRouteBlock(selected.id, blockId, placement, stateRevision));
   };
 
   const onEdgesDelete = (deleted: Edge[]) => {
     if (!selected) return;
-    const gone = new Set(
-      deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
-    );
-    if (gone.size)
-      runWrite(() => saveRoute({ ...selected, blocks: refs.filter((r) => !gone.has(r.blockId)) }));
+    const gone = [
+      ...new Set(
+        deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
+      ),
+    ];
+    if (gone.length === 0) return;
+    void runWrite(async () => {
+      for (const blockId of gone) {
+        // Each removal is its own commit: it lands on the revision it just read.
+        await removeRouteBlock(selected.id, blockId, useAppStore.getState().stateRevision);
+      }
+    });
   };
 
   const outside = ruleBlocks.filter((b) => !refs.some((r) => r.blockId === b.id));
@@ -372,11 +387,8 @@ export function RouteGraphSheet({
                 title={b.name}
                 sub={t("routes.block.rules", { count: b.rules.length })}
                 onClick={() =>
-                  runWrite(() =>
-                    saveRoute({
-                      ...selected,
-                      blocks: [...refs, { blockId: b.id, enabled: true }],
-                    }),
+                  void runWrite(() =>
+                    placeRouteBlock(selected.id, b.id, { kind: "end" }, stateRevision),
                   )
                 }
               />

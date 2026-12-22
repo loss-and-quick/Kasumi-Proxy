@@ -116,7 +116,11 @@ export function RouteSheet({
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
       if (route) {
-        await saveRoute({ ...route, name: trimmed, enabled, ...scope });
+        // Start from the route as it is now: the sheet only owns name, switch
+        // and scope, so a chain edited meanwhile is not overwritten by the
+        // snapshot this sheet opened with.
+        const latest = useAppStore.getState().routes.find((r) => r.id === route.id) ?? route;
+        await saveRoute({ ...latest, name: trimmed, enabled, ...scope });
       } else {
         const id = await addRoute(trimmed, {
           ...scope,
@@ -137,7 +141,10 @@ export function RouteSheet({
       confirmLabel: t("routes.delete"),
     });
     if (!ok) return;
-    if (routeOrder.run(() => removeRoute(route.id))) onClose();
+    void routeOrder.run(async () => {
+      await removeRoute(route.id);
+      onClose();
+    });
   };
 
   if (route && isDefaultRoute(route)) {
