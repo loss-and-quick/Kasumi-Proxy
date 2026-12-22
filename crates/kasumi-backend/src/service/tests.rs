@@ -666,6 +666,117 @@ async fn concurrent_mutations_serialize_without_lost_update() {
 }
 
 #[tokio::test]
+async fn move_group_at_revision_allows_only_one_same_base_write() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    use kasumi_core::state::Group;
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = default_app_state();
+    for id in ["a", "b", "c"] {
+        state.groups.push(Group {
+            id: id.into(),
+            name: id.into(),
+            sub_id: None,
+        });
+    }
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let command = |id: &str| Command::MutateAtRevision {
+        expected_revision: revision,
+        intent: Box::new(MutationIntent::MoveGroup {
+            id: id.into(),
+            placement: RulePlacement::Append,
+        }),
+    };
+    let (first, second) = tokio::join!(svc.dispatch(command("a")), svc.dispatch(command("b")));
+    let expected = match (first, second) {
+        (Ok(Response::State(reply)), Err(error)) => {
+            assert_eq!(reply.revision, revision + 1);
+            assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+            vec!["g-main", "b", "c", "a"]
+        }
+        (Err(error), Ok(Response::State(reply))) => {
+            assert_eq!(reply.revision, revision + 1);
+            assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+            vec!["g-main", "a", "c", "b"]
+        }
+        result => panic!("expected one commit and one conflict, got {result:?}"),
+    };
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision + 1);
+    assert_eq!(
+        snapshot
+            .state
+            .groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn move_group_at_revision_rejects_invalid_placements_without_writing() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    use kasumi_core::state::Group;
+    let (platform, _d) = RecordingPlatform::new();
+    let mut state = default_app_state();
+    state.groups.push(Group {
+        id: "a".into(),
+        name: "A".into(),
+        sub_id: None,
+    });
+    crate::state::seed_app_state(&*platform, &state)
+        .await
+        .unwrap();
+    let revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    for (id, placement) in [
+        ("gone", RulePlacement::Append),
+        ("a", RulePlacement::After { id: "gone".into() }),
+        ("a", RulePlacement::Before { id: "a".into() }),
+        ("g-main", RulePlacement::Append),
+        (
+            "a",
+            RulePlacement::Before {
+                id: "g-main".into(),
+            },
+        ),
+    ] {
+        let error = svc
+            .dispatch(Command::MutateAtRevision {
+                expected_revision: revision,
+                intent: Box::new(MutationIntent::MoveGroup {
+                    id: id.into(),
+                    placement,
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("group"));
+    }
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(snapshot.state.groups, state.groups);
+}
+
+#[tokio::test]
 async fn mutate_at_revision_rejects_a_stale_revision_without_writing() {
     use kasumi_core::mutate::{MutationIntent, RulePlacement};
     let (platform, _d) = RecordingPlatform::new();
