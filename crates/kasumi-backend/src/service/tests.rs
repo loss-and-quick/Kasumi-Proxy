@@ -749,6 +749,56 @@ async fn mutate_at_revision_commits_on_the_expected_generation() {
 }
 
 #[tokio::test]
+async fn create_routing_rule_lands_before_a_catch_all_through_the_conditional_write() {
+    use kasumi_core::mutate::MutationIntent;
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let mut catch_all = kasumi_core::state::RoutingRule {
+        id: "all".into(),
+        remarks: "all".into(),
+        enabled: true,
+        outbound_tag: "proxy".into(),
+        target: None,
+        domain: None,
+        ip: None,
+        port: Some("0-65535".into()),
+        network: None,
+        protocol: None,
+        process: None,
+        package_name: None,
+        source_ip: None,
+    };
+    let create =
+        |expected_revision: u64, rule: kasumi_core::state::RoutingRule| Command::MutateAtRevision {
+            expected_revision,
+            intent: Box::new(MutationIntent::CreateRoutingRule {
+                block_id: "b1".into(),
+                rule: Box::new(rule),
+            }),
+        };
+    let Response::State(reply) = svc
+        .dispatch(create(revision, catch_all.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected state")
+    };
+    assert_eq!(reply.revision, revision + 1);
+    assert_eq!(rule_ids(&reply.state), vec!["r1", "all"]);
+    // A second ordinary rule lands above the catch-all in the same commit.
+    catch_all.id = "r2".into();
+    catch_all.remarks = "r2".into();
+    catch_all.port = None;
+    let Response::State(reply) = svc.dispatch(create(revision + 1, catch_all)).await.unwrap()
+    else {
+        panic!("expected state")
+    };
+    assert_eq!(reply.revision, revision + 2);
+    assert_eq!(rule_ids(&reply.state), vec!["r1", "r2", "all"]);
+}
+
+#[tokio::test]
 async fn two_moves_at_the_same_revision_commit_only_the_first() {
     use kasumi_core::mutate::{MutationIntent, RulePlacement};
     let (platform, _d) = RecordingPlatform::new();
