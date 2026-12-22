@@ -1002,6 +1002,28 @@ export const useAppStore = create<Store>((set, get) => {
     const retried = await boundedWait(startCanonicalRecovery().canonical);
     return retried === true;
   };
+  class UnconfirmedState extends ReportedError {
+    constructor() {
+      super(new Error("state not confirmed"));
+      this.name = "UnconfirmedState";
+    }
+  }
+  /** Run `fn` against confirmed state. `fn` reads state, builds its payload and
+   *  dispatches synchronously, in the same tick as the last confirmation check:
+   *  a recovery that started in a microtask while the wait resolved is caught
+   *  by the re-check instead of being read around. A recovery starting after
+   *  the dispatch belongs to a later write and cannot invalidate what was sent. */
+  const withCanonicalState = async <T>(fn: () => T): Promise<T> => {
+    if (
+      !(await confirmCanonicalState()) ||
+      pendingCanonicalReads.size > 0 ||
+      !canonicalConfirmed()
+    ) {
+      get().notify(translateCurrent("store.write.unconfirmed"));
+      throw new UnconfirmedState();
+    }
+    return fn();
+  };
   // The persisted slice as the store currently holds it — the canonical state
   // a caller must see after a dispatch attempt, even when that dispatch's own
   // snapshot was dropped as stale behind a newer generation.
@@ -1072,28 +1094,31 @@ export const useAppStore = create<Store>((set, get) => {
     settingsFlushing = true;
     try {
       while (settingsQueue.length > 0) {
-        if (!(await confirmCanonicalState())) {
-          // Sending a block built from stale settings could revert a committed
-          // field, so the queued edits are dropped - but their callers must
-          // hear that they were not saved.
-          const dropped = settingsQueue.splice(0);
-          for (const batch of dropped) {
-            get().notify(translateCurrent("store.write.unconfirmed"));
-            batch.reject(new ReportedError(new Error("settings not confirmed")));
-          }
-          return;
-        }
         const batch = settingsQueue.shift();
         if (!batch) return;
         try {
-          const settings = get().settings;
-          await mutate({
-            kind: "setSettings",
-            settings: { ...settings, ...batch.build(settings) },
+          // Build and dispatch inside the confirmed boundary: a recovery that
+          // starts while the wait resolves must not be read around.
+          await withCanonicalState(() => {
+            const settings = get().settings;
+            return mutate({
+              kind: "setSettings",
+              settings: { ...settings, ...batch.build(settings) },
+            });
           });
           batch.resolve();
         } catch (e: unknown) {
           batch.reject(e);
+          if (e instanceof UnconfirmedState) {
+            // Sending a block built from stale settings could revert a
+            // committed field, so the queued edits are dropped - but their
+            // callers must hear that they were not saved.
+            for (const rest of settingsQueue.splice(0)) {
+              get().notify(translateCurrent("store.write.unconfirmed"));
+              rest.reject(e);
+            }
+            return;
+          }
         }
       }
     } finally {
@@ -2328,36 +2353,48 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     async addRoutingRule(blockId, rule) {
-      // The insertion point is an index into the list on screen: resolve it
-      // from confirmed state, or a moved catch-all could leave the new rule
-      // below it and never matching.
-      if (!(await confirmCanonicalState())) {
-        get().notify(translateCurrent("store.write.unconfirmed"));
-        return;
-      }
-      const before = blockOf(blockId)?.rules ?? [];
-      const isNew = !before.some((r) => r.id === rule.id);
-      const caught = get().catchAllRules[blockId] ?? [];
-      const catchAllId = before.find((r) => caught.includes(r.id))?.id;
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
-      await mutate(firstIntent, { notifyRouting: false });
+      // The insertion point is an index into the list on screen: resolve it
+      // from confirmed state, or a moved catch-all could leave the new rule
+      // below it and never matching. The read and dispatch share one tick.
+      let isNew = false;
+      let catchAllId: string | undefined;
+      await withCanonicalState(() => {
+        const before = blockOf(blockId)?.rules ?? [];
+        isNew = !before.some((r) => r.id === rule.id);
+        const caught = get().catchAllRules[blockId] ?? [];
+        catchAllId = before.find((r) => caught.includes(r.id))?.id;
+        return mutate(firstIntent, { notifyRouting: false });
+      });
       // Appended below a rule that matches everything, a new rule would never
       // match; it goes just above that rule instead. Both positions are read
       // from the state the backend just returned, by stable rule id, so a
       // catch-all that moved meanwhile is still found.
       let finalIntent: MutationIntent = firstIntent;
       if (isNew && catchAllId !== undefined) {
-        const after = blockOf(blockId)?.rules ?? [];
-        const catchAll = after.findIndex((r) => r.id === catchAllId);
-        const at = after.findIndex((r) => r.id === rule.id);
         const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
-        if (catchAll >= 0 && at > catchAll && !itself) {
-          finalIntent = { kind: "reorderRoutingRules", blockId, from: at, to: catchAll };
-          await mutate(finalIntent, { notifyRouting: false });
-          get().notify(
-            translateCurrent("store.rule.addedAboveCatchAll", { name: after[catchAll].remarks }),
-          );
+        if (!itself) {
+          finalIntent = await withCanonicalState(() => {
+            const after = blockOf(blockId)?.rules ?? [];
+            const catchAll = after.findIndex((r) => r.id === catchAllId);
+            const at = after.findIndex((r) => r.id === rule.id);
+            if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
+            const intent: MutationIntent = {
+              kind: "reorderRoutingRules",
+              blockId,
+              from: at,
+              to: catchAll,
+            };
+            return mutate(intent, { notifyRouting: false }).then(() => {
+              get().notify(
+                translateCurrent("store.rule.addedAboveCatchAll", {
+                  name: after[catchAll].remarks,
+                }),
+              );
+              return intent;
+            });
+          });
         }
       }
       announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
@@ -2440,13 +2477,11 @@ export const useAppStore = create<Store>((set, get) => {
       // A block switch or block removal that carried the route captured before
       // a lost reply could undo a committed reorder (or recreate a deleted
       // route), so the edit is applied to the canonical route instead.
-      if (!(await confirmCanonicalState())) {
-        get().notify(translateCurrent("store.write.unconfirmed"));
-        throw new ReportedError(new Error("state not confirmed"));
-      }
-      const route = get().routes.find((r) => r.id === id);
-      if (!route) return;
-      await mutate({ kind: "upsertRoute", route: edit(route) });
+      await withCanonicalState(() => {
+        const route = get().routes.find((r) => r.id === id);
+        if (!route) return;
+        return mutate({ kind: "upsertRoute", route: edit(route) });
+      });
     },
     async addRoute(name, init = {}) {
       const id = uid();

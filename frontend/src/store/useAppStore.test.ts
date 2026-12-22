@@ -1240,16 +1240,59 @@ describe("useAppStore", () => {
       const bFailure = expect(b).rejects.toThrow("lost B");
       await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(2));
 
-      // The newer recovery fails first; the older one succeeds afterwards.
+      // A dependent write waits for the recoveries; the newer one fails first
+      // and the older one succeeds afterwards.
+      const edited = useAppStore.getState().editRoute("r1", (current) => current);
+      const editedFailure = expect(edited).rejects.toThrow("state not confirmed");
       rejectNewer(new Error("read B failed"));
       resolveOlder(snap(makeState({ routes: [{ ...route, name: "canonical" }] }), 1));
       await aFailure;
       await bFailure;
-
-      await expect(useAppStore.getState().editRoute("r1", (current) => current)).rejects.toThrow(
-        "state not confirmed",
-      );
+      await editedFailure;
       expect(bridge.mutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("a recovery starting while confirmation resolves is not read around", async () => {
+      const route = newRoute("r1", "R");
+      useAppStore.setState({ routes: [route] });
+      // A failed read leaves state unconfirmed.
+      bridge.readState.mockRejectedValueOnce(new Error("read failed"));
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+      const lost = useAppStore.getState().saveRoute(route);
+      await lost.catch(() => {});
+      await Promise.resolve();
+
+      let resolveRetry!: (state: StateSnapshot) => void;
+      const retry = new Promise<StateSnapshot>((resolve) => {
+        resolveRetry = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => retry);
+      let rejectThird!: (error: Error) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((_, reject) => {
+            rejectThird = reject;
+          }),
+      );
+      bridge.mutate.mockRejectedValueOnce(new Error("lost B"));
+
+      const edited = useAppStore.getState().editRoute("r1", (current) => current);
+      const editedFailure = expect(edited).rejects.toThrow("state not confirmed");
+      // When the retry read answers, another failed write starts in a microtask
+      // before the dependent edit reads state.
+      retry.then(() => {
+        void useAppStore
+          .getState()
+          .saveRoute(route)
+          .catch(() => {});
+      });
+      resolveRetry(snap(makeState({ routes: [{ ...route, name: "canonical" }] }), 2));
+
+      await editedFailure;
+      // Only the two lost writes were dispatched; the dependent edit refused.
+      expect(bridge.mutate).toHaveBeenCalledTimes(2);
+      rejectThird(new Error("read C failed"));
+      await Promise.resolve();
     });
 
     it("a refused route edit keeps the list confirmation outstanding", async () => {
