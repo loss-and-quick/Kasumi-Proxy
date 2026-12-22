@@ -361,6 +361,16 @@ pub enum MutationIntent {
         route_id: String,
         block_id: String,
     },
+    #[serde(rename_all = "camelCase")]
+    RemoveRouteBlocks {
+        route_id: String,
+        block_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RenameRuleBlock {
+        id: String,
+        name: String,
+    },
     /// Switch block `block_id` on or off in route `route_id`.
     #[serde(rename_all = "camelCase")]
     SetRouteBlockEnabled {
@@ -955,6 +965,9 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             if !route.blocks.iter().any(|r| r.block_id == *block_id) {
                 return Err(format!("route does not list block: {route_id}/{block_id}"));
             }
+            if new_block.id.trim().is_empty() {
+                return Err("rule block id is empty".into());
+            }
             if new_block.id == *block_id || state.rule_blocks.iter().any(|b| b.id == new_block.id) {
                 return Err(format!("rule block already exists: {}", new_block.id));
             }
@@ -983,6 +996,32 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                 .ok_or_else(|| format!("route not found: {route_id}"))?;
             if !route.blocks.iter().any(|r| r.block_id == *block_id) {
                 return Err(format!("route does not list block: {route_id}/{block_id}"));
+            }
+            Ok(())
+        }
+        MutationIntent::RemoveRouteBlocks {
+            route_id,
+            block_ids,
+        } => {
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            let mut seen = std::collections::HashSet::new();
+            for id in block_ids {
+                if !seen.insert(id) || !route.blocks.iter().any(|b| b.block_id == *id) {
+                    return Err(format!("invalid route block: {route_id}/{id}"));
+                }
+            }
+            if block_ids.is_empty() {
+                return Err("no route blocks selected".into());
+            }
+            Ok(())
+        }
+        MutationIntent::RenameRuleBlock { id, .. } => {
+            if !state.rule_blocks.iter().any(|b| b.id == *id) {
+                return Err(format!("rule block not found: {id}"));
             }
             Ok(())
         }
@@ -1537,6 +1576,19 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         MutationIntent::RemoveRouteBlock { route_id, block_id } => {
             if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
                 route.blocks.retain(|b| b.block_id != *block_id);
+            }
+        }
+        MutationIntent::RemoveRouteBlocks {
+            route_id,
+            block_ids,
+        } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
+                route.blocks.retain(|b| !block_ids.contains(&b.block_id));
+            }
+        }
+        MutationIntent::RenameRuleBlock { id, name } => {
+            if let Some(block) = block_mut(state, id) {
+                block.name = name.clone();
             }
         }
         MutationIntent::SetRouteBlockEnabled {
@@ -3405,6 +3457,31 @@ mod tests {
         };
         assert!(run_mutation_in_memory(&s, &taken, false).is_err());
         assert_eq!(s.rule_blocks.len(), 3);
+    }
+
+    #[test]
+    fn batch_removal_and_fork_validate_before_mutation() {
+        let mut s = with_block(&["r1"]);
+        s.rule_blocks.push(mblock("b2", &[]));
+        s.routes[0].blocks = vec![ref_of("b1", true), ref_of("b2", false)];
+        let batch = |ids: &[&str]| MutationIntent::RemoveRouteBlocks {
+            route_id: DEFAULT_ROUTE_ID.into(),
+            block_ids: ids.iter().map(|id| (*id).into()).collect(),
+        };
+        assert!(run_mutation_in_memory(&s, &batch(&["b1", "gone"]), false).is_err());
+        assert_eq!(route_refs(&s), vec![("b1", true), ("b2", false)]);
+        assert!(run_mutation_in_memory(&s, &batch(&["b1", "b1"]), false).is_err());
+        let next = run_mutation_in_memory(&s, &batch(&["b1", "b2"]), false).unwrap();
+        assert!(route_refs(&next).is_empty());
+        for id in ["", "  "] {
+            let fork = MutationIntent::ForkRuleBlockInRoute {
+                block_id: "b1".into(),
+                route_id: DEFAULT_ROUTE_ID.into(),
+                new_block: Box::new(mblock(id, &[])),
+            };
+            assert!(run_mutation_in_memory(&s, &fork, false).is_err());
+        }
+        assert_eq!(s.rule_blocks.len(), 2);
     }
 
     #[test]

@@ -1606,6 +1606,10 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	routeId: z.string(),
 	blockId: z.string(),
 }), z.object({
+	kind: z.literal("removeRouteBlocks"),
+	routeId: z.string(),
+	blockIds: z.array(z.string()),
+}), z.object({
 	kind: z.literal("removeRoutingRule"),
 	blockId: z.string(),
 	id: z.string(),
@@ -1618,6 +1622,10 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	deleteGroup: z.boolean(),
 }), z.object({
 	kind: z.literal("renameGroup"),
+	id: z.string(),
+	name: z.string(),
+}), z.object({
+	kind: z.literal("renameRuleBlock"),
 	id: z.string(),
 	name: z.string(),
 }), z.object({
@@ -2022,6 +2030,10 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	routeId: z.string(),
 	blockId: z.string(),
 }), z.object({
+	kind: z.literal("removeRouteBlocks"),
+	routeId: z.string(),
+	blockIds: z.array(z.string()),
+}), z.object({
 	kind: z.literal("removeRoutingRule"),
 	blockId: z.string(),
 	id: z.string(),
@@ -2034,6 +2046,10 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	deleteGroup: z.boolean().optional(),
 }), z.object({
 	kind: z.literal("renameGroup"),
+	id: z.string(),
+	name: z.string(),
+}), z.object({
+	kind: z.literal("renameRuleBlock"),
 	id: z.string(),
 	name: z.string(),
 }), z.object({
