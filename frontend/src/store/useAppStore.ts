@@ -54,7 +54,9 @@ import {
   errorMessage,
   isErrorSaveFailed,
   isSuperseded,
+  isUnconfirmedState,
   ReportedError,
+  UnconfirmedState,
 } from "./errors";
 
 /** A queued, auto-dismissing notification shown by the <Toaster>. */
@@ -510,6 +512,11 @@ const TOAST_DURATION_MS = 2600;
 // Expiring the wait does not cancel the read: a late snapshot still applies
 // through the revision guard.
 const RECOVERY_READ_TIMEOUT_MS = 10_000;
+// How long the catch-all classification probe may delay the placement reorder
+// once the insert has been acknowledged. The probe is a local backend call that
+// runs alongside the insert, so this only covers a reply that trails it; the
+// block lock is held meanwhile, hence a short bound with an explicit report.
+const PROBE_TIMEOUT_MS = 1_000;
 
 interface Store extends AppState {
   service: ServiceStatus;
@@ -781,16 +788,23 @@ export const useAppStore = create<Store>((set, get) => {
   let recoveryApplying = false;
   const canonicalConfirmed = (): boolean =>
     newestFailedSeq === 0 || newestSettledSeq > newestFailedSeq;
+  // Woken when a recovery settles or a newer snapshot supersedes one, so a
+  // dependent wait does not sleep through a confirmation that became available.
+  const confirmationWaiters = new Set<() => void>();
+  const announceConfirmation = (): void => {
+    for (const wake of [...confirmationWaiters]) wake();
+  };
   const settleCanonical = (seq: number, confirmed: boolean): void => {
     if (seq < newestSettledSeq) return;
     newestSettledSeq = seq;
     if (!confirmed) newestFailedSeq = seq;
+    announceConfirmation();
   };
   // Live-switch supersession: only the newest switch request may publish its
   // verification (status frame sync, success/mismatch toast). A sheet-local
   // guard would reset on close/reopen; the store epoch survives both.
   let switchEpoch = 0;
-  const applyState = (snapshot: StateSnapshot): boolean => {
+  const applyState = (snapshot: StateSnapshot, writeSeq?: number): boolean => {
     if (appliedRevision !== null && snapshot.revision < appliedRevision) return false;
     appliedRevision = snapshot.revision;
     const next = snapshot.state;
@@ -839,8 +853,10 @@ export const useAppStore = create<Store>((set, get) => {
       };
     });
     get().refreshReadiness();
-    // Any applied snapshot outside a recovery is a newer canonical refresh.
-    if (!recoveryApplying) settleCanonical(++canonicalSeq, true);
+    // Order an applied write by when it was requested, not when its reply
+    // arrived: a delayed older reply must not supersede a newer recovery. A
+    // non-write apply (hydrate, daemon push) is ordered by arrival.
+    if (!recoveryApplying) settleCanonical(writeSeq ?? ++canonicalSeq, true);
     return true;
   };
   // The single write path: dispatch one domain intent and render the canonical
@@ -953,10 +969,13 @@ export const useAppStore = create<Store>((set, get) => {
   // but the read keeps running, so its snapshot still applies when it lands.
   // `canonical` is the same read without the bound, for callers (queued settings
   // writes, route edits) that must not act on unconfirmed state.
-  const boundedWait = async <T>(work: Promise<T>): Promise<T | null> => {
+  const boundedWait = async <T>(
+    work: Promise<T>,
+    ms = RECOVERY_READ_TIMEOUT_MS,
+  ): Promise<T | null> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const bound = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), RECOVERY_READ_TIMEOUT_MS);
+      timer = setTimeout(() => resolve(null), ms);
     });
     try {
       return await Promise.race([work, bound]);
@@ -1021,19 +1040,30 @@ export const useAppStore = create<Store>((set, get) => {
         .filter(([, seq]) => seq > settledSeq)
         .map(([read]) => read);
       if (unsuperseded.length === 0) break;
-      const settled = await boundedWait(Promise.all(unsuperseded));
-      if (settled === null) return false;
+      if (!(await waitForConfirmation(unsuperseded))) return false;
     }
     if (canonicalConfirmed()) return true;
     const retried = await boundedWait(startCanonicalRecovery().canonical);
     return retried === true;
   };
-  class UnconfirmedState extends ReportedError {
-    constructor() {
-      super(new Error("state not confirmed"));
-      this.name = "UnconfirmedState";
-    }
-  }
+  /** Wait for `reads`, returning early when a newer verdict supersedes them.
+   *  False when the recovery bound expires first. */
+  const waitForConfirmation = (reads: Promise<boolean>[]): Promise<boolean> =>
+    new Promise((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wake = () => finish(true);
+      const finish = (changed: boolean) => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) clearTimeout(timer);
+        confirmationWaiters.delete(wake);
+        resolve(changed);
+      };
+      confirmationWaiters.add(wake);
+      timer = setTimeout(() => finish(false), RECOVERY_READ_TIMEOUT_MS);
+      void Promise.all(reads).then(() => finish(true));
+    });
   /** Run `fn` against confirmed state. `fn` reads state, builds its payload and
    *  dispatches synchronously, in the same tick as the last confirmation check:
    *  a recovery that started in a microtask while the wait resolved is caught
@@ -1071,10 +1101,13 @@ export const useAppStore = create<Store>((set, get) => {
   ): Promise<AppState> => {
     const { notifyRouting = true } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
+    // The generation of this request, fixed at dispatch: its reply is ordered
+    // by when the write started.
+    const writeSeq = ++canonicalSeq;
     return bridge
       .mutate(intent)
       .then((snapshot) => {
-        applyState(snapshot);
+        applyState(snapshot, writeSeq);
         if (notifyRouting) {
           // The notice is a follow-up to the write, not part of it: it waits
           // for route-assignment resolution, which can stall indefinitely on a
@@ -2384,8 +2417,8 @@ export const useAppStore = create<Store>((set, get) => {
       let catchAllId: string | undefined;
       // The classification probe runs alongside the insert instead of before
       // it: it only guards placement, and a stalled reply must not hold the
-      // block lock before any write. An unanswered probe falls back to leaving
-      // the rule where the backend put it.
+      // block lock before any write.
+      let probe: { promise: Promise<boolean[]> | null } = { promise: null };
       let probeResult: boolean | undefined;
       await withCanonicalState(() => {
         const before = blockOf(blockId)?.rules ?? [];
@@ -2393,12 +2426,11 @@ export const useAppStore = create<Store>((set, get) => {
         const caught = get().catchAllRules[blockId] ?? [];
         catchAllId = before.find((r) => caught.includes(r.id))?.id;
         if (isNew && catchAllId !== undefined) {
-          void bridge
-            .catchAllRules([rule])
-            .then(([itself]) => {
-              probeResult = itself;
-            })
-            .catch(() => {});
+          const started = bridge.catchAllRules([rule]).catch(() => [false]);
+          probe = { promise: started };
+          void started.then(([itself]) => {
+            probeResult = itself;
+          });
         }
         return mutate(firstIntent, { notifyRouting: false });
       });
@@ -2407,33 +2439,46 @@ export const useAppStore = create<Store>((set, get) => {
       // from the state the backend just returned, by stable rule id, so a
       // catch-all that moved meanwhile is still found.
       let finalIntent: MutationIntent = firstIntent;
-      if (isNew && catchAllId !== undefined && probeResult === false) {
-        try {
-          finalIntent = await withCanonicalState(() => {
-            const after = blockOf(blockId)?.rules ?? [];
-            const catchAll = after.findIndex((r) => r.id === catchAllId);
-            const at = after.findIndex((r) => r.id === rule.id);
-            if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
-            const intent: MutationIntent = {
-              kind: "reorderRoutingRules",
-              blockId,
-              from: at,
-              to: catchAll,
-            };
-            return mutate(intent, { notifyRouting: false }).then(() => {
-              get().notify(
-                translateCurrent("store.rule.addedAboveCatchAll", {
-                  name: after[catchAll].remarks,
-                }),
-              );
-              return intent;
-            });
-          });
-        } catch (e: unknown) {
-          if (!(e instanceof UnconfirmedState)) throw e;
-          // The rule itself is saved; only its placement could not be checked.
-          // Never replay the insertion.
+      if (isNew && catchAllId !== undefined) {
+        // Give a probe that trails the insert a short chance to answer; when it
+        // does not, say the placement is unconfirmed instead of skipping it
+        // silently.
+        let itself = probeResult;
+        const pendingProbe = probe.promise;
+        if (itself === undefined && pendingProbe) {
+          const answered = await boundedWait(pendingProbe, PROBE_TIMEOUT_MS);
+          itself = answered?.[0];
+        }
+        if (itself === undefined) {
           get().notify(translateCurrent("store.write.placementUnconfirmed"));
+        } else if (!itself) {
+          try {
+            finalIntent = await withCanonicalState(() => {
+              const after = blockOf(blockId)?.rules ?? [];
+              const catchAll = after.findIndex((r) => r.id === catchAllId);
+              const at = after.findIndex((r) => r.id === rule.id);
+              if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
+              const intent: MutationIntent = {
+                kind: "reorderRoutingRules",
+                blockId,
+                from: at,
+                to: catchAll,
+              };
+              return mutate(intent, { notifyRouting: false }).then(() => {
+                get().notify(
+                  translateCurrent("store.rule.addedAboveCatchAll", {
+                    name: after[catchAll].remarks,
+                  }),
+                );
+                return intent;
+              });
+            });
+          } catch (e: unknown) {
+            if (!isUnconfirmedState(e)) throw e;
+            // The rule itself is saved; only its placement could not be checked.
+            // Never replay the insertion.
+            get().notify(translateCurrent("store.write.placementUnconfirmed"));
+          }
         }
       }
       announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);

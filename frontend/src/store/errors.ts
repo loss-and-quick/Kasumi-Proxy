@@ -84,3 +84,15 @@ export const canonicalRecovery = (error: unknown): Promise<boolean> | null => {
 };
 
 export const wasReported = (error: unknown): boolean => error instanceof ReportedError;
+
+/** A dependent write refused because canonical state could not be confirmed. */
+export class UnconfirmedState extends ReportedError {
+  constructor() {
+    super(new Error("state not confirmed"));
+    this.name = "UnconfirmedState";
+  }
+}
+
+export const isUnconfirmedState = (error: unknown): boolean =>
+  error instanceof UnconfirmedState ||
+  (error instanceof Error && error.name === "UnconfirmedState");

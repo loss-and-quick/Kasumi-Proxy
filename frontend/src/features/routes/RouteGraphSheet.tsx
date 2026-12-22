@@ -34,6 +34,7 @@ import {
 import { useFormatters, useT } from "../../i18n";
 import { PROXY_OUTBOUND, refEnabled, routeBlocks } from "../../lib/routes";
 import { useIsWide } from "../../lib/useIsWide";
+import { isUnconfirmedState } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import {
@@ -337,7 +338,13 @@ export function RouteGraphSheet({
         ...current,
         blocks: routeBlocks(current).filter((r) => !gone.has(r.blockId)),
       })).catch((error: unknown) => {
-        restore();
+        // A rejection does not prove the removal failed: it may have committed
+        // with only its reply lost. Restore the edge only when nothing was
+        // dispatched, or when the canonical route still contains the block.
+        const current = useAppStore.getState().routes.find((r) => r.id === selected.id);
+        const stillThere =
+          current !== undefined && routeBlocks(current).some((r) => gone.has(r.blockId));
+        if (isUnconfirmedState(error) || stillThere) restore();
         throw error;
       }),
     );

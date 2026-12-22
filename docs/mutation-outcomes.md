@@ -47,7 +47,10 @@ a reply has no evidence about which generation the backend now holds.
   generation: an older success never clears a newer failure, and a newer
   canonical snapshot (a mutation reply, a daemon push) supersedes an older
   recovery that is still running - that read is not cancelled, it keeps
-  applying under the revision guard. A dependent write reads state, builds
+  applying under the revision guard. A write's generation is fixed when it
+  is dispatched, so a delayed older reply cannot supersede a newer recovery,
+  and a confirmation wait ends as soon as a newer snapshot supersedes the
+  read it was waiting for. A dependent write reads state, builds
   its payload and dispatches in the same tick as the last confirmation
   check, and refuses with a notice when confirmation cannot be established.
   A rule or block insert that was saved but whose placement could not be
