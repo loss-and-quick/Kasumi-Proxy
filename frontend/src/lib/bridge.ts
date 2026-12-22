@@ -237,6 +237,16 @@ export interface Bridge {
   // (one-time client migration on hydrate, file backup restore) use the
   // `replaceState` / `importBackup` intents — there is no separate writeState.
   mutate(intent: MutationIntent_Serialize): Promise<StateSnapshot>;
+  /**
+   * A conditional write: apply `intent` only if the persisted state is still at
+   * `expectedRevision`. A concurrent commit makes the backend reject with a
+   * typed `revisionConflict` instead of re-deriving the intent on newer state;
+   * the caller re-reads canonical state and never replays automatically.
+   */
+  mutateAtRevision(
+    expectedRevision: number,
+    intent: MutationIntent_Serialize,
+  ): Promise<StateSnapshot>;
 
   // subscriptions
   fetchSubscription(

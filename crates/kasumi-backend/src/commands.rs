@@ -266,6 +266,16 @@ pub enum Command {
     Mutate {
         intent: Box<MutationIntent>,
     },
+    /// Like `Mutate`, but only against the snapshot at `expected_revision`: the
+    /// read and the commit are both checked against it, so a concurrent writer
+    /// (in this process or another) makes the command fail with
+    /// `RevisionConflict` instead of the intent being re-derived on newer state.
+    /// The caller re-reads and decides; nothing is replayed.
+    #[serde(rename_all = "camelCase")]
+    MutateAtRevision {
+        expected_revision: u64,
+        intent: Box<MutationIntent>,
+    },
     /// Restore a backup of any past schema: read as a [`Backup`] (migrated, with
     /// the profiles that still don't fit left out and counted), then applied as an
     /// `ImportBackup` intent. Routed through the `Service` like `Mutate`.
@@ -1275,6 +1285,7 @@ pub async fn dispatch(
         }
 
         Command::Mutate { .. }
+        | Command::MutateAtRevision { .. }
         | Command::ImportBackup { .. }
         | Command::Start { .. }
         | Command::Stop
@@ -1348,6 +1359,47 @@ pub(crate) async fn run_mutation_committed(
         code: CommandErrorCode::RevisionConflict,
         message: "state changed concurrently too many times; please retry".into(),
     })
+}
+
+/// Fail-closed sibling of [`run_mutation_committed`]: the intent is applied only
+/// to the snapshot at `expected_revision`, and the commit is checked against
+/// that same revision. A concurrent writer between the read and the commit
+/// yields a typed [`CommandErrorCode::RevisionConflict`] and no re-derivation on
+/// newer state, no retry and no post-commit reconciliation side effects.
+pub(crate) async fn run_mutation_at_revision(
+    platform: &dyn Platform,
+    intent: &MutationIntent,
+    write: &crate::state::StateWriteGuard<'_>,
+    expected_revision: u64,
+    origin: crate::state::CommitOrigin,
+) -> Result<crate::state::CommittedState, CommandError> {
+    let snapshot = crate::state::try_read_state_snapshot(platform)
+        .await
+        .map_err(state_error)?;
+    let (prev, actual_revision) = match &snapshot {
+        Some(s) => (s.state.clone(), s.revision),
+        None => (default_app_state(), 0),
+    };
+    if actual_revision != expected_revision {
+        return Err(CommandError::revision_conflict(
+            expected_revision,
+            actual_revision,
+        ));
+    }
+    let mut next =
+        kasumi_core::mutate::run_mutation_in_memory(&prev, intent, platform.supports_proxy_modes())
+            .map_err(err)?;
+    match persist_with_chain(platform, &prev, &mut next, write, expected_revision).await {
+        Ok(outcome) => Ok(crate::state::CommittedState::from_outcome(
+            &outcome, next, origin,
+        )),
+        // A writer committed after our read: the state on disk is a newer
+        // generation, and this intent belongs to the old one.
+        Err(crate::state::StateCommitError::StaleRevision { actual, .. }) => {
+            Err(CommandError::revision_conflict(expected_revision, actual))
+        }
+        Err(crate::state::StateCommitError::PreCommit(e)) => Err(err(e.to_string())),
+    }
 }
 
 /// Run the write-side middleware chain over `prev` -> `next`, then persist

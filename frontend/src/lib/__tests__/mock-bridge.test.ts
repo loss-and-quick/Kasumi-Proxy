@@ -1784,6 +1784,45 @@ describe("mockBridge proxy groups", () => {
   });
 });
 
+describe("mockBridge conditional writes", () => {
+  const moveGitBeforeCorp = () =>
+    ({
+      kind: "moveRoutingRule",
+      blockId: "b-work",
+      id: "r-git",
+      placement: { kind: "before", id: "r-corp" },
+    }) as const;
+
+  it("rejects a stale revision without applying the intent", async () => {
+    const { state, revision } = await mockBridge.readState();
+    const rules = state.ruleBlocks.find((b) => b.id === "b-work")?.rules.map((r) => r.id);
+    await expect(
+      mockBridge.mutateAtRevision(revision - 1, moveGitBeforeCorp()),
+    ).rejects.toMatchObject({ code: "revisionConflict" });
+    const after = await mockBridge.readState();
+    expect(after.revision).toBe(revision);
+    expect(after.state.ruleBlocks.find((b) => b.id === "b-work")?.rules.map((r) => r.id)).toEqual(
+      rules,
+    );
+  });
+
+  it("applies at the current revision", async () => {
+    // Normalize the pair first, so the conditional move has a known starting order.
+    await mockBridge.mutate({
+      kind: "moveRoutingRule",
+      blockId: "b-work",
+      id: "r-git",
+      placement: { kind: "after", id: "r-corp" },
+    });
+    const { revision } = await mockBridge.readState();
+    const applied = await mockBridge.mutateAtRevision(revision, moveGitBeforeCorp());
+    expect(applied.revision).toBe(revision + 1);
+    expect(applied.state.ruleBlocks.find((b) => b.id === "b-work")?.rules.map((r) => r.id)).toEqual(
+      ["r-git", "r-corp"],
+    );
+  });
+});
+
 describe("mockBridge diagnostic scope", () => {
   it("refuses a caller that resolved at another revision", async () => {
     const { revision } = await mockBridge.readState();

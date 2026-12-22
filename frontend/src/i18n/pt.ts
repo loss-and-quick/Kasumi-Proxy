@@ -1371,6 +1371,10 @@ const pt = {
   "store.service.selectActiveFirst": "Selecione primeiro um perfil ativo",
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
+  "store.write.revisionConflict":
+    "O estado mudou antes de salvar a movimentação, então ela não foi aplicada. Verifique a lista e tente novamente.",
+  "store.write.unconfirmed":
+    "Não foi possível confirmar o salvamento. Verifique a lista antes de tentar novamente.",
   "store.routingEditNoRestart":
     "A rota do perfil em execução não foi afetada — não é preciso reiniciar",
   "store.service.restarted": "Reiniciado",

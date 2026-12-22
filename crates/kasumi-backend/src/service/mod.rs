@@ -414,37 +414,11 @@ impl Service {
                 self.serialized(LifecycleCmd::Restart(profile_id)).await
             }
             Command::ReloadAppFilter => self.serialized(LifecycleCmd::ReloadAppFilter).await,
-            Command::Mutate { intent } => {
-                // A member-selection mutation is the explicit retry signal
-                // for exactly its group: reconciliation may re-attempt a
-                // desire that already failed once, but only for this group.
-                let explicit_group = match &*intent {
-                    MutationIntent::SetProxyGroupMemberSelection { group_id, .. } => {
-                        Some(group_id.clone())
-                    }
-                    _ => None,
-                };
-                // Hold the state-write lock across the whole read-modify-write so
-                // concurrent edits serialize into one consistent result.
-                let write = self.state_write.lock().await;
-                let committed = commands::run_mutation_committed(
-                    &*self.platform,
-                    &intent,
-                    &write,
-                    crate::state::CommitOrigin::UiMutation,
-                )
-                .await?;
-                drop(write);
-                // A mutation never restarts the data path; reconciliation compares
-                // what runs against the committed state, outside the write lock.
-                self.reconcile_committed_inner(&committed, explicit_group)
-                    .await;
-                Ok(Response::State(Box::new(crate::commands::StateReply {
-                    revision: committed.revision,
-                    proxy_groups: self.proxy_group_statuses(self.core_live().await, None),
-                    state: committed.state,
-                })))
-            }
+            Command::Mutate { intent } => self.mutate_intent(*intent, None).await,
+            Command::MutateAtRevision {
+                expected_revision,
+                intent,
+            } => self.mutate_intent(*intent, Some(expected_revision)).await,
             Command::ImportBackup { backup, mode } => {
                 let write = self.state_write.lock().await;
                 let Backup {
@@ -562,6 +536,57 @@ impl Service {
                 self.fill_state_projection(result).await
             }
         }
+    }
+
+    /// The one write path for `Mutate` and its revision-guarded sibling: hold the
+    /// state-write lock across the whole read-modify-write, and reconcile only
+    /// once a commit actually landed. A guarded miss returns its typed conflict
+    /// with the lock released and nothing reconciled.
+    async fn mutate_intent(
+        &self,
+        intent: MutationIntent,
+        expected_revision: Option<u64>,
+    ) -> Result<Response, CommandError> {
+        // A member-selection mutation is the explicit retry signal for exactly
+        // its group: reconciliation may re-attempt a desire that already failed
+        // once, but only for this group.
+        let explicit_group = match &intent {
+            MutationIntent::SetProxyGroupMemberSelection { group_id, .. } => Some(group_id.clone()),
+            _ => None,
+        };
+        let write = self.state_write.lock().await;
+        let outcome = match expected_revision {
+            Some(revision) => {
+                commands::run_mutation_at_revision(
+                    &*self.platform,
+                    &intent,
+                    &write,
+                    revision,
+                    crate::state::CommitOrigin::UiMutation,
+                )
+                .await
+            }
+            None => {
+                commands::run_mutation_committed(
+                    &*self.platform,
+                    &intent,
+                    &write,
+                    crate::state::CommitOrigin::UiMutation,
+                )
+                .await
+            }
+        };
+        drop(write);
+        let committed = outcome?;
+        // A mutation never restarts the data path; reconciliation compares what
+        // runs against the committed state, outside the write lock.
+        self.reconcile_committed_inner(&committed, explicit_group)
+            .await;
+        Ok(Response::State(Box::new(crate::commands::StateReply {
+            revision: committed.revision,
+            proxy_groups: self.proxy_group_statuses(self.core_live().await, None),
+            state: committed.state,
+        })))
     }
 
     /// Whether a core process is currently alive, from the same process-truth

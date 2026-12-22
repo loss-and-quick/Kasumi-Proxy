@@ -6,6 +6,7 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { useRef } from "react";
 import {
   Btn,
   Chip,
@@ -25,6 +26,7 @@ import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
 import { ruleIcon, ruleSummary } from "../settings/helpers";
 import { makeQuickRule, QUICK_RULES } from "../settings/rule-presets";
 import { routeTargetForRule, routeTargetLabel, useTargetFallbackText } from "./labels";
+import { resolveRuleMove } from "./ruleMove";
 
 export function RuleList({
   block,
@@ -40,7 +42,11 @@ export function RuleList({
   const sensors = useSortableSensors();
   const addRoutingRule = useAppStore((s) => s.addRoutingRule);
   const updateRoutingRule = useAppStore((s) => s.updateRoutingRule);
-  const reorderRoutingRules = useAppStore((s) => s.reorderRoutingRules);
+  const moveRoutingRule = useAppStore((s) => s.moveRoutingRule);
+  // The revision of the snapshot this render was built from: captured with the
+  // order at drag start, so a conditional move can never be sent against an
+  // order the user did not see.
+  const stateRevision = useAppStore((s) => s.stateRevision);
   const rules = block.rules;
   const labels = useProfileLabels();
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
@@ -72,14 +78,30 @@ export function RuleList({
   // Scoped to the block: switching blocks never shows another block's order.
   const order = useTransientOrder(rules, (rule) => rule.id, ruleOrderKey(block.id));
   const { locked, items: orderedRules } = order;
+  // The order and revision the gesture started against. A list that changed
+  // mid-drag is not reinterpreted: the drop is cancelled rather than mapped
+  // onto a different order.
+  const dragBase = useRef<{ ids: string[]; revision: number } | null>(null);
+  const onDragStart = () => {
+    // Freeze the order and the revision the gesture started against.
+    dragBase.current = { ids: rules.map((r) => r.id), revision: stateRevision };
+  };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (locked || !over || active.id === over.id) return;
-    // Canonical indices: a reorder is relative, and a second drop while one is
-    // pending is refused instead of being compounded onto it.
-    const from = rules.findIndex((r) => r.id === active.id);
-    const to = rules.findIndex((r) => r.id === over.id);
-    if (from !== -1 && to !== -1)
-      order.move(from, to, () => reorderRoutingRules(block.id, from, to));
+    const base = dragBase.current;
+    dragBase.current = null;
+    if (locked || !over || !base) return;
+    const move = resolveRuleMove(
+      base,
+      { ids: rules.map((r) => r.id), revision: stateRevision },
+      String(active.id),
+      String(over.id),
+    );
+    if (!move) return;
+    // Same-scope optimistic order and the same fast rollback as the legacy
+    // reorder; the write itself is conditional on the captured revision.
+    order.move(move.from, move.to, () =>
+      moveRoutingRule(block.id, String(active.id), move.placement, base.revision),
+    );
   };
   const catchAllIds = useAppStore((s) => s.catchAllRules[block.id]);
   // Markers are read from the order on screen, not the canonical one.
@@ -103,7 +125,12 @@ export function RuleList({
         // Delete lives in the rule sheet and reorder is a drag handle, so a
         // narrow phone row keeps room for the summary instead of four buttons.
         <div className="routing-rules">
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragStart={onDragStart}
+            onDragEnd={onDragEnd}
+          >
             <SortableContext
               items={orderedRules.map((r) => r.id)}
               strategy={verticalListSortingStrategy}

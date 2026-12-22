@@ -89,6 +89,31 @@ describe("dispatch-bridge batch diagnostics", () => {
     expect((await bridge.applySubscription("s1")).revision).toBe(5);
   });
 
+  it("mutateAtRevision sends the required revision and never falls back to mutate", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "mutateAtRevision") {
+        return {
+          kind: "state",
+          value: { revision: 8, state: stateWith([]) },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const intent = { kind: "renameGroup" as const, id: "a", name: "A" };
+
+    const reply = await bridge.mutateAtRevision(7, intent);
+
+    expect(reply.revision).toBe(8);
+    // One command, with the revision as a required field; no legacy fallback.
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "mutateAtRevision",
+      expectedRevision: 7,
+      intent,
+    });
+  });
+
   it("pingAll reads fresh state so a stale cache can't drop the requested ids", async () => {
     let readStateCalls = 0;
     const pinged: string[] = [];

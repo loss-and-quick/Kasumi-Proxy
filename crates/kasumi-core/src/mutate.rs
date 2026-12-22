@@ -45,6 +45,19 @@ pub enum ImportMode {
     Replace,
 }
 
+/// Where [`MutationIntent::MoveRoutingRule`] puts the moved rule, addressed by
+/// the stable id of a neighbour rather than an index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RulePlacement {
+    /// Directly before the rule with this id.
+    Before { id: String },
+    /// Directly after the rule with this id.
+    After { id: String },
+    /// At the end of the block.
+    Append,
+}
+
 /// Group to create (or reuse case-insensitively by name) atomically when saving
 /// a subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -247,6 +260,15 @@ pub enum MutationIntent {
         block_id: String,
         from: u32,
         to: u32,
+    },
+    /// Move rule `id` inside block `block_id` to `placement`, addressing rules
+    /// by stable id. Unlike [`MutationIntent::ReorderRoutingRules`], a missing
+    /// block, rule or anchor is rejected instead of silently doing nothing.
+    #[serde(rename_all = "camelCase")]
+    MoveRoutingRule {
+        block_id: String,
+        id: String,
+        placement: RulePlacement,
     },
     /// Append (merge) or replace block `block_id`'s rules with `rules`.
     #[serde(rename_all = "camelCase")]
@@ -715,6 +737,33 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             }
             validate_proxy_group_limits(&replacement.proxy_groups)
         }
+        MutationIntent::MoveRoutingRule {
+            block_id,
+            id,
+            placement,
+        } => {
+            let block = state
+                .rule_blocks
+                .iter()
+                .find(|b| b.id == *block_id)
+                .ok_or_else(|| format!("rule block not found: {block_id}"))?;
+            if !block.rules.iter().any(|r| r.id == *id) {
+                return Err(format!("routing rule not found: {block_id}/{id}"));
+            }
+            if let RulePlacement::Before { id: anchor } | RulePlacement::After { id: anchor } =
+                placement
+            {
+                if anchor == id {
+                    return Err(format!("routing rule cannot move relative to itself: {id}"));
+                }
+                if !block.rules.iter().any(|r| r.id == *anchor) {
+                    return Err(format!(
+                        "routing rule anchor not found: {block_id}/{anchor}"
+                    ));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1142,6 +1191,32 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
         MutationIntent::ReorderRoutingRules { block_id, from, to } => {
             if let Some(b) = block_mut(state, block_id) {
                 move_item_by_index(&mut b.rules, *from as usize, *to as usize);
+            }
+        }
+        MutationIntent::MoveRoutingRule {
+            block_id,
+            id,
+            placement,
+        } => {
+            if let Some(b) = block_mut(state, block_id)
+                && let Some(from) = b.rules.iter().position(|r| r.id == *id)
+            {
+                let moved = b.rules.remove(from);
+                let at = match placement {
+                    RulePlacement::Append => Some(b.rules.len()),
+                    RulePlacement::Before { id: anchor } => {
+                        b.rules.iter().position(|r| r.id == *anchor)
+                    }
+                    RulePlacement::After { id: anchor } => {
+                        b.rules.iter().position(|r| r.id == *anchor).map(|i| i + 1)
+                    }
+                };
+                match at {
+                    Some(at) => b.rules.insert(at, moved),
+                    // Applied without validation: the anchor is gone, so keep
+                    // the order the caller had rather than guessing a slot.
+                    None => b.rules.insert(from.min(b.rules.len()), moved),
+                }
             }
         }
         MutationIntent::ImportRoutingRules {
@@ -2746,6 +2821,46 @@ mod tests {
             },
         );
         assert_eq!(rule_ids(&s), vec!["r3", "r2"]);
+    }
+
+    #[test]
+    fn move_routing_rule_places_by_anchor_id() {
+        let move_rule = |id: &str, placement: RulePlacement| MutationIntent::MoveRoutingRule {
+            block_id: "b1".into(),
+            id: id.into(),
+            placement,
+        };
+        let mut s = with_block(&["r1", "r2", "r3"]);
+        apply_mutation(
+            &mut s,
+            &move_rule("r3", RulePlacement::Before { id: "r1".into() }),
+        );
+        assert_eq!(rule_ids(&s), vec!["r3", "r1", "r2"]);
+        apply_mutation(
+            &mut s,
+            &move_rule("r3", RulePlacement::After { id: "r2".into() }),
+        );
+        assert_eq!(rule_ids(&s), vec!["r1", "r2", "r3"]);
+        apply_mutation(&mut s, &move_rule("r1", RulePlacement::Append));
+        assert_eq!(rule_ids(&s), vec!["r2", "r3", "r1"]);
+    }
+
+    #[test]
+    fn move_routing_rule_rejects_a_missing_block_rule_or_anchor() {
+        let s = with_block(&["r1", "r2"]);
+        let move_rule =
+            |block: &str, id: &str, placement: RulePlacement| MutationIntent::MoveRoutingRule {
+                block_id: block.into(),
+                id: id.into(),
+                placement,
+            };
+        let before = |anchor: &str| RulePlacement::Before { id: anchor.into() };
+        assert!(run_mutation_in_memory(&s, &move_rule("nope", "r1", before("r2")), false).is_err());
+        assert!(run_mutation_in_memory(&s, &move_rule("b1", "gone", before("r2")), false).is_err());
+        assert!(run_mutation_in_memory(&s, &move_rule("b1", "r1", before("gone")), false).is_err());
+        assert!(run_mutation_in_memory(&s, &move_rule("b1", "r1", before("r1")), false).is_err());
+        // The rejected intents left the block untouched.
+        assert_eq!(rule_ids(&s), vec!["r1", "r2"]);
     }
 
     #[test]
