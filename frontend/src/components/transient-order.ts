@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { errorStack, logWarn } from "../lib/logger";
+import { canonicalRecovery } from "../store/errors";
 
 /** Keep the pending order of surviving rows without hiding newly arrived rows. */
 export function projectOrder(canonical: readonly string[], pending: readonly string[] | null) {
@@ -25,6 +26,12 @@ export const ruleOrderKey = (id: string) => `rules:${id}`;
  * write settles, so the list and all of its editors share one registry. */
 export class TransientOrderStore {
   #entries = new Map<string, readonly string[] | null>();
+  // Scopes whose last relative write failed without a confirmed canonical
+  // order. They stay outside #entries so ordinary writes (graph, share, an
+  // editor upsert by id) are not locked, while a relative move is refused:
+  // applying the user's from/to to a list the backend has since reordered
+  // would move a different item.
+  #confirming = new Set<string>();
   #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void) => {
@@ -40,6 +47,11 @@ export class TransientOrderStore {
 
   pending(scope: string) {
     return this.#entries.has(scope);
+  }
+
+  /** A relative edit in this scope must wait until the canonical order is known. */
+  confirming(scope: string) {
+    return this.#confirming.has(scope);
   }
 
   #publish(entries: Map<string, readonly string[] | null>) {
@@ -64,6 +76,19 @@ export class TransientOrderStore {
       } catch (error) {
         // The store already reports the error and re-reads canonical state.
         logWarn("list edit failed; keeping canonical order", {}, errorStack(error));
+        // A failed relative write may still have committed, so the order on
+        // screen is not evidence of the backend's list. Hold relative edits
+        // until the store's canonical re-read confirms it; a read that never
+        // confirms keeps them off rather than guessing.
+        const canonical = canonicalRecovery(error);
+        if (canonical) {
+          for (const key of scopes) this.#confirming.add(key);
+          void canonical.then((confirmed) => {
+            if (!confirmed) return;
+            for (const key of scopes) this.#confirming.delete(key);
+            this.#publish(new Map(this.#entries));
+          });
+        }
       } finally {
         const next = new Map(this.#entries);
         for (const key of scopes) next.delete(key);
@@ -81,6 +106,7 @@ export class TransientOrderStore {
     to: number,
     save: () => Promise<unknown>,
   ) {
+    if (this.#confirming.has(scope)) return false;
     if (from === to || from < 0 || to < 0 || from >= ids.length || to >= ids.length) return false;
     const next = [...ids];
     const [moved] = next.splice(from, 1);
@@ -120,6 +146,7 @@ export function useTransientOrder<T>(
   return {
     items: shown,
     locked: entries.has(scope),
+    reorderBlocked: entries.has(scope) || lists.confirming(scope),
     run: (write: () => Promise<unknown>) => lists.run([scope], write),
     move: (from: number, to: number, save: () => Promise<unknown>) =>
       lists.move(scope, ids, from, to, save),

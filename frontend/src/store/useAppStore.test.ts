@@ -869,6 +869,29 @@ describe("useAppStore", () => {
     expect(s.tunMtu).toBe(1400);
   });
 
+  it("a queued settings edit is built from canonical settings after a lost reply", async () => {
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, tunMtu: 1400, strictRoute: false },
+    });
+    // The first write committed on the backend; only its reply was lost.
+    bridge.readState.mockResolvedValueOnce(
+      snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1500, strictRoute: false } }), 1),
+    );
+    bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+    const { setSetting } = useAppStore.getState();
+    const first = setSetting("tunMtu", 1500);
+    const second = setSetting("strictRoute", true);
+
+    await expect(first).rejects.toThrow("connection lost");
+    await expect(second).rejects.toThrow("connection lost");
+
+    const sent = bridge.mutate.mock.calls.at(-1)?.[0];
+    if (sent?.kind !== "setSettings") throw new Error("expected a queued setSettings dispatch");
+    // The queued edit must not revert the committed tunMtu to its pre-write value.
+    expect(sent.settings.tunMtu).toBe(1500);
+    expect(sent.settings.strictRoute).toBe(true);
+  });
+
   it("a rejected write is reported to the user once", async () => {
     useAppStore.setState({ settings: DEFAULT_SETTINGS, toasts: [] });
     bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
@@ -938,11 +961,20 @@ describe("useAppStore", () => {
         await expect(edit).rejects.toThrow("connection lost");
         expect(bridge.mutate).toHaveBeenCalledTimes(1);
         expect(lists.pending(scope)).toBe(false);
+        // The order is unconfirmed: relative edits stay off, while absolute
+        // entry points (graph, share, editor upserts) remain usable.
+        expect(lists.confirming(scope)).toBe(true);
+        const dispatch = vi.fn(async () => {});
+        expect(lists.move(scope, ["a", "b", "c"], 0, 1, dispatch)).toBe(false);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(lists.run([scope], dispatch)).toBe(true);
 
         // The abandoned wait does not cancel the read: its snapshot applies.
         resolveRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 1));
         await vi.advanceTimersByTimeAsync(0);
         expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["b", "c", "a"]);
+        expect(lists.confirming(scope)).toBe(false);
+        expect(lists.move(scope, ["b", "c", "a"], 0, 1, dispatch)).toBe(true);
       } finally {
         vi.useRealTimers();
       }

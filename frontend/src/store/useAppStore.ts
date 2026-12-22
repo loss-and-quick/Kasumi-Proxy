@@ -50,6 +50,7 @@ import { ActivityService } from "./activity";
 import { EMPTY_SETTINGS, mergeSettings } from "./defaults";
 import {
   CommandFailure,
+  canonicalRecovery,
   errorCode,
   errorMessage,
   isErrorSaveFailed,
@@ -925,26 +926,38 @@ export const useAppStore = create<Store>((set, get) => {
   // through the same revision guard as every other apply, so when a newer
   // dispatch (or a daemon-driven refresh) has since landed, this older
   // snapshot is dropped instead of overwriting it.
-  // The caller waits for the re-read only up to RECOVERY_READ_TIMEOUT_MS: a
-  // stalled reply must not keep an editor, route graph or share entry locked.
-  // Expiry logs and returns, but the read keeps running, so its snapshot still
-  // applies when it lands.
-  const rehydrateAfterFailedWrite = async (): Promise<void> => {
-    const applied = (async () => applyState(await bridge.readState()))().catch((e: unknown) => {
+  // `bounded` gives up after RECOVERY_READ_TIMEOUT_MS: a stalled reply must not
+  // keep an editor, route graph or share entry locked. Expiry logs and returns,
+  // but the read keeps running, so its snapshot still applies when it lands.
+  // `canonical` is the same read without the bound, for callers (queued settings
+  // writes, relative list edits) that must not act on unconfirmed state.
+  const startCanonicalRecovery = (): {
+    canonical: Promise<boolean>;
+    bounded: Promise<void>;
+  } => {
+    const canonical = (async () => {
+      applyState(await bridge.readState());
+      return true;
+    })().catch((e: unknown) => {
       logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+      return false;
     });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const bound = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), RECOVERY_READ_TIMEOUT_MS);
-    });
-    const settled = await Promise.race([applied.then(() => true), bound]);
-    if (timer !== undefined) clearTimeout(timer);
-    if (!settled) {
-      logWarn("canonical re-read after a failed write is still pending; releasing the caller", {
-        timeoutMs: RECOVERY_READ_TIMEOUT_MS,
+    const bounded = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bound = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), RECOVERY_READ_TIMEOUT_MS);
       });
-    }
+      const settled = await Promise.race([canonical.then(() => true), bound]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (!settled) {
+        logWarn("canonical re-read after a failed write is still pending; releasing the caller", {
+          timeoutMs: RECOVERY_READ_TIMEOUT_MS,
+        });
+      }
+    })();
+    return { canonical, bounded };
   };
+  const rehydrateAfterFailedWrite = (): Promise<void> => startCanonicalRecovery().bounded;
   // The persisted slice as the store currently holds it — the canonical state
   // a caller must see after a dispatch attempt, even when that dispatch's own
   // snapshot was dropped as stale behind a newer generation.
@@ -987,8 +1000,12 @@ export const useAppStore = create<Store>((set, get) => {
       })
       .catch(async (e: unknown) => {
         get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite();
-        throw new ReportedError(e);
+        const { canonical, bounded } = startCanonicalRecovery();
+        await bounded;
+        // The canonical read keeps running past the bound; a caller that must
+        // not act on unconfirmed state (queued settings, relative reorder)
+        // awaits it through the error.
+        throw new ReportedError(e, canonical);
       });
   };
   const mutate = (intent: MutationIntent, opts?: { notifyRouting?: boolean }): Promise<void> =>
@@ -999,18 +1016,54 @@ export const useAppStore = create<Store>((set, get) => {
   // the old block and the second would undo the first.
   let settingsPatch: Partial<AdvancedSettings> | null = null;
   let settingsChain: Promise<void> = Promise.resolve();
+  // Set while a failed settings write's canonical re-read is unconfirmed. A
+  // queued block must wait for it: merging into the pre-write copy would send
+  // the old value of a field the lost reply actually committed.
+  let settingsRecovery: Promise<boolean> | null = null;
+  let settingsUnconfirmed = false;
+  const confirmSettings = async (): Promise<boolean> => {
+    if (settingsRecovery) {
+      settingsUnconfirmed = !(await settingsRecovery);
+      settingsRecovery = null;
+    }
+    if (settingsUnconfirmed) {
+      // The failed read confirmed nothing; try once more before deciding.
+      settingsUnconfirmed = !(await startCanonicalRecovery().canonical);
+    }
+    return !settingsUnconfirmed;
+  };
+  const flushSettings = async (): Promise<void> => {
+    while (settingsPatch !== null) {
+      // Never build a whole block from settings an unconfirmed write may have
+      // changed. When canonical settings cannot be confirmed, drop the queued
+      // patch rather than send a block that could revert a committed field.
+      if (!(await confirmSettings())) {
+        settingsPatch = null;
+        return;
+      }
+      const merged = settingsPatch;
+      settingsPatch = null;
+      try {
+        await mutate({ kind: "setSettings", settings: { ...get().settings, ...merged } });
+      } catch (e: unknown) {
+        settingsRecovery = canonicalRecovery(e);
+        if (!settingsRecovery) settingsUnconfirmed = true;
+        // An edit queued during this write still has to go out: it is a new
+        // user action, sent only once canonical settings are confirmed.
+        if (settingsPatch !== null) {
+          settingsChain = settingsChain.catch(() => {}).then(flushSettings);
+          // No caller holds the internal retry, so keep its failure handled;
+          // the write that caused it was already reported.
+          settingsChain.catch(() => {});
+        }
+        throw e;
+      }
+    }
+  };
   const writeSettings = (patch: Partial<AdvancedSettings>): Promise<void> => {
     const startsFlush = settingsPatch === null;
     settingsPatch = { ...(settingsPatch ?? {}), ...patch };
-    if (startsFlush) {
-      settingsChain = settingsChain
-        .catch(() => {})
-        .then(() => {
-          const merged = settingsPatch ?? {};
-          settingsPatch = null;
-          return mutate({ kind: "setSettings", settings: { ...get().settings, ...merged } });
-        });
-    }
+    if (startsFlush) settingsChain = settingsChain.catch(() => {}).then(flushSettings);
     return settingsChain;
   };
   // Fetch one subscription and reflect the result (the body of `updateSub`).

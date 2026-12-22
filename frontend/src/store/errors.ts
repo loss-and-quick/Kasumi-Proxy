@@ -60,12 +60,27 @@ export function errorMessage(error: unknown): string {
 }
 
 /** A failed write the store has already told the user about, so a caller that
- *  catches it for control flow doesn't toast it a second time. */
+ *  catches it for control flow doesn't toast it a second time. `canonical`
+ *  settles when that write's canonical re-read does: true once a snapshot was
+ *  rendered, false when the read failed. A relative edit must not be applied
+ *  before it confirms the order the edit addresses. */
 export class ReportedError extends Error {
-  constructor(cause: unknown) {
+  readonly canonical: Promise<boolean> | null;
+
+  constructor(cause: unknown, canonical: Promise<boolean> | null = null) {
     super(errorMessage(cause));
     this.name = "ReportedError";
+    this.canonical = canonical;
   }
 }
+
+/** The canonical re-read still running after a failed write, when the failure
+ *  carries one. Structural rather than `instanceof`: a test or a rebuilt store
+ *  module can hold a second copy of this class. */
+export const canonicalRecovery = (error: unknown): Promise<boolean> | null => {
+  if (typeof error !== "object" || error === null || !("canonical" in error)) return null;
+  const canonical = (error as { canonical?: unknown }).canonical;
+  return canonical instanceof Promise ? canonical : null;
+};
 
 export const wasReported = (error: unknown): boolean => error instanceof ReportedError;

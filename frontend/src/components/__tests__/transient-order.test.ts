@@ -108,6 +108,32 @@ describe("transient list order", () => {
     expect(store.pending(rules)).toBe(false);
   });
 
+  it("keeps relative edits off until an unconfirmed save's canonical read lands", async () => {
+    const store = new TransientOrderStore();
+    let confirm!: (ok: boolean) => void;
+    const canonical = new Promise<boolean>((resolve) => {
+      confirm = resolve;
+    });
+    const save = deferred();
+    store.move(route, ids, 0, 1, () => save.promise);
+    save.reject(Object.assign(new Error("lost"), { canonical }));
+    await save.promise.catch(() => {});
+    expect(store.pending(route)).toBe(false);
+    expect(store.confirming(route)).toBe(true);
+
+    const dispatch = vi.fn(async () => {});
+    expect(store.move(route, ids, 0, 1, dispatch)).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+    // Absolute entry points (graph, share, editor upserts) stay usable.
+    expect(store.run([route], dispatch)).toBe(true);
+    await vi.waitFor(() => expect(store.pending(route)).toBe(false));
+
+    confirm(true);
+    await canonical;
+    expect(store.confirming(route)).toBe(false);
+    expect(store.move(route, ids, 0, 1, dispatch)).toBe(true);
+  });
+
   it("rejects invalid indices without changing the list", () => {
     const store = new TransientOrderStore();
     const dispatch = vi.fn(async () => {});
