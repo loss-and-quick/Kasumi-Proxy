@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Profile } from "../../../generated/bindings";
-import { orderProfiles } from "../order";
+import { compareByNamePing, orderProfiles, pingRank } from "../order";
 
 const p = (id: string, remarks: string, groupId: string) =>
   ({ meta: { id, remarks, groupId } }) as unknown as Profile;
@@ -24,6 +24,42 @@ describe("orderProfiles", () => {
       "b",
       "c",
       "a",
+    ]);
+  });
+});
+
+describe("pingRank", () => {
+  it("treats 0 as a real measurement and a failed or missing ping as last", () => {
+    expect(pingRank(0)).toBe(0);
+    expect(pingRank(120)).toBe(120);
+    expect(pingRank(-1)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(pingRank(null)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(pingRank(undefined)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+});
+
+describe("compareByNamePing", () => {
+  it("orders by name, or by ping with missing last and name breaking ties", () => {
+    const rows = [
+      { name: "Bravo", ping: undefined },
+      { name: "Alpha", ping: 0 },
+      { name: "Charlie", ping: -1 },
+      { name: "Delta", ping: 0 },
+      { name: "Echo", ping: 40 },
+    ];
+    expect([...rows].sort((a, b) => compareByNamePing(a, b, "name")).map((r) => r.name)).toEqual([
+      "Alpha",
+      "Bravo",
+      "Charlie",
+      "Delta",
+      "Echo",
+    ]);
+    expect([...rows].sort((a, b) => compareByNamePing(a, b, "ping")).map((r) => r.name)).toEqual([
+      "Alpha",
+      "Delta",
+      "Echo",
+      "Bravo",
+      "Charlie",
     ]);
   });
 });

@@ -21,13 +21,16 @@ export type SortableBindings = {
 // keeping the row JSX inline in the map.
 export function Sortable({
   id,
+  disabled,
   children,
 }: {
   id: string;
+  disabled?: boolean;
   children: (b: SortableBindings) => ReactNode;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id,
+    disabled,
   });
   return children({
     setNodeRef,

@@ -1713,6 +1713,7 @@ describe("useAppStore", () => {
 
     statusListener?.({ ...running, latencyMs: 73 });
     expect(useAppStore.getState().testResults.p1.ping).toBe(73);
+    expect(useAppStore.getState().testResults.p1.pingKind).toBeNull();
     // A frame without a verdict (check off, or not landed yet) keeps the last value.
     statusListener?.(running);
     expect(useAppStore.getState().testResults.p1.ping).toBe(73);
@@ -1845,13 +1846,55 @@ describe("useAppStore", () => {
       const firstLive = useAppStore.getState().testResults.p1;
       expect(firstLive?.ping).toBe(120);
       expect(firstLive?.pingRestored).toBe(false);
-      expect(firstLive?.pingMeasuredAt).toBe(base);
+      // The verdict time, not the receipt time, is the measurement time.
+      expect(firstLive?.pingMeasuredAt).toBe(base - 1_000);
 
       vi.setSystemTime(base + 5_000);
       statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 1_000 });
       const secondTick = useAppStore.getState().testResults.p1;
       expect(secondTick?.pingRestored).toBe(false);
-      expect(secondTick?.pingMeasuredAt).toBe(base);
+      expect(secondTick?.pingMeasuredAt).toBe(base - 1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-stamps an unchanged latency with the verdict time of each check", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = 1_700_000_100_000;
+      vi.setSystemTime(base);
+      let statusListener: ((status: ServiceStatus) => void) | undefined;
+      bridge.onStatus.mockImplementation((cb: (status: ServiceStatus) => void) => {
+        statusListener = cb;
+        return () => {};
+      });
+      const p1 = makeVless({ meta: { id: "p1" } });
+      const running = { ...DEFAULT_STATUS, state: "connected" as const, activeId: "p1" };
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1], activeId: "p1" })));
+      bridge.status.mockResolvedValue(running);
+      await useAppStore.getState().hydrate();
+      useAppStore.setState({
+        testResults: {
+          p1: {
+            ping: 120,
+            speed: null,
+            pingMeasuredAt: base - 10 * 60_000,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+          },
+        },
+      });
+
+      // Same latency, newer verdict: the age must follow the check, not the frame.
+      statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 1_000 });
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(120);
+      expect(useAppStore.getState().testResults.p1?.pingMeasuredAt).toBe(base - 1_000);
+
+      // A cached replay of that verdict does not re-stamp it.
+      statusListener?.({ ...running, latencyMs: 120, latencyCheckedAtMs: base - 1_000 });
+      expect(useAppStore.getState().testResults.p1?.pingMeasuredAt).toBe(base - 1_000);
     } finally {
       vi.useRealTimers();
     }
@@ -2651,23 +2694,36 @@ describe("useAppStore", () => {
         reason: "default",
       }),
     );
+    // Hydrate's post-read migration can start another assignment refresh;
+    // let it settle so the edit's notice judges a settled assignment.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The notice is detached from the write, so wait for it rather than
+    // assuming it ran by the time the save resolves.
+    const settleNotice = () => new Promise((resolve) => setTimeout(resolve, 0));
 
     useAppStore.setState({ toasts: [] });
     await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed");
-    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
-      "The running profile's route is untouched — no restart needed",
-    ]);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+        "The running profile's route is untouched — no restart needed",
+      ]),
+    );
 
     useAppStore.setState({ toasts: [] });
     await useAppStore.getState().renameRuleBlock("b-used", "Used Renamed");
+    await settleNotice();
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // Switching the active profile's route touches the running path (no "untouched" toast).
     await useAppStore.getState().setProfileRoute("p1", "r-work");
-    expect(useAppStore.getState().routeAssignments.p1).toEqual({
-      routeId: "r-work",
-      reason: "profile",
-    });
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-work",
+        reason: "profile",
+      }),
+    );
+    await settleNotice();
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // Even when prevActiveRoute exists (default route), if resolveRoutes fails or omits activeId
@@ -2683,6 +2739,7 @@ describe("useAppStore", () => {
     useAppStore.setState({ toasts: [] });
     bridge.resolveRoutes.mockRejectedValueOnce(new Error("read failed"));
     await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated" });
+    await settleNotice();
     expect(useAppStore.getState().toasts).toEqual([]);
 
     await useAppStore.getState().setProfileRoute("p1", null);
@@ -2695,12 +2752,14 @@ describe("useAppStore", () => {
     useAppStore.setState({ toasts: [] });
     bridge.resolveRoutes.mockResolvedValueOnce({});
     await useAppStore.getState().saveRoute({ ...rWork, name: "Work Updated 2" });
+    await settleNotice();
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // When routeAssignments is unavailable for an active profile, assume rule-block edits touch the running path.
     useAppStore.setState({ routeAssignments: {}, toasts: [] });
     bridge.resolveRoutes.mockResolvedValueOnce({});
     await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Again");
+    await settleNotice();
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // When no profile is active, unknown routes do not touch a running path.
@@ -2711,9 +2770,11 @@ describe("useAppStore", () => {
       toasts: [],
     });
     await useAppStore.getState().renameRuleBlock("b-other", "Other Renamed Idle");
-    expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
-      "The running profile's route is untouched — no restart needed",
-    ]);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+        "The running profile's route is untouched — no restart needed",
+      ]),
+    );
   });
 
   it("removeSub deletes empty owned group only when deleteGroup is true", async () => {
@@ -2847,6 +2908,8 @@ describe("useAppStore", () => {
       p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
     });
     await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated" });
+    // The notice is detached from the write: let it run before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // Also when prevRouteId points to a route missing from state (prevActiveRoute undefined),
@@ -2859,6 +2922,7 @@ describe("useAppStore", () => {
       p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
     });
     await useAppStore.getState().saveRoute({ ...rOther, name: "Other Updated 2" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
   });
 
@@ -2961,29 +3025,27 @@ describe("useAppStore", () => {
       .mockReturnValueOnce(refreshNewer.promise);
 
     useAppStore.setState({ toasts: [] });
-    let editSettled = false;
-    const editPromise = useAppStore
-      .getState()
-      .saveRoute({ ...rWork, name: "Work 2" })
-      .then(() => {
-        editSettled = true;
-      });
+    const editPromise = useAppStore.getState().saveRoute({ ...rWork, name: "Work 2" });
 
     await editRefreshStarted.promise;
     useAppStore.setState({ groups: [...useAppStore.getState().groups] });
 
+    // The write admits as soon as its snapshot is applied: the notice it
+    // spawns never holds the caller's lock while assignments resolve.
+    await editPromise;
+
     refreshEdit.resolve({ p1: { routeId: "r-other", reason: "profile" } });
     await new Promise((r) => setTimeout(r, 0));
-    expect(editSettled).toBe(false);
     expect(useAppStore.getState().toasts).toEqual([]);
 
     refreshNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
-    await editPromise;
-    expect(editSettled).toBe(true);
-    expect(useAppStore.getState().routeAssignments.p1).toEqual({
-      routeId: "r-work",
-      reason: "profile",
-    });
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-work",
+        reason: "profile",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
 
     // Stale-failure case: reset initial assignment to r-other, start edit refresh,
@@ -3013,20 +3075,13 @@ describe("useAppStore", () => {
       })
       .mockReturnValueOnce(okNewer.promise);
 
-    let edit2Settled = false;
-    const edit2Promise = useAppStore
-      .getState()
-      .saveRoute({ ...rWork, name: "Work 3" })
-      .then(() => {
-        edit2Settled = true;
-      });
+    const edit2Promise = useAppStore.getState().saveRoute({ ...rWork, name: "Work 3" });
 
     await failRefreshStarted.promise;
     useAppStore.setState({ groups: [...useAppStore.getState().groups] });
 
     failEdit.reject(new Error("stale failure"));
     await new Promise((r) => setTimeout(r, 0));
-    expect(edit2Settled).toBe(false);
     expect(useAppStore.getState().routeAssignments.p1).toEqual({
       routeId: "r-other",
       reason: "profile",
@@ -3035,11 +3090,119 @@ describe("useAppStore", () => {
 
     okNewer.resolve({ p1: { routeId: "r-work", reason: "profile" } });
     await edit2Promise;
-    expect(edit2Settled).toBe(true);
-    expect(useAppStore.getState().routeAssignments.p1).toEqual({
-      routeId: "r-work",
-      reason: "profile",
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-work",
+        reason: "profile",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(useAppStore.getState().toasts).toEqual([]);
+  });
+
+  it("admits a route edit without waiting for a stalled route-assignment refresh", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const rDefault = {
+      id: DEFAULT_ROUTE_ID,
+      name: "Default",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    const rWork = {
+      id: "r-work",
+      name: "Work",
+      enabled: true,
+      profiles: [],
+      groups: [],
+      blocks: [],
+      finalOutbound: "proxy",
+      sourceSubId: null,
+    };
+    bridge.readState.mockResolvedValue(
+      snap(makeState({ profiles: [p1], routes: [rDefault, rWork], activeId: "p1" })),
+    );
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
     });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+
+    // The refresh the edit triggers never settles (a live socket that keeps
+    // delivering unrelated frames): the write itself must still be admitted,
+    // or the route's edit, graph and share actions stay locked forever.
+    let releaseRoutes!: (v: Record<string, { routeId: string; reason: "profile" }>) => void;
+    bridge.resolveRoutes.mockReturnValueOnce(
+      new Promise((resolve) => {
+        releaseRoutes = resolve;
+      }),
+    );
+    useAppStore.setState({ toasts: [] });
+
+    await expect(
+      useAppStore.getState().saveRoute({ ...rWork, name: "Work Pending" }),
+    ).resolves.toBeUndefined();
+    expect(useAppStore.getState().toasts).toEqual([]);
+
+    // Once the stalled refresh answers, the detached notice evaluates it.
+    releaseRoutes({ p1: { routeId: "r-work", reason: "profile" } });
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: "r-work",
+        reason: "profile",
+      }),
+    );
+  });
+
+  it("keeps the untouched-route notice quiet when the service stops while assignments resolve", async () => {
+    const p1 = makeVless({ meta: { id: "p1", groupId: "g-main" } });
+    const rDefault = newRoute(DEFAULT_ROUTE_ID, "Default");
+    const rWork = newRoute("r-work", "Work");
+    bridge.readState.mockResolvedValue(
+      snap(makeState({ profiles: [p1], routes: [rDefault, rWork], activeId: "p1" })),
+    );
+    bridge.status.mockResolvedValue({ ...DEFAULT_STATUS, state: "connected", activeId: "p1" });
+    bridge.resolveRoutes.mockResolvedValueOnce({
+      p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" },
+    });
+    await useAppStore.getState().hydrate();
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    let releaseRoutes!: (v: Record<string, { routeId: string; reason: "default" }>) => void;
+    let refreshStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+    bridge.resolveRoutes.mockImplementationOnce(() => {
+      refreshStarted();
+      return new Promise((resolve) => {
+        releaseRoutes = resolve;
+      });
+    });
+    useAppStore.setState({ toasts: [] });
+
+    // The edit's snapshot starts a refresh; the service stops while it is in flight.
+    await useAppStore.getState().saveRoute({ ...rWork, name: "Work 2" });
+    await started;
+    useAppStore.setState((s) => ({ service: { ...s.service, state: "stopped" } }));
+
+    releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(useAppStore.getState().toasts).toEqual([]);
   });
 
@@ -3159,19 +3322,23 @@ describe("useAppStore", () => {
       domain: ["ads.example"],
     });
 
-    // Even while the refresh the first mutation reply started is still pending, both
-    // upsertRoutingRule and reorderRoutingRules must be dispatched without blocking on
-    // routeAssignmentsPromise.
-    await vi.waitFor(() =>
-      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
-        "upsertRoutingRule",
-        "reorderRoutingRules",
-      ]),
-    );
+    // The write admits without waiting for the notice: addRoutingRule resolves
+    // even while the refresh stays pending, so a list-edit lock cannot be held
+    // by route resolution.
+    await addPromise;
+    expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual([
+      "upsertRoutingRule",
+      "reorderRoutingRules",
+    ]);
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
 
     releaseRoutes({ p1: { routeId: DEFAULT_ROUTE_ID, reason: "default" } });
-    await addPromise;
-    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r-new", "r-all"]);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().routeAssignments.p1).toEqual({
+        routeId: DEFAULT_ROUTE_ID,
+        reason: "default",
+      }),
+    );
   });
 
   it("moveProfiles detaches subId unless moving into the subscription's effective group", async () => {
@@ -4058,6 +4225,7 @@ describe("useAppStore", () => {
         speedMeasuredAt: null,
         pingRestored: false,
         speedRestored: false,
+        pingKind: "tcpPing" as const,
         pingScopeRevision: 3,
         speedScopeRevision: null,
       };
@@ -4071,6 +4239,7 @@ describe("useAppStore", () => {
               speed: null,
               pingMeasuredAt: 10,
               speedMeasuredAt: null,
+              pingKind: "tcpPing",
               pingScopeRevision: 3,
               speedScopeRevision: null,
             },
@@ -4089,10 +4258,13 @@ describe("useAppStore", () => {
       await useAppStore.getState().refreshState();
 
       expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+      // The stale ping's log attribution goes with it.
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
-        results?: Record<string, { ping: number | null }>;
+        results?: Record<string, { ping: number | null; pingKind?: string | null }>;
       };
       expect(stored.results?.p1?.ping ?? null).toBeNull();
+      expect(stored.results?.p1?.pingKind ?? null).toBeNull();
 
       // A reload cannot bring it back either.
       bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] }), 4));
@@ -4230,6 +4402,94 @@ describe("useAppStore", () => {
       const p1Result = useAppStore.getState().testResults.p1;
       expect(p1Result?.ping).toBe(0);
       expect(p1Result?.pingMeasuredAt).toEqual(expect.any(Number));
+      // A 0 ms TCP result is still a measurement.
+      expect(p1Result?.pingKind).toBe("tcpPing");
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, { pingKind?: string | null }>;
+      };
+      expect(stored.results?.p1?.pingKind).toBe("tcpPing");
+    });
+
+    it("attributes each ping to the check that produced it, across reload", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+
+      bridge.ping.mockResolvedValueOnce(-1);
+      await useAppStore.getState().testProfile("p1", "tcpPing");
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("tcpPing");
+
+      bridge.realPing.mockResolvedValueOnce(-2);
+      await useAppStore.getState().testProfile("p1", "realPing");
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("realPing");
+
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+      await useAppStore.getState().hydrate();
+      expect(useAppStore.getState().testResults.p1?.pingKind).toBe("realPing");
+    });
+
+    it("restores a legacy ping with no kind as unknown instead of guessing one", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          v: 2,
+          results: {
+            p1: {
+              ping: 123,
+              speed: null,
+              pingMeasuredAt: 1_700_000_000_000,
+              speedMeasuredAt: null,
+            },
+          },
+        }),
+      );
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1] })));
+
+      await useAppStore.getState().hydrate();
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBe(123);
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
+    });
+
+    it("clearing a ping also clears its log kind from memory and storage", async () => {
+      const p1 = makeVless({ meta: { id: "p1" } });
+      useAppStore.setState({
+        profiles: [p1],
+        pinging: new Set(),
+        speedTesting: new Set(),
+        testResults: {
+          p1: {
+            ping: 99,
+            speed: null,
+            pingMeasuredAt: 1,
+            speedMeasuredAt: null,
+            pingRestored: false,
+            speedRestored: false,
+            pingKind: "tcpPing",
+          },
+        },
+        pingInvalidatedAt: {},
+        toasts: [],
+      });
+      bridge.realPingAll = vi.fn(
+        async (_ids: string[], _apply?: unknown, _scope?: unknown, onAdmitted?: () => void) => {
+          onAdmitted?.();
+          return {};
+        },
+      );
+
+      await useAppStore.getState().testProfiles(["p1"], "realPing", {
+        groupId: "pg1",
+        expectedRevision: 1,
+      });
+
+      expect(useAppStore.getState().testResults.p1?.ping).toBeNull();
+      expect(useAppStore.getState().testResults.p1?.pingKind ?? null).toBeNull();
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as {
+        results?: Record<string, unknown>;
+      };
+      expect(stored.results?.p1).toBeUndefined();
     });
 
     it("prunes removed profiles from persisted results after headless sub apply", async () => {
@@ -5109,6 +5369,8 @@ describe("single ping sentinels and best selection", () => {
     await useAppStore.getState().testProfile("c1", "tcpPing");
 
     expect(useAppStore.getState().testResults.c1?.ping).toBeNull();
+    // A local skip has no result, so it carries no log kind either.
+    expect(useAppStore.getState().testResults.c1?.pingKind ?? null).toBeNull();
     bridge.mutate.mockClear();
     await useAppStore.getState().removeUnreachable();
     expect(bridge.mutate).not.toHaveBeenCalled();
@@ -5238,11 +5500,17 @@ describe("cross-instance scoped prune", () => {
     const p1 = makeVless({ meta: { id: "p1" } });
     const p2 = makeVless({ meta: { id: "p2" } });
     const p3 = makeVless({ meta: { id: "p3" } });
-    const metric = (ping: number, measuredAt: number, scopeRevision: number | null) => ({
+    const metric = (
+      ping: number,
+      measuredAt: number,
+      scopeRevision: number | null,
+      pingKind: "tcpPing" | "realPing" | null = null,
+    ) => ({
       ping,
       speed: null,
       pingMeasuredAt: measuredAt,
       speedMeasuredAt: null,
+      pingKind,
       pingScopeRevision: scopeRevision,
       speedScopeRevision: null,
     });
@@ -5252,35 +5520,43 @@ describe("cross-instance scoped prune", () => {
       JSON.stringify({
         v: 2,
         results: {
-          p1: metric(500, 5000, 5),
+          p1: metric(500, 5000, 5, "realPing"),
           p2: { ping: 42, speed: null, pingMeasuredAt: 4000, speedMeasuredAt: null },
-          p3: metric(100, 1000, 3),
+          p3: metric(100, 1000, 3, "tcpPing"),
+          // Same value, age and scope as the local p4, but a different log
+          // attribution: another instance's newer result, not ours to delete.
+          p4: metric(100, 1000, 3, "realPing"),
         },
       }),
     );
+    const p4 = makeVless({ meta: { id: "p4" } });
     useAppStore.setState({
-      profiles: [p1, p2, p3],
+      profiles: [p1, p2, p3, p4],
       testResults: {
         p1: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
-        p3: { ...metric(100, 1000, 3), pingRestored: false, speedRestored: false },
+        p3: { ...metric(100, 1000, 3, "tcpPing"), pingRestored: false, speedRestored: false },
+        p4: { ...metric(100, 1000, 3, "tcpPing"), pingRestored: false, speedRestored: false },
       },
       stateRevision: 3,
       toasts: [],
     });
     try {
-      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3, p4] }), 5));
       await useAppStore.getState().refreshState();
 
       const stored = JSON.parse(localStorage.getItem(storageKey) ?? "{}") as {
-        results: Record<string, { ping: number | null }>;
+        results: Record<string, { ping: number | null; pingKind?: string | null }>;
       };
       // The fresher external measurement and the unrelated id survive.
       expect(stored.results.p1.ping).toBe(500);
       expect(stored.results.p2.ping).toBe(42);
       // The locally owned stale metric is the only one removed.
       expect(stored.results.p3?.ping ?? null).toBeNull();
+      // A differing log attribution means it is not the local entry either.
+      expect(stored.results.p4?.ping).toBe(100);
+      expect(stored.results.p4?.pingKind).toBe("realPing");
 
-      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3] }), 5));
+      bridge.readState.mockResolvedValue(snap(makeState({ profiles: [p1, p2, p3, p4] }), 5));
       await useAppStore.getState().hydrate();
       expect(useAppStore.getState().testResults.p1?.ping).toBe(500);
     } finally {

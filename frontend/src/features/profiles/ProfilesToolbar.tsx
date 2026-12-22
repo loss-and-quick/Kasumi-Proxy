@@ -83,15 +83,16 @@ export function ProfilesToolbar({
         subtitle={t("profiles.subtitle", { servers: profileCount, groups: groupCount })}
         actions={
           <>
-            {/* Profile-only controls stay out of the proxy-groups section:
-                they would act on the ordinary group picked underneath. */}
+            {/* Search is shared by both halves; the profile-only controls stay
+                out of the proxy-groups section, where they would act on the
+                ordinary group picked underneath. */}
+            <IconBtn
+              name={searchOpen ? "search_off" : "search"}
+              title={t("profiles.search")}
+              onClick={onToggleSearch}
+            />
             {!proxyGroupsActive && (
               <>
-                <IconBtn
-                  name={searchOpen ? "search_off" : "search"}
-                  title={t("profiles.search")}
-                  onClick={onToggleSearch}
-                />
                 <IconBtn name="speed" title={t("profiles.pingAll")} onClick={onOpenPingSheet} />
                 <IconBtn
                   name={bulkMode ? "close" : "select_all"}
@@ -114,71 +115,70 @@ export function ProfilesToolbar({
         }
       />
 
-      {/* Always mounted (in the profiles half) so it can expand/collapse smoothly (see .search-row). */}
-      {!proxyGroupsActive && (
-        <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
-          <div className="search-row-inner">
-            <div style={{ position: "relative" }}>
-              <Icon
-                name="search"
-                style={{
-                  position: "absolute",
-                  left: 12,
-                  top: 13,
-                  fontSize: 20,
-                  color: "var(--on-surface-faint)",
-                }}
-              />
-              <input
-                className="input"
-                placeholder={t("profiles.searchPlaceholder")}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  // Enter/Escape collapse the field (the query stays applied).
-                  if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
-                }}
-                tabIndex={searchOpen ? undefined : -1}
-                style={{
-                  paddingLeft: 40,
-                  fontFamily: "var(--font-ui)",
-                  borderRadius: 12,
-                  borderBottom: "2px solid var(--primary)",
-                }}
-              />
-            </div>
+      {/* Always mounted so it can expand/collapse smoothly (see .search-row). */}
+      <div className={`search-row${searchOpen ? " open" : ""}`} aria-hidden={!searchOpen}>
+        <div className="search-row-inner">
+          <div style={{ position: "relative" }}>
+            <Icon
+              name="search"
+              style={{
+                position: "absolute",
+                left: 12,
+                top: 13,
+                fontSize: 20,
+                color: "var(--on-surface-faint)",
+              }}
+            />
+            <input
+              className="input"
+              aria-label={t("profiles.search")}
+              placeholder={t(
+                proxyGroupsActive ? "proxyGroups.list.search" : "profiles.searchPlaceholder",
+              )}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                // Enter/Escape collapse the field (the query stays applied).
+                if (e.key === "Enter" || e.key === "Escape") onToggleSearch();
+              }}
+              tabIndex={searchOpen ? undefined : -1}
+              style={{
+                paddingLeft: 40,
+                fontFamily: "var(--font-ui)",
+                borderRadius: 12,
+                borderBottom: "2px solid var(--primary)",
+              }}
+            />
           </div>
         </div>
-      )}
+      </div>
 
-      {/* Sort row (profiles only; proxy groups keep their own order) */}
-      {!proxyGroupsActive && (
-        <div
+      {/* Sort row: view-only for both halves; neither reorders saved data. */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "2px 16px 8px",
+        }}
+      >
+        <span
           style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "2px 16px 8px",
+            fontSize: 11,
+            fontWeight: 600,
+            color: "var(--on-surface-faint)",
+            flexShrink: 0,
           }}
         >
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 600,
-              color: "var(--on-surface-faint)",
-              flexShrink: 0,
-            }}
-          >
-            {t("profiles.filterSort")}
-          </span>
-          <Chip active={sort === "name"} onClick={() => setSort("name")}>
-            {t("profiles.sortName")}
-          </Chip>
-          <Chip active={sort === "ping"} onClick={() => setSort("ping")}>
-            {t("profiles.sortPing")}
-          </Chip>
-        </div>
-      )}
+          {t("profiles.filterSort")}
+        </span>
+        <Chip active={sort === "name"} onClick={() => setSort("name")}>
+          {t("profiles.sortName")}
+        </Chip>
+        <Chip active={sort === "ping"} onClick={() => setSort("ping")}>
+          {t("profiles.sortPing")}
+        </Chip>
+      </div>
 
       {/* Group filter row */}
       <div

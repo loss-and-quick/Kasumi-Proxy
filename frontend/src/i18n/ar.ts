@@ -704,9 +704,10 @@ const ar = {
   "logs.clearFailed": "تعذر مسح السجلات",
   "logs.clearFailedReason": "تعذر مسح السجلات: {error}",
   "logs.loadFailed": "تعذرت قراءة السجل: {error}",
-  "testlog.open": "عرض سجل الخطأ",
-  "testlog.titlePing": "سجل فحص البينغ",
-  "testlog.titleSpeed": "سجل اختبار السرعة",
+  "testlog.open": "عرض أحدث سجل خطأ",
+  "testlog.realPingLookup": "سجل Real Ping",
+  "testlog.titlePing": "أحدث سجل فحص البينغ",
+  "testlog.titleSpeed": "أحدث سجل اختبار السرعة",
   "testlog.rerun": "إعادة الفحص",
   "testlog.empty": "لا يوجد سجل لهذا الفحص — نجح أو لم يُشغَّل بعد.",
   // backup
@@ -767,7 +768,10 @@ const ar = {
   "proxyGroups.title": "مجموعات البروكسي",
   "proxyGroups.list.hint":
     "تشغّل مجموعة البروكسي عدة ملفات تعريف كهدف واحد: اليدوي يختار العضو، والتلقائي يتبع الأسرع. يمكن أن تكون المجموعة الهدف النشط أو وجهة قاعدة.",
-  "proxyGroups.list.reorder": "إعادة ترتيب مجموعة البروكسي",
+  "proxyGroups.list.noResults": "لا توجد مجموعات بروكسي مطابقة",
+  "proxyGroups.list.search": "البحث باسم المجموعة",
+  "proxyGroups.list.bestPing": "أقل زمن استجابة مُقاس للأعضاء",
+  "testlog.tcpFailed": "فشل فحص TCP. لا يشغّل هذا الفحص نواة اختبار ولا ينشئ سجلًا لها.",
   "proxyGroups.list.open": "فتح {name}",
   "proxyGroups.list.members": plural("count", {
     one: "# عضو",
@@ -806,6 +810,7 @@ const ar = {
   "proxyGroups.origin.provider": "من اشتراك",
   "proxyGroups.origin.user": "لك",
   "proxyGroups.mode.manual": "يدوي",
+  "proxyGroups.mode.autoShort": "تلقائي",
   "proxyGroups.mode.auto": "تلقائي (أقل زمن وصول)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

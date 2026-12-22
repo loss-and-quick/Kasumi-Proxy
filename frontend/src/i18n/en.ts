@@ -650,9 +650,10 @@ const en = {
   "logs.clearFailedReason": "Couldn't clear the logs: {error}",
   "logs.loadFailed": "Couldn't read the log: {error}",
   // test-core error log (tap an `err` ping / speed result)
-  "testlog.open": "Show error log",
-  "testlog.titlePing": "Ping check log",
-  "testlog.titleSpeed": "Speed test log",
+  "testlog.open": "Show latest error log",
+  "testlog.realPingLookup": "Real Ping log",
+  "testlog.titlePing": "Latest ping check log",
+  "testlog.titleSpeed": "Latest speed test log",
   "testlog.rerun": "Re-run check",
   "testlog.empty": "No log for this check — it passed or hasn't run yet.",
   // backup
@@ -687,7 +688,11 @@ const en = {
   "proxyGroups.title": "Proxy groups",
   "proxyGroups.list.hint":
     "A proxy group runs several profiles as one target: Manual picks the member, Auto follows the fastest. Groups can be the active target or a rule's destination.",
-  "proxyGroups.list.reorder": "Reorder proxy group",
+  "proxyGroups.list.noResults": "No matching proxy groups",
+  "proxyGroups.list.search": "Search group names",
+  "proxyGroups.list.bestPing": "Lowest measured member ping",
+  "testlog.tcpFailed":
+    "TCP check failed. This check does not start a test core or produce a core log.",
   "proxyGroups.list.open": "Open {name}",
   "proxyGroups.list.members": plural("count", { one: "# member", other: "# members" }),
   "proxyGroups.list.active": "Active target",
@@ -714,6 +719,7 @@ const en = {
   "proxyGroups.origin.provider": "From subscription",
   "proxyGroups.origin.user": "Yours",
   "proxyGroups.mode.manual": "Manual",
+  "proxyGroups.mode.autoShort": "Auto",
   "proxyGroups.mode.auto": "Auto (lowest latency)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

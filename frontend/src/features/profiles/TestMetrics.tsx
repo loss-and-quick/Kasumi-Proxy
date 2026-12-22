@@ -1,15 +1,39 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import { Ping, Speed, Spinner } from "../../components";
+import { Icon, Ping, Speed, Spinner } from "../../components";
 import type { TestKind } from "../../generated/bindings";
-import { useT } from "../../i18n";
+import { useFormatters, useT } from "../../i18n";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useAppStore } from "../../store/useAppStore";
+
+type Translate = ReturnType<typeof useT>;
+type FormatNumber = ReturnType<typeof useFormatters>["formatNumber"];
+
+/** "now" / "5m ago" / "2h ago", from the shared minute clock and the locale's
+ *  own time strings. A future timestamp (clock skew) clamps to "now" instead
+ *  of rendering a negative age. */
+function formatAge(
+  now: number,
+  measuredAt: number,
+  t: Translate,
+  formatNumber: FormatNumber,
+): string {
+  const sec = Math.max(0, Math.floor((now - measuredAt) / 1000));
+  if (sec < 60) return t("time.now");
+  const min = Math.floor(sec / 60);
+  if (min < 60) return t("time.ago", { n: formatNumber(min), unit: t("time.unit.m") });
+  const hr = Math.floor(min / 60);
+  return t("time.ago", { n: formatNumber(hr), unit: t("time.unit.h") });
+}
 
 /**
  * One profile's stored diagnostics (ping / speed), shared by the profile row and
  * the proxy-group member row. Runtime core health is deliberately not part of it:
  * a group's member can be unhealthy in the running core while its last test
  * result is fine, or the group can be stopped and still have results.
+ *
+ * Each metric keeps its own measurement time, so a speed test never resets the
+ * ping's age (and vice versa); the age is shown for fresh and restored results
+ * alike. A missing metric renders no line at all rather than an empty one.
  */
 export function ProfileTestMetrics({
   profileId,
@@ -18,6 +42,7 @@ export function ProfileTestMetrics({
   label,
   className,
   align = "end",
+  layout = "stack",
 }: {
   profileId: string;
   /** Makes a failed metric open its test log; without it the value is inert. */
@@ -28,6 +53,9 @@ export function ProfileTestMetrics({
   label?: string;
   className?: string;
   align?: "start" | "end";
+  /** `stack` gives each metric its own line (profile rows); `inline` keeps them
+   *  on one wrapping line (compact contexts such as group members). */
+  layout?: "stack" | "inline";
 }) {
   const isPinging = useAppStore((s) => s.pinging.has(profileId));
   const isSpeedTesting = useAppStore((s) => s.speedTesting.has(profileId));
@@ -43,30 +71,38 @@ export function ProfileTestMetrics({
     wasSpeedTesting.current = isSpeedTesting;
   });
   const t = useT();
+  const { formatNumber } = useFormatters();
   const now = useMinuteNow();
-  const restoredAge =
-    test?.pingRestored && test.pingMeasuredAt != null
-      ? (() => {
-          const sec = Math.floor((now - test.pingMeasuredAt) / 1000);
-          if (sec < 60) return t("time.now");
-          const min = Math.floor(sec / 60);
-          if (min < 60) return t("time.ago", { n: min, unit: t("time.unit.m") });
-          const hr = Math.floor(min / 60);
-          return t("time.ago", { n: hr, unit: t("time.unit.h") });
-        })()
-      : null;
+  const pingAge =
+    test?.pingMeasuredAt != null ? formatAge(now, test.pingMeasuredAt, t, formatNumber) : null;
+  const speedAge =
+    test?.speedMeasuredAt != null ? formatAge(now, test.speedMeasuredAt, t, formatNumber) : null;
+  // Unknown attribution (a legacy stored result) opens nothing: guessing would
+  // show another check's log.
+  const pingLogKind = test?.pingKind ?? null;
 
-  const hasResult = isPinging || isSpeedTesting || test?.ping != null || test?.speed != null;
-  if (hideWhenEmpty && !hasResult) return null;
+  const hasPing = isPinging || test?.ping != null;
+  const hasSpeed = isSpeedTesting || test?.speed != null;
+  if (hideWhenEmpty && !hasPing && !hasSpeed) return null;
 
+  const inline = layout === "inline";
+  const metricStyle = {
+    display: "flex",
+    flexDirection: inline ? "row" : "column",
+    alignItems: inline ? "center" : align === "start" ? "flex-start" : "flex-end",
+    gap: inline ? 4 : 0,
+    minWidth: 0,
+  } as const;
   return (
     <div
       className={className}
       style={{
         display: "flex",
-        alignItems: "center",
-        justifyContent: align === "start" ? "flex-start" : "flex-end",
-        gap: 4,
+        flexDirection: inline ? "row" : "column",
+        flexWrap: inline ? "wrap" : undefined,
+        alignItems: inline ? "center" : align === "start" ? "flex-start" : "flex-end",
+        justifyContent: inline ? (align === "start" ? "flex-start" : "flex-end") : undefined,
+        gap: inline ? 6 : 2,
         minWidth: 0,
       }}
     >
@@ -84,32 +120,58 @@ export function ProfileTestMetrics({
           {label}
         </span>
       )}
-      {isPinging ? (
-        <Spinner />
-      ) : (
-        <ErrTrigger
-          value={test?.ping ?? null}
-          title={t("testlog.open")}
-          onShow={onShowTestLog ? () => onShowTestLog("realPing") : undefined}
-        >
-          <Ping value={test?.ping ?? null} animate={pingJustFinished} />
-        </ErrTrigger>
+      {hasPing && (
+        <div style={metricStyle}>
+          {isPinging ? (
+            <Spinner />
+          ) : (
+            <ErrTrigger
+              value={test?.ping ?? null}
+              title={t("testlog.open")}
+              onShow={onShowTestLog && pingLogKind ? () => onShowTestLog(pingLogKind) : undefined}
+            >
+              <Ping value={test?.ping ?? null} animate={pingJustFinished} />
+            </ErrTrigger>
+          )}
+          {!isPinging && pingAge && (
+            <MetricAge
+              text={pingAge}
+              title={test?.pingRestored ? t("profiles.ping.storedResult") : undefined}
+            />
+          )}
+          {/* A restored failure from before the check kind was recorded has
+              no attribution, so the value itself stays inert. The Real Ping
+              log is retained independently of that value, so offer it as a
+              separately labeled lookup instead of guessing the origin. A
+              fresh failure is not offered: its own run is the latest log. */}
+          {!isPinging &&
+            onShowTestLog &&
+            !pingLogKind &&
+            test?.pingRestored &&
+            test.ping != null &&
+            test.ping < 0 && (
+              <button
+                type="button"
+                className="btn-reset"
+                onClick={() => onShowTestLog("realPing")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: 11,
+                  color: "var(--on-surface-variant)",
+                  textDecoration: "underline",
+                  textUnderlineOffset: 2,
+                }}
+              >
+                <Icon name="description" style={{ fontSize: 12 }} />
+                {t("testlog.realPingLookup")}
+              </button>
+            )}
+        </div>
       )}
-      {!isPinging && restoredAge && (
-        <span
-          title={t("profiles.ping.storedResult")}
-          style={{
-            fontSize: 11,
-            color: "var(--on-surface-variant)",
-            opacity: 0.8,
-            whiteSpace: "nowrap",
-          }}
-        >
-          {restoredAge}
-        </span>
-      )}
-      {(isSpeedTesting || test?.speed != null) && (
-        <div style={{ marginTop: 2 }}>
+      {hasSpeed && (
+        <div style={metricStyle}>
           {isSpeedTesting ? (
             <Spinner />
           ) : (
@@ -121,9 +183,31 @@ export function ProfileTestMetrics({
               <Speed value={test?.speed ?? null} animate={speedJustFinished} />
             </ErrTrigger>
           )}
+          {!isSpeedTesting && speedAge && (
+            <MetricAge
+              text={speedAge}
+              title={test?.speedRestored ? t("profiles.ping.storedResult") : undefined}
+            />
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+function MetricAge({ text, title }: { text: string; title?: string }) {
+  return (
+    <span
+      title={title}
+      style={{
+        fontSize: 11,
+        color: "var(--on-surface-variant)",
+        opacity: 0.8,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {text}
+    </span>
   );
 }
 

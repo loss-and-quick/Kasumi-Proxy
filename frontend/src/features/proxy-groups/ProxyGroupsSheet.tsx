@@ -1,39 +1,43 @@
 // ============================================================
 // ProxyGroupsSheet.tsx
 // The proxy-group manager, shown inline on the Profiles screen: the group
-// list (reorderable, provider-owned
-// groups marked as such), a detail view with desired/effective member,
-// core health and live Manual switching, and the entry points to the
-// editor and clone-as-editable. Switching waits for the running core's
-// verified member — the detail never paints a switch as landed early.
+// list (provider-owned groups marked as such), a detail view with
+// desired/effective member, core health and live Manual switching, and the
+// entry points to the editor and clone-as-editable. Switching waits for the
+// running core's verified member — the detail never paints a switch as
+// landed early.
 // ============================================================
 
-import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
-import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useEffect, useRef, useState } from "react";
 import {
   BesideSheet,
   Btn,
+  Chip,
   EmojiLead,
+  EmptyHint,
   EmptyState,
   EngineTag,
   Field,
   Icon,
   ListRow,
+  Ping,
   RowActions,
   SectionLabel,
   Sheet,
-  Sortable,
-  type SortableBindings,
-  useSortableSensors,
 } from "../../components";
 import { useFormatters, useT } from "../../i18n";
 import type { ProxyGroup } from "../../lib/bridge";
 import { bridge } from "../../lib/bridge-provider";
+import { fuzzyFilterSort } from "../../lib/fuzzy";
 import { useAppStore } from "../../store/useAppStore";
+import { useProfileLabels } from "../profiles/labels";
+import { compareByNamePing } from "../profiles/order";
+import type { SortMode } from "../profiles/types";
 import { confirmDeleteProxyGroup } from "./deleteGroup";
+import { useProxyGroupPings } from "./groupPings";
 import { useAppStateSnapshot, useResolvedProxyGroupMembers } from "./hooks";
 import { displayMembers, isSubscriptionSourced, runtimeMismatch } from "./labels";
+import { arrangeProxyGroups } from "./listOrder";
 import { ProxyGroupActionsSheet } from "./ProxyGroupActionsSheet";
 import { ProxyGroupEditorSheet } from "./ProxyGroupEditorSheet";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
@@ -51,6 +55,8 @@ export function ProxyGroupsManager({
   onCreateConsumed,
   onSheetOpenChange,
   active = true,
+  query = "",
+  sort = "name",
 }: {
   /** A pending "+" request (see createSignal.ts), or 0 for none. */
   createSignal?: number;
@@ -62,13 +68,19 @@ export function ProxyGroupsManager({
    *  stops presenting it as pending, so a remount cannot reopen it. */
   onCreateConsumed?: (signal: number) => void;
   active?: boolean;
+  /** The shared toolbar's search text, applied to the group list. */
+  query?: string;
+  /** The shared toolbar's sort, view-only here (never saved group order). */
+  sort?: SortMode;
 }) {
   const t = useT();
   const groups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeTarget = useAppStore((s) => s.activeTarget);
-  const reorderProxyGroups = useAppStore((s) => s.reorderProxyGroups);
   const snapshot = useAppStateSnapshot();
-  const sensors = useSortableSensors();
+  const groupPing = useProxyGroupPings(groups);
+  // Search ranks by relevance like the profile list; without a query the
+  // chosen sort applies and the saved order is never touched.
+  const shownGroups = arrangeProxyGroups(groups, query, sort, groupPing);
 
   const [detailId, setDetailId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -133,27 +145,20 @@ export function ProxyGroupsManager({
     ? (groups.find((g) => g.id === actionsGroupId) ?? null)
     : null;
 
-  const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
-    const from = groups.findIndex((g) => g.id === active.id);
-    const to = groups.findIndex((g) => g.id === over.id);
-    if (from < 0 || to < 0) return;
-    void reorderProxyGroups(from, to);
-  };
-
-  const renderRow = (group: ProxyGroup, bindings?: SortableBindings) => {
+  const renderRow = (group: ProxyGroup) => {
+    const ping = groupPing(group.id);
     const isActive = activeTarget?.kind === "proxyGroup" && activeTarget.id === group.id;
     const providerOwned = group.origin.kind === "subscription";
     return (
       <ListRow
-        drag={bindings ? { bindings, label: t("proxyGroups.list.reorder") } : undefined}
+        key={group.id}
         icon="hub"
         onClick={() => setDetailId(group.id)}
         ariaLabel={t("proxyGroups.list.open", { name: group.name })}
         title={<EmojiLead text={group.name} />}
         sub={
           <>
-            {t(group.mode === "manual" ? "proxyGroups.mode.manual" : "proxyGroups.mode.auto")}
+            {t(group.mode === "manual" ? "proxyGroups.mode.manual" : "proxyGroups.mode.autoShort")}
             {" · "}
             {t(
               group.membership.kind === "explicit"
@@ -169,6 +174,11 @@ export function ProxyGroupsManager({
         }
         right={
           <>
+            {ping != null && (
+              <span title={t("proxyGroups.list.bestPing")} style={{ marginInlineEnd: 6 }}>
+                <Ping value={ping} />
+              </span>
+            )}
             <EngineTag engine={group.engine} />
             {isActive && (
               <span
@@ -204,15 +214,10 @@ export function ProxyGroupsManager({
           <Icon name="warning" /> {err}
         </div>
       ))}
-      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-        <SortableContext items={groups.map((g) => g.id)} strategy={verticalListSortingStrategy}>
-          {groups.map((group) => (
-            <Sortable key={group.id} id={group.id}>
-              {(bindings) => renderRow(group, bindings)}
-            </Sortable>
-          ))}
-        </SortableContext>
-      </DndContext>
+      {shownGroups.map(renderRow)}
+      {groups.length > 0 && shownGroups.length === 0 && (
+        <EmptyHint icon="search_off" text={t("proxyGroups.list.noResults")} />
+      )}
       {groups.length === 0 && (
         <EmptyState
           icon="hub"
@@ -298,9 +303,15 @@ function ProxyGroupDetailSheet({
   const runtime = useAppStore((s) => s.service.proxyGroups?.find((g) => g.groupId === groupId));
   const setActiveTarget = useAppStore((s) => s.setActiveTarget);
   const switchProxyGroupMember = useAppStore((s) => s.switchProxyGroupMember);
+  const testResults = useAppStore((s) => s.testResults);
+  const labels = useProfileLabels();
   const snapshot = useAppStateSnapshot();
 
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  // View-only member controls: they filter and order the rows on screen,
+  // never the saved member list the group runs with.
+  const [memberQuery, setMemberQuery] = useState("");
+  const [memberSort, setMemberSort] = useState<SortMode>("name");
 
   const { resolved, error: resolveError } = useResolvedProxyGroupMembers(snapshot, groupId);
 
@@ -315,8 +326,32 @@ function ProxyGroupDetailSheet({
   const memberName = (key: string | null) => {
     if (!key) return t("proxyGroups.detail.unknownMember");
     const member = members.find((m) => m.key === key);
-    return member?.identity.remarks ?? t("proxyGroups.detail.unknownMember");
+    return (
+      (member?.profileId ? labels.get(member.profileId)?.name : undefined) ??
+      member?.identity.remarks ??
+      t("proxyGroups.detail.unknownMember")
+    );
   };
+  // The same name and ping a member row shows, so the sort ranks what is
+  // on screen: the profile's last test result, never the core's health.
+  const shownMembers = (() => {
+    const rows = members.map((member) => ({
+      member,
+      name:
+        (member.profileId ? labels.get(member.profileId)?.name : undefined) ??
+        member.identity.remarks ??
+        t("profiles.label.deleted"),
+      ping: member.profileId ? (testResults[member.profileId]?.ping ?? null) : null,
+    }));
+    if (memberQuery.trim()) {
+      return fuzzyFilterSort(
+        rows,
+        memberQuery,
+        (row) => `${row.name} ${row.member.identity.address ?? ""}`,
+      );
+    }
+    return rows.sort((left, right) => compareByNamePing(left, right, memberSort));
+  })();
 
   const switchTo = async (memberKey: string) => {
     setSwitchingKey(memberKey);
@@ -399,6 +434,37 @@ function ProxyGroupDetailSheet({
       )}
 
       <SectionLabel>{t("proxyGroups.detail.members")}</SectionLabel>
+      {members.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+            marginBottom: 8,
+          }}
+        >
+          <input
+            className="input"
+            value={memberQuery}
+            onChange={(e) => setMemberQuery(e.target.value)}
+            placeholder={t("profiles.searchPlaceholder")}
+            aria-label={t("profiles.search")}
+            style={{
+              flex: 1,
+              minWidth: 140,
+              padding: "8px 12px",
+              fontFamily: "var(--font-ui)",
+            }}
+          />
+          <Chip active={memberSort === "name"} onClick={() => setMemberSort("name")}>
+            {t("profiles.sortName")}
+          </Chip>
+          <Chip active={memberSort === "ping"} onClick={() => setMemberSort("ping")}>
+            {t("profiles.sortPing")}
+          </Chip>
+        </div>
+      )}
       {resolveError && (
         <div className="hint warn" style={{ marginBottom: 6 }}>
           {resolveError}
@@ -410,7 +476,10 @@ function ProxyGroupDetailSheet({
         </div>
       )}
       {members.length === 0 && <div className="hint">{t("proxyGroups.editor.noMembers")}</div>}
-      {members.map((member) => (
+      {members.length > 0 && shownMembers.length === 0 && (
+        <EmptyHint icon="search_off" text={t("profiles.noResults")} />
+      )}
+      {shownMembers.map(({ member }) => (
         <ProxyGroupMemberRow
           key={member.key}
           member={member}

@@ -5,7 +5,15 @@
 // ============================================================
 
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { Btn, confirm, Field, SectionLabel, Sheet } from "../../components";
+import {
+  Btn,
+  confirm,
+  Field,
+  ruleOrderKey,
+  SectionLabel,
+  Sheet,
+  useListWrite,
+} from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useT } from "../../i18n";
 import { linkInputText } from "../../lib/add-input";
@@ -40,6 +48,7 @@ export function RoutingRulesIOSheet({
     (s) => s.ruleBlocks.find((b) => b.id === blockId)?.rules ?? NO_RULES,
   );
   const importRoutingRules = useAppStore((s) => s.importRoutingRules);
+  const rulesWrite = useListWrite(ruleOrderKey(blockId));
   const notify = useAppStore((s) => s.notify);
   const t = useT();
 
@@ -92,9 +101,13 @@ export function RoutingRulesIOSheet({
   }, [importText, link, t]);
 
   const doImport = (mode: "merge" | "replace") => {
-    void importRoutingRules(blockId, parsed.rules, mode);
-    notify(t("rulesIo.summary", { count: parsed.rules.length }));
-    onClose();
+    if (
+      rulesWrite.run(async () => {
+        await importRoutingRules(blockId, parsed.rules, mode);
+        notify(t("rulesIo.summary", { count: parsed.rules.length }));
+      })
+    )
+      onClose();
   };
 
   return (
@@ -186,12 +199,16 @@ export function RoutingRulesIOSheet({
         <Btn variant="outline" icon="qr_code_scanner" onClick={() => setScannerOpen(true)}>
           {t("backup.scanQr")}
         </Btn>
-        <Btn variant="outline" disabled={!parsed.ok} onClick={() => doImport("merge")}>
+        <Btn
+          variant="outline"
+          disabled={!parsed.ok || rulesWrite.locked}
+          onClick={() => doImport("merge")}
+        >
           {t("backup.merge")}
         </Btn>
         <Btn
           variant="error"
-          disabled={!parsed.ok}
+          disabled={!parsed.ok || rulesWrite.locked}
           onClick={async () => {
             const ok =
               !hasRules ||

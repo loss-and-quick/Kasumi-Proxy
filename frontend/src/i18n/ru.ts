@@ -703,9 +703,10 @@ const ru = {
   "logs.clearFailed": "Не удалось очистить логи",
   "logs.clearFailedReason": "Не удалось очистить логи: {error}",
   "logs.loadFailed": "Не удалось прочитать лог: {error}",
-  "testlog.open": "Показать лог ошибки",
-  "testlog.titlePing": "Лог проверки пинга",
-  "testlog.titleSpeed": "Лог теста скорости",
+  "testlog.open": "Показать последний лог ошибки",
+  "testlog.realPingLookup": "Лог Real Ping",
+  "testlog.titlePing": "Последний лог проверки пинга",
+  "testlog.titleSpeed": "Последний лог теста скорости",
   "testlog.rerun": "Повторить проверку",
   "testlog.empty": "Логов нет — проверка прошла или ещё не запускалась.",
   // backup
@@ -744,7 +745,11 @@ const ru = {
   "proxyGroups.title": "Прокси-группы",
   "proxyGroups.list.hint":
     "Прокси-группа запускает несколько профилей как одну цель: в Manual выбирается участник, в Auto — самый быстрый. Группа может быть активной целью или назначением правила.",
-  "proxyGroups.list.reorder": "Изменить порядок группы",
+  "proxyGroups.list.noResults": "Подходящие прокси-группы не найдены",
+  "proxyGroups.list.search": "Искать по названию группы",
+  "proxyGroups.list.bestPing": "Лучший измеренный пинг участников",
+  "testlog.tcpFailed":
+    "Проверка TCP не удалась. При этой проверке тестовое ядро не запускается и не создаёт лог.",
   "proxyGroups.list.open": "Открыть «{name}»",
   "proxyGroups.list.members": plural("count", {
     one: "# участник",
@@ -781,6 +786,7 @@ const ru = {
   "proxyGroups.origin.provider": "От подписки",
   "proxyGroups.origin.user": "Ваша",
   "proxyGroups.mode.manual": "Вручную",
+  "proxyGroups.mode.autoShort": "Авто",
   "proxyGroups.mode.auto": "Авто (мин. задержка)",
   "proxyGroups.engine.xray": "Xray",
   "proxyGroups.engine.singBox": "sing-box",

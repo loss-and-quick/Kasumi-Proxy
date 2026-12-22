@@ -5,7 +5,13 @@ import { mergeSettings } from "../../store/defaults";
 import type { AppState } from "../bridge";
 import { applyMutation, buildRouteShare, parseRoutePackage } from "../kasumi-wasm";
 import { emptyProfile, type ProfileOf } from "../profile-utils";
-import { catchAllBlockIndex, DEFAULT_ROUTE_ID, newRoute, type RuleBlock } from "../routes";
+import {
+  catchAllBlockIndex,
+  catchAllRedundantOnScreen,
+  DEFAULT_ROUTE_ID,
+  newRoute,
+  type RuleBlock,
+} from "../routes";
 
 const rule = (id: string, fields: Partial<RoutingRule> = {}): RoutingRule => ({
   id,
@@ -44,6 +50,17 @@ const baseState = (routes: Route_Serialize[], profileIds: string[] = []): AppSta
 };
 
 describe("routes", () => {
+  it("keeps the redundancy verdict only while the rows match the saved order", () => {
+    const saved = ["specific", "catch-all"];
+    expect(catchAllRedundantOnScreen(true, saved, saved)).toBe(true);
+    // A projected drop changes what is reachable before the backend confirms
+    // it, so the saved verdict must not be shown for the new order.
+    expect(catchAllRedundantOnScreen(true, saved, ["catch-all", "specific"])).toBe(false);
+    expect(catchAllRedundantOnScreen(false, saved, saved)).toBe(false);
+    // A shorter projection is not the saved order either.
+    expect(catchAllRedundantOnScreen(true, saved, ["specific"])).toBe(false);
+  });
+
   it("finds the block after which nothing is reached", () => {
     // The backend's answer: "rest" in block "all" matches everything.
     const catchAll = { all: ["rest"] };
