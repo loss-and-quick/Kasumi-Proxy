@@ -4272,7 +4272,7 @@
           "mode": "manual",
           "membership": {
             "kind": "folder",
-            "folderId": "g-main"
+            "folderIds": ["g-main"]
           },
           "members": [],
           "selectedMemberKey": null
@@ -4318,7 +4318,7 @@
             "mode": "manual",
             "membership": {
               "kind": "folder",
-              "folderId": "g-main"
+              "folderIds": ["g-main"]
             },
             "members": [
               {
@@ -5190,7 +5190,7 @@
             "mode": "manual",
             "membership": {
               "kind": "folder",
-              "folderId": "g-main",
+              "folderIds": ["g-main"],
               "filter": null
             },
             "members": [
@@ -5221,7 +5221,7 @@
           "mode": "manual",
           "membership": {
             "kind": "folder",
-            "folderId": "g-main",
+            "folderIds": ["g-main"],
             "filter": null
           },
           "members": [],
@@ -5265,7 +5265,7 @@
             "mode": "manual",
             "membership": {
               "kind": "folder",
-              "folderId": "g-main"
+              "folderIds": ["g-main"]
             },
             "members": [],
             "selectedMemberKey": "k1"

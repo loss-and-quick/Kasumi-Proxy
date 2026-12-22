@@ -52,6 +52,16 @@ is reported as a committed outcome with a durability warning, never as an
 uncommitted error a caller could replay. Readers observe the complete old or
 the complete new document and never write or recover anything.
 
+## Upgrading and rolling back across a schema bump
+
+`app-state.json` is stamped with the schema version of the build that saved it. When a
+release bumps that schema (as the 6 → 7 multi-source proxy group change does), an older
+build cannot read the new state: after the first successful save it reports
+`SchemaTooNew` instead of guessing. Rolling the binary back then needs a state copy the
+old build can read, taken **before** upgrading; restoring it brings back the old
+configuration and loses everything the newer build changed after it was taken. A release
+that keeps the schema version has no such limit.
+
 ## Strict readers
 
 These are the general-purpose API. They are the default choice.

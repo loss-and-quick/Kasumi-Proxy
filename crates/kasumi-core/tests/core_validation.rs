@@ -3126,6 +3126,8 @@ fn proxy_group_configs_validate_against_real_cores() {
                 identity: ProfileIdentity::from_profile(p),
                 source_tag: None,
                 withdrawn: false,
+                source_sub_id: None,
+                preserved: false,
             })
             .collect(),
         selected_member_key: (mode == ProxyGroupMode::Manual).then(|| "k1".into()),
@@ -3238,6 +3240,8 @@ fn proxy_group_with_unemitted_prefix_extension_profile_validates_on_xray() {
             identity: ProfileIdentity::from_profile(&a),
             source_tag: None,
             withdrawn: false,
+            source_sub_id: None,
+            preserved: false,
         }],
         selected_member_key: Some("k0".into()),
         probe_url: None,

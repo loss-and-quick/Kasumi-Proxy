@@ -1849,4 +1849,102 @@ mod tests {
             [ReadinessIssue::ConfigError { .. }]
         ));
     }
+
+    #[test]
+    fn import_backup_migrates_legacy_single_source_membership() {
+        let state = default_app_state();
+        let mut backup = serde_json::to_value(&state).unwrap();
+        // A backup written at the previous schema, with the old single-source
+        // membership encoding and a Manual selection.
+        backup["schemaVersion"] = json!(6);
+        backup["proxyGroups"] = json!([{
+            "id": "pg1",
+            "name": "G",
+            "engine": "xray",
+            "origin": { "kind": "user" },
+            "mode": "manual",
+            "membership": { "kind": "folder", "folderId": "g-main", "filter": null },
+            "members": [],
+            "selectedMemberKey": "k1"
+        }]);
+        let res = call_json(json!({
+            "op": "importBackup",
+            "state": state,
+            "backup": backup,
+            "mode": "merge"
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let restored: AppState = serde_json::from_value(res["value"]["state"].clone()).unwrap();
+        assert_eq!(
+            restored.proxy_groups[0].membership,
+            kasumi_core::proxy_group::ProxyGroupMembership::Folder {
+                folder_ids: vec!["g-main".into()],
+                filter: None,
+            }
+        );
+        assert_eq!(
+            restored.proxy_groups[0].selected_member_key.as_deref(),
+            Some("k1"),
+            "the Manual selection survives the legacy decode"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_group_members_multi_source_matches_the_core() {
+        let mut state = default_app_state();
+        state.groups.push(Group {
+            id: "g2".into(),
+            name: "Two".into(),
+            sub_id: None,
+        });
+        state.subscriptions.push(Subscription {
+            id: "s1".into(),
+            remarks: "Sub".into(),
+            url: "https://sub.example/1".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let mut a =
+            kasumi_core::share::parse_share_link("vless://u@a.example:443?type=tcp#NL one", None)
+                .unwrap();
+        a.meta_mut().id = "a".into();
+        a.meta_mut().group_id = "g2".into();
+        let mut b =
+            kasumi_core::share::parse_share_link("vless://u@b.example:443?type=tcp#DE two", None)
+                .unwrap();
+        b.meta_mut().id = "b".into();
+        b.meta_mut().group_id = "g-main".into();
+        b.meta_mut().sub_id = Some("s1".into());
+        state.profiles = vec![a, b];
+        let group = kasumi_core::proxy_group::ProxyGroup {
+            id: "pg1".into(),
+            name: "G".into(),
+            engine: kasumi_core::enums::CoreEngine::Xray,
+            origin: kasumi_core::proxy_group::ProxyGroupOrigin::User,
+            mode: kasumi_core::proxy_group::ProxyGroupMode::Manual,
+            membership: kasumi_core::proxy_group::ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g2".into(), "g-main".into()],
+                sub_ids: vec!["s1".into()],
+                filter: Some("(?i)^(NL|DE)".into()),
+            },
+            members: Vec::new(),
+            selected_member_key: None,
+            probe_url: None,
+            probe_interval_secs: None,
+        };
+        state.proxy_groups = vec![group.clone()];
+        let res = call_json(json!({
+            "op": "resolveProxyGroupMembers",
+            "state": state,
+            "groupId": "pg1"
+        }));
+        assert_eq!(res["ok"], true, "{res}");
+        let direct = serde_json::to_value(
+            kasumi_core::proxy_group::resolve_proxy_group_members(&state, &group).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["value"], direct, "WASM and native resolution agree");
+        assert_eq!(res["value"]["members"].as_array().unwrap().len(), 2);
+    }
 }

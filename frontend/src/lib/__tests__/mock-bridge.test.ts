@@ -16,7 +16,7 @@ import {
   normalizeRoutes,
   resolveRouteAssignments,
 } from "../kasumi-wasm";
-import { mockBridge } from "../mock-bridge";
+import { diagnosticScopePlan, mockBridge } from "../mock-bridge";
 
 const mutateState = async (intent: Parameters<typeof mockBridge.mutate>[0]) =>
   (await mockBridge.mutate(intent)).state;
@@ -1217,7 +1217,7 @@ describe("mockBridge proxy groups", () => {
             engine: "xray",
             origin: { kind: "user" },
             mode: "manual",
-            membership: { kind: "folder", folderId: "g-main", filter: null },
+            membership: { kind: "folder", folderIds: ["g-main"], filter: null },
             members: [],
             selectedMemberKey: null,
             probeUrl: null,
@@ -1241,7 +1241,7 @@ describe("mockBridge proxy groups", () => {
               engine: "xray",
               origin: { kind: "user" },
               mode: "manual",
-              membership: { kind: "folder", folderId: "g-missing", filter: null },
+              membership: { kind: "folder", folderIds: ["g-missing"], filter: null },
               members: [],
               selectedMemberKey: null,
               probeUrl: null,
@@ -1790,6 +1790,39 @@ describe("mockBridge diagnostic scope", () => {
     await expect(mockBridge.diagnosticScope("pg1", revision - 1)).rejects.toMatchObject({
       code: "revisionConflict",
     });
+  });
+
+  it("excludes withdrawn, preserved and engine-excluded members", () => {
+    const member = (
+      key: string,
+      profileId: string,
+      patch: Partial<ProxyGroupMember_Serialize> = {},
+    ): ProxyGroupMember_Serialize => ({
+      key,
+      profileId,
+      identity: { protocol: "trojan", address: "ex.com", port: 443, remarks: key },
+      sourceTag: null,
+      withdrawn: false,
+      preserved: false,
+      ...patch,
+    });
+    const plan = diagnosticScopePlan({
+      members: [
+        member("k-live", "p-live"),
+        member("k-preserved", "p-preserved", { preserved: true }),
+        member("k-withdrawn", "p-withdrawn", { withdrawn: true }),
+        member("k-excluded", "p-excluded"),
+        member("k-unresolved", "p-unresolved", { profileId: null }),
+      ],
+      excluded: [{ profileId: "p-excluded" }],
+    });
+    expect(plan.memberProfileIds).toEqual(["p-live"]);
+    expect(plan.unavailableMembers).toBe(4);
+    // The per-probe scope check admits exactly these ids.
+    const admitted = (id: string) => plan.memberProfileIds.includes(id);
+    expect(admitted("p-live")).toBe(true);
+    expect(admitted("p-preserved")).toBe(false);
+    expect(admitted("p-excluded")).toBe(false);
   });
 });
 

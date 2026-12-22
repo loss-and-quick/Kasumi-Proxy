@@ -34,8 +34,9 @@ describe("proxyGroupPingPlan", () => {
       member({ key: "k-2", profileId: null }),
       member({ key: "k-3", profileId: "p-3", withdrawn: true }),
       member({ key: "k-4", profileId: null }),
+      member({ key: "k-5", profileId: "p-5", preserved: true }),
     ]);
-    expect(plan).toEqual({ ids: ["p-1"], unavailable: 3 });
+    expect(plan).toEqual({ ids: ["p-1"], unavailable: 4 });
   });
 
   it("has nothing to test when the resolution is empty or unknown", () => {

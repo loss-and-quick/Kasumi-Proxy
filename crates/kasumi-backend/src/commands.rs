@@ -185,6 +185,20 @@ async fn stored_profiles(platform: &dyn Platform) -> Result<Vec<Profile>, Comman
         .unwrap_or_default())
 }
 
+/// The profile id a stored group member may be probed under, if any: a
+/// withdrawn or preserved anchor and a profile the group engine excludes are
+/// not eligible for group-scoped diagnostics.
+fn diagnostic_profile_id<'a>(
+    resolved: &'a kasumi_core::proxy_group::ResolvedProxyGroupMembers,
+    member: &'a kasumi_core::proxy_group::ProxyGroupMember,
+) -> Option<&'a str> {
+    if member.withdrawn || member.preserved {
+        return None;
+    }
+    let id = member.profile_id.as_deref()?;
+    (!resolved.excluded.iter().any(|e| e.profile_id == id)).then_some(id)
+}
+
 /// The authoritative scope check, over one exact state snapshot: the revision
 /// must match and `profile_id` must still resolve as an available member of the
 /// named group. Shared by the early command check and by every probe, which
@@ -213,7 +227,7 @@ pub(crate) fn check_diagnostic_scope(
     let is_member = resolved
         .members
         .iter()
-        .any(|m| !m.withdrawn && m.profile_id.as_deref() == Some(profile_id));
+        .any(|m| diagnostic_profile_id(&resolved, m) == Some(profile_id));
     if !is_member {
         return Err(CommandError::diagnostic_scope_stale(
             &scope.group_id,
@@ -1179,16 +1193,12 @@ pub async fn dispatch(
             let mut member_profile_ids: Vec<String> = Vec::new();
             let mut unavailable_members = 0u32;
             for member in &resolved.members {
-                let Some(profile_id) = member.profile_id.as_ref() else {
+                let Some(profile_id) = diagnostic_profile_id(&resolved, member) else {
                     unavailable_members += 1;
                     continue;
                 };
-                if member.withdrawn {
-                    unavailable_members += 1;
-                    continue;
-                }
-                if !member_profile_ids.contains(profile_id) {
-                    member_profile_ids.push(profile_id.clone());
+                if !member_profile_ids.contains(&profile_id.to_string()) {
+                    member_profile_ids.push(profile_id.to_string());
                 }
             }
             Ok(Response::DiagnosticScope(Box::new(DiagnosticScopeReply {
@@ -2079,6 +2089,8 @@ mod tests {
                 identity: ProfileIdentity::from_profile(&member_profile),
                 source_tag: None,
                 withdrawn: false,
+                source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
@@ -2097,8 +2109,32 @@ mod tests {
         unavailable.identity.address = "gone.example".into();
         unavailable.identity.remarks = "Gone".into();
         group.members.push(unavailable);
+        // A preserved anchor keeps its live id but must not be admitted.
+        let mut preserved_profile = crate::testutil::vless_at(444);
+        preserved_profile.meta_mut().id = "m2".into();
+        let mut preserved = group.members[0].clone();
+        preserved.key = "k3".into();
+        preserved.profile_id = Some("m2".into());
+        preserved.identity =
+            kasumi_core::proxy_group::ProfileIdentity::from_profile(&preserved_profile);
+        preserved.preserved = true;
+        group.members.push(preserved);
+        // A selected anchor whose profile is incompatible with the group engine.
+        let mut incompatible_profile = kasumi_core::share::parse_share_link(
+            "hysteria2://pw@h.example:443?hysteria2port=443#H",
+            None,
+        )
+        .unwrap();
+        incompatible_profile.meta_mut().id = "m3".into();
+        let mut incompatible = group.members[0].clone();
+        incompatible.key = "k4".into();
+        incompatible.profile_id = Some("m3".into());
+        incompatible.identity =
+            kasumi_core::proxy_group::ProfileIdentity::from_profile(&incompatible_profile);
+        group.members.push(incompatible);
+        group.selected_member_key = Some("k4".into());
         let mut state = default_app_state();
-        state.profiles = vec![member_profile];
+        state.profiles = vec![member_profile, preserved_profile, incompatible_profile];
         state.proxy_groups = vec![group];
 
         let lock = crate::state::StateWriteLock::new();
@@ -2134,8 +2170,11 @@ mod tests {
             panic!("expected diagnostic scope")
         };
         assert_eq!(reply.revision, revision);
-        assert_eq!(reply.member_profile_ids, vec!["m1".to_string()]);
-        assert_eq!(reply.unavailable_members, 1);
+        assert_eq!(
+            reply.member_profile_ids,
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+        assert_eq!(reply.unavailable_members, 2);
 
         // Every probe re-checks the same named snapshot: a stale revision or a
         // profile that is no longer a member is refused before any test core.
@@ -2144,6 +2183,16 @@ mod tests {
             expected_revision: revision,
         };
         validate_diagnostic_scope(&p, &current, "m1").await.unwrap();
+        // Explicit materialization clears the dynamic-only preserved flag.
+        validate_diagnostic_scope(&p, &current, "m2").await.unwrap();
+        let incompatible = validate_diagnostic_scope(&p, &current, "m3")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            incompatible.code,
+            CommandErrorCode::RevisionConflict,
+            "{incompatible}"
+        );
         let stale = validate_diagnostic_scope(
             &p,
             &DiagnosticScopeInput {
@@ -2286,6 +2335,8 @@ mod tests {
                 identity: ProfileIdentity::from_profile(&naive),
                 source_tag: None,
                 withdrawn: false,
+                source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
