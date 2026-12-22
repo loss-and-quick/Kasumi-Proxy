@@ -882,6 +882,7 @@ describe("useAppStore", () => {
       bridge.mutate.mockImplementationOnce(() => pendingWrite);
       const { setSetting } = useAppStore.getState();
       const first = setSetting("tunMtu", 1500);
+      const firstFailure = expect(first).rejects.toThrow("connection lost");
       await vi.advanceTimersByTimeAsync(0);
       expect(bridge.mutate).toHaveBeenCalledTimes(1);
 
@@ -899,7 +900,7 @@ describe("useAppStore", () => {
       );
       rejectWrite(new Error("connection lost"));
       await vi.advanceTimersByTimeAsync(10_000);
-      await expect(first).rejects.toThrow("connection lost");
+      await firstFailure;
       // The queued edit must not be dispatched from the stale settings block.
       expect(bridge.mutate).toHaveBeenCalledTimes(1);
 
@@ -917,6 +918,110 @@ describe("useAppStore", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("a queued app-filter edit keeps a committed key from an earlier lost write", async () => {
+    vi.useFakeTimers();
+    try {
+      useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, appFilter: {} } });
+      let rejectWrite!: (error: Error) => void;
+      const pendingWrite = new Promise<never>((_, reject) => {
+        rejectWrite = reject;
+      });
+      bridge.mutate.mockImplementationOnce(() => pendingWrite);
+      const { setAppFilterMode } = useAppStore.getState();
+      const first = setAppFilterMode("com.a:100", "force-proxy");
+      const firstFailure = expect(first).rejects.toThrow("connection lost");
+      await vi.advanceTimersByTimeAsync(0);
+
+      const second = setAppFilterMode("com.b:200", "bypass");
+      let resolveRead!: (state: StateSnapshot) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((resolve) => {
+            resolveRead = resolve;
+          }),
+      );
+      rejectWrite(new Error("connection lost"));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await firstFailure;
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+
+      resolveRead(
+        snap(
+          makeState({
+            settings: { ...DEFAULT_SETTINGS, appFilter: { "com.a:100": "force-proxy" } },
+          }),
+          1,
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await second;
+
+      const sent = bridge.mutate.mock.calls.at(-1)?.[0];
+      if (sent?.kind !== "setSettings") throw new Error("expected a queued setSettings dispatch");
+      expect(sent.settings.appFilter).toEqual({
+        "com.a:100": "force-proxy",
+        "com.b:200": "bypass",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a settings edit dropped for want of confirmation rejects its caller and says so", async () => {
+    vi.useFakeTimers();
+    try {
+      useAppStore.setState({ settings: DEFAULT_SETTINGS, toasts: [] });
+      let rejectWrite!: (error: Error) => void;
+      const pendingWrite = new Promise<never>((_, reject) => {
+        rejectWrite = reject;
+      });
+      bridge.mutate.mockImplementationOnce(() => pendingWrite);
+      const { setSetting } = useAppStore.getState();
+      const first = setSetting("tunMtu", 1500);
+      const firstFailure = expect(first).rejects.toThrow("connection lost");
+      await vi.advanceTimersByTimeAsync(0);
+
+      const second = setSetting("strictRoute", true);
+      const secondFailure = expect(second).rejects.toThrow();
+      // The failed write's read rejects, and the retry for the queued edit does too.
+      bridge.readState.mockRejectedValueOnce(new Error("state unreadable"));
+      bridge.readState.mockRejectedValueOnce(new Error("state unreadable"));
+      rejectWrite(new Error("connection lost"));
+      await vi.advanceTimersByTimeAsync(0);
+      await firstFailure;
+      await secondFailure;
+
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+      const toasts = useAppStore.getState().toasts.map((x) => x.msg);
+      expect(toasts.some((msg) => msg.includes("Couldn't confirm"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps each settings batch's outcome with its own caller", async () => {
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, tunMtu: 1400, strictRoute: false },
+    });
+    let resolveWrite!: (state: StateSnapshot) => void;
+    const pendingWrite = new Promise<StateSnapshot>((resolve) => {
+      resolveWrite = resolve;
+    });
+    bridge.mutate.mockImplementationOnce(() => pendingWrite);
+    const { setSetting } = useAppStore.getState();
+    const first = setSetting("tunMtu", 1500);
+    await vi.waitFor(() => expect(bridge.mutate).toHaveBeenCalledTimes(1));
+    const second = setSetting("strictRoute", true);
+    bridge.mutate.mockRejectedValueOnce(new Error("second failed"));
+
+    resolveWrite(
+      snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1500, strictRoute: false } }), 1),
+    );
+    // The first caller's write succeeded; the second one's failure is its own.
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).rejects.toThrow("second failed");
   });
 
   it("a rejected write is reported to the user once", async () => {
@@ -1039,6 +1144,70 @@ describe("useAppStore", () => {
         resolveRead(snap(makeState({ groups: [group("restored")] }), 1));
         await vi.advanceTimersByTimeAsync(0);
         expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["restored"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a route edit applies to the canonical route after a lost write", async () => {
+      vi.useFakeTimers();
+      try {
+        const route = {
+          ...newRoute("r1", "R"),
+          blocks: [
+            { blockId: "a", enabled: false },
+            { blockId: "b", enabled: true },
+            { blockId: "c", enabled: true },
+          ],
+        };
+        useAppStore.setState({ routes: [route] });
+        let resolveRead!: (state: StateSnapshot) => void;
+        bridge.readState.mockImplementationOnce(
+          () =>
+            new Promise<StateSnapshot>((resolve) => {
+              resolveRead = resolve;
+            }),
+        );
+        bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+
+        const lost = useAppStore.getState().saveRoute({ ...route, name: "stale name" });
+        const lostFailure = expect(lost).rejects.toThrow("connection lost");
+        await vi.advanceTimersByTimeAsync(10_000);
+        await lostFailure;
+
+        const edited = useAppStore.getState().editRoute("r1", (current) => ({
+          ...current,
+          blocks: current.blocks.map((ref) =>
+            ref.blockId === "a" ? { ...ref, enabled: !ref.enabled } : ref,
+          ),
+        }));
+        // The backend committed a block reorder; only the reply was lost.
+        resolveRead(
+          snap(
+            makeState({
+              routes: [
+                {
+                  ...route,
+                  blocks: [
+                    { blockId: "c", enabled: true },
+                    { blockId: "b", enabled: true },
+                    { blockId: "a", enabled: false },
+                  ],
+                },
+              ],
+            }),
+            1,
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await edited).toBe(true);
+
+        const sent = bridge.mutate.mock.calls.at(-1)?.[0];
+        if (sent?.kind !== "upsertRoute") throw new Error("expected an upsertRoute dispatch");
+        // The stale route would have restored [a, b, c] and the stale name.
+        expect(sent.route.blocks.map((ref) => ref.blockId)).toEqual(["c", "b", "a"]);
+        expect(sent.route.blocks.find((ref) => ref.blockId === "a")?.enabled).toBe(true);
+        expect(sent.route.name).toBe("R");
       } finally {
         vi.useRealTimers();
       }

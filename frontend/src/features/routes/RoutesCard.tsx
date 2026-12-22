@@ -21,7 +21,7 @@ import {
   useSortableSensors,
   useTransientOrder,
 } from "../../components";
-import type { Route, RouteTarget } from "../../generated/bindings";
+import type { RouteTarget } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import {
   catchAllBlockIndex,
@@ -91,7 +91,7 @@ export function RoutesCard() {
   const profiles = useAppStore((s) => s.profiles);
   const labels = useProfileLabels();
   const groups = useAppStore((s) => s.groups);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const setRouteFinalTarget = useAppStore((s) => s.setRouteFinalTarget);
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
@@ -127,7 +127,6 @@ export function RoutesCard() {
     routeTargetForRule({ target: route.finalTarget, outboundTag: routeFinal(route) }, labels),
   );
 
-  const update = (patch: Partial<Route>) => saveRoute({ ...route, ...patch });
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
     // A drop while another write is on its way would be built from stale refs.
@@ -137,11 +136,19 @@ export function RoutesCard() {
     const from = refs.findIndex((r) => r.blockId === active.id);
     const to = refs.findIndex((r) => r.blockId === over.id);
     if (from < 0 || to < 0) return;
-    const next = [...refs];
-    const [moved] = next.splice(from, 1);
-    if (!moved) return;
-    next.splice(to, 0, moved);
-    order.move(from, to, () => update({ blocks: next }));
+    const fromId = refs[from].blockId;
+    const toId = refs[to].blockId;
+    order.move(from, to, () =>
+      editRoute(route.id, (current) => {
+        const blocks = [...routeBlocks(current)];
+        const at = blocks.findIndex((r) => r.blockId === fromId);
+        const dest = blocks.findIndex((r) => r.blockId === toId);
+        if (at < 0 || dest < 0) return current;
+        const [moved] = blocks.splice(at, 1);
+        blocks.splice(dest, 0, moved);
+        return { ...current, blocks };
+      }),
+    );
   };
 
   // The typed final target; the legacy string is only read when a route
@@ -282,13 +289,14 @@ export function RoutesCard() {
                             disabled={locked}
                             onChange={(enabled) => {
                               if (locked) return;
-                              // No drop can be pending here, so these are the
-                              // canonical refs (an absolute upsert would otherwise
-                              // carry the old order).
-                              const blocks = refs.map((r) =>
-                                r.blockId === ref.blockId ? { ...r, enabled } : r,
+                              order.run(() =>
+                                editRoute(route.id, (current) => ({
+                                  ...current,
+                                  blocks: routeBlocks(current).map((r) =>
+                                    r.blockId === ref.blockId ? { ...r, enabled } : r,
+                                  ),
+                                })),
                               );
-                              order.run(() => update({ blocks }));
                             }}
                             label={block.name}
                           />

@@ -27,13 +27,17 @@ export const ruleOrderKey = (id: string) => `rules:${id}`;
 export class TransientOrderStore {
   #entries = new Map<string, readonly string[] | null>();
   // Scopes whose failed writes have not all been confirmed against canonical
-  // order yet, with the number of reads still outstanding. They stay outside
-  // #entries so ordinary writes (graph, share, an editor upsert by id) are not
-  // locked, while a relative move is refused: applying the user's from/to to a
-  // list the backend has since reordered would move a different item. Counting
-  // matters: an absolute write allowed during confirmation can fail too, and
-  // the first read landing must not clear the scope for the second.
-  #confirming = new Map<string, number>();
+  // order yet. #pending counts reads still running; #failed counts reads that
+  // rejected, cleared only by a later successful canonical refresh of the
+  // scope (a write that answers, or another read that succeeds). Both stay
+  // outside #entries so ordinary writes (graph, share, an editor upsert by id)
+  // are not locked, while a relative move is refused: applying the user's
+  // from/to to a list the backend has since reordered would move a different
+  // item. Counting matters: an absolute write allowed during confirmation can
+  // fail too, and the first read landing must not clear the scope for the
+  // second.
+  #pending = new Map<string, number>();
+  #failed = new Map<string, number>();
   #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void) => {
@@ -53,7 +57,7 @@ export class TransientOrderStore {
 
   /** A relative edit in this scope must wait until the canonical order is known. */
   confirming(scope: string) {
-    return (this.#confirming.get(scope) ?? 0) > 0;
+    return (this.#pending.get(scope) ?? 0) > 0 || (this.#failed.get(scope) ?? 0) > 0;
   }
 
   #publish(entries: Map<string, readonly string[] | null>) {
@@ -75,6 +79,9 @@ export class TransientOrderStore {
     const settle = async () => {
       try {
         await save();
+        // The answered write's snapshot is canonical, so it also completes an
+        // earlier confirmation whose read never came back.
+        for (const key of scopes) this.#failed.delete(key);
       } catch (error) {
         // The store already reports the error and re-reads canonical state.
         logWarn("list edit failed; keeping canonical order", {}, errorStack(error));
@@ -84,14 +91,16 @@ export class TransientOrderStore {
         // confirms keeps them off rather than guessing.
         const canonical = canonicalRecovery(error);
         if (canonical) {
-          for (const key of scopes) this.#confirming.set(key, (this.#confirming.get(key) ?? 0) + 1);
+          for (const key of scopes) this.#pending.set(key, (this.#pending.get(key) ?? 0) + 1);
           void canonical.then((confirmed) => {
-            // A failed read proves nothing about the order: stay blocked.
-            if (!confirmed) return;
             for (const key of scopes) {
-              const outstanding = (this.#confirming.get(key) ?? 1) - 1;
-              if (outstanding > 0) this.#confirming.set(key, outstanding);
-              else this.#confirming.delete(key);
+              const outstanding = (this.#pending.get(key) ?? 1) - 1;
+              if (outstanding > 0) this.#pending.set(key, outstanding);
+              else this.#pending.delete(key);
+              // A successful whole-state read also confirms older failures; a
+              // failed one proves nothing and stays blocked.
+              if (confirmed) this.#failed.delete(key);
+              else this.#failed.set(key, (this.#failed.get(key) ?? 0) + 1);
             }
             this.#publish(new Map(this.#entries));
           });

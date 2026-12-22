@@ -113,7 +113,7 @@ export function RouteGraphSheet({
   const activeTarget = useAppStore((s) => s.activeTarget);
   const profiles = useAppStore((s) => s.profiles);
   const groups = useAppStore((s) => s.groups);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const notify = useAppStore((s) => s.notify);
   // Held until a route write answers, so a drop cannot overtake it.
   const { locked, run: runWrite } = useListWrite(routeOrderKey(selectedId));
@@ -295,20 +295,28 @@ export function RouteGraphSheet({
   const onConnect = (c: Connection) => {
     if (!selected || !c.target.startsWith("block:")) return;
     const blockId = c.target.slice("block:".length);
-    const rest = refs.filter((r) => r.blockId !== blockId);
-    const moved = refs.find((r) => r.blockId === blockId) ?? { blockId, enabled: true };
-    let at: number;
-    if (c.source === routeNodeId(selected.id)) at = 0;
-    else {
-      const i = rest.findIndex((r) => blockNodeId(r.blockId) === c.source);
-      if (i < 0) {
-        notify(t("routes.graph.connectHint", { route: routeName(selected, t) }));
-        return;
-      }
-      at = i + 1;
+    if (
+      c.source !== routeNodeId(selected.id) &&
+      !refs.some((r) => blockNodeId(r.blockId) === c.source)
+    ) {
+      notify(t("routes.graph.connectHint", { route: routeName(selected, t) }));
+      return;
     }
-    rest.splice(at, 0, moved);
-    runWrite(() => saveRoute({ ...selected, blocks: rest }));
+    runWrite(() =>
+      editRoute(selected.id, (current) => {
+        const currentRefs = routeBlocks(current);
+        const moved = currentRefs.find((r) => r.blockId === blockId) ?? { blockId, enabled: true };
+        const rest = currentRefs.filter((r) => r.blockId !== blockId);
+        let at = 0;
+        if (c.source !== routeNodeId(selected.id)) {
+          const i = rest.findIndex((r) => blockNodeId(r.blockId) === c.source);
+          if (i < 0) return current;
+          at = i + 1;
+        }
+        rest.splice(at, 0, moved);
+        return { ...current, blocks: rest };
+      }),
+    );
   };
 
   const onEdgesDelete = (deleted: Edge[]) => {
@@ -317,7 +325,12 @@ export function RouteGraphSheet({
       deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
     );
     if (gone.size)
-      runWrite(() => saveRoute({ ...selected, blocks: refs.filter((r) => !gone.has(r.blockId)) }));
+      runWrite(() =>
+        editRoute(selected.id, (current) => ({
+          ...current,
+          blocks: routeBlocks(current).filter((r) => !gone.has(r.blockId)),
+        })),
+      );
   };
 
   const outside = ruleBlocks.filter((b) => !refs.some((r) => r.blockId === b.id));
@@ -373,10 +386,10 @@ export function RouteGraphSheet({
                 sub={t("routes.block.rules", { count: b.rules.length })}
                 onClick={() =>
                   runWrite(() =>
-                    saveRoute({
-                      ...selected,
-                      blocks: [...refs, { blockId: b.id, enabled: true }],
-                    }),
+                    editRoute(selected.id, (current) => ({
+                      ...current,
+                      blocks: [...routeBlocks(current), { blockId: b.id, enabled: true }],
+                    })),
                   )
                 }
               />

@@ -35,10 +35,15 @@ a reply has no evidence about which generation the backend now holds.
   mean acting on unconfirmed state: a relative list edit (a drag whose
   from/to indices address the list on screen) stays disabled in that scope
   until the re-read confirms the canonical order, while absolute entry points
-  (graph, share, editor upserts by id) stay usable; and a queued whole-block
-  settings write is built only from confirmed canonical settings, and is
-  dropped when they cannot be confirmed, instead of merging into the
-  pre-write copy and reverting a field the lost reply committed.
+  (graph, share, editor upserts by id) stay usable. A whole-route write is
+  applied to the canonical route, not to the copy captured before the failed
+  write, so a committed block reorder is not undone (and a deleted route is
+  not recreated). Each queued settings batch is built from canonical settings
+  right before it is sent and owns its outcome: a batch is dropped, with its
+  caller notified and rejected, when settings cannot be confirmed, instead of
+  merging into the pre-write copy and reverting a field the lost reply
+  committed. A failed re-read keeps relative edits off until a later
+  successful canonical refresh of that list.
 - A non-idempotent intent — a relative reorder, a clone with a freshly
   generated id, a backup merge or replace — is **never automatically replayed**.
   Re-sending it after a lost response could apply it twice. There are no

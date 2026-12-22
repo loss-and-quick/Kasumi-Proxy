@@ -57,7 +57,7 @@ export function RouteSheet({
   const groups = useAppStore((s) => s.groups);
   // Listed as on the Profiles screen, so a profile is where it is expected.
   const profiles = useOrderedProfiles();
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const addRoute = useAppStore((s) => s.addRoute);
   const removeRoute = useAppStore((s) => s.removeRoute);
 
@@ -116,7 +116,10 @@ export function RouteSheet({
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
       if (route) {
-        await saveRoute({ ...route, name: trimmed, enabled, ...scope });
+        if (
+          await editRoute(route.id, (current) => ({ ...current, name: trimmed, enabled, ...scope }))
+        )
+          onClose();
       } else {
         const id = await addRoute(trimmed, {
           ...scope,

@@ -177,6 +177,23 @@ describe("transient list order", () => {
     expect(store.confirming(route)).toBe(false);
   });
 
+  it("a later successful write clears a failed confirmation", async () => {
+    const store = new TransientOrderStore();
+    const failed = deferred();
+    store.move(route, ids, 0, 1, () => failed.promise);
+    failed.reject(Object.assign(new Error("lost"), { canonical: Promise.resolve(false) }));
+    await failed.promise.catch(() => {});
+    await Promise.resolve();
+    expect(store.confirming(route)).toBe(true);
+
+    const recovered = deferred();
+    expect(store.run([route], () => recovered.promise)).toBe(true);
+    recovered.resolve();
+    await recovered.promise;
+    await Promise.resolve();
+    expect(store.confirming(route)).toBe(false);
+  });
+
   it("rejects invalid indices without changing the list", () => {
     const store = new TransientOrderStore();
     const dispatch = vi.fn(async () => {});

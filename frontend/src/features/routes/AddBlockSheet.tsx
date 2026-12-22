@@ -32,7 +32,7 @@ export function AddBlockSheet({
   const formatters = useFormatters();
   const routes = useAppStore((s) => s.routes);
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const addRuleBlock = useAppStore((s) => s.addRuleBlock);
   const [query, setQuery] = useState("");
   // Held until a route write answers, so a drop cannot overtake it.
@@ -47,9 +47,24 @@ export function AddBlockSheet({
     .filter((b) => !q || b.name.toLowerCase().includes(q));
 
   const insertExisting = (blockId: string) => {
-    const blocks = [...routeBlocks(route)];
-    blocks.splice(index, 0, { blockId, enabled: true });
-    if (runWrite(() => saveRoute({ ...route, blocks }))) onClose();
+    // Anchor the insertion to the neighbour on screen instead of the index:
+    // after a canonical re-read the list may have moved.
+    const onScreen = routeBlocks(route);
+    const beforeId = onScreen[index - 1]?.blockId;
+    const afterId = onScreen[index]?.blockId;
+    if (
+      runWrite(() =>
+        editRoute(routeId, (current) => {
+          const blocks = [...routeBlocks(current)];
+          const after = afterId ? blocks.findIndex((r) => r.blockId === afterId) : -1;
+          const before = beforeId ? blocks.findIndex((r) => r.blockId === beforeId) : -1;
+          const at = after >= 0 ? after : before >= 0 ? before + 1 : blocks.length;
+          blocks.splice(at, 0, { blockId, enabled: true });
+          return { ...current, blocks };
+        }),
+      )
+    )
+      onClose();
   };
 
   return (

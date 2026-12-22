@@ -1371,6 +1371,8 @@ const pt = {
   "store.service.selectActiveFirst": "Selecione primeiro um perfil ativo",
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
+  "store.write.unconfirmed":
+    "Não foi possível confirmar as configurações salvas; a alteração não foi aplicada.",
   "store.routingEditNoRestart":
     "A rota do perfil em execução não foi afetada — não é preciso reiniciar",
   "store.service.restarted": "Reiniciado",
