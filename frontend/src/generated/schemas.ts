@@ -705,14 +705,19 @@ export type ProxyGroupMode = z.infer<typeof ProxyGroupModeSchema>;
 
 
 export const ProxyGroupMembership_SerializeSchema = z.union([z.object({
+	kind: z.literal("dynamic"),
+	folderIds: z.array(z.string()).optional(),
+	subIds: z.array(z.string()).optional(),
+	filter: z.string().nullable().optional(),
+}), z.object({
 	kind: z.literal("explicit"),
 }), z.object({
 	kind: z.literal("folder"),
-	folderId: z.string(),
+	folderIds: z.array(z.string()).optional(),
 	filter: z.string().nullable().optional(),
 }), z.object({
 	kind: z.literal("subscription"),
-	subId: z.string(),
+	subIds: z.array(z.string()).optional(),
 	filter: z.string().nullable().optional(),
 })]);
 export type ProxyGroupMembership_Serialize = z.infer<typeof ProxyGroupMembership_SerializeSchema>;
@@ -732,7 +737,9 @@ export const ProxyGroupMember_SerializeSchema = z.object({
 	profileId: z.string().nullable().optional(),
 	identity: ProfileIdentity_SerializeSchema,
 	sourceTag: z.string().nullable().optional(),
+	sourceSubId: z.string().nullable().optional(),
 	withdrawn: z.boolean().optional(),
+	preserved: z.boolean().optional(),
 });
 export type ProxyGroupMember_Serialize = z.infer<typeof ProxyGroupMember_SerializeSchema>;
 
@@ -1302,14 +1309,19 @@ export type ProxyGroupOrigin_Deserialize = z.infer<typeof ProxyGroupOrigin_Deser
 
 
 export const ProxyGroupMembership_DeserializeSchema = z.union([z.object({
+	kind: z.literal("dynamic"),
+	folderIds: z.array(z.string()).optional(),
+	subIds: z.array(z.string()).optional(),
+	filter: z.string().nullable().optional(),
+}), z.object({
 	kind: z.literal("explicit"),
 }), z.object({
 	kind: z.literal("folder"),
-	folderId: z.string(),
+	folderIds: z.array(z.string()).optional(),
 	filter: z.string().nullable().optional(),
 }), z.object({
 	kind: z.literal("subscription"),
-	subId: z.string(),
+	subIds: z.array(z.string()).optional(),
 	filter: z.string().nullable().optional(),
 })]);
 export type ProxyGroupMembership_Deserialize = z.infer<typeof ProxyGroupMembership_DeserializeSchema>;
@@ -1329,7 +1341,9 @@ export const ProxyGroupMember_DeserializeSchema = z.object({
 	profileId: z.string().nullable().optional(),
 	identity: ProfileIdentity_DeserializeSchema,
 	sourceTag: z.string().nullable().optional(),
+	sourceSubId: z.string().nullable().optional(),
 	withdrawn: z.boolean().optional(),
+	preserved: z.boolean().optional(),
 });
 export type ProxyGroupMember_Deserialize = z.infer<typeof ProxyGroupMember_DeserializeSchema>;
 

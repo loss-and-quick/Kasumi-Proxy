@@ -136,13 +136,14 @@ export function unavailableReasonText(
   }
 }
 
-/** Why a member row reads as unavailable: no resolved profile, or the
- *  provider withdrew it. `null` when it resolves. */
+/** Why a member row reads as unavailable: no resolved profile, the
+ *  provider withdrew it, or its key is preserved for a profile outside the
+ *  current membership. `null` when it resolves. */
 export function memberUnavailableReason(
   member: ProxyGroupMember,
 ): "withdrawn" | "unavailable" | null {
   if (member.withdrawn) return "withdrawn";
-  if (member.profileId == null) return "unavailable";
+  if (member.preserved || member.profileId == null) return "unavailable";
   return null;
 }
 
@@ -187,45 +188,92 @@ export function isPreservedSelection(stored: ProxyGroup | undefined, draft: Prox
   );
 }
 
-/** The members a save persists. The current resolution's re-signed list is
- *  authoritative — including when it is genuinely empty (a folder group whose
- *  last profile left: saving must not resubmit the removed profile). The one
- *  exception is a subscription-sourced group (by origin or membership) whose resolution came back empty
- *  while stored snapshots remain: on a fresh install the subscription was
- *  never fetched, and erasing those snapshots would lose member keys the
- *  provider's re-offer rebinds to. */
+/** The members a save persists: the domain resolution, which already keeps
+ *  pending subscription members within the cap and drops removed/excluded
+ *  ones. Before a resolution exists the draft list is carried through. */
 export function membersForSave(
   currentResolved: readonly ProxyGroupMember[] | null,
   draftMembers: readonly ProxyGroupMember[],
-  preserveWhenEmpty: boolean,
 ): ProxyGroupMember[] {
-  if (currentResolved && currentResolved.length > 0) return [...currentResolved];
-  if (currentResolved && preserveWhenEmpty) return [...draftMembers];
   return currentResolved ? [...currentResolved] : [...draftMembers];
 }
 
-/** Whether this group's members come from a subscription — by ownership
- *  (provider-imported group) or by membership source (a user group reading a
- *  subscription). An unfetched subscription resolves empty while its stored
- *  snapshots are retained; a folder that genuinely emptied is just empty. */
-export function isSubscriptionSourced(group: {
-  origin: ProxyGroup["origin"];
-  membership: ProxyGroup["membership"];
-}): boolean {
-  return group.origin?.kind === "subscription" || group.membership?.kind === "subscription";
+/** The draft patch for picking a member row: the key and its member snapshot
+ *  travel together. A row that exists only in the dynamic resolution is
+ *  otherwise stored as a key with no draft member, and the next resolution
+ *  reserves that key without a claimant. */
+export function selectDraftMember(
+  draftMembers: readonly ProxyGroupMember[],
+  member: ProxyGroupMember,
+): Pick<ProxyGroup, "members" | "selectedMemberKey"> {
+  return {
+    members: draftMembers.some((m) => m.key === member.key)
+      ? [...draftMembers]
+      : [...draftMembers, member],
+    selectedMemberKey: member.key,
+  };
 }
 
-/** Members to SHOW: the current resolution, except the same unfetched
- *  subscription case — there the stored snapshots stay visible as
- *  unavailable entries instead of an empty list hiding retained members and
- *  the selection. A folder group that genuinely resolved empty shows empty. */
+/** A membership's sources in one shape, whatever dynamic variant stored
+ *  them. */
+export interface MembershipSources {
+  folderIds: string[];
+  subIds: string[];
+  filter: string | null;
+}
+
+const NO_SOURCES: MembershipSources = { folderIds: [], subIds: [], filter: null };
+
+function distinctIds(ids: readonly string[]): string[] {
+  return [...new Set(ids.filter((id) => id !== ""))];
+}
+
+/** The folder/subscription sources of a membership (empty for an explicit
+ *  member list), with the shared name filter. Ids are kept as stored even
+ *  when the folder or subscription they name is gone: the label still counts
+ *  them and the backend reports the missing reference. */
+export function membershipSources(
+  membership: ProxyGroup["membership"] | null | undefined,
+): MembershipSources {
+  if (!membership || membership.kind === "explicit") return NO_SOURCES;
+  const folderIds = "folderIds" in membership ? (membership.folderIds ?? []) : [];
+  const subIds = "subIds" in membership ? (membership.subIds ?? []) : [];
+  const filter = membership.filter ?? null;
+  return {
+    folderIds: distinctIds(folderIds),
+    subIds: distinctIds(subIds),
+    filter: filter?.trim() ? filter : null,
+  };
+}
+
+/** Localized counted summary of a group's sources for the list row, e.g.
+ *  "2 folders", "1 subscription" or "2 folders · 1 subscription"; `null`
+ *  when the group lists picked profiles instead. */
+export function membershipSourceLabel(
+  membership: ProxyGroup["membership"] | null | undefined,
+  t: (key: DictKey, args?: Vars) => string,
+): string | null {
+  if (!membership || membership.kind === "explicit") return null;
+  const { folderIds, subIds } = membershipSources(membership);
+  const parts: string[] = [];
+  if (folderIds.length > 0) {
+    parts.push(t("proxyGroups.membership.folderCount", { count: folderIds.length }));
+  }
+  if (subIds.length > 0) {
+    parts.push(t("proxyGroups.membership.subscriptionCount", { count: subIds.length }));
+  }
+  // A dynamic group with no source picked is not an explicit one: say so
+  // instead of letting the row claim "picked profiles".
+  return parts.length > 0 ? parts.join(" · ") : t("proxyGroups.editor.noSource");
+}
+
+/** Members to SHOW: the domain resolution (which already carries pending
+ *  subscription members and the Manual selection under the cap), or the
+ *  stored list before a resolution exists. */
 export function displayMembers(
   resolved: readonly ProxyGroupMember[] | null,
   stored: readonly ProxyGroupMember[],
-  preserveWhenEmpty: boolean,
 ): ProxyGroupMember[] {
-  if (resolved && resolved.length > 0) return [...resolved];
-  if (resolved && preserveWhenEmpty) return [...stored];
   return resolved ? [...resolved] : [...stored];
 }
 

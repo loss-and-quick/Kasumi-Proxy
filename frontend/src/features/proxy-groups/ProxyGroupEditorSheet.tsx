@@ -1,11 +1,12 @@
 // ============================================================
 // ProxyGroupEditorSheet.tsx
 // Create/edit one proxy group: name, engine, Manual/Auto mode, membership
-// (explicit list, organizational folder, or subscription, with an optional
-// name filter), Manual selection, and Auto probe options. Membership
-// resolution and validation are Rust/WASM's — this sheet only edits the
-// draft and renders the domain's resolution of it. A subscription-owned
-// (provider) group opens read-only with a clone-as-editable path.
+// (an explicit member list, or a live union of organizational folders and
+// subscriptions sharing one optional name filter), Manual selection, and
+// Auto probe options. Membership resolution and validation are Rust/WASM's
+// — this sheet only edits the draft and renders the domain's resolution of
+// it. A subscription-owned (provider) group opens read-only with a
+// clone-as-editable path.
 // ============================================================
 
 import { useEffect, useId, useMemo, useState } from "react";
@@ -23,14 +24,33 @@ import {
   displayMembers,
   groupDraftSaveBlocker,
   isPreservedSelection,
-  isSubscriptionSourced,
   membersForSave,
+  membershipSources,
   memberUnavailableReasons,
+  selectDraftMember,
   unavailableReasonText,
 } from "./labels";
 import { ProxyGroupMemberRow } from "./ProxyGroupMemberRow";
 
-type MembershipKind = "explicit" | "folder" | "subscription";
+type MembershipKind = "explicit" | "dynamic";
+
+/** The membership an editor draft persists for a source pick. It keeps the
+ *  dynamic shape (and the shared filter) even with no source picked, so
+ *  removing the last one does not silently switch to Explicit; saving stays
+ *  blocked until a source is back. A single kind keeps the legacy
+ *  folder/subscription variant the list already displays. */
+function draftMembership(
+  folderIds: readonly string[],
+  subIds: readonly string[],
+  filter: string | null,
+): ProxyGroup["membership"] {
+  if (folderIds.length > 0 && subIds.length > 0) {
+    return { kind: "dynamic", folderIds: [...folderIds], subIds: [...subIds], filter };
+  }
+  if (folderIds.length > 0) return { kind: "folder", folderIds: [...folderIds], filter };
+  if (subIds.length > 0) return { kind: "subscription", subIds: [...subIds], filter };
+  return { kind: "dynamic", folderIds: [], subIds: [], filter };
+}
 
 function newProxyGroup(): ProxyGroup {
   return {
@@ -55,6 +75,71 @@ function candidateState(snapshot: AppState, draft: ProxyGroup): AppState {
     ...snapshot,
     proxyGroups: [...(snapshot.proxyGroups ?? []).filter((g) => g.id !== draft.id), draft],
   };
+}
+
+/** A real multi-select for one source kind: the picked entries listed (each
+ *  removable), plus an add dropdown of what is still available. Folders and
+ *  subscriptions are independent lists, so a group can mix them. */
+function SourceMultiSelect({
+  label,
+  addLabel,
+  options,
+  selected,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  addLabel: string;
+  options: { id: string; name: string }[];
+  selected: string[];
+  disabled?: boolean;
+  onChange: (ids: string[]) => void;
+}) {
+  const t = useT();
+  const remaining = options.filter((o) => !selected.includes(o.id));
+  return (
+    <div style={{ marginTop: 10, minWidth: 0 }}>
+      <div className="field-label">{label}</div>
+      {selected.length === 0 && <div className="hint">{t("common.none")}</div>}
+      {selected.map((id) => {
+        const name = options.find((o) => o.id === id)?.name ?? id;
+        return (
+          <div key={id} style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {name}
+            </span>
+            {!disabled && (
+              <Btn
+                variant="text"
+                sm
+                icon="close"
+                aria-label={t("proxyGroups.editor.removeSource", { name })}
+                onClick={() => onChange(selected.filter((x) => x !== id))}
+              />
+            )}
+          </div>
+        );
+      })}
+      {!disabled && remaining.length > 0 && (
+        <Select
+          value=""
+          placeholder={addLabel}
+          options={remaining.map((o) => ({ value: o.id, label: o.name }))}
+          onChange={(id) => {
+            if (id) onChange([...selected, id]);
+          }}
+        />
+      )}
+    </div>
+  );
 }
 
 export function ProxyGroupEditorSheet({
@@ -82,8 +167,11 @@ export function ProxyGroupEditorSheet({
   const [pickingMember, setPickingMember] = useState(false);
   const [filterValid, setFilterValid] = useState<boolean | null>(null);
 
-  const membershipKind: MembershipKind = draft.membership.kind;
-  const filterText = draft.membership.kind === "explicit" ? "" : (draft.membership.filter ?? "");
+  const sources = membershipSources(draft.membership);
+  const membershipKind: MembershipKind =
+    draft.membership.kind === "explicit" ? "explicit" : "dynamic";
+  const filterText = membershipKind === "explicit" ? "" : (sources.filter ?? "");
+  const hasSources = sources.folderIds.length + sources.subIds.length > 0;
 
   // The filter is a regex the domain compiles; ask it before offering Save.
   useEffect(() => {
@@ -119,33 +207,29 @@ export function ProxyGroupEditorSheet({
   const setMembershipKind = (kind: MembershipKind) => {
     if (kind === "explicit") {
       set({ membership: { kind: "explicit" } });
-    } else if (kind === "folder") {
-      set({
-        membership: {
-          kind: "folder",
-          folderId:
-            draft.membership.kind === "folder" ? draft.membership.folderId : (folders[0]?.id ?? ""),
-          filter: filterText || null,
-        },
-      });
-    } else {
-      set({
-        membership: {
-          kind: "subscription",
-          subId:
-            draft.membership.kind === "subscription"
-              ? draft.membership.subId
-              : (subscriptions[0]?.id ?? ""),
-          filter: filterText || null,
-        },
-      });
+      return;
     }
+    // Keep what is already picked. A fresh switch starts empty: pre-picking
+    // the first folder would silently include members the user never chose.
+    set({
+      membership: draftMembership(sources.folderIds, sources.subIds, sources.filter),
+    });
+  };
+
+  const setSources = (next: { folderIds?: string[]; subIds?: string[] }) => {
+    set({
+      membership: draftMembership(
+        next.folderIds ?? sources.folderIds,
+        next.subIds ?? sources.subIds,
+        sources.filter,
+      ),
+    });
   };
 
   const setFilter = (value: string) => {
-    if (draft.membership.kind === "explicit") return;
+    if (membershipKind === "explicit") return;
     set({
-      membership: { ...draft.membership, filter: value.trim() ? value : null },
+      membership: draftMembership(sources.folderIds, sources.subIds, value.trim() ? value : null),
     });
   };
 
@@ -218,7 +302,7 @@ export function ProxyGroupEditorSheet({
   const shownMembers =
     membershipKind === "explicit"
       ? draft.members.map((m) => resolved?.members.find((r) => r.key === m.key) ?? m)
-      : displayMembers(resolved?.members ?? null, draft.members, isSubscriptionSourced(draft));
+      : displayMembers(resolved?.members ?? null, draft.members);
 
   // Saving persists the members of the CURRENT domain resolution — for
   // explicit lists too, whose drafted profile ids a subscription refresh may
@@ -243,10 +327,12 @@ export function ProxyGroupEditorSheet({
     hasCurrentResolution: resolved != null,
     selectionStale,
   });
-  const canSave = !providerOwned && saveBlocker === null;
+  const canSave =
+    !providerOwned && saveBlocker === null && (membershipKind === "explicit" || hasSources);
 
   const save = () => {
     if (saveBlocker !== null) return;
+    if (membershipKind === "dynamic" && !hasSources) return;
     const group: ProxyGroup = {
       ...draft,
       name: draft.name.trim(),
@@ -258,11 +344,7 @@ export function ProxyGroupEditorSheet({
       // and dynamic keys resigned deterministically, exactly as the domain's
       // own fixup maintains the stored list on write — unless the resolution
       // is empty, which must not erase stored snapshots (see membersForSave).
-      members: membersForSave(
-        resolved?.members ?? null,
-        draft.members,
-        isSubscriptionSourced(draft),
-      ),
+      members: membersForSave(resolved?.members ?? null, draft.members),
     };
     void upsertProxyGroup(group).then(onClose, () => {});
   };
@@ -340,54 +422,39 @@ export function ProxyGroupEditorSheet({
         options={[
           { value: "explicit", label: t("proxyGroups.membership.explicit") },
           {
-            value: "folder",
-            label: t("proxyGroups.membership.folder"),
-            disabled: folders.length === 0,
-          },
-          {
-            value: "subscription",
-            label: t("proxyGroups.membership.subscription"),
-            disabled: subscriptions.length === 0,
+            value: "dynamic",
+            label: t("proxyGroups.membership.sources"),
+            disabled: folders.length === 0 && subscriptions.length === 0,
           },
         ]}
       />
 
-      {membershipKind === "folder" && (
-        <Select
-          label={t("proxyGroups.membership.folder")}
-          value={draft.membership.kind === "folder" ? draft.membership.folderId : ""}
-          disabled={providerOwned}
-          onChange={(folderId) =>
-            set({
-              membership: {
-                kind: "folder",
-                folderId,
-                filter: draft.membership.kind === "folder" ? draft.membership.filter : null,
-              },
-            })
-          }
-          options={folders.map((g) => ({ value: g.id, label: g.name }))}
-        />
-      )}
-      {membershipKind === "subscription" && (
-        <Select
-          label={t("proxyGroups.membership.subscription")}
-          value={draft.membership.kind === "subscription" ? draft.membership.subId : ""}
-          disabled={providerOwned}
-          onChange={(subId) =>
-            set({
-              membership: {
-                kind: "subscription",
-                subId,
-                filter: draft.membership.kind === "subscription" ? draft.membership.filter : null,
-              },
-            })
-          }
-          options={subscriptions.map((s) => ({
-            value: s.id,
-            label: s.remarks.trim() || s.id,
-          }))}
-        />
+      {membershipKind === "dynamic" && (
+        <>
+          <SourceMultiSelect
+            label={t("proxyGroups.membership.folderCount", { count: sources.folderIds.length })}
+            addLabel={t("proxyGroups.editor.addFolder")}
+            options={folders.map((g) => ({ id: g.id, name: g.name }))}
+            selected={sources.folderIds}
+            disabled={providerOwned}
+            onChange={(folderIds) => setSources({ folderIds })}
+          />
+          <SourceMultiSelect
+            label={t("proxyGroups.membership.subscriptionCount", {
+              count: sources.subIds.length,
+            })}
+            addLabel={t("proxyGroups.editor.addSubscription")}
+            options={subscriptions.map((s) => ({ id: s.id, name: s.remarks.trim() || s.id }))}
+            selected={sources.subIds}
+            disabled={providerOwned}
+            onChange={(subIds) => setSources({ subIds })}
+          />
+          {!hasSources && (
+            <div className="hint warn" style={{ marginTop: 8 }}>
+              {t("proxyGroups.editor.noSource")}
+            </div>
+          )}
+        </>
       )}
       {membershipKind !== "explicit" && (
         <Field
@@ -467,7 +534,7 @@ export function ProxyGroupEditorSheet({
             onSelectDraft={
               providerOwned || draft.mode !== "manual"
                 ? undefined
-                : () => set({ selectedMemberKey: member.key })
+                : () => set(selectDraftMember(draft.members, member))
             }
             onRemove={
               providerOwned || membershipKind !== "explicit"
