@@ -800,6 +800,9 @@ export const useAppStore = create<Store>((set, get) => {
     if (!confirmed) newestFailedSeq = seq;
     announceConfirmation();
   };
+  /** The generation of a bridge request, fixed when it starts: its reply is
+   *  ordered by the request, never by when it happens to arrive. */
+  const requestGeneration = (): number => ++canonicalSeq;
   // Live-switch supersession: only the newest switch request may publish its
   // verification (status frame sync, success/mismatch toast). A sheet-local
   // guard would reset on close/reopen; the store epoch survives both.
@@ -1043,8 +1046,18 @@ export const useAppStore = create<Store>((set, get) => {
       if (!(await waitForConfirmation(unsuperseded))) return false;
     }
     if (canonicalConfirmed()) return true;
-    const retried = await boundedWait(startCanonicalRecovery().canonical);
-    return retried === true;
+    const retry = startCanonicalRecovery().canonical;
+    let retrySettled = false;
+    void retry.then(() => {
+      retrySettled = true;
+    });
+    for (;;) {
+      if (canonicalConfirmed()) return true;
+      // Wake on the retry's own settlement or on a newer snapshot superseding it.
+      if (!(await waitForConfirmation([retry]))) return false;
+      if (canonicalConfirmed()) return true;
+      if (retrySettled) return false;
+    }
   };
   /** Wait for `reads`, returning early when a newer verdict supersedes them.
    *  False when the recovery bound expires first. */
@@ -1103,7 +1116,7 @@ export const useAppStore = create<Store>((set, get) => {
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
     // The generation of this request, fixed at dispatch: its reply is ordered
     // by when the write started.
-    const writeSeq = ++canonicalSeq;
+    const writeSeq = requestGeneration();
     return bridge
       .mutate(intent)
       .then((snapshot) => {
@@ -1210,6 +1223,7 @@ export const useAppStore = create<Store>((set, get) => {
 
     get().notify(translateCurrent("store.sub.updating", { name: sub.remarks }));
     let next: StateSnapshot;
+    const subSeq = requestGeneration();
     try {
       // The backend fetches, maps, dedups, applies, persists, and restarts the
       // active data-path when affected; we just reflect the result.
@@ -1225,7 +1239,7 @@ export const useAppStore = create<Store>((set, get) => {
       return;
     }
 
-    applyState(next);
+    applyState(next, subSeq);
     await get().refreshStatus();
 
     // Read the outcome from the slice the store actually holds: this apply's
@@ -1364,7 +1378,8 @@ export const useAppStore = create<Store>((set, get) => {
   // snapshot would replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
     try {
-      applyState(await bridge.readState());
+      const seq = requestGeneration();
+      applyState(await bridge.readState(), seq);
     } catch {
       return;
     }
@@ -1375,12 +1390,13 @@ export const useAppStore = create<Store>((set, get) => {
   // the same way a headless sub-apply does.
   const onDaemonAssetsUpdated = async (info: AssetsUpdatedEvent) => {
     try {
+      const seq = requestGeneration();
       // Apply the full canonical state, as onDaemonSubApplied does: the write
       // whose reply was lost may have committed group/profile changes that
       // only this read carries, and the discarded recovery snapshot must not
       // be the only source for them. The revision guard in applyState drops
       // this snapshot if a newer mutation landed while the read was pending.
-      applyState(await bridge.readState());
+      applyState(await bridge.readState(), seq);
       get().refreshReadiness();
     } catch {
       return;
@@ -1483,7 +1499,8 @@ export const useAppStore = create<Store>((set, get) => {
     // and a failed read leaves the caller's original error intact.
     async refreshState() {
       try {
-        applyState(await bridge.readState());
+        const seq = requestGeneration();
+        applyState(await bridge.readState(), seq);
       } catch {
         // The caller keeps and reports its original error.
       }
@@ -1499,6 +1516,7 @@ export const useAppStore = create<Store>((set, get) => {
         bridge.onStatus((service) => syncService(service));
       }
       let snapshot: StateSnapshot;
+      const hydrateSeq = requestGeneration();
       try {
         snapshot = await bridge.readState();
       } catch (e: unknown) {
@@ -1572,6 +1590,8 @@ export const useAppStore = create<Store>((set, get) => {
         });
       } else {
         appliedRevision = snapshot.revision;
+        // A delayed hydrate is still ordered by when it was requested.
+        settleCanonical(hydrateSeq, true);
         set({
           ...state,
           // Omitted on the wire after removal: clear the previous values
@@ -2053,7 +2073,8 @@ export const useAppStore = create<Store>((set, get) => {
           // replay of the failed run) so a retry validates against it. The
           // original error survives a failed read.
           try {
-            applyState(await bridge.readState());
+            const seq = requestGeneration();
+            applyState(await bridge.readState(), seq);
           } catch {
             // keep runError
           }
@@ -2418,7 +2439,7 @@ export const useAppStore = create<Store>((set, get) => {
       // The classification probe runs alongside the insert instead of before
       // it: it only guards placement, and a stalled reply must not hold the
       // block lock before any write.
-      let probe: { promise: Promise<boolean[]> | null } = { promise: null };
+      let probe: { promise: Promise<boolean | undefined> | null } = { promise: null };
       let probeResult: boolean | undefined;
       await withCanonicalState(() => {
         const before = blockOf(blockId)?.rules ?? [];
@@ -2426,9 +2447,14 @@ export const useAppStore = create<Store>((set, get) => {
         const caught = get().catchAllRules[blockId] ?? [];
         catchAllId = before.find((r) => caught.includes(r.id))?.id;
         if (isNew && catchAllId !== undefined) {
-          const started = bridge.catchAllRules([rule]).catch(() => [false]);
+          // A failed classification is unknown, never "not a catch-all":
+          // moving a catch-all above another one would change precedent.
+          const started: Promise<boolean | undefined> = bridge.catchAllRules([rule]).then(
+            ([itself]) => itself,
+            () => undefined,
+          );
           probe = { promise: started };
-          void started.then(([itself]) => {
+          void started.then((itself) => {
             probeResult = itself;
           });
         }
@@ -2447,7 +2473,7 @@ export const useAppStore = create<Store>((set, get) => {
         const pendingProbe = probe.promise;
         if (itself === undefined && pendingProbe) {
           const answered = await boundedWait(pendingProbe, PROBE_TIMEOUT_MS);
-          itself = answered?.[0];
+          if (answered !== null) itself = answered;
         }
         if (itself === undefined) {
           get().notify(translateCurrent("store.write.placementUnconfirmed"));
@@ -2715,6 +2741,7 @@ export const useAppStore = create<Store>((set, get) => {
         await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
       }
       let restored: BackupRestored;
+      const importSeq = requestGeneration();
       try {
         restored = await bridge.importBackup(incoming, mode);
       } catch (e: unknown) {
@@ -2722,7 +2749,7 @@ export const useAppStore = create<Store>((set, get) => {
         await rehydrateAfterFailedWrite();
         throw new ReportedError(e);
       }
-      applyState({ revision: restored.revision, state: restored.state });
+      applyState({ revision: restored.revision, state: restored.state }, importSeq);
       pushActivity("backup", translateCurrent("activity.backupRestored"));
       get().notify(
         restored.skippedProfiles > 0

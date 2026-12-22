@@ -1390,6 +1390,71 @@ describe("useAppStore", () => {
       }
     });
 
+    it("a daemon read started before an ambiguous write cannot supersede its recovery", async () => {
+      const route = newRoute("r1", "R");
+      useAppStore.setState({ routes: [route] });
+      let resolveRefresh!: (state: StateSnapshot) => void;
+      const refreshRead = new Promise<StateSnapshot>((resolve) => {
+        resolveRefresh = resolve;
+      });
+      bridge.readState.mockImplementationOnce(() => refreshRead);
+      // The daemon read starts before the write and answers after it.
+      const refreshed = useAppStore.getState().refreshState();
+
+      let rejectRecovery!: (error: Error) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((_, reject) => {
+            rejectRecovery = reject;
+          }),
+      );
+      bridge.mutate.mockRejectedValueOnce(new Error("lost"));
+      const lost = useAppStore.getState().saveRoute(route);
+      void lost.catch(() => {});
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(2));
+      rejectRecovery(new Error("read failed"));
+      await lost.catch(() => {});
+
+      // Accepted pre-write revision, arriving after the newer recovery failed.
+      resolveRefresh(snap(makeState({ routes: [{ ...route, name: "stale" }] }), 1));
+      await refreshed;
+
+      bridge.readState.mockRejectedValueOnce(new Error("retry failed"));
+      await expect(useAppStore.getState().editRoute("r1", (current) => current)).rejects.toThrow(
+        "state not confirmed",
+      );
+    });
+
+    it("a stalled retry read wakes when a newer success lands", async () => {
+      vi.useFakeTimers();
+      try {
+        const route = newRoute("r1", "R");
+        useAppStore.setState({ routes: [route] });
+        bridge.readState.mockRejectedValueOnce(new Error("read failed"));
+        bridge.mutate.mockRejectedValueOnce(new Error("lost"));
+        const lost = useAppStore.getState().saveRoute(route);
+        void lost.catch(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        await lost.catch(() => {});
+
+        // The retry read stalls.
+        bridge.readState.mockImplementationOnce(() => new Promise<StateSnapshot>(() => {}));
+        const edited = useAppStore.getState().editRoute("r1", (current) => current);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.readState).toHaveBeenCalledTimes(2);
+
+        // A newer write answers while the retry is pending.
+        const refreshed = useAppStore.getState().saveRoute(route);
+        await vi.advanceTimersByTimeAsync(0);
+        await refreshed;
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(edited).resolves.toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("a catch-all probe that answers after the insert still places the rule", async () => {
       const rule: RoutingRule = {
         id: "r-new",
@@ -1497,36 +1562,103 @@ describe("useAppStore", () => {
       ).toBe(false);
     });
 
-    it("a stalled catch-all probe does not block the insert", async () => {
+    it("a stalled catch-all probe is reported instead of blocking the insert", async () => {
+      vi.useFakeTimers();
+      try {
+        const block = {
+          id: "b1",
+          name: "Block",
+          rules: [
+            {
+              id: "r-all",
+              remarks: "All",
+              enabled: true,
+              outboundTag: "direct",
+              port: "1-65535",
+              domain: [],
+            },
+          ],
+        };
+        const route = newRoute("r1", "R");
+        useAppStore.setState({
+          ruleBlocks: [block],
+          routes: [route],
+          catchAllRules: { b1: ["r-all"] },
+          toasts: [],
+        });
+        // The classification reply never arrives on this transport.
+        bridge.catchAllRules.mockImplementationOnce(() => new Promise<boolean[]>(() => {}));
+
+        const add = useAppStore.getState().addRoutingRule("b1", {
+          id: "r-new",
+          remarks: "New",
+          enabled: true,
+          outboundTag: "block",
+          domain: [],
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // The insert itself is not held by the probe.
+        expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toContain(
+          "upsertRoutingRule",
+        );
+        expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).not.toContain(
+          "reorderRoutingRules",
+        );
+
+        // The probe's short bound expires: completion is bounded and reported.
+        await vi.advanceTimersByTimeAsync(1_000);
+        await add;
+        expect(
+          useAppStore
+            .getState()
+            .toasts.some((x) => x.msg.includes("position could not be confirmed")),
+        ).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a failed catch-all classification is unknown, not a negative", async () => {
       const block = {
         id: "b1",
         name: "Block",
-        rules: [{ id: "r-all", remarks: "All", enabled: true, outboundTag: "direct", domain: [] }],
+        rules: [
+          {
+            id: "r-all",
+            remarks: "All",
+            enabled: true,
+            outboundTag: "direct",
+            port: "1-65535",
+            domain: [],
+          },
+        ],
       };
       const route = newRoute("r1", "R");
       useAppStore.setState({
         ruleBlocks: [block],
         routes: [route],
         catchAllRules: { b1: ["r-all"] },
+        toasts: [],
       });
-      // The classification reply never arrives on this transport.
-      bridge.catchAllRules.mockImplementationOnce(() => new Promise<boolean[]>(() => {}));
+      bridge.catchAllRules.mockRejectedValueOnce(new Error("probe failed"));
 
-      const add = useAppStore.getState().addRoutingRule("b1", {
+      await useAppStore.getState().addRoutingRule("b1", {
         id: "r-new",
         remarks: "New",
         enabled: true,
         outboundTag: "block",
         domain: [],
       });
-      const outcome = await Promise.race([
-        add.then(() => "done"),
-        new Promise<string>((resolve) => setTimeout(() => resolve("stalled"), 50)),
-      ]);
-      expect(outcome).toBe("done");
-      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toContain(
-        "upsertRoutingRule",
+      // The new rule could be a catch-all itself: never move it above one on a
+      // failed classification.
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).not.toContain(
+        "reorderRoutingRules",
       );
+      expect(
+        useAppStore
+          .getState()
+          .toasts.some((x) => x.msg.includes("position could not be confirmed")),
+      ).toBe(true);
     });
 
     it("a reload only hydrates and never replays a mutation or a backup import", async () => {
