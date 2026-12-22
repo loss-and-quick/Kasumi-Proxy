@@ -479,7 +479,7 @@ async function enforceMockScope(
   assertStableRevision(scope.expectedRevision, before, before);
   const resolved = await wasm.resolveProxyGroupMembers(snapshot(), scope.groupId);
   assertStableRevision(scope.expectedRevision, before, revision);
-  const isMember = resolved.members.some((m) => !m.withdrawn && m.profileId === profileId);
+  const isMember = diagnosticScopePlan(resolved).memberProfileIds.includes(profileId);
   if (!isMember) {
     throw new CommandFailure(
       "revisionConflict",

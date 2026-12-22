@@ -1818,6 +1818,11 @@ describe("mockBridge diagnostic scope", () => {
     });
     expect(plan.memberProfileIds).toEqual(["p-live"]);
     expect(plan.unavailableMembers).toBe(4);
+    // The per-probe scope check admits exactly these ids.
+    const admitted = (id: string) => plan.memberProfileIds.includes(id);
+    expect(admitted("p-live")).toBe(true);
+    expect(admitted("p-preserved")).toBe(false);
+    expect(admitted("p-excluded")).toBe(false);
   });
 });
 
