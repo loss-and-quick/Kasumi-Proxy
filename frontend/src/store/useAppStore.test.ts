@@ -28,6 +28,7 @@ type BridgeMock = {
   [K in keyof Bridge]: ReturnType<typeof vi.fn<Bridge[K]>>;
 };
 
+import { TransientOrderStore } from "../components/transient-order";
 import { SCHEMA_VERSION } from "../generated/defaults";
 import {
   applyMutation,
@@ -904,6 +905,84 @@ describe("useAppStore", () => {
 
       expect(bridge.mutate).toHaveBeenCalledTimes(1);
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["a", "b", "c"]);
+    });
+
+    it("a stalled recovery read releases the list lock at the bound and still applies later", async () => {
+      vi.useFakeTimers();
+      try {
+        useAppStore.setState({ groups: threeGroups(), profiles: [], settings: DEFAULT_SETTINGS });
+        let resolveRead!: (state: StateSnapshot) => void;
+        const stalledRead = new Promise<StateSnapshot>((resolve) => {
+          resolveRead = resolve;
+        });
+        bridge.readState.mockImplementationOnce(() => stalledRead);
+        bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+
+        const lists = new TransientOrderStore();
+        const scope = "route:r1";
+        let edit!: Promise<void>;
+        expect(
+          lists.run([scope], () => {
+            edit = useAppStore.getState().reorderGroups(0, 2);
+            return edit;
+          }),
+        ).toBe(true);
+        expect(lists.pending(scope)).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.readState).toHaveBeenCalledTimes(1);
+        // The read never answers: the edit still holds the lock before the bound.
+        expect(lists.pending(scope)).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(edit).rejects.toThrow("connection lost");
+        expect(bridge.mutate).toHaveBeenCalledTimes(1);
+        expect(lists.pending(scope)).toBe(false);
+
+        // The abandoned wait does not cancel the read: its snapshot applies.
+        resolveRead(snap(makeState({ groups: [group("b"), group("c"), group("a")] }), 1));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["b", "c", "a"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a stalled recovery read after a failed backup import also releases the lock", async () => {
+      vi.useFakeTimers();
+      try {
+        useAppStore.setState({ ...makeState(), toasts: [] });
+        let resolveRead!: (state: StateSnapshot) => void;
+        const stalledRead = new Promise<StateSnapshot>((resolve) => {
+          resolveRead = resolve;
+        });
+        bridge.readState.mockImplementationOnce(() => stalledRead);
+        bridge.importBackup.mockRejectedValueOnce(new Error("response lost"));
+
+        const lists = new TransientOrderStore();
+        const scope = "folders";
+        let restore!: Promise<void>;
+        expect(
+          lists.run([scope], () => {
+            restore = useAppStore.getState().importBackup(JSON.stringify(makeState()), "merge");
+            return restore;
+          }),
+        ).toBe(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.readState).toHaveBeenCalledTimes(1);
+        expect(lists.pending(scope)).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(restore).rejects.toThrow("response lost");
+        expect(bridge.importBackup).toHaveBeenCalledTimes(1);
+        expect(lists.pending(scope)).toBe(false);
+
+        resolveRead(snap(makeState({ groups: [group("restored")] }), 1));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["restored"]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("a reload only hydrates and never replays a mutation or a backup import", async () => {

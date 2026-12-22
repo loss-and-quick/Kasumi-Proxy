@@ -502,6 +502,14 @@ export function persistPingInvalidations(at: Record<string, number>): boolean {
 // Most toasts the stack shows at once; older ones drop off as new ones arrive.
 const TOAST_LIMIT = 3;
 const TOAST_DURATION_MS = 2600;
+// How long a failed write's canonical re-read may hold its caller. The read is
+// one local RPC on the transport the write just used, so a healthy daemon
+// answers in milliseconds; the bound exists because a live WebSocket can keep
+// delivering other frames while this reply never arrives, and the caller's
+// list-edit lock (transient-order) is held until its save promise settles.
+// Expiring the wait does not cancel the read: a late snapshot still applies
+// through the revision guard.
+const RECOVERY_READ_TIMEOUT_MS = 10_000;
 
 interface Store extends AppState {
   service: ServiceStatus;
@@ -917,11 +925,24 @@ export const useAppStore = create<Store>((set, get) => {
   // through the same revision guard as every other apply, so when a newer
   // dispatch (or a daemon-driven refresh) has since landed, this older
   // snapshot is dropped instead of overwriting it.
+  // The caller waits for the re-read only up to RECOVERY_READ_TIMEOUT_MS: a
+  // stalled reply must not keep an editor, route graph or share entry locked.
+  // Expiry logs and returns, but the read keeps running, so its snapshot still
+  // applies when it lands.
   const rehydrateAfterFailedWrite = async (): Promise<void> => {
-    try {
-      applyState(await bridge.readState());
-    } catch (e: unknown) {
+    const applied = (async () => applyState(await bridge.readState()))().catch((e: unknown) => {
       logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), RECOVERY_READ_TIMEOUT_MS);
+    });
+    const settled = await Promise.race([applied.then(() => true), bound]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (!settled) {
+      logWarn("canonical re-read after a failed write is still pending; releasing the caller", {
+        timeoutMs: RECOVERY_READ_TIMEOUT_MS,
+      });
     }
   };
   // The persisted slice as the store currently holds it — the canonical state

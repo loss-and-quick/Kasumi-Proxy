@@ -27,7 +27,11 @@ a reply has no evidence about which generation the backend now holds.
   externally cleared are out of scope here. If the re-read itself fails (e.g. its
   connection attempt), the store logs the error and keeps the previous
   in-memory state; reconnecting does not by itself re-read state, so the
-  displayed state can remain stale until the user reloads.
+  displayed state can remain stale until the user reloads. The caller waits
+  for the re-read only for a bounded time (10 s): when it expires, the store
+  logs a warning and reports the original write error, releasing the UI's
+  edit lock, while the read keeps running and its snapshot still applies
+  through the revision guard if it lands later.
 - A non-idempotent intent — a relative reorder, a clone with a freshly
   generated id, a backup merge or replace — is **never automatically replayed**.
   Re-sending it after a lost response could apply it twice. There are no
