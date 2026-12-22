@@ -85,15 +85,13 @@ export function RuleBlockSheet({
 
   const takeOutOfRoute = () => {
     if (!route) return;
-    if (
-      routeOrder.run(() =>
-        editRoute(route.id, (current) => ({
-          ...current,
-          blocks: routeBlocks(current).filter((ref) => ref.blockId !== block.id),
-        })),
-      )
-    )
+    routeOrder.run(async () => {
+      await editRoute(route.id, (current) => ({
+        ...current,
+        blocks: routeBlocks(current).filter((ref) => ref.blockId !== block.id),
+      }));
       onClose();
+    });
   };
 
   const deleteBlock = async () => {

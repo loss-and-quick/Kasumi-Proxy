@@ -1295,6 +1295,30 @@ describe("useAppStore", () => {
       await Promise.resolve();
     });
 
+    it("a newer canonical refresh supersedes a stalled recovery", async () => {
+      vi.useFakeTimers();
+      try {
+        const route = newRoute("r1", "R");
+        useAppStore.setState({ routes: [route], settings: DEFAULT_SETTINGS });
+        bridge.readState.mockImplementationOnce(() => new Promise<StateSnapshot>(() => {}));
+        bridge.mutate.mockRejectedValueOnce(new Error("lost"));
+        const lost = useAppStore.getState().saveRoute(route);
+        void lost.catch(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.readState).toHaveBeenCalledTimes(1);
+
+        // A later write answers with a canonical snapshot; the old read keeps
+        // running under the revision guard but no longer blocks dependents.
+        await useAppStore.getState().saveRoute(route);
+
+        const edited = useAppStore.getState().editRoute("r1", (current) => current);
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(edited).resolves.toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("a refused route edit keeps the list confirmation outstanding", async () => {
       const route = newRoute("r1", "R");
       useAppStore.setState({ routes: [route] });
@@ -1320,8 +1344,7 @@ describe("useAppStore", () => {
       await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
       rejectRead(new Error("read failed"));
       await lost.catch(() => {});
-      await Promise.resolve();
-      expect(lists.confirming(scope)).toBe(true);
+      await vi.waitFor(() => expect(lists.confirming(scope)).toBe(true));
 
       let edit!: Promise<void>;
       expect(
@@ -1346,7 +1369,7 @@ describe("useAppStore", () => {
       ).toBe(false);
     });
 
-    it("a recovery started during the catch-all probe is confirmed before the insert", async () => {
+    it("a stalled catch-all probe does not block the insert", async () => {
       const block = {
         id: "b1",
         name: "Block",
@@ -1358,19 +1381,8 @@ describe("useAppStore", () => {
         routes: [route],
         catchAllRules: { b1: ["r-all"] },
       });
-      let resolveProbe!: (catchAll: boolean[]) => void;
-      bridge.catchAllRules.mockImplementationOnce(
-        () =>
-          new Promise<boolean[]>((resolve) => {
-            resolveProbe = resolve;
-          }),
-      );
-      bridge.readState.mockRejectedValueOnce(new Error("read failed"));
-      bridge.readState.mockRejectedValueOnce(new Error("retry failed"));
-      bridge.mutate.mockImplementation(async (intent) => {
-        if (intent.kind === "upsertRoute") throw new Error("lost W");
-        return snap(makeState(), ++mockRevision);
-      });
+      // The classification reply never arrives on this transport.
+      bridge.catchAllRules.mockImplementationOnce(() => new Promise<boolean[]>(() => {}));
 
       const add = useAppStore.getState().addRoutingRule("b1", {
         id: "r-new",
@@ -1379,16 +1391,12 @@ describe("useAppStore", () => {
         outboundTag: "block",
         domain: [],
       });
-      const addFailure = expect(add).rejects.toThrow("state not confirmed");
-      // A route write fails while the probe is still in flight.
-      const lostRoute = useAppStore.getState().saveRoute(route);
-      void lostRoute.catch(() => {});
-      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
-
-      resolveProbe([false]);
-      await addFailure;
-      // The insert never used the unconfirmed block.
-      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).not.toContain(
+      const outcome = await Promise.race([
+        add.then(() => "done"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("stalled"), 50)),
+      ]);
+      expect(outcome).toBe("done");
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toContain(
         "upsertRoutingRule",
       );
     });

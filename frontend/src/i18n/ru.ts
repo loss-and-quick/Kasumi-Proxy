@@ -1523,6 +1523,8 @@ const ru = {
   "store.write.failed": "Не удалось сохранить: {error}",
   "store.write.unconfirmed":
     "Не удалось подтвердить сохранённые настройки; изменение не применено.",
+  "store.write.placementUnconfirmed":
+    "Сохранено, но позицию подтвердить не удалось; проверьте список.",
   "store.routingEditNoRestart": "Маршрут запущенного профиля не затронут — перезапуск не нужен",
   "store.service.restarted": "Перезапущено",
   "store.service.stoppedProfileRemoved":

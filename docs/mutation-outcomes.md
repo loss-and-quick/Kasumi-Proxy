@@ -43,7 +43,15 @@ a reply has no evidence about which generation the backend now holds.
   caller notified and rejected, when settings cannot be confirmed, instead of
   merging into the pre-write copy and reverting a field the lost reply
   committed. A failed re-read keeps relative edits off until a later
-  successful canonical refresh of that list.
+  successful canonical refresh of that list. Recoveries are ordered by
+  generation: an older success never clears a newer failure, and a newer
+  canonical snapshot (a mutation reply, a daemon push) supersedes an older
+  recovery that is still running - that read is not cancelled, it keeps
+  applying under the revision guard. A dependent write reads state, builds
+  its payload and dispatches in the same tick as the last confirmation
+  check, and refuses with a notice when confirmation cannot be established.
+  A rule or block insert that was saved but whose placement could not be
+  confirmed is reported as such, never replayed.
 - A non-idempotent intent — a relative reorder, a clone with a freshly
   generated id, a backup merge or replace — is **never automatically replayed**.
   Re-sending it after a lost response could apply it twice. There are no

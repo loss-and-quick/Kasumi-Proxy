@@ -26,18 +26,17 @@ export const ruleOrderKey = (id: string) => `rules:${id}`;
  * write settles, so the list and all of its editors share one registry. */
 export class TransientOrderStore {
   #entries = new Map<string, readonly string[] | null>();
-  // Scopes whose failed writes have not all been confirmed against canonical
-  // order yet. #pending counts reads still running; #failed counts reads that
-  // rejected, cleared only by a later successful canonical refresh of the
-  // scope (a write that answers, or another read that succeeds). Both stay
+  // Per scope: reads still running and the newest settled verdict. A later
+  // recovery supersedes an older one: an older success must not clear a newer
+  // failure, and a newer success supersedes a stalled older read. They stay
   // outside #entries so ordinary writes (graph, share, an editor upsert by id)
   // are not locked, while a relative move is refused: applying the user's
   // from/to to a list the backend has since reordered would move a different
-  // item. Counting matters: an absolute write allowed during confirmation can
-  // fail too, and the first read landing must not clear the scope for the
-  // second.
-  #pending = new Map<string, number>();
+  // item.
+  #outstanding = new Map<string, Set<number>>();
+  #settled = new Map<string, number>();
   #failed = new Map<string, number>();
+  #seq = 0;
   #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void) => {
@@ -57,7 +56,12 @@ export class TransientOrderStore {
 
   /** A relative edit in this scope must wait until the canonical order is known. */
   confirming(scope: string) {
-    return (this.#pending.get(scope) ?? 0) > 0 || (this.#failed.get(scope) ?? 0) > 0;
+    const settled = this.#settled.get(scope) ?? 0;
+    const failed = this.#failed.get(scope) ?? 0;
+    // The newest settled verdict is the failure itself (failed === settled).
+    if (failed > 0 && failed >= settled) return true;
+    for (const seq of this.#outstanding.get(scope) ?? []) if (seq > settled) return true;
+    return false;
   }
 
   #publish(entries: Map<string, readonly string[] | null>) {
@@ -79,9 +83,10 @@ export class TransientOrderStore {
     const settle = async () => {
       try {
         await save();
-        // The answered write's snapshot is canonical, so it also completes an
-        // earlier confirmation whose read never came back.
-        for (const key of scopes) this.#failed.delete(key);
+        // The answered write's snapshot is canonical, so it supersedes every
+        // older confirmation, including a stalled or failed read.
+        const seq = ++this.#seq;
+        for (const key of scopes) this.#settled.set(key, seq);
       } catch (error) {
         // The store already reports the error and re-reads canonical state.
         logWarn("list edit failed; keeping canonical order", {}, errorStack(error));
@@ -91,16 +96,19 @@ export class TransientOrderStore {
         // confirms keeps them off rather than guessing.
         const canonical = canonicalRecovery(error);
         if (canonical) {
-          for (const key of scopes) this.#pending.set(key, (this.#pending.get(key) ?? 0) + 1);
+          const seq = ++this.#seq;
+          for (const key of scopes) {
+            const outstanding = this.#outstanding.get(key) ?? new Set<number>();
+            outstanding.add(seq);
+            this.#outstanding.set(key, outstanding);
+          }
           void canonical.then((confirmed) => {
             for (const key of scopes) {
-              const outstanding = (this.#pending.get(key) ?? 1) - 1;
-              if (outstanding > 0) this.#pending.set(key, outstanding);
-              else this.#pending.delete(key);
-              // A successful whole-state read also confirms older failures; a
-              // failed one proves nothing and stays blocked.
-              if (confirmed) this.#failed.delete(key);
-              else this.#failed.set(key, (this.#failed.get(key) ?? 0) + 1);
+              this.#outstanding.get(key)?.delete(seq);
+              // An older read finishing late cannot overrule a newer verdict.
+              if (seq < (this.#settled.get(key) ?? 0)) continue;
+              this.#settled.set(key, seq);
+              if (!confirmed) this.#failed.set(key, seq);
             }
             this.#publish(new Map(this.#entries));
           });

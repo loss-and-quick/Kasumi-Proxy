@@ -183,15 +183,63 @@ describe("transient list order", () => {
     store.move(route, ids, 0, 1, () => failed.promise);
     failed.reject(Object.assign(new Error("lost"), { canonical: Promise.resolve(false) }));
     await failed.promise.catch(() => {});
-    await Promise.resolve();
-    expect(store.confirming(route)).toBe(true);
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(true));
 
     const recovered = deferred();
     expect(store.run([route], () => recovered.promise)).toBe(true);
     recovered.resolve();
     await recovered.promise;
-    await Promise.resolve();
-    expect(store.confirming(route)).toBe(false);
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(false));
+  });
+
+  it("an older successful read does not clear a newer failure", async () => {
+    const store = new TransientOrderStore();
+    let settleOlder!: (ok: boolean) => void;
+    let settleNewer!: (ok: boolean) => void;
+    const older = new Promise<boolean>((resolve) => {
+      settleOlder = resolve;
+    });
+    const newer = new Promise<boolean>((resolve) => {
+      settleNewer = resolve;
+    });
+    const first = deferred();
+    store.move(route, ids, 0, 1, () => first.promise);
+    first.reject(Object.assign(new Error("lost A"), { canonical: older }));
+    await first.promise.catch(() => {});
+    const second = deferred();
+    store.run([route], () => second.promise);
+    second.reject(Object.assign(new Error("lost B"), { canonical: newer }));
+    await second.promise.catch(() => {});
+
+    settleNewer(false);
+    await newer;
+    // The older read answers late and successfully: it cannot overrule the
+    // newer failure.
+    settleOlder(true);
+    await older;
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(true));
+
+    // A later successful write supersedes both.
+    const recovered = deferred();
+    store.run([route], () => recovered.promise);
+    recovered.resolve();
+    await recovered.promise;
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(false));
+  });
+
+  it("a successful write supersedes a stalled read", async () => {
+    const store = new TransientOrderStore();
+    const failed = deferred();
+    store.move(route, ids, 0, 1, () => failed.promise);
+    failed.reject(Object.assign(new Error("lost"), { canonical: new Promise<boolean>(() => {}) }));
+    await failed.promise.catch(() => {});
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(true));
+
+    const recovered = deferred();
+    store.run([route], () => recovered.promise);
+    recovered.resolve();
+    await recovered.promise;
+    await vi.waitFor(() => expect(store.confirming(route)).toBe(false));
   });
 
   it("rejects invalid indices without changing the list", () => {

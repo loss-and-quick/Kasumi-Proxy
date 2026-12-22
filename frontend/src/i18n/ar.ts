@@ -1590,6 +1590,7 @@ const ar = {
   "store.service.error": "خطأ في الخدمة: {error}",
   "store.write.failed": "تعذّر الحفظ: {error}",
   "store.write.unconfirmed": "تعذّر تأكيد الإعدادات المحفوظة؛ لم يُطبَّق التعديل.",
+  "store.write.placementUnconfirmed": "تم الحفظ، لكن تعذّر تأكيد الموضع؛ راجع القائمة.",
   "store.routingEditNoRestart": "مسار الملف النشط لم يتأثر — لا حاجة إلى إعادة التشغيل",
   "store.service.restarted": "تمت إعادة التشغيل",
   "store.service.stoppedProfileRemoved": "تم إيقاف الخدمة لأن الملف التعريفي النشط تمت إزالته",

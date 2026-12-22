@@ -1277,6 +1277,7 @@ const zh = {
   "store.service.error": "服务错误：{error}",
   "store.write.failed": "保存失败：{error}",
   "store.write.unconfirmed": "无法确认已保存的设置；更改未生效。",
+  "store.write.placementUnconfirmed": "已保存，但无法确认位置；请检查列表。",
   "store.routingEditNoRestart": "运行中档案的路由未受影响 — 无需重启",
   "store.service.restarted": "已重启",
   "store.service.stoppedProfileRemoved": "活动配置被移除，因此服务已停止",

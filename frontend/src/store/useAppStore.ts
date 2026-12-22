@@ -652,11 +652,12 @@ interface Store extends AppState {
   ) => Promise<void>;
 
   // rule blocks and routes
-  /** Create a block and, with `place`, put it into that route (at `index`, else last). */
+  /** Create a block and, with `place`, put it into that route at the gap
+   *  between `beforeId` and `afterId` (resolved on confirmed state), else last. */
   addRuleBlock: (
     name: string,
     rules?: RoutingRule[],
-    place?: { routeId: string; index?: number },
+    place?: { routeId: string; beforeId?: string | null; afterId?: string | null },
   ) => Promise<string>;
   renameRuleBlock: (id: string, name: string) => Promise<void>;
   removeRuleBlock: (id: string) => Promise<void>;
@@ -768,6 +769,23 @@ export const useAppStore = create<Store>((set, get) => {
   // re-read, a subscription apply that fetched before a newer edit committed)
   // therefore cannot overwrite newer state, whatever order replies land in.
   let appliedRevision: number | null = null;
+  // Canonical confirmation generations. A recovery gets a sequence number and
+  // only the newest settled verdict decides whether state is confirmed, so an
+  // older success cannot clear a newer failure. A later successful canonical
+  // snapshot (a mutation reply, a daemon push) supersedes older recoveries,
+  // even ones whose read never settles; those keep running under the revision
+  // guard.
+  let canonicalSeq = 0;
+  let newestSettledSeq = 0;
+  let newestFailedSeq = 0;
+  let recoveryApplying = false;
+  const canonicalConfirmed = (): boolean =>
+    newestFailedSeq === 0 || newestSettledSeq > newestFailedSeq;
+  const settleCanonical = (seq: number, confirmed: boolean): void => {
+    if (seq < newestSettledSeq) return;
+    newestSettledSeq = seq;
+    if (!confirmed) newestFailedSeq = seq;
+  };
   // Live-switch supersession: only the newest switch request may publish its
   // verification (status frame sync, success/mismatch toast). A sheet-local
   // guard would reset on close/reopen; the store epoch survives both.
@@ -821,6 +839,8 @@ export const useAppStore = create<Store>((set, get) => {
       };
     });
     get().refreshReadiness();
+    // Any applied snapshot outside a recovery is a newer canonical refresh.
+    if (!recoveryApplying) settleCanonical(++canonicalSeq, true);
     return true;
   };
   // The single write path: dispatch one domain intent and render the canonical
@@ -944,28 +964,24 @@ export const useAppStore = create<Store>((set, get) => {
       if (timer !== undefined) clearTimeout(timer);
     }
   };
-  // Reads still running after failed writes. An operation that depends on
-  // current state waits for them before reading the store.
-  const pendingCanonicalReads = new Set<Promise<boolean>>();
-  // Each recovery has a sequence number so an older read finishing late cannot
-  // overrule a newer verdict: only the newest settled read decides.
-  let canonicalSeq = 0;
-  let newestSettledSeq = 0;
-  let newestFailedSeq = 0;
-  const canonicalConfirmed = (): boolean =>
-    newestFailedSeq === 0 || newestSettledSeq > newestFailedSeq;
-  const settleCanonical = (seq: number, confirmed: boolean): void => {
-    if (seq < newestSettledSeq) return;
-    newestSettledSeq = seq;
-    if (!confirmed) newestFailedSeq = seq;
-  };
+  // Reads still running after failed writes, with their sequence numbers. An
+  // operation that depends on current state waits only for reads newer than
+  // the newest settled verdict: a newer canonical refresh supersedes a stalled
+  // older read, which keeps running under the revision guard.
+  const pendingCanonicalReads = new Map<Promise<boolean>, number>();
   const startCanonicalRecovery = (): {
     canonical: Promise<boolean>;
     bounded: Promise<void>;
   } => {
     const seq = ++canonicalSeq;
     const canonical = (async () => {
-      applyState(await bridge.readState());
+      const snapshot = await bridge.readState();
+      recoveryApplying = true;
+      try {
+        applyState(snapshot);
+      } finally {
+        recoveryApplying = false;
+      }
       return true;
     })()
       .catch((e: unknown) => {
@@ -976,7 +992,7 @@ export const useAppStore = create<Store>((set, get) => {
         settleCanonical(seq, confirmed);
         return confirmed;
       });
-    pendingCanonicalReads.add(canonical);
+    pendingCanonicalReads.set(canonical, seq);
     void canonical.finally(() => pendingCanonicalReads.delete(canonical));
     const bounded = (async () => {
       const settled = await boundedWait(canonical.then(() => true));
@@ -989,13 +1005,23 @@ export const useAppStore = create<Store>((set, get) => {
     return { canonical, bounded };
   };
   const rehydrateAfterFailedWrite = (): Promise<void> => startCanonicalRecovery().bounded;
-  /** Whether the store's state is confirmed: every failed write's read has
-   *  settled and the newest verdict is a success. A failed read is retried once
+  /** Whether a read newer than the newest settled verdict is still running. */
+  const canonicalPending = (): boolean => {
+    for (const seq of pendingCanonicalReads.values()) if (seq > newestSettledSeq) return true;
+    return false;
+  };
+  /** Whether the store's state is confirmed: no unsuperseded read is still
+   *  running and the newest verdict is a success. A failed read is retried once
    *  (bounded); when it still cannot be confirmed, callers must refuse rather
    *  than act on a snapshot the backend may have moved past. */
   const confirmCanonicalState = async (): Promise<boolean> => {
-    while (pendingCanonicalReads.size > 0) {
-      const settled = await boundedWait(Promise.all([...pendingCanonicalReads]));
+    for (;;) {
+      const settledSeq = newestSettledSeq;
+      const unsuperseded = [...pendingCanonicalReads]
+        .filter(([, seq]) => seq > settledSeq)
+        .map(([read]) => read);
+      if (unsuperseded.length === 0) break;
+      const settled = await boundedWait(Promise.all(unsuperseded));
       if (settled === null) return false;
     }
     if (canonicalConfirmed()) return true;
@@ -1014,11 +1040,7 @@ export const useAppStore = create<Store>((set, get) => {
    *  by the re-check instead of being read around. A recovery starting after
    *  the dispatch belongs to a later write and cannot invalidate what was sent. */
   const withCanonicalState = async <T>(fn: () => T): Promise<T> => {
-    if (
-      !(await confirmCanonicalState()) ||
-      pendingCanonicalReads.size > 0 ||
-      !canonicalConfirmed()
-    ) {
+    if (!(await confirmCanonicalState()) || canonicalPending() || !canonicalConfirmed()) {
       get().notify(translateCurrent("store.write.unconfirmed"));
       throw new UnconfirmedState();
     }
@@ -2355,20 +2377,29 @@ export const useAppStore = create<Store>((set, get) => {
     async addRoutingRule(blockId, rule) {
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
-      // The probe depends only on the rule, not on stored state: do it before
-      // the confirmed boundaries so no await sits between the catch-all
-      // reorder's read and its dispatch.
-      const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
       // The insertion point is an index into the list on screen: resolve it
       // from confirmed state, or a moved catch-all could leave the new rule
       // below it and never matching. The read and dispatch share one tick.
       let isNew = false;
       let catchAllId: string | undefined;
+      // The classification probe runs alongside the insert instead of before
+      // it: it only guards placement, and a stalled reply must not hold the
+      // block lock before any write. An unanswered probe falls back to leaving
+      // the rule where the backend put it.
+      let probeResult: boolean | undefined;
       await withCanonicalState(() => {
         const before = blockOf(blockId)?.rules ?? [];
         isNew = !before.some((r) => r.id === rule.id);
         const caught = get().catchAllRules[blockId] ?? [];
         catchAllId = before.find((r) => caught.includes(r.id))?.id;
+        if (isNew && catchAllId !== undefined) {
+          void bridge
+            .catchAllRules([rule])
+            .then(([itself]) => {
+              probeResult = itself;
+            })
+            .catch(() => {});
+        }
         return mutate(firstIntent, { notifyRouting: false });
       });
       // Appended below a rule that matches everything, a new rule would never
@@ -2376,34 +2407,46 @@ export const useAppStore = create<Store>((set, get) => {
       // from the state the backend just returned, by stable rule id, so a
       // catch-all that moved meanwhile is still found.
       let finalIntent: MutationIntent = firstIntent;
-      if (isNew && catchAllId !== undefined && !itself) {
-        finalIntent = await withCanonicalState(() => {
-          const after = blockOf(blockId)?.rules ?? [];
-          const catchAll = after.findIndex((r) => r.id === catchAllId);
-          const at = after.findIndex((r) => r.id === rule.id);
-          if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
-          const intent: MutationIntent = {
-            kind: "reorderRoutingRules",
-            blockId,
-            from: at,
-            to: catchAll,
-          };
-          return mutate(intent, { notifyRouting: false }).then(() => {
-            get().notify(
-              translateCurrent("store.rule.addedAboveCatchAll", {
-                name: after[catchAll].remarks,
-              }),
-            );
-            return intent;
+      if (isNew && catchAllId !== undefined && probeResult === false) {
+        try {
+          finalIntent = await withCanonicalState(() => {
+            const after = blockOf(blockId)?.rules ?? [];
+            const catchAll = after.findIndex((r) => r.id === catchAllId);
+            const at = after.findIndex((r) => r.id === rule.id);
+            if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
+            const intent: MutationIntent = {
+              kind: "reorderRoutingRules",
+              blockId,
+              from: at,
+              to: catchAll,
+            };
+            return mutate(intent, { notifyRouting: false }).then(() => {
+              get().notify(
+                translateCurrent("store.rule.addedAboveCatchAll", {
+                  name: after[catchAll].remarks,
+                }),
+              );
+              return intent;
+            });
           });
-        });
+        } catch (e: unknown) {
+          if (!(e instanceof UnconfirmedState)) throw e;
+          // The rule itself is saved; only its placement could not be checked.
+          // Never replay the insertion.
+          get().notify(translateCurrent("store.write.placementUnconfirmed"));
+        }
       }
       announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
     updateRoutingRule(blockId, id, rulePatch) {
-      const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
-      if (!rule) return Promise.resolve();
-      return mutate({ kind: "upsertRoutingRule", blockId, rule: { ...rule, ...rulePatch } });
+      // A toggle carries the whole rule: read it from confirmed state so the
+      // block's committed order and fields are not replaced by the copy on
+      // screen (and a committed deletion is not undone).
+      return withCanonicalState(() => {
+        const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
+        if (!rule) return Promise.resolve();
+        return mutate({ kind: "upsertRoutingRule", blockId, rule: { ...rule, ...rulePatch } });
+      }).then(() => undefined);
     },
     removeRoutingRule(blockId, id) {
       return mutate({ kind: "removeRoutingRule", blockId, id });
@@ -2418,57 +2461,78 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     async addRuleBlock(name, rules = [], place) {
-      if (!(await confirmCanonicalState())) {
-        get().notify(translateCurrent("store.write.unconfirmed"));
-        throw new ReportedError(new Error("state not confirmed"));
-      }
       const id = uid();
       const block = { id, name, rules: rules.map((rule) => ({ ...rule, id: uid() })) };
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const blockIntent: MutationIntent = { kind: "upsertRuleBlock", block };
-      await mutate(blockIntent, { notifyRouting: false });
-      const route = place && get().routes.find((r) => r.id === place.routeId);
+      await withCanonicalState(() => mutate(blockIntent, { notifyRouting: false }));
       let finalIntent: MutationIntent = blockIntent;
-      if (route) {
-        const refs = [...routeBlocks(route)];
-        refs.splice(place.index ?? refs.length, 0, { blockId: id, enabled: true });
-        finalIntent = { kind: "upsertRoute", route: { ...route, blocks: refs } };
-        await mutate(finalIntent, { notifyRouting: false });
+      if (place) {
+        try {
+          finalIntent = await withCanonicalState(() => {
+            const route = get().routes.find((r) => r.id === place.routeId);
+            if (!route) return Promise.resolve(blockIntent);
+            const refs = [...routeBlocks(route)];
+            const after = place.afterId ? refs.findIndex((r) => r.blockId === place.afterId) : -1;
+            const before = place.beforeId
+              ? refs.findIndex((r) => r.blockId === place.beforeId)
+              : -1;
+            const at = after >= 0 ? after : before >= 0 ? before + 1 : refs.length;
+            refs.splice(at, 0, { blockId: id, enabled: true });
+            return mutate(
+              { kind: "upsertRoute", route: { ...route, blocks: refs } },
+              { notifyRouting: false },
+            ).then(() => blockIntent);
+          });
+        } catch (e: unknown) {
+          if (!(e instanceof UnconfirmedState)) throw e;
+          // The block exists; only its position could not be confirmed.
+          get().notify(translateCurrent("store.write.placementUnconfirmed"));
+        }
       }
       announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
       return id;
     },
     renameRuleBlock(id, name) {
-      const block = blockOf(id);
-      if (!block) return Promise.resolve();
-      return mutate({ kind: "upsertRuleBlock", block: { ...block, name } });
+      // The displayed block can carry an old rule order: read it confirmed.
+      return withCanonicalState(() => {
+        const block = blockOf(id);
+        if (!block) return Promise.resolve();
+        return mutate({ kind: "upsertRuleBlock", block: { ...block, name } });
+      }).then(() => undefined);
     },
     removeRuleBlock(id) {
       return mutate({ kind: "removeRuleBlock", id });
     },
     async forkRuleBlock(blockId, routeId) {
-      if (!(await confirmCanonicalState())) {
-        get().notify(translateCurrent("store.write.unconfirmed"));
-        throw new ReportedError(new Error("state not confirmed"));
-      }
-      const block = blockOf(blockId);
-      const route = get().routes.find((r) => r.id === routeId);
-      if (!block || !route) return blockId;
       const id = uid();
-      const copy = {
-        id,
-        name: translateCurrent("routes.block.copyName", { name: block.name }),
-        rules: block.rules.map((rule) => ({ ...rule, id: uid() })),
-      };
-      await mutate({ kind: "upsertRuleBlock", block: copy });
-      // Re-read the route after the block write: the copy must land in the
-      // canonical route, not in the one rendered before it.
-      const current = get().routes.find((r) => r.id === routeId);
-      if (!current) return id;
-      const blocks = routeBlocks(current).map((ref) =>
-        ref.blockId === blockId ? { ...ref, blockId: id } : ref,
-      );
-      await mutate({ kind: "upsertRoute", route: { ...current, blocks } });
+      let created = false;
+      await withCanonicalState(() => {
+        const block = blockOf(blockId);
+        if (!block) return;
+        created = true;
+        const copy = {
+          id,
+          name: translateCurrent("routes.block.copyName", { name: block.name }),
+          rules: block.rules.map((rule) => ({ ...rule, id: uid() })),
+        };
+        return mutate({ kind: "upsertRuleBlock", block: copy });
+      });
+      if (!created) return blockId;
+      try {
+        await withCanonicalState(() => {
+          const current = get().routes.find((r) => r.id === routeId);
+          if (!current) return;
+          const blocks = routeBlocks(current).map((ref) =>
+            ref.blockId === blockId ? { ...ref, blockId: id } : ref,
+          );
+          return mutate({ kind: "upsertRoute", route: { ...current, blocks } });
+        });
+      } catch (e: unknown) {
+        if (!(e instanceof UnconfirmedState)) throw e;
+        // The copy exists; only its placement in the route is unconfirmed.
+        get().notify(translateCurrent("store.write.placementUnconfirmed"));
+      }
       return id;
     },
     saveRoute(route) {

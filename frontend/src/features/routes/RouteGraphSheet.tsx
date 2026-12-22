@@ -321,16 +321,27 @@ export function RouteGraphSheet({
 
   const onEdgesDelete = (deleted: Edge[]) => {
     if (!selected) return;
-    const gone = new Set(
-      deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
+    const removed = deleted.filter((e) => e.target.startsWith("block:"));
+    const gone = new Set(removed.map((e) => e.target.slice("block:".length)));
+    if (gone.size === 0) return;
+    // React Flow drops the edges from its local state before the write settles:
+    // put them back when the edit is refused or rejects, or the block stays in
+    // the route while its edge is invisible.
+    const restore = () =>
+      setEdges((current) => {
+        const present = new Set(current.map((edge) => edge.id));
+        return [...current, ...removed.filter((edge) => !present.has(edge.id))];
+      });
+    const admitted = runWrite(() =>
+      editRoute(selected.id, (current) => ({
+        ...current,
+        blocks: routeBlocks(current).filter((r) => !gone.has(r.blockId)),
+      })).catch((error: unknown) => {
+        restore();
+        throw error;
+      }),
     );
-    if (gone.size)
-      runWrite(() =>
-        editRoute(selected.id, (current) => ({
-          ...current,
-          blocks: routeBlocks(current).filter((r) => !gone.has(r.blockId)),
-        })),
-      );
+    if (!admitted) restore();
   };
 
   const outside = ruleBlocks.filter((b) => !refs.some((r) => r.blockId === b.id));
