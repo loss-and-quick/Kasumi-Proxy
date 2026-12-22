@@ -3653,6 +3653,40 @@ describe("useAppStore", () => {
     expect(blocks.find((b) => b.id === id)?.rules[0].id).not.toBe("r1");
   });
 
+  it("a stale rule editor and route form dispatch once at their opening revision", async () => {
+    const { CommandFailure } = await import("./errors");
+    const conflict = new CommandFailure("revisionConflict", "state changed concurrently");
+    const rule = { id: "gone", remarks: "draft", enabled: true, outboundTag: "proxy" };
+    useAppStore.setState({ ruleBlocks: [], stateRevision: 9, toasts: [] });
+    bridge.mutateAtRevision.mockRejectedValue(conflict);
+    bridge.readState.mockResolvedValue(snap(makeState(), 9));
+    await expect(useAppStore.getState().updateRoutingRule("b1", "gone", rule, 3)).rejects.toThrow();
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(3, {
+      kind: "editRoutingRule",
+      blockId: "b1",
+      id: "gone",
+      rule,
+    });
+    const route = newRoute("gone", "Draft");
+    await expect(useAppStore.getState().saveRoute(route, 3)).rejects.toThrow();
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(3, { kind: "upsertRoute", route });
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(2);
+    expect(bridge.mutate).not.toHaveBeenCalled();
+  });
+
+  it("removes selected graph blocks in a single guarded batch", async () => {
+    useAppStore.setState({ stateRevision: 7, toasts: [] });
+    bridge.mutateAtRevision.mockResolvedValue(snap(makeState(), 8));
+    await useAppStore.getState().removeRouteBlocks("route", ["a", "b"], 7);
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(7, {
+      kind: "removeRouteBlocks",
+      routeId: "route",
+      blockIds: ["a", "b"],
+    });
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).not.toHaveBeenCalled();
+  });
+
   it("a legacy failed write keeps the existing save-failed notice", async () => {
     useAppStore.setState({ ruleBlocks: [], toasts: [] });
     bridge.mutate.mockRejectedValue(new Error("write failed"));

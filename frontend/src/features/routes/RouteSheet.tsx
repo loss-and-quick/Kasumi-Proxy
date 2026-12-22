@@ -61,8 +61,10 @@ export function RouteSheet({
   const addRoute = useAppStore((s) => s.addRoute);
   const removeRoute = useAppStore((s) => s.removeRoute);
 
-  const route = routes.find((r) => r.id === routeId);
-  const creating = !route;
+  const revision = useAppStore((s) => s.stateRevision);
+  const [opening] = useState(() => ({ route: routes.find((r) => r.id === routeId), revision }));
+  const route = opening.route;
+  const creating = routeId === null;
   const [name, setName] = useState(() => route?.name ?? t("routes.newName", { n: routes.length }));
   const [start, setStart] = useState<"empty" | "copy">("empty");
   const [enabled, setEnabled] = useState(() => (route ? routeEnabled(route) : true));
@@ -99,7 +101,7 @@ export function RouteSheet({
   const routeOrder = useListWrite(...affected);
 
   const dirty =
-    creating ||
+    !route ||
     name !== route.name ||
     enabled !== routeEnabled(route) ||
     !sameSet(pickedGroups, routeGroups(route)) ||
@@ -116,18 +118,18 @@ export function RouteSheet({
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
       if (route) {
-        // Start from the route as it is now: the sheet only owns name, switch
-        // and scope, so a chain edited meanwhile is not overwritten by the
-        // snapshot this sheet opened with.
-        const latest = useAppStore.getState().routes.find((r) => r.id === route.id) ?? route;
-        await saveRoute({ ...latest, name: trimmed, enabled, ...scope });
-      } else {
-        const id = await addRoute(trimmed, {
-          ...scope,
-          ...(start === "copy"
-            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-            : {}),
-        });
+        await saveRoute({ ...route, name: trimmed, enabled, ...scope }, opening.revision);
+      } else if (creating) {
+        const id = await addRoute(
+          trimmed,
+          {
+            ...scope,
+            ...(start === "copy"
+              ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+              : {}),
+          },
+          opening.revision,
+        );
         onCreated(id);
       }
       onClose();
@@ -142,7 +144,7 @@ export function RouteSheet({
     });
     if (!ok) return;
     void routeOrder.run(async () => {
-      await removeRoute(route.id);
+      await removeRoute(route.id, opening.revision);
       onClose();
     });
   };
@@ -201,7 +203,7 @@ export function RouteSheet({
   return (
     <Sheet
       open
-      title={creating ? t("routes.new") : routeName(route, t)}
+      title={route ? routeName(route, t) : t("routes.new")}
       onClose={onClose}
       beforeClose={async () =>
         !dirty ||

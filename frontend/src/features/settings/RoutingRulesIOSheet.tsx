@@ -48,6 +48,7 @@ export function RoutingRulesIOSheet({
     (s) => s.ruleBlocks.find((b) => b.id === blockId)?.rules ?? NO_RULES,
   );
   const importRoutingRules = useAppStore((s) => s.importRoutingRules);
+  const [revision] = useState(() => useAppStore.getState().stateRevision);
   const rulesWrite = useListWrite(ruleOrderKey(blockId));
   const notify = useAppStore((s) => s.notify);
   const t = useT();
@@ -101,13 +102,11 @@ export function RoutingRulesIOSheet({
   }, [importText, link, t]);
 
   const doImport = (mode: "merge" | "replace") => {
-    if (
-      rulesWrite.run(async () => {
-        await importRoutingRules(blockId, parsed.rules, mode);
-        notify(t("rulesIo.summary", { count: parsed.rules.length }));
-      })
-    )
+    rulesWrite.run(async () => {
+      await importRoutingRules(blockId, parsed.rules, mode, revision);
+      notify(t("rulesIo.summary", { count: parsed.rules.length }));
       onClose();
+    });
   };
 
   return (

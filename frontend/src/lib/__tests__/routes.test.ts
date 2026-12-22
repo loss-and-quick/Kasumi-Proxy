@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildRouteGraph } from "../../features/routes/graph";
+import {
+  buildRouteGraph,
+  deletedRouteBlockIds,
+  startConnectionPlacement,
+} from "../../features/routes/graph";
 import type { Route_Serialize, RoutingRule } from "../../generated/bindings";
 import { mergeSettings } from "../../store/defaults";
 import type { AppState } from "../bridge";
@@ -228,6 +232,20 @@ describe("routes", () => {
     // Past the end (or an empty chain) is the end, never an index.
     expect(placementAt(["a"], 1)).toEqual({ kind: "end" });
     expect(placementAt([], 0)).toEqual({ kind: "end" });
+  });
+
+  it("derives one graph deletion batch and ignores an unchanged start link", () => {
+    expect(
+      deletedRouteBlockIds([
+        { target: "block:a" },
+        { target: "block:b" },
+        { target: "block:a" },
+        { target: "out:direct" },
+      ]),
+    ).toEqual(["a", "b"]);
+    expect(startConnectionPlacement(["a", "b"], "a")).toBeNull();
+    expect(startConnectionPlacement(["a", "b"], "b")).toEqual({ kind: "before", id: "a" });
+    expect(startConnectionPlacement([], "b")).toEqual({ kind: "end" });
   });
 
   it("maps a rule placement onto the block chain", () => {

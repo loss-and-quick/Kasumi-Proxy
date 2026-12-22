@@ -19,12 +19,14 @@ const SEARCH_FROM = 6;
 export function AddBlockSheet({
   routeId,
   placement,
+  revision,
   onClose,
   onCreated,
 }: {
   routeId: string;
   /** Where in the route the block goes, fixed by stable id when the sheet opened. */
   placement: BlockPlacement;
+  revision: number;
   onClose: () => void;
   /** A new empty block was made: open it to add rules. */
   onCreated: (blockId: string) => void;
@@ -35,8 +37,6 @@ export function AddBlockSheet({
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
   const placeRouteBlock = useAppStore((s) => s.placeRouteBlock);
   const addRuleBlock = useAppStore((s) => s.addRuleBlock);
-  // The revision this screen was rendered from: every write below is conditional on it.
-  const revision = useAppStore((s) => s.stateRevision);
   const [query, setQuery] = useState("");
   // Held until a route write answers, so a drop cannot overtake it.
   const { locked, run: runWrite } = useListWrite(routeOrderKey(routeId));

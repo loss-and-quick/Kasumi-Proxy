@@ -183,7 +183,6 @@ export function RoutingRuleSheet({
       ...(sourceIp ? { sourceIp } : {}),
     };
     onSave(next);
-    onClose();
   };
 
   return (
@@ -429,7 +428,6 @@ export function RoutingRuleSheet({
               });
               if (!ok) return;
               onDelete(rule.id);
-              onClose();
             }}
           >
             {t("routingSheet.delete")}

@@ -109,11 +109,15 @@ export function RoutesCard() {
   const fallbackText = useTargetFallbackText();
 
   const [blockSheet, setBlockSheet] = useState<string | null>(null);
-  const [addAt, setAddAt] = useState<BlockPlacement | null>(null);
+  const [addAt, setAddAt] = useState<{
+    routeId: string;
+    placement: BlockPlacement;
+    revision: number;
+  } | null>(null);
   const [routeSheet, setRouteSheet] = useState<{ routeId: string | null } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
-  const [pickingFinal, setPickingFinal] = useState(false);
+  const [pickingFinal, setPickingFinal] = useState<number | null>(null);
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
   // The pending order is scoped to the route it was dropped in, so switching
@@ -177,12 +181,14 @@ export function RoutesCard() {
       // silent append. While a drop is projected the index is not canonical yet.
       disabled={locked}
       onClick={() =>
-        setAddAt(
-          placementAt(
+        setAddAt({
+          routeId: route.id,
+          placement: placementAt(
             refs.map((r) => r.blockId),
             index,
           ),
-        )
+          revision: stateRevision,
+        })
       }
     >
       <Icon name="add" />
@@ -341,9 +347,9 @@ export function RoutesCard() {
             type="button"
             className="select-trigger"
             aria-haspopup="dialog"
-            aria-expanded={pickingFinal}
+            aria-expanded={pickingFinal !== null}
             disabled={locked}
-            onClick={() => setPickingFinal(true)}
+            onClick={() => setPickingFinal(stateRevision)}
           >
             <span className="select-value picker-trigger-value">
               <span
@@ -364,7 +370,9 @@ export function RoutesCard() {
         sm
         icon="add"
         disabled={locked}
-        onClick={() => setAddAt({ kind: "end" })}
+        onClick={() =>
+          setAddAt({ routeId: route.id, placement: { kind: "end" }, revision: stateRevision })
+        }
         style={{ marginTop: 12 }}
       >
         {t("routes.block.add")}
@@ -390,8 +398,9 @@ export function RoutesCard() {
         )}
         {addAt !== null && (
           <AddBlockSheet
-            routeId={route.id}
-            placement={addAt}
+            routeId={addAt.routeId}
+            placement={addAt.placement}
+            revision={addAt.revision}
             onClose={() => setAddAt(null)}
             onCreated={(id) => {
               setAddAt(null);
@@ -407,12 +416,14 @@ export function RoutesCard() {
             onCreated={setRouteId}
           />
         )}
-        {pickingFinal && (
+        {pickingFinal !== null && (
           <TargetPickerSheet
             title={t("routes.final.title")}
             value={finalTarget}
-            onPick={(target) => order.run(() => setRouteFinalTarget(route.id, target))}
-            onClose={() => setPickingFinal(false)}
+            onPick={(target) =>
+              order.run(() => setRouteFinalTarget(route.id, target, pickingFinal))
+            }
+            onClose={() => setPickingFinal(null)}
           />
         )}
         {shareOpen && (

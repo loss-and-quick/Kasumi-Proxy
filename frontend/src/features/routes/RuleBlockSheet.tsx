@@ -61,7 +61,9 @@ export function RuleBlockSheet({
   const updateRoutingRule = useAppStore((s) => s.updateRoutingRule);
   const removeRoutingRule = useAppStore((s) => s.removeRoutingRule);
 
-  const [ruleSheet, setRuleSheet] = useState<{ rule: RoutingRule | null } | null>(null);
+  const [ruleSheet, setRuleSheet] = useState<{ rule: RoutingRule | null; revision: number } | null>(
+    null,
+  );
   const [ioOpen, setIoOpen] = useState(false);
 
   const route = routes.find((r) => r.id === routeId);
@@ -80,9 +82,12 @@ export function RuleBlockSheet({
   const saveRule = (rule: RoutingRule) => {
     // What the sheet was opened for decides: an edit of a rule deleted meanwhile
     // is rejected by the backend, not turned into a create that brings it back.
-    rules.run(() =>
-      ruleSheet?.rule ? updateRoutingRule(block.id, rule.id, rule) : addRoutingRule(block.id, rule),
-    );
+    if (!ruleSheet) return;
+    rules.run(async () => {
+      if (ruleSheet.rule) await updateRoutingRule(block.id, rule.id, rule, ruleSheet.revision);
+      else await addRoutingRule(block.id, rule, ruleSheet.revision);
+      setRuleSheet(null);
+    });
   };
 
   const takeOutOfRoute = () => {
@@ -110,7 +115,7 @@ export function RuleBlockSheet({
     // Close only once the write answered: a rejected delete keeps the sheet open.
     void deletion.run(
       async () => {
-        await removeRuleBlock(block.id);
+        await removeRuleBlock(block.id, revision);
         onClose();
       },
       current.map((r) => routeOrderKey(r.id)),
@@ -143,7 +148,7 @@ export function RuleBlockSheet({
           readOnly={rules.locked}
           onChange={(name) => {
             if (name.trim() && name.trim() !== block.name)
-              rules.run(() => renameRuleBlock(block.id, name.trim()));
+              rules.run(() => renameRuleBlock(block.id, name.trim(), revision));
           }}
         />
         {elsewhere.length > 0 && (
@@ -162,7 +167,7 @@ export function RuleBlockSheet({
                   disabled={routeOrder.locked || rules.locked}
                   onClick={() =>
                     void routeOrder.run(async () =>
-                      onForked(await forkRuleBlock(block.id, route.id, revision)),
+                      onForked(await forkRuleBlock(block.id, route.id, revision, block)),
                     )
                   }
                 >
@@ -175,8 +180,8 @@ export function RuleBlockSheet({
 
         <RuleList
           block={block}
-          onEditRule={(rule) => setRuleSheet({ rule })}
-          onAddRule={() => setRuleSheet({ rule: null })}
+          onEditRule={(rule) => setRuleSheet({ rule, revision })}
+          onAddRule={() => setRuleSheet({ rule: null, revision })}
         />
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
@@ -203,7 +208,12 @@ export function RuleBlockSheet({
             rule={ruleSheet.rule}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
-            onDelete={(id) => rules.run(() => removeRoutingRule(block.id, id))}
+            onDelete={(id) =>
+              rules.run(async () => {
+                await removeRoutingRule(block.id, id, ruleSheet.revision);
+                setRuleSheet(null);
+              })
+            }
           />
         </Suspense>
       )}

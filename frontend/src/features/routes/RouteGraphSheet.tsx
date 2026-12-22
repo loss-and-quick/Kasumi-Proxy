@@ -40,12 +40,14 @@ import { useProfileLabels } from "../profiles/labels";
 import {
   blockNodeId,
   buildRouteGraph,
+  deletedRouteBlockIds,
   type GraphNode,
   layoutRouteGraph,
   NODE_SIZE,
   outNodeId,
   routeColor,
   routeNodeId,
+  startConnectionPlacement,
 } from "./graph";
 import { routeName, routeTargetLabel, scopeSummary } from "./labels";
 
@@ -115,7 +117,7 @@ export function RouteGraphSheet({
   const profiles = useAppStore((s) => s.profiles);
   const groups = useAppStore((s) => s.groups);
   const placeRouteBlock = useAppStore((s) => s.placeRouteBlock);
-  const removeRouteBlock = useAppStore((s) => s.removeRouteBlock);
+  const removeRouteBlocks = useAppStore((s) => s.removeRouteBlocks);
   // The revision the graph was rendered from: chain writes are conditional on it.
   const stateRevision = useAppStore((s) => s.stateRevision);
   const notify = useAppStore((s) => s.notify);
@@ -172,7 +174,12 @@ export function RouteGraphSheet({
       ? new Set([resolveEdge.source, resolveEdge.target])
       : new Set<string>();
     const nodes: Node<NodeData>[] = graph.nodes.map((n) => {
-      const base = { id: n.id, type: "card", position: at.get(n.id) ?? { x: 0, y: 0 } };
+      const base = {
+        id: n.id,
+        type: "card",
+        deletable: false,
+        position: at.get(n.id) ?? { x: 0, y: 0 },
+      };
       const dim = !onSelected.has(n.id) && !resolveNodes.has(n.id);
       if (n.kind === "route") {
         const route = routes.find((r) => r.id === n.routeId);
@@ -295,19 +302,20 @@ export function RouteGraphSheet({
   }, [graph, setNodes, setEdges]);
 
   // A link from the selected route's start or one of its blocks to a block puts
-  // that block right after it (moving it if it was further along). The route is
-  // read now, not from the render that started the gesture, and only the
-  // addressed block changes: no captured edge list is shipped back.
+  // that block right after it (moving it if it was further along), using the
+  // displayed route and its revision rather than a captured edge list.
   const onConnect = (c: Connection) => {
     if (!selected || !c.target.startsWith("block:")) return;
     const blockId = c.target.slice("block:".length);
-    const current = useAppStore.getState().routes.find((r) => r.id === selected.id);
-    const currentRefs = current ? routeBlocks(current) : [];
+    const currentRefs = refs;
     let placement: BlockPlacement;
     if (c.source === routeNodeId(selected.id)) {
-      placement = currentRefs.length
-        ? { kind: "before", id: currentRefs[0].blockId }
-        : { kind: "end" };
+      const at = startConnectionPlacement(
+        currentRefs.map((ref) => ref.blockId),
+        blockId,
+      );
+      if (!at) return;
+      placement = at;
     } else {
       const source = currentRefs.find((r) => blockNodeId(r.blockId) === c.source);
       if (!source) {
@@ -321,18 +329,9 @@ export function RouteGraphSheet({
 
   const onEdgesDelete = (deleted: Edge[]) => {
     if (!selected) return;
-    const gone = [
-      ...new Set(
-        deleted.filter((e) => e.target.startsWith("block:")).map((e) => e.target.slice(6)),
-      ),
-    ];
+    const gone = deletedRouteBlockIds(deleted);
     if (gone.length === 0) return;
-    void runWrite(async () => {
-      for (const blockId of gone) {
-        // Each removal is its own commit: it lands on the revision it just read.
-        await removeRouteBlock(selected.id, blockId, useAppStore.getState().stateRevision);
-      }
-    });
+    void runWrite(() => removeRouteBlocks(selected.id, gone, stateRevision));
   };
 
   const outside = ruleBlocks.filter((b) => !refs.some((r) => r.blockId === b.id));
@@ -350,7 +349,9 @@ export function RouteGraphSheet({
             nodes={nodes}
             edges={edges}
             onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
+            onEdgesChange={(changes) =>
+              onEdgesChange(changes.filter((change) => change.type !== "remove"))
+            }
             nodeTypes={NODE_TYPES}
             colorMode="dark"
             fitView
