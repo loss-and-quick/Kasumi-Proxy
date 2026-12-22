@@ -870,26 +870,53 @@ describe("useAppStore", () => {
   });
 
   it("a queued settings edit is built from canonical settings after a lost reply", async () => {
-    useAppStore.setState({
-      settings: { ...DEFAULT_SETTINGS, tunMtu: 1400, strictRoute: false },
-    });
-    // The first write committed on the backend; only its reply was lost.
-    bridge.readState.mockResolvedValueOnce(
-      snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1500, strictRoute: false } }), 1),
-    );
-    bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
-    const { setSetting } = useAppStore.getState();
-    const first = setSetting("tunMtu", 1500);
-    const second = setSetting("strictRoute", true);
+    vi.useFakeTimers();
+    try {
+      useAppStore.setState({
+        settings: { ...DEFAULT_SETTINGS, tunMtu: 1400, strictRoute: false },
+      });
+      let rejectWrite!: (error: Error) => void;
+      const pendingWrite = new Promise<never>((_, reject) => {
+        rejectWrite = reject;
+      });
+      bridge.mutate.mockImplementationOnce(() => pendingWrite);
+      const { setSetting } = useAppStore.getState();
+      const first = setSetting("tunMtu", 1500);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
 
-    await expect(first).rejects.toThrow("connection lost");
-    await expect(second).rejects.toThrow("connection lost");
+      // Queued while the first write is still in flight: one block was already sent.
+      const second = setSetting("strictRoute", true);
 
-    const sent = bridge.mutate.mock.calls.at(-1)?.[0];
-    if (sent?.kind !== "setSettings") throw new Error("expected a queued setSettings dispatch");
-    // The queued edit must not revert the committed tunMtu to its pre-write value.
-    expect(sent.settings.tunMtu).toBe(1500);
-    expect(sent.settings.strictRoute).toBe(true);
+      // The first write committed on the backend (tunMtu 1500) but its reply was
+      // lost, and the canonical read is slow enough to outlive the bounded wait.
+      let resolveRead!: (state: StateSnapshot) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((resolve) => {
+            resolveRead = resolve;
+          }),
+      );
+      rejectWrite(new Error("connection lost"));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(first).rejects.toThrow("connection lost");
+      // The queued edit must not be dispatched from the stale settings block.
+      expect(bridge.mutate).toHaveBeenCalledTimes(1);
+
+      resolveRead(
+        snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1500, strictRoute: false } }), 1),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await second;
+
+      const sent = bridge.mutate.mock.calls.at(-1)?.[0];
+      if (sent?.kind !== "setSettings") throw new Error("expected a queued setSettings dispatch");
+      // The queued edit must not revert the committed tunMtu to its pre-write value.
+      expect(sent.settings.tunMtu).toBe(1500);
+      expect(sent.settings.strictRoute).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a rejected write is reported to the user once", async () => {

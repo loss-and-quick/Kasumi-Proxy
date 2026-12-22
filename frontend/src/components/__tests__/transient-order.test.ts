@@ -134,6 +134,49 @@ describe("transient list order", () => {
     expect(store.move(route, ids, 0, 1, dispatch)).toBe(true);
   });
 
+  it("keeps a scope confirming until every overlapping failed write's read settles", async () => {
+    const store = new TransientOrderStore();
+    let settleFirst!: (ok: boolean) => void;
+    let settleSecond!: (ok: boolean) => void;
+    const firstRead = new Promise<boolean>((resolve) => {
+      settleFirst = resolve;
+    });
+    const secondRead = new Promise<boolean>((resolve) => {
+      settleSecond = resolve;
+    });
+
+    const first = deferred();
+    store.move(route, ids, 0, 1, () => first.promise);
+    first.reject(Object.assign(new Error("lost A"), { canonical: firstRead }));
+    await first.promise.catch(() => {});
+    expect(store.confirming(route)).toBe(true);
+
+    // An absolute write is allowed while the order is unconfirmed, and it fails too.
+    const second = deferred();
+    expect(store.run([route], () => second.promise)).toBe(true);
+    second.reject(Object.assign(new Error("lost B"), { canonical: secondRead }));
+    await second.promise.catch(() => {});
+    expect(store.confirming(route)).toBe(true);
+
+    settleFirst(true);
+    await firstRead;
+    // The second unconfirmed write still holds the scope.
+    expect(store.confirming(route)).toBe(true);
+    expect(
+      store.move(
+        route,
+        ids,
+        0,
+        1,
+        vi.fn(async () => {}),
+      ),
+    ).toBe(false);
+
+    settleSecond(true);
+    await secondRead;
+    expect(store.confirming(route)).toBe(false);
+  });
+
   it("rejects invalid indices without changing the list", () => {
     const store = new TransientOrderStore();
     const dispatch = vi.fn(async () => {});

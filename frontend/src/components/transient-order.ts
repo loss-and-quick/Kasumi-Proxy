@@ -26,12 +26,14 @@ export const ruleOrderKey = (id: string) => `rules:${id}`;
  * write settles, so the list and all of its editors share one registry. */
 export class TransientOrderStore {
   #entries = new Map<string, readonly string[] | null>();
-  // Scopes whose last relative write failed without a confirmed canonical
-  // order. They stay outside #entries so ordinary writes (graph, share, an
-  // editor upsert by id) are not locked, while a relative move is refused:
-  // applying the user's from/to to a list the backend has since reordered
-  // would move a different item.
-  #confirming = new Set<string>();
+  // Scopes whose failed writes have not all been confirmed against canonical
+  // order yet, with the number of reads still outstanding. They stay outside
+  // #entries so ordinary writes (graph, share, an editor upsert by id) are not
+  // locked, while a relative move is refused: applying the user's from/to to a
+  // list the backend has since reordered would move a different item. Counting
+  // matters: an absolute write allowed during confirmation can fail too, and
+  // the first read landing must not clear the scope for the second.
+  #confirming = new Map<string, number>();
   #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void) => {
@@ -51,7 +53,7 @@ export class TransientOrderStore {
 
   /** A relative edit in this scope must wait until the canonical order is known. */
   confirming(scope: string) {
-    return this.#confirming.has(scope);
+    return (this.#confirming.get(scope) ?? 0) > 0;
   }
 
   #publish(entries: Map<string, readonly string[] | null>) {
@@ -82,10 +84,15 @@ export class TransientOrderStore {
         // confirms keeps them off rather than guessing.
         const canonical = canonicalRecovery(error);
         if (canonical) {
-          for (const key of scopes) this.#confirming.add(key);
+          for (const key of scopes) this.#confirming.set(key, (this.#confirming.get(key) ?? 0) + 1);
           void canonical.then((confirmed) => {
+            // A failed read proves nothing about the order: stay blocked.
             if (!confirmed) return;
-            for (const key of scopes) this.#confirming.delete(key);
+            for (const key of scopes) {
+              const outstanding = (this.#confirming.get(key) ?? 1) - 1;
+              if (outstanding > 0) this.#confirming.set(key, outstanding);
+              else this.#confirming.delete(key);
+            }
             this.#publish(new Map(this.#entries));
           });
         }
@@ -106,7 +113,7 @@ export class TransientOrderStore {
     to: number,
     save: () => Promise<unknown>,
   ) {
-    if (this.#confirming.has(scope)) return false;
+    if (this.confirming(scope)) return false;
     if (from === to || from < 0 || to < 0 || from >= ids.length || to >= ids.length) return false;
     const next = [...ids];
     const [moved] = next.splice(from, 1);
