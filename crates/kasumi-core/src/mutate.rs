@@ -1414,10 +1414,6 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
             }
         }
         for member in &mut group.members {
-            member
-                .profile_id
-                .iter_mut()
-                .for_each(|p| follow(&profiles, p));
             // Ownership of an unresolved member follows the same subscription
             // merge: a kept source would otherwise look pending forever and the
             // member's Manual selection would be lost before its first fetch.
@@ -1425,6 +1421,22 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                 .source_sub_id
                 .iter_mut()
                 .for_each(|s| follow(&subs, s));
+            // A remapped profile stays only within its member's owner: an
+            // identity match from another subscription would hand it the
+            // selected key and silently switch the Manual route.
+            let remapped = member
+                .profile_id
+                .as_deref()
+                .and_then(|id| profiles.get(id))
+                .cloned();
+            if let Some(remapped) = remapped {
+                let owner_ok = member.source_sub_id.as_deref().is_none_or(|owner| {
+                    state.profiles.iter().any(|p| {
+                        p.meta().id == remapped && p.meta().sub_id.as_deref() == Some(owner)
+                    })
+                });
+                member.profile_id = owner_ok.then_some(remapped);
+            }
         }
         // Two incoming snapshots can merge onto the same kept profile. Keep
         // the one the group selects, so the Manual selection still names a
@@ -3747,6 +3759,117 @@ mod tests {
         fetched.meta_mut().id = "a-new".into();
         fetched.meta_mut().group_id = "g-main".into();
         fetched.meta_mut().sub_id = Some("s-new".into());
+        next.profiles.push(fetched);
+        crate::state::apply_write_fixups(&mut next);
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+        assert_eq!(
+            group.selected_member().unwrap().profile_id.as_deref(),
+            Some("a-new")
+        );
+    }
+
+    #[test]
+    fn merge_backup_keeps_a_selected_member_on_its_own_subscription() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut s = base();
+        for id in ["sA", "sB"] {
+            s.subscriptions.push(Subscription {
+                id: id.into(),
+                remarks: id.into(),
+                url: format!("https://{id}.example/sub"),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        let a = crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        let identity = ProfileIdentity::from_profile(&a);
+        // Only sB's same-identity profile exists in the destination.
+        let mut b = a.clone();
+        b.meta_mut().id = "b-live".into();
+        b.meta_mut().sub_id = Some("sB".into());
+        b.meta_mut().group_id = "g-main".into();
+        s.profiles.push(b);
+
+        let mut incoming = default_app_state();
+        for id in ["sA", "sB"] {
+            incoming.subscriptions.push(Subscription {
+                id: id.into(),
+                remarks: id.into(),
+                url: format!("https://{id}.example/sub"),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        let mut backup_profile = a;
+        backup_profile.meta_mut().id = "a-backup".into();
+        backup_profile.meta_mut().sub_id = Some("sA".into());
+        backup_profile.meta_mut().group_id = "g-main".into();
+        incoming.profiles.push(backup_profile);
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup".into(),
+            name: "Backup".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec![],
+                sub_ids: vec!["sA".into(), "sB".into()],
+                filter: None,
+            },
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("a-backup".into()),
+                identity,
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+                preserved: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+
+        let mut next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup")
+            .unwrap();
+        let kept = group.member_by_key("k1").expect("selected member survives");
+        assert_eq!(
+            kept.profile_id, None,
+            "a foreign owner never receives the selected key"
+        );
+        assert_eq!(kept.source_sub_id.as_deref(), Some("sA"));
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+        assert_ne!(
+            group.selected_member().unwrap().profile_id.as_deref(),
+            Some("b-live")
+        );
+
+        // The owning subscription fetches later: it reclaims the selection.
+        let mut fetched =
+            crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        fetched.meta_mut().id = "a-new".into();
+        fetched.meta_mut().group_id = "g-main".into();
+        fetched.meta_mut().sub_id = Some("sA".into());
         next.profiles.push(fetched);
         crate::state::apply_write_fixups(&mut next);
         let group = next
