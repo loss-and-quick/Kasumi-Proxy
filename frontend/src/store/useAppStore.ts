@@ -663,8 +663,9 @@ interface Store extends AppState {
   /** Give `routeId` its own copy of a shared block; other routes keep the original. */
   forkRuleBlock: (blockId: string, routeId: string) => Promise<string>;
   saveRoute: (route: Route_Serialize) => Promise<void>;
-  /** Apply `edit` to the canonical route, after failed-write state is confirmed. */
-  editRoute: (id: string, edit: (route: Route_Serialize) => Route_Serialize) => Promise<boolean>;
+  /** Apply `edit` to the canonical route, after failed-write state is confirmed.
+   *  Rejects when confirmation is refused. */
+  editRoute: (id: string, edit: (route: Route_Serialize) => Route_Serialize) => Promise<void>;
   addRoute: (name: string, init?: Partial<Route_Serialize>) => Promise<string>;
   removeRoute: (id: string) => Promise<void>;
   /** Run a profile with `routeId`; `null` leaves it to its group's route or the default. */
@@ -946,20 +947,35 @@ export const useAppStore = create<Store>((set, get) => {
   // Reads still running after failed writes. An operation that depends on
   // current state waits for them before reading the store.
   const pendingCanonicalReads = new Set<Promise<boolean>>();
-  let canonicalUnconfirmed = false;
+  // Each recovery has a sequence number so an older read finishing late cannot
+  // overrule a newer verdict: only the newest settled read decides.
+  let canonicalSeq = 0;
+  let newestSettledSeq = 0;
+  let newestFailedSeq = 0;
+  const canonicalConfirmed = (): boolean =>
+    newestFailedSeq === 0 || newestSettledSeq > newestFailedSeq;
+  const settleCanonical = (seq: number, confirmed: boolean): void => {
+    if (seq < newestSettledSeq) return;
+    newestSettledSeq = seq;
+    if (!confirmed) newestFailedSeq = seq;
+  };
   const startCanonicalRecovery = (): {
     canonical: Promise<boolean>;
     bounded: Promise<void>;
   } => {
+    const seq = ++canonicalSeq;
     const canonical = (async () => {
       applyState(await bridge.readState());
-      canonicalUnconfirmed = false;
       return true;
-    })().catch((e: unknown) => {
-      logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
-      canonicalUnconfirmed = true;
-      return false;
-    });
+    })()
+      .catch((e: unknown) => {
+        logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+        return false;
+      })
+      .then((confirmed) => {
+        settleCanonical(seq, confirmed);
+        return confirmed;
+      });
     pendingCanonicalReads.add(canonical);
     void canonical.finally(() => pendingCanonicalReads.delete(canonical));
     const bounded = (async () => {
@@ -974,21 +990,17 @@ export const useAppStore = create<Store>((set, get) => {
   };
   const rehydrateAfterFailedWrite = (): Promise<void> => startCanonicalRecovery().bounded;
   /** Whether the store's state is confirmed: every failed write's read has
-   *  settled successfully. A read that failed is retried once (bounded); when
-   *  it still cannot be confirmed, callers must refuse rather than act on a
-   *  snapshot the backend may have moved past. */
+   *  settled and the newest verdict is a success. A failed read is retried once
+   *  (bounded); when it still cannot be confirmed, callers must refuse rather
+   *  than act on a snapshot the backend may have moved past. */
   const confirmCanonicalState = async (): Promise<boolean> => {
     while (pendingCanonicalReads.size > 0) {
-      const results = await boundedWait(Promise.all([...pendingCanonicalReads]));
-      if (results === null) return false;
-      canonicalUnconfirmed = !results.some((ok) => ok);
+      const settled = await boundedWait(Promise.all([...pendingCanonicalReads]));
+      if (settled === null) return false;
     }
-    if (canonicalUnconfirmed) {
-      const confirmed = await boundedWait(startCanonicalRecovery().canonical);
-      canonicalUnconfirmed = confirmed !== true;
-      return confirmed === true;
-    }
-    return true;
+    if (canonicalConfirmed()) return true;
+    const retried = await boundedWait(startCanonicalRecovery().canonical);
+    return retried === true;
   };
   // The persisted slice as the store currently holds it — the canonical state
   // a caller must see after a dispatch attempt, even when that dispatch's own
@@ -2430,12 +2442,11 @@ export const useAppStore = create<Store>((set, get) => {
       // route), so the edit is applied to the canonical route instead.
       if (!(await confirmCanonicalState())) {
         get().notify(translateCurrent("store.write.unconfirmed"));
-        return false;
+        throw new ReportedError(new Error("state not confirmed"));
       }
       const route = get().routes.find((r) => r.id === id);
-      if (!route) return false;
+      if (!route) return;
       await mutate({ kind: "upsertRoute", route: edit(route) });
-      return true;
     },
     async addRoute(name, init = {}) {
       const id = uid();

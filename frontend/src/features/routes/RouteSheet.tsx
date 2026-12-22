@@ -116,19 +116,17 @@ export function RouteSheet({
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
       if (route) {
-        if (
-          await editRoute(route.id, (current) => ({ ...current, name: trimmed, enabled, ...scope }))
-        )
-          onClose();
-      } else {
-        const id = await addRoute(trimmed, {
-          ...scope,
-          ...(start === "copy"
-            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-            : {}),
-        });
-        onCreated(id);
+        await editRoute(route.id, (current) => ({ ...current, name: trimmed, enabled, ...scope }));
+        onClose();
+        return;
       }
+      const id = await addRoute(trimmed, {
+        ...scope,
+        ...(start === "copy"
+          ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+          : {}),
+      });
+      onCreated(id);
       onClose();
     });
 

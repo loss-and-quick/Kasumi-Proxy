@@ -1200,7 +1200,7 @@ describe("useAppStore", () => {
           ),
         );
         await vi.advanceTimersByTimeAsync(0);
-        expect(await edited).toBe(true);
+        await expect(edited).resolves.toBeUndefined();
 
         const sent = bridge.mutate.mock.calls.at(-1)?.[0];
         if (sent?.kind !== "upsertRoute") throw new Error("expected an upsertRoute dispatch");
@@ -1211,6 +1211,96 @@ describe("useAppStore", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("an older recovery success does not confirm a newer failure", async () => {
+      const route = newRoute("r1", "R");
+      useAppStore.setState({ routes: [route] });
+      let resolveOlder!: (state: StateSnapshot) => void;
+      let rejectNewer!: (error: Error) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((resolve) => {
+            resolveOlder = resolve;
+          }),
+      );
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((_, reject) => {
+            rejectNewer = reject;
+          }),
+      );
+      bridge.readState.mockRejectedValueOnce(new Error("retry failed"));
+      bridge.mutate.mockRejectedValueOnce(new Error("lost A"));
+      bridge.mutate.mockRejectedValueOnce(new Error("lost B"));
+
+      const a = useAppStore.getState().saveRoute(route);
+      const aFailure = expect(a).rejects.toThrow("lost A");
+      const b = useAppStore.getState().saveRoute(route);
+      const bFailure = expect(b).rejects.toThrow("lost B");
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(2));
+
+      // The newer recovery fails first; the older one succeeds afterwards.
+      rejectNewer(new Error("read B failed"));
+      resolveOlder(snap(makeState({ routes: [{ ...route, name: "canonical" }] }), 1));
+      await aFailure;
+      await bFailure;
+
+      await expect(useAppStore.getState().editRoute("r1", (current) => current)).rejects.toThrow(
+        "state not confirmed",
+      );
+      expect(bridge.mutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("a refused route edit keeps the list confirmation outstanding", async () => {
+      const route = newRoute("r1", "R");
+      useAppStore.setState({ routes: [route] });
+      let rejectRead!: (error: Error) => void;
+      bridge.readState.mockImplementationOnce(
+        () =>
+          new Promise<StateSnapshot>((_, reject) => {
+            rejectRead = reject;
+          }),
+      );
+      bridge.readState.mockRejectedValueOnce(new Error("retry failed"));
+      bridge.mutate.mockRejectedValueOnce(new Error("connection lost"));
+
+      const lists = new TransientOrderStore();
+      const scope = "route:r1";
+      let lost!: Promise<void>;
+      expect(
+        lists.run([scope], () => {
+          lost = useAppStore.getState().saveRoute(route);
+          return lost;
+        }),
+      ).toBe(true);
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
+      rejectRead(new Error("read failed"));
+      await lost.catch(() => {});
+      await Promise.resolve();
+      expect(lists.confirming(scope)).toBe(true);
+
+      let edit!: Promise<void>;
+      expect(
+        lists.run([scope], () => {
+          edit = useAppStore.getState().editRoute("r1", (current) => current);
+          return edit;
+        }),
+      ).toBe(true);
+      await expect(edit).rejects.toThrow("state not confirmed");
+
+      // The refused edit applied no canonical snapshot, so the scope stays
+      // blocked instead of admitting a drag against the old order.
+      expect(lists.confirming(scope)).toBe(true);
+      expect(
+        lists.move(
+          scope,
+          ["a", "b"],
+          0,
+          1,
+          vi.fn(async () => {}),
+        ),
+      ).toBe(false);
     });
 
     it("a reload only hydrates and never replays a mutation or a backup import", async () => {
