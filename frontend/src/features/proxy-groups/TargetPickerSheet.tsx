@@ -32,6 +32,7 @@ export function TargetPickerSheet({
   value,
   includeBuiltins = true,
   includeProfiles = true,
+  closeOnPick = true,
   onPick,
   onClose,
 }: {
@@ -39,6 +40,7 @@ export function TargetPickerSheet({
   value: RouteTarget;
   includeBuiltins?: boolean;
   includeProfiles?: boolean;
+  closeOnPick?: boolean;
   onPick: (target: RouteTarget) => void;
   onClose: () => void;
 }) {
@@ -74,7 +76,7 @@ export function TargetPickerSheet({
 
   const pick = (target: RouteTarget) => {
     onPick(target);
-    onClose();
+    if (closeOnPick) onClose();
   };
 
   const builtinRows: { target: RouteTarget; label: string; icon: string }[] = includeBuiltins

@@ -19,7 +19,7 @@ import {
 } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
-import { routesUsing } from "../../lib/routes";
+import { type RuleBlock, routesUsing } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { routeName } from "./labels";
 import { RuleList } from "./RuleList";
@@ -49,7 +49,7 @@ export function RuleBlockSheet({
 }) {
   const t = useT();
   const formatters = useFormatters();
-  const block = useAppStore((s) => s.ruleBlocks.find((b) => b.id === blockId));
+  const liveBlock = useAppStore((s) => s.ruleBlocks.find((b) => b.id === blockId));
   const routes = useAppStore((s) => s.routes);
   const renameRuleBlock = useAppStore((s) => s.renameRuleBlock);
   const removeRuleBlock = useAppStore((s) => s.removeRuleBlock);
@@ -61,10 +61,14 @@ export function RuleBlockSheet({
   const updateRoutingRule = useAppStore((s) => s.updateRoutingRule);
   const removeRoutingRule = useAppStore((s) => s.removeRoutingRule);
 
-  const [ruleSheet, setRuleSheet] = useState<{ rule: RoutingRule | null; revision: number } | null>(
-    null,
-  );
-  const [ioOpen, setIoOpen] = useState(false);
+  const [ruleSheet, setRuleSheet] = useState<{
+    rule: RoutingRule | null;
+    revision: number;
+    block: RuleBlock;
+  } | null>(null);
+  const [ioBlock, setIoBlock] = useState<RuleBlock | null>(null);
+  const fallback = ruleSheet?.block ?? ioBlock;
+  const block = liveBlock ?? (fallback?.id === blockId ? fallback : undefined);
 
   const route = routes.find((r) => r.id === routeId);
   const usedIn = block ? routesUsing(routes, block.id) : [];
@@ -136,7 +140,7 @@ export function RuleBlockSheet({
             sm
             title={t("settings.routingImportExport")}
             disabled={rules.locked}
-            onClick={() => setIoOpen(true)}
+            onClick={() => setIoBlock(block)}
           />
         }
       >
@@ -180,8 +184,8 @@ export function RuleBlockSheet({
 
         <RuleList
           block={block}
-          onEditRule={(rule) => setRuleSheet({ rule, revision })}
-          onAddRule={() => setRuleSheet({ rule: null, revision })}
+          onEditRule={(rule) => setRuleSheet({ rule, revision, block })}
+          onAddRule={() => setRuleSheet({ rule: null, revision, block })}
         />
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
@@ -217,9 +221,9 @@ export function RuleBlockSheet({
           />
         </Suspense>
       )}
-      {ioOpen && (
+      {ioBlock && (
         <Suspense fallback={null}>
-          <RoutingRulesIOSheet open blockId={block.id} onClose={() => setIoOpen(false)} />
+          <RoutingRulesIOSheet open blockId={block.id} onClose={() => setIoBlock(null)} />
         </Suspense>
       )}
     </>

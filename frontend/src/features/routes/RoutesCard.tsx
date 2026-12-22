@@ -117,7 +117,11 @@ export function RoutesCard() {
   const [routeSheet, setRouteSheet] = useState<{ routeId: string | null } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
-  const [pickingFinal, setPickingFinal] = useState<number | null>(null);
+  const [pickingFinal, setPickingFinal] = useState<{
+    routeId: string;
+    revision: number;
+    target: RouteTarget;
+  } | null>(null);
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
   // The pending order is scoped to the route it was dropped in, so switching
@@ -349,7 +353,9 @@ export function RoutesCard() {
             aria-haspopup="dialog"
             aria-expanded={pickingFinal !== null}
             disabled={locked}
-            onClick={() => setPickingFinal(stateRevision)}
+            onClick={() =>
+              setPickingFinal({ routeId: route.id, revision: stateRevision, target: finalTarget })
+            }
           >
             <span className="select-value picker-trigger-value">
               <span
@@ -419,9 +425,13 @@ export function RoutesCard() {
         {pickingFinal !== null && (
           <TargetPickerSheet
             title={t("routes.final.title")}
-            value={finalTarget}
+            value={pickingFinal.target}
+            closeOnPick={false}
             onPick={(target) =>
-              order.run(() => setRouteFinalTarget(route.id, target, pickingFinal))
+              order.run(async () => {
+                await setRouteFinalTarget(pickingFinal.routeId, target, pickingFinal.revision);
+                setPickingFinal(null);
+              })
             }
             onClose={() => setPickingFinal(null)}
           />
