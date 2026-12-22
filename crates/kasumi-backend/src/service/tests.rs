@@ -10,7 +10,7 @@ use kasumi_core::enums::CoreEngine;
 use kasumi_core::state::{ProxyMode, StateReadError, StateReadErrorCode, default_app_state};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -37,6 +37,10 @@ struct RecordingPlatform {
     /// The running core's `force-in` port the connectivity probe goes through;
     /// 0 = no proxy to probe.
     core_socks: AtomicU16,
+    /// Reads of the app-state file so far, and the one read (1-based) that
+    /// reports a revision one newer, as a concurrent process's commit would.
+    app_state_reads: AtomicUsize,
+    bump_state_read_at: AtomicUsize,
     /// The plan of the last start.
     started: StdMutex<Option<DataPathPlan>>,
     /// Handed out once by `watch_network_change`.
@@ -222,6 +226,8 @@ impl RecordingPlatform {
                 os_proxy_entered: tokio::sync::Notify::new(),
                 os_proxy_release: tokio::sync::Notify::new(),
                 core_socks: AtomicU16::new(0),
+                app_state_reads: AtomicUsize::new(0),
+                bump_state_read_at: AtomicUsize::new(0),
                 started: StdMutex::new(None),
                 network: StdMutex::new(None),
                 uplink_restarts: AtomicBool::new(true),
@@ -322,6 +328,21 @@ impl Platform for RecordingPlatform {
     }
     fn unavailable_protocols(&self) -> &'static [kasumi_core::profile::Protocol] {
         *self.unavailable.lock().unwrap()
+    }
+    async fn read_file(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+        if path == self.paths.app_state {
+            let n = self.app_state_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.bump_state_read_at.load(Ordering::SeqCst) == n
+                && let Some(bytes) = crate::fs::os::read_file(path).await?
+            {
+                let mut doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(rev) = doc.get_mut("revision") {
+                    *rev = serde_json::json!(rev.as_u64().unwrap_or(0) + 1);
+                }
+                return Ok(Some(serde_json::to_vec(&doc)?));
+            }
+        }
+        crate::fs::os::read_file(path).await
     }
     async fn set_os_proxy(&self, mode: ProxyMode, _plan: &DataPathPlan) -> Result<(), String> {
         self.log(&format!("os_proxy:{mode:?}"));
@@ -642,6 +663,164 @@ async fn concurrent_mutations_serialize_without_lost_update() {
         .collect();
     ids.sort_unstable();
     assert_eq!(ids, vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn mutate_at_revision_rejects_a_stale_revision_without_writing() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1", "r2"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let error = svc
+        .dispatch(Command::MutateAtRevision {
+            expected_revision: revision + 1,
+            intent: Box::new(MutationIntent::MoveRoutingRule {
+                block_id: "b1".into(),
+                id: "r2".into(),
+                placement: RulePlacement::Before { id: "r1".into() },
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(rule_ids(&snapshot.state), vec!["r1", "r2"]);
+}
+
+#[tokio::test]
+async fn mutate_at_revision_fails_closed_when_a_writer_commits_between_read_and_commit() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1", "r2"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // The first app-state read is the guarded snapshot, the second the commit's
+    // own check: report a newer revision on that one, as another process's
+    // commit would. A retry or a re-derivation on newer state would then commit
+    // successfully, so a typed conflict proves the command failed closed.
+    platform.app_state_reads.store(0, Ordering::SeqCst);
+    platform.bump_state_read_at.store(2, Ordering::SeqCst);
+    let error = svc
+        .dispatch(Command::MutateAtRevision {
+            expected_revision: revision,
+            intent: Box::new(MutationIntent::MoveRoutingRule {
+                block_id: "b1".into(),
+                id: "r2".into(),
+                placement: RulePlacement::Before { id: "r1".into() },
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+    platform.bump_state_read_at.store(0, Ordering::SeqCst);
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(rule_ids(&snapshot.state), vec!["r1", "r2"]);
+}
+
+#[tokio::test]
+async fn mutate_at_revision_commits_on_the_expected_generation() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1", "r2"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let Response::State(reply) = svc
+        .dispatch(Command::MutateAtRevision {
+            expected_revision: revision,
+            intent: Box::new(MutationIntent::MoveRoutingRule {
+                block_id: "b1".into(),
+                id: "r2".into(),
+                placement: RulePlacement::Before { id: "r1".into() },
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected state")
+    };
+    assert_eq!(reply.revision, revision + 1);
+    assert_eq!(rule_ids(&reply.state), vec!["r2", "r1"]);
+}
+
+#[tokio::test]
+async fn two_moves_at_the_same_revision_commit_only_the_first() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1", "r2", "r3"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let move_rule = |id: &str, anchor: &str| Command::MutateAtRevision {
+        expected_revision: revision,
+        intent: Box::new(MutationIntent::MoveRoutingRule {
+            block_id: "b1".into(),
+            id: id.into(),
+            placement: RulePlacement::Before { id: anchor.into() },
+        }),
+    };
+    // The first reply is dropped, as a transport would lose it: its commit is
+    // still the persisted winner.
+    svc.dispatch(move_rule("r2", "r1")).await.unwrap();
+    let calls_before = platform.calls.lock().unwrap().len();
+    let error = svc.dispatch(move_rule("r3", "r1")).await.unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+    // The loser ran no reconciliation or lifecycle work.
+    assert_eq!(platform.calls.lock().unwrap().len(), calls_before);
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    // Exactly the winner landed, at exactly one new revision.
+    assert_eq!(snapshot.revision, revision + 1);
+    assert_eq!(rule_ids(&snapshot.state), vec!["r2", "r1", "r3"]);
+}
+
+/// Persist one block `b1` holding rules `ids`, and return the committed revision.
+async fn seed_rules(platform: &RecordingPlatform, ids: &[&str]) -> u64 {
+    let mut state = default_app_state();
+    state.rule_blocks = vec![kasumi_core::route::RuleBlock {
+        id: "b1".into(),
+        name: "B".into(),
+        source_sub_id: None,
+        rules: ids
+            .iter()
+            .map(|id| kasumi_core::state::RoutingRule {
+                id: (*id).into(),
+                remarks: (*id).into(),
+                enabled: true,
+                outbound_tag: "proxy".into(),
+                target: None,
+                domain: None,
+                ip: None,
+                port: None,
+                network: None,
+                protocol: None,
+                process: None,
+                package_name: None,
+                source_ip: None,
+            })
+            .collect(),
+    }];
+    crate::state::seed_app_state(platform, &state)
+        .await
+        .unwrap();
+    crate::state::try_read_state_snapshot(platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+}
+
+fn rule_ids(state: &kasumi_core::state::AppState) -> Vec<&str> {
+    state.rule_blocks[0]
+        .rules
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect()
 }
 
 #[tokio::test]

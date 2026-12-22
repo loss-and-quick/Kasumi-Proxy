@@ -1457,6 +1457,18 @@ export const TestKindSchema = z.union([z.literal("realPing"), z.literal("speed")
 export type TestKind = z.infer<typeof TestKindSchema>;
 
 
+export const RulePlacementSchema = z.union([z.object({
+	kind: z.literal("after"),
+	id: z.string(),
+}), z.object({
+	kind: z.literal("append"),
+}), z.object({
+	kind: z.literal("before"),
+	id: z.string(),
+})]);
+export type RulePlacement = z.infer<typeof RulePlacementSchema>;
+
+
 export const PackageBlock_SerializeSchema = z.object({
 	name: z.string(),
 	enabled: z.boolean(),
@@ -1533,6 +1545,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),
 	groupId: z.string(),
+}), z.object({
+	kind: z.literal("moveRoutingRule"),
+	blockId: z.string(),
+	id: z.string(),
+	placement: RulePlacementSchema,
 }), z.object({
 	kind: z.literal("removeAssetFile"),
 	id: z.string(),
@@ -1742,6 +1759,10 @@ export const Command_SerializeSchema = z.union([z.object({
 	cmd: z.literal("mutate"),
 	intent: MutationIntent_SerializeSchema,
 }), z.object({
+	cmd: z.literal("mutateAtRevision"),
+	expectedRevision: z.number(),
+	intent: MutationIntent_SerializeSchema,
+}), z.object({
 	cmd: z.literal("openUrl"),
 	url: z.string(),
 }), z.object({
@@ -1907,6 +1928,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("moveProfiles"),
 	ids: z.array(z.string()),
 	groupId: z.string(),
+}), z.object({
+	kind: z.literal("moveRoutingRule"),
+	blockId: z.string(),
+	id: z.string(),
+	placement: RulePlacementSchema,
 }), z.object({
 	kind: z.literal("removeAssetFile"),
 	id: z.string(),
@@ -2103,6 +2129,10 @@ export const Command_DeserializeSchema = z.union([z.object({
 	lines: z.number().nullable().optional(),
 }), z.object({
 	cmd: z.literal("mutate"),
+	intent: MutationIntent_DeserializeSchema,
+}), z.object({
+	cmd: z.literal("mutateAtRevision"),
+	expectedRevision: z.number(),
 	intent: MutationIntent_DeserializeSchema,
 }), z.object({
 	cmd: z.literal("openUrl"),
