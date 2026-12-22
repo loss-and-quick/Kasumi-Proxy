@@ -488,6 +488,33 @@ async function enforceMockScope(
   }
 }
 
+/** The members a group-scoped diagnostic may probe, mirroring the native
+ *  admission: withdrawn, preserved and engine-excluded members are counted
+ *  unavailable, never admitted. */
+export function diagnosticScopePlan(resolved: {
+  members: readonly ProxyGroupMember[];
+  excluded: readonly { profileId: string }[];
+}): { memberProfileIds: string[]; unavailableMembers: number } {
+  const memberProfileIds: string[] = [];
+  let unavailableMembers = 0;
+  const excluded = new Set(resolved.excluded.map((e) => e.profileId));
+  for (const member of resolved.members) {
+    if (
+      member.profileId == null ||
+      member.withdrawn ||
+      member.preserved ||
+      excluded.has(member.profileId)
+    ) {
+      unavailableMembers += 1;
+      continue;
+    }
+    if (!memberProfileIds.includes(member.profileId)) {
+      memberProfileIds.push(member.profileId);
+    }
+  }
+  return { memberProfileIds, unavailableMembers };
+}
+
 export const mockBridge: Bridge = {
   start(profileId?: string) {
     return serialized(() => simStart(profileId));
@@ -545,17 +572,7 @@ export const mockBridge: Bridge = {
     // A commit may land while the resolver awaits: the reply must describe one
     // revision, not a read of two moments.
     assertStableRevision(expectedRevision, before, revision);
-    const memberProfileIds: string[] = [];
-    let unavailableMembers = 0;
-    for (const member of resolved.members) {
-      if (member.profileId == null || member.withdrawn) {
-        unavailableMembers += 1;
-        continue;
-      }
-      if (!memberProfileIds.includes(member.profileId)) {
-        memberProfileIds.push(member.profileId);
-      }
-    }
+    const { memberProfileIds, unavailableMembers } = diagnosticScopePlan(resolved);
     return { groupId, revision: before, memberProfileIds, unavailableMembers };
   },
 
