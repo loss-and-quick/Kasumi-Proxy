@@ -45,6 +45,12 @@ function renderToolbar(proxyGroupsActive: boolean, sectionDisabled = false) {
   );
 }
 
+/** The search icon is a button; the collapsed search field is an input with the
+ *  same accessible label, so assertions must name the element, not the label. */
+function buttonNamed(html: string, name: string): boolean {
+  return new RegExp(`<button\\b[^>]*aria-label="${name}"`).test(html);
+}
+
 describe("ProfilesToolbar group navigation", () => {
   it("has no All chip and no standalone proxy-groups button in the header", () => {
     const html = renderToolbar(false);
@@ -64,7 +70,7 @@ describe("ProfilesToolbar group navigation", () => {
     // Ordinary group chip is the pressed one.
     expect(inProfiles).toContain('aria-pressed="true"');
     // Profile controls are present in the profiles half.
-    expect(inProfiles).toContain('aria-label="Search"');
+    expect(buttonNamed(inProfiles, "Search")).toBe(true);
     expect(inProfiles).toContain('aria-label="Ping all"');
     expect(inProfiles).toContain('aria-label="Bulk"');
 
@@ -72,14 +78,15 @@ describe("ProfilesToolbar group navigation", () => {
     expect(inProxyGroups).toContain('aria-label="New proxy group"');
     expect(inProxyGroups).not.toContain('aria-label="New"');
     expect(inProxyGroups).toContain('aria-pressed="true"');
-    // Sort chips are not offered for proxy groups.
-    expect(inProxyGroups).not.toContain("Name");
-    // Neither are the other profile controls: they would act on the ordinary
-    // group picked underneath the proxy-groups section.
-    expect(inProxyGroups).not.toContain('aria-label="Search"');
+    // Search and the name/ping sort are shared with the proxy-groups list.
+    expect(buttonNamed(inProxyGroups, "Search")).toBe(true);
+    expect(inProxyGroups).toContain("Search group names");
+    expect(inProxyGroups).toContain(">Name<");
+    expect(inProxyGroups).toContain(">Ping<");
+    // Profile-only actions stay out: they would act on the ordinary group
+    // picked underneath the proxy-groups section.
     expect(inProxyGroups).not.toContain('aria-label="Ping all"');
     expect(inProxyGroups).not.toContain('aria-label="Bulk"');
-    expect(inProxyGroups).not.toContain("Search name or address");
   });
 
   it("really disables the section chips while a sheet covers the toolbar", () => {

@@ -6,10 +6,19 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { Btn, Chip, ListRow, Sortable, Switch, useSortableSensors } from "../../components";
+import {
+  Btn,
+  Chip,
+  ListRow,
+  ruleOrderKey,
+  Sortable,
+  Switch,
+  useSortableSensors,
+  useTransientOrder,
+} from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
-import type { RuleBlock } from "../../lib/routes";
+import { catchAllRedundantOnScreen, type RuleBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import { activeEngine as resolveActiveEngine } from "../proxy-groups/labels";
@@ -60,15 +69,29 @@ export function RuleList({
     if (!group || !activeEngine || group.engine === activeEngine) return null;
     return t("proxyGroups.picker.engineMismatch");
   };
+  // Scoped to the block: switching blocks never shows another block's order.
+  const order = useTransientOrder(rules, (rule) => rule.id, ruleOrderKey(block.id));
+  const { locked, items: orderedRules } = order;
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
+    if (locked || !over || active.id === over.id) return;
+    // Canonical indices: a reorder is relative, and a second drop while one is
+    // pending is refused instead of being compounded onto it.
     const from = rules.findIndex((r) => r.id === active.id);
     const to = rules.findIndex((r) => r.id === over.id);
-    if (from !== -1 && to !== -1) void reorderRoutingRules(block.id, from, to);
+    if (from !== -1 && to !== -1)
+      order.move(from, to, () => reorderRoutingRules(block.id, from, to));
   };
   const catchAllIds = useAppStore((s) => s.catchAllRules[block.id]);
-  const catchAllIndex = rules.findIndex((r) => catchAllIds?.includes(r.id) ?? false);
-  const catchAllRedundant = useAppStore((s) => s.redundantCatchAll[block.id] ?? false);
+  // Markers are read from the order on screen, not the canonical one.
+  const catchAllIndex = orderedRules.findIndex((r) => catchAllIds?.includes(r.id) ?? false);
+  const savedCatchAllRedundant = useAppStore((s) => s.redundantCatchAll[block.id] ?? false);
+  // A projected drop reorders the rows before the backend confirms it, so the
+  // saved redundancy verdict only holds while both orders agree.
+  const catchAllRedundant = catchAllRedundantOnScreen(
+    savedCatchAllRedundant,
+    rules.map((r) => r.id),
+    orderedRules.map((r) => r.id),
+  );
 
   return (
     <>
@@ -81,9 +104,12 @@ export function RuleList({
         // narrow phone row keeps room for the summary instead of four buttons.
         <div className="routing-rules">
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-            <SortableContext items={rules.map((r) => r.id)} strategy={verticalListSortingStrategy}>
-              {rules.map((rule, index) => (
-                <Sortable key={rule.id} id={rule.id}>
+            <SortableContext
+              items={orderedRules.map((r) => r.id)}
+              strategy={verticalListSortingStrategy}
+            >
+              {orderedRules.map((rule, index) => (
+                <Sortable key={rule.id} id={rule.id} disabled={locked}>
                   {(bindings) => (
                     <ListRow
                       drag={{ bindings, label: t("settings.routingReorder") }}
@@ -118,12 +144,16 @@ export function RuleList({
                           )}
                         </>
                       }
+                      disabled={locked}
                       onClick={() => onEditRule(rule)}
                       right={
                         <Switch
                           on={rule.enabled}
+                          disabled={locked}
                           onChange={(value) =>
-                            void updateRoutingRule(block.id, rule.id, { enabled: value })
+                            order.run(() =>
+                              updateRoutingRule(block.id, rule.id, { enabled: value }),
+                            )
                           }
                           label={rule.remarks}
                         />
@@ -136,7 +166,14 @@ export function RuleList({
           </DndContext>
         </div>
       )}
-      <Btn variant="tonal" sm icon="add" onClick={onAddRule} style={{ marginTop: 10 }}>
+      <Btn
+        variant="tonal"
+        sm
+        icon="add"
+        disabled={locked}
+        onClick={onAddRule}
+        style={{ marginTop: 10 }}
+      >
         {t("settings.routingAddRule")}
       </Btn>
       <div className="hint" style={{ margin: "14px 0 6px" }}>
@@ -148,7 +185,10 @@ export function RuleList({
           <Chip
             key={quick.id}
             icon={quick.icon}
-            onClick={() => void addRoutingRule(block.id, makeQuickRule(quick, t(quick.labelKey)))}
+            disabled={locked}
+            onClick={() =>
+              order.run(() => addRoutingRule(block.id, makeQuickRule(quick, t(quick.labelKey))))
+            }
           >
             {t(quick.labelKey)}
           </Chip>

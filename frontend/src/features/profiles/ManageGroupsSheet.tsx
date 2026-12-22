@@ -8,6 +8,7 @@ import {
   Sortable,
   type SortableBindings,
   useSortableSensors,
+  useTransientOrder,
 } from "../../components";
 import type { Group } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
@@ -45,28 +46,34 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   const countOf = (id: string) => profiles.filter((p) => p.meta.groupId === id).length;
   const subsOf = (id: string) =>
     subscriptions.filter((s) => s.groupId === id).map((s) => s.remarks);
+  // The rows keep the dropped order while the backend answers; the projection
+  // holds ids, so a rename or a group added elsewhere still shows through.
+  const order = useTransientOrder(groups, (g) => g.id, "folders");
+  const { locked, items: orderedGroups } = order;
   // g-main stays pinned at the top and out of the sortable set.
-  const sortableIds = groups.filter((g) => g.id !== "g-main").map((g) => g.id);
+  const mainGroup = orderedGroups.find((g) => g.id === "g-main");
+  const sortableGroups = orderedGroups.filter((g) => g.id !== "g-main");
+  const sortableIds = sortableGroups.map((g) => g.id);
 
   function createGroup() {
     const name = newName.trim();
-    if (!name) return;
-    addGroup(name);
-    setNewName("");
+    if (name && order.run(() => addGroup(name))) setNewName("");
   }
 
   function commitEdit(id: string) {
     const name = editingName.trim();
-    if (name) renameGroup(id, name);
+    if (name) order.run(() => renameGroup(id, name));
     setEditingId(null);
   }
 
   function onDragEnd({ active, over }: DragEndEvent) {
-    if (!over || active.id === over.id) return;
+    if (locked || !over || active.id === over.id) return;
+    // Canonical indices: a reorder is relative, and a second drop while one is
+    // pending is refused instead of being compounded onto it.
     const from = groups.findIndex((g) => g.id === active.id);
     const to = groups.findIndex((g) => g.id === over.id);
     if (from === -1 || to === -1) return;
-    void reorderGroups(from, to);
+    order.move(from, to, () => reorderGroups(from, to));
   }
 
   function renderRow(group: Group, bindings?: SortableBindings) {
@@ -97,6 +104,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
             <input
               ref={editRef}
               className="group-rename-input"
+              disabled={locked}
               value={editingName}
               onChange={(e) => setEditingName(e.target.value)}
               onKeyDown={(e) => {
@@ -123,6 +131,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
         {isEditing ? (
           <IconBtn
             name="check"
+            disabled={locked}
             sm
             title={t("profiles.renameGroup")}
             onClick={() => commitEdit(group.id)}
@@ -130,6 +139,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
         ) : (
           <IconBtn
             name="edit"
+            disabled={locked}
             sm
             title={t("profiles.renameGroup")}
             onClick={() => {
@@ -152,6 +162,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
           ) : (
             <IconBtn
               name="delete"
+              disabled={locked}
               sm
               title={t("profiles.removeGroup")}
               onClick={() => setConfirmDel(group)}
@@ -167,6 +178,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
         <input
           className="input"
           value={newName}
+          disabled={locked}
           placeholder={t("profiles.groups.newPlaceholder")}
           onChange={(e) => setNewName(e.target.value)}
           onKeyDown={(e) => {
@@ -174,20 +186,22 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
           }}
           style={{ flex: 1, fontFamily: "var(--font-ui)" }}
         />
-        <IconBtn name="add" title={t("profiles.add.newGroup")} onClick={createGroup} />
+        <IconBtn
+          name="add"
+          title={t("profiles.add.newGroup")}
+          disabled={locked}
+          onClick={createGroup}
+        />
       </div>
 
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
         <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
-          {groups.map((group) =>
-            group.id === "g-main" ? (
-              <div key={group.id}>{renderRow(group)}</div>
-            ) : (
-              <Sortable key={group.id} id={group.id}>
-                {(bindings) => renderRow(group, bindings)}
-              </Sortable>
-            ),
-          )}
+          {mainGroup && <div key={mainGroup.id}>{renderRow(mainGroup)}</div>}
+          {sortableGroups.map((group) => (
+            <Sortable key={group.id} id={group.id} disabled={locked}>
+              {(bindings) => renderRow(group, bindings)}
+            </Sortable>
+          ))}
         </SortableContext>
       </DndContext>
 
@@ -198,8 +212,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
           subs={confirmDel ? subsOf(confirmDel.id) : []}
           onClose={() => setConfirmDel(null)}
           onConfirm={(group) => {
-            void removeGroup(group.id);
-            setConfirmDel(null);
+            if (order.run(() => removeGroup(group.id))) setConfirmDel(null);
           }}
         />
       </Suspense>

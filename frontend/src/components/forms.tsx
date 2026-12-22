@@ -39,8 +39,10 @@ export const Switch = ({
   on,
   onChange,
   label,
+  disabled,
 }: {
   on: boolean;
+  disabled?: boolean;
   onChange: (v: boolean) => void;
   /** Spoken name, when no surrounding row labels it. */
   label?: string;
@@ -50,6 +52,7 @@ export const Switch = ({
     <button
       type="button"
       className={`switch${on ? " on" : ""}`}
+      disabled={disabled}
       onClick={() => onChange(!on)}
       role="switch"
       aria-checked={on}

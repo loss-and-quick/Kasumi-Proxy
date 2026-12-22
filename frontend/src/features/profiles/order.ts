@@ -12,19 +12,37 @@ import { type ProfileTest, useAppStore } from "../../store/useAppStore";
 import type { SortMode } from "./types";
 import { useProfilesView } from "./viewState";
 
+/**
+ * Rank of a ping for sorting: a measurement is its own value (0 is a valid
+ * measurement, not "missing"), while a failed (-1) or absent ping sorts last.
+ */
+export function pingRank(ping: number | null | undefined): number {
+  return ping != null && ping >= 0 ? ping : Number.MAX_SAFE_INTEGER;
+}
+
+/** The order every profile/member/group list shares: by name, or by ping
+ *  (fastest valid first, untested last, name breaking ties). */
+export function compareByNamePing(
+  left: { name: string; ping: number | null | undefined },
+  right: { name: string; ping: number | null | undefined },
+  sort: SortMode,
+): number {
+  const byName = left.name.localeCompare(right.name);
+  return sort === "ping" ? pingRank(left.ping) - pingRank(right.ping) || byName : byName;
+}
+
 export function sortProfiles<P extends Pick<Profile, "meta">>(
   profiles: P[],
   sort: SortMode,
   testResults: Record<string, Pick<ProfileTest, "ping">>,
 ): P[] {
-  const pingRank = (id: string) => {
-    const p = testResults[id]?.ping;
-    return p != null && p >= 0 ? p : Number.MAX_SAFE_INTEGER;
-  };
-  return [...profiles].sort((left, right) => {
-    const byName = left.meta.remarks.localeCompare(right.meta.remarks);
-    return sort === "ping" ? pingRank(left.meta.id) - pingRank(right.meta.id) || byName : byName;
-  });
+  return [...profiles].sort((left, right) =>
+    compareByNamePing(
+      { name: left.meta.remarks, ping: testResults[left.meta.id]?.ping },
+      { name: right.meta.remarks, ping: testResults[right.meta.id]?.ping },
+      sort,
+    ),
+  );
 }
 
 /** Sorted, then grouped in the order of `groups` (profiles of a missing group last). */

@@ -15,9 +15,11 @@ import {
   IconBtn,
   ListRow,
   RowToggle,
+  routeOrderKey,
   SectionLabel,
   Segmented,
   Sheet,
+  useListWrite,
 } from "../../components";
 import type { Route } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
@@ -83,6 +85,19 @@ export function RouteSheet({
     return { groupsOf, profilesOf };
   }, [routes, routeId]);
 
+  // Assigning a profile or folder can also remove it from the previous route.
+  const affected = new Set<string>([routeId ? routeOrderKey(routeId) : "new-route"]);
+  if (creating && start === "copy") affected.add(routeOrderKey(copyFrom.id));
+  for (const id of pickedGroups) {
+    const previous = owner.groupsOf.get(id);
+    if (previous) affected.add(routeOrderKey(previous.id));
+  }
+  for (const id of pickedProfiles) {
+    const previous = owner.profilesOf.get(id);
+    if (previous) affected.add(routeOrderKey(previous.id));
+  }
+  const routeOrder = useListWrite(...affected);
+
   const dirty =
     creating ||
     name !== route.name ||
@@ -96,22 +111,23 @@ export function RouteSheet({
     return next;
   };
 
-  const save = async () => {
-    const trimmed = name.trim() || t("routes.newName", { n: routes.length });
-    const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
-    if (route) {
-      await saveRoute({ ...route, name: trimmed, enabled, ...scope });
-    } else {
-      const id = await addRoute(trimmed, {
-        ...scope,
-        ...(start === "copy"
-          ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-          : {}),
-      });
-      onCreated(id);
-    }
-    onClose();
-  };
+  const save = () =>
+    routeOrder.run(async () => {
+      const trimmed = name.trim() || t("routes.newName", { n: routes.length });
+      const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
+      if (route) {
+        await saveRoute({ ...route, name: trimmed, enabled, ...scope });
+      } else {
+        const id = await addRoute(trimmed, {
+          ...scope,
+          ...(start === "copy"
+            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+            : {}),
+        });
+        onCreated(id);
+      }
+      onClose();
+    });
 
   const remove = async () => {
     if (!route) return;
@@ -121,8 +137,7 @@ export function RouteSheet({
       confirmLabel: t("routes.delete"),
     });
     if (!ok) return;
-    void removeRoute(route.id);
-    onClose();
+    if (routeOrder.run(() => removeRoute(route.id))) onClose();
   };
 
   if (route && isDefaultRoute(route)) {
@@ -281,11 +296,11 @@ export function RouteSheet({
           })}
 
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
-        <Btn icon="check" onClick={save} disabled={!dirty}>
+        <Btn icon="check" onClick={save} disabled={!dirty || routeOrder.locked}>
           {creating ? t("routes.create") : t("routingSheet.save")}
         </Btn>
         {route && (
-          <Btn variant="error" icon="delete" onClick={remove}>
+          <Btn variant="error" icon="delete" disabled={routeOrder.locked} onClick={remove}>
             {t("routes.delete")}
           </Btn>
         )}

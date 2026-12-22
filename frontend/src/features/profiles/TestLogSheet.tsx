@@ -16,10 +16,14 @@ export function TestLogSheet({
   profile,
   kind,
   onClose,
+  showRerun = true,
 }: {
   profile: Profile;
   kind: TestKind;
   onClose: () => void;
+  /** Group contexts omit the rerun: a member test started here would run
+   *  unscoped, outside the snapshot the group's plan was validated against. */
+  showRerun?: boolean;
 }) {
   const notify = useAppStore((s) => s.notify);
   const testProfile = useAppStore((s) => s.testProfile);
@@ -27,10 +31,15 @@ export function TestLogSheet({
     (s) => s.pinging.has(profile.meta.id) || s.speedTesting.has(profile.meta.id),
   );
   const t = useT();
-  const [text, setText] = useState(t("app.loading"));
+  const [text, setText] = useState("");
+  const tcpFailed = useAppStore((s) => {
+    const result = s.testResults?.[profile.meta.id];
+    return result?.pingKind === "tcpPing" && result.ping != null && result.ping < 0;
+  });
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
+    if (kind === "tcpPing") return;
     setLoading(true);
     try {
       setText(await bridge.testLog(profile.meta.id, kind));
@@ -56,15 +65,22 @@ export function TestLogSheet({
   return (
     <Sheet open title={title} onClose={onClose}>
       <div style={{ display: "flex", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
-        <Btn variant="tonal" icon="replay" onClick={() => void rerun()} disabled={busy || loading}>
-          {busy ? t("logs.refreshing") : t("testlog.rerun")}
-        </Btn>
+        {showRerun && kind !== "tcpPing" && (
+          <Btn
+            variant="tonal"
+            icon="replay"
+            onClick={() => void rerun()}
+            disabled={busy || loading}
+          >
+            {busy ? t("logs.refreshing") : t("testlog.rerun")}
+          </Btn>
+        )}
         <Btn
           variant="outline"
           onClick={async () =>
             notify((await copyText(text)) ? t("logs.copied") : t("logs.copyFailed"))
           }
-          disabled={empty}
+          disabled={empty || loading}
         >
           {t("logs.copy")}
         </Btn>
@@ -78,13 +94,13 @@ export function TestLogSheet({
             fontSize: 13.5,
           }}
         >
-          {t("testlog.empty")}
+          {t(kind === "tcpPing" && tcpFailed ? "testlog.tcpFailed" : "testlog.empty")}
         </div>
       ) : (
         <textarea
           className="input mono"
           readOnly
-          value={text}
+          value={loading ? t("app.loading") : text}
           style={{ minHeight: 360, whiteSpace: "pre", fontSize: 11.5 }}
         />
       )}

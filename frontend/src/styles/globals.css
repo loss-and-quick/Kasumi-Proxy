@@ -307,7 +307,8 @@ body {
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast); white-space: nowrap;
 }
 .chip .material-symbols-rounded { font-size: 17px; }
-.chip:hover { background: oklch(1 0 0 / 0.05); }
+.chip:hover:not(:disabled) { background: oklch(1 0 0 / 0.05); }
+.chip:disabled, .switch:disabled, .list-row > .btn-reset:disabled, .lr-drag[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .chip.active { background: var(--primary-container); border-color: transparent; color: var(--on-primary-container); }
 
 .segmented { margin: 0; padding: 0; min-width: 0; display: inline-flex; border: 1px solid var(--outline-variant); border-radius: 100px; overflow: hidden; width: 100%; }

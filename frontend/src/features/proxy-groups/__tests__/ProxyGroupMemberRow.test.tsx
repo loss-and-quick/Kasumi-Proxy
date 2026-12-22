@@ -188,4 +188,60 @@ describe("ProxyGroupMemberRow", () => {
     const html = renderToStaticMarkup(<ProxyGroupMemberRow member={member({})} />);
     expect(html).not.toContain("Test result");
   });
+
+  it("keeps the member's metrics compact on one wrapping line", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: {
+        "p-b": testResult({
+          ping: 42,
+          speed: 1_500_000,
+          pingMeasuredAt: Date.now() - 60_000,
+          speedMeasuredAt: Date.now() - 120_000,
+        }),
+      },
+    });
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} />
+      </I18nProvider>,
+    );
+    expect(html).toContain("flex-direction:row");
+    expect(html).toContain("flex-wrap:wrap");
+    expect(html).toContain("42 ms");
+    expect(html).toContain("1.5 MB/s");
+  });
+
+  it("offers logs for known member checks in both details and the editor", () => {
+    useAppStore.setState({
+      profiles: [profile("p-b", "Node B")],
+      pinging: new Set(),
+      speedTesting: new Set(),
+      testResults: { "p-b": testResult({ ping: -1, pingKind: "realPing" }) },
+    });
+    const details = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} />
+      </I18nProvider>,
+    );
+    expect(details).toContain("Show latest error log");
+
+    const editor = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} onSelectDraft={() => {}} />
+      </I18nProvider>,
+    );
+    expect(editor).toContain("Show latest error log");
+
+    // A legacy result with no attribution must not open another run's log.
+    useAppStore.setState({ testResults: { "p-b": testResult({ ping: -1 }) } });
+    const unknown = renderToStaticMarkup(
+      <I18nProvider>
+        <ProxyGroupMemberRow member={member({})} />
+      </I18nProvider>,
+    );
+    expect(unknown).not.toContain("Show latest error log");
+  });
 });
