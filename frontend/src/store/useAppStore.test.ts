@@ -1346,6 +1346,53 @@ describe("useAppStore", () => {
       ).toBe(false);
     });
 
+    it("a recovery started during the catch-all probe is confirmed before the insert", async () => {
+      const block = {
+        id: "b1",
+        name: "Block",
+        rules: [{ id: "r-all", remarks: "All", enabled: true, outboundTag: "direct", domain: [] }],
+      };
+      const route = newRoute("r1", "R");
+      useAppStore.setState({
+        ruleBlocks: [block],
+        routes: [route],
+        catchAllRules: { b1: ["r-all"] },
+      });
+      let resolveProbe!: (catchAll: boolean[]) => void;
+      bridge.catchAllRules.mockImplementationOnce(
+        () =>
+          new Promise<boolean[]>((resolve) => {
+            resolveProbe = resolve;
+          }),
+      );
+      bridge.readState.mockRejectedValueOnce(new Error("read failed"));
+      bridge.readState.mockRejectedValueOnce(new Error("retry failed"));
+      bridge.mutate.mockImplementation(async (intent) => {
+        if (intent.kind === "upsertRoute") throw new Error("lost W");
+        return snap(makeState(), ++mockRevision);
+      });
+
+      const add = useAppStore.getState().addRoutingRule("b1", {
+        id: "r-new",
+        remarks: "New",
+        enabled: true,
+        outboundTag: "block",
+        domain: [],
+      });
+      const addFailure = expect(add).rejects.toThrow("state not confirmed");
+      // A route write fails while the probe is still in flight.
+      const lostRoute = useAppStore.getState().saveRoute(route);
+      void lostRoute.catch(() => {});
+      await vi.waitFor(() => expect(bridge.readState).toHaveBeenCalledTimes(1));
+
+      resolveProbe([false]);
+      await addFailure;
+      // The insert never used the unconfirmed block.
+      expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).not.toContain(
+        "upsertRoutingRule",
+      );
+    });
+
     it("a reload only hydrates and never replays a mutation or a backup import", async () => {
       bridge.readState.mockResolvedValue(snap(makeState({ groups: threeGroups(), version: "1" })));
       await useAppStore.getState().hydrate();

@@ -2355,6 +2355,10 @@ export const useAppStore = create<Store>((set, get) => {
     async addRoutingRule(blockId, rule) {
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
       const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
+      // The probe depends only on the rule, not on stored state: do it before
+      // the confirmed boundaries so no await sits between the catch-all
+      // reorder's read and its dispatch.
+      const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
       // The insertion point is an index into the list on screen: resolve it
       // from confirmed state, or a moved catch-all could leave the new rule
       // below it and never matching. The read and dispatch share one tick.
@@ -2372,30 +2376,27 @@ export const useAppStore = create<Store>((set, get) => {
       // from the state the backend just returned, by stable rule id, so a
       // catch-all that moved meanwhile is still found.
       let finalIntent: MutationIntent = firstIntent;
-      if (isNew && catchAllId !== undefined) {
-        const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
-        if (!itself) {
-          finalIntent = await withCanonicalState(() => {
-            const after = blockOf(blockId)?.rules ?? [];
-            const catchAll = after.findIndex((r) => r.id === catchAllId);
-            const at = after.findIndex((r) => r.id === rule.id);
-            if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
-            const intent: MutationIntent = {
-              kind: "reorderRoutingRules",
-              blockId,
-              from: at,
-              to: catchAll,
-            };
-            return mutate(intent, { notifyRouting: false }).then(() => {
-              get().notify(
-                translateCurrent("store.rule.addedAboveCatchAll", {
-                  name: after[catchAll].remarks,
-                }),
-              );
-              return intent;
-            });
+      if (isNew && catchAllId !== undefined && !itself) {
+        finalIntent = await withCanonicalState(() => {
+          const after = blockOf(blockId)?.rules ?? [];
+          const catchAll = after.findIndex((r) => r.id === catchAllId);
+          const at = after.findIndex((r) => r.id === rule.id);
+          if (catchAll < 0 || at <= catchAll) return Promise.resolve(firstIntent);
+          const intent: MutationIntent = {
+            kind: "reorderRoutingRules",
+            blockId,
+            from: at,
+            to: catchAll,
+          };
+          return mutate(intent, { notifyRouting: false }).then(() => {
+            get().notify(
+              translateCurrent("store.rule.addedAboveCatchAll", {
+                name: after[catchAll].remarks,
+              }),
+            );
+            return intent;
           });
-        }
+        });
       }
       announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
