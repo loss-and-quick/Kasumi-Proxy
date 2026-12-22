@@ -868,6 +868,9 @@ fn resolve_explicit(
     let mut excluded = Vec::new();
     for member in &group.members {
         let mut member = member.clone();
+        // `preserved` only marks a dynamic anchor: an explicit list materializes
+        // the member, and its id/owner resolution below decides availability.
+        member.preserved = false;
         match resolve_member_profile_scoped(state, &member, &group.origin) {
             Some(profile) => {
                 member.profile_id = Some(profile.meta().id.clone());
@@ -2589,6 +2592,39 @@ mod tests {
                 .member_by_key("k1")
                 .unwrap()
                 .is_available(&state.profiles)
+        );
+    }
+
+    #[test]
+    fn explicit_resolution_clears_a_preserved_dynamic_anchor() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.subscriptions.push(subscription("sB"));
+        let base = profile("base", "vless://u@twin.example:443?type=tcp#Twin");
+        let mut foreign = base.clone();
+        foreign.meta_mut().id = "a-sB".into();
+        foreign.meta_mut().sub_id = Some("sB".into());
+        foreign.meta_mut().group_id = "g-main".into();
+        let mut own = base.clone();
+        own.meta_mut().id = "z-sA".into();
+        own.meta_mut().sub_id = Some("sA".into());
+        own.meta_mut().group_id = "g-main".into();
+        state.profiles = vec![foreign, own];
+
+        let mut by_id = stored_member("k", Some("z-sA"), &base, Some("sA"));
+        by_id.preserved = true;
+        let outcome = resolve_explicit(&state, &explicit_group(vec![by_id]), false);
+        assert!(!outcome.members[0].preserved);
+        assert_eq!(outcome.members[0].profile_id.as_deref(), Some("z-sA"));
+
+        let mut by_owner = stored_member("k2", None, &base, Some("sA"));
+        by_owner.preserved = true;
+        let outcome = resolve_explicit(&state, &explicit_group(vec![by_owner]), false);
+        assert!(!outcome.members[0].preserved);
+        assert_eq!(
+            outcome.members[0].profile_id.as_deref(),
+            Some("z-sA"),
+            "the recorded owner still wins over the foreign twin"
         );
     }
 
