@@ -1008,6 +1008,11 @@ fn compile_group(
         if member.withdrawn {
             continue;
         }
+        // A preserved anchor holds its key while its profile is outside this
+        // resolution: it must not run, and the Manual selection stays missing.
+        if outcome.preserved_keys.contains(&member.key) {
+            continue;
+        }
         // A snapshot preserved for a not-yet-fetched source is not runnable
         // here: it must not block the group while its selected profile may
         // already have recovered elsewhere.
@@ -1661,7 +1666,7 @@ mod tests {
             g.membership = ProxyGroupMembership::Dynamic {
                 folder_ids: vec!["g-main".into()],
                 sub_ids: vec![],
-                filter: (!moved_out).then(|| "^Other".to_string()),
+                filter: (!moved_out).then(|| "(?i)^other".to_string()),
             };
             g.selected_member_key = Some(selected_key.clone());
             state.proxy_groups = vec![g];
@@ -1674,24 +1679,33 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(err, GroupBuildError::UnavailableMember { ref member_key, .. } if member_key == &selected_key),
+                matches!(err, GroupBuildError::MissingInitialSelection { ref key, .. } if key == &selected_key),
                 "{case}: {err:?}"
             );
 
-            // The anchor persists without the out-of-resolution profile id.
+            // The exact live binding persists, but stays non-runnable and is
+            // reported unavailable instead of being routed.
             crate::proxy_group::fixup_proxy_groups(&mut state);
             let fixed = &state.proxy_groups[0];
             assert_eq!(
-                fixed.member_by_key(&selected_key).unwrap().profile_id,
-                None,
+                fixed
+                    .member_by_key(&selected_key)
+                    .unwrap()
+                    .profile_id
+                    .as_deref(),
+                Some("saved"),
                 "{case}"
             );
+            let outcome = resolve_proxy_group_members(&state, fixed).unwrap();
             assert!(
-                fixed
-                    .members
+                outcome.preserved_keys.contains(&selected_key),
+                "{case}: the anchor is preserved, not routed"
+            );
+            assert!(
+                crate::proxy_group::proxy_group_target_errors(&state)
                     .iter()
-                    .all(|m| m.profile_id.as_deref() != Some("saved")),
-                "{case}: the filtered/moved profile is not routed"
+                    .any(|e| e.contains(&format!("member \"{selected_key}\" is unavailable"))),
+                "{case}"
             );
         }
     }

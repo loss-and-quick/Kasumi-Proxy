@@ -586,6 +586,11 @@ pub struct ResolvedProxyGroupMembers {
     pub excluded: Vec<ExcludedProxyGroupMember>,
     pub unavailable: Vec<ExcludedProxyGroupMember>,
     pub truncated: bool,
+    /// Members kept only to hold their key: their stored profile is outside
+    /// this resolution (filtered out or moved), so they must not run.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub preserved_keys: HashSet<String>,
 }
 
 /// The structured cause of an `Unbuildable` member, so pickers can
@@ -896,6 +901,7 @@ fn resolve_explicit(
         members,
         excluded,
         truncated: false,
+        preserved_keys: HashSet::new(),
     }
 }
 
@@ -1128,12 +1134,14 @@ fn resolve_dynamic(
             withdrawn: false,
         });
     }
+    let mut preserved_keys = HashSet::new();
     append_pending_members(
         state,
         group,
         &pending_subs,
         &excluded,
         &mut members,
+        &mut preserved_keys,
         &mut truncated,
     );
     Ok(ResolvedProxyGroupMembers {
@@ -1145,6 +1153,7 @@ fn resolve_dynamic(
         members,
         excluded,
         truncated,
+        preserved_keys,
     })
 }
 
@@ -1164,6 +1173,7 @@ fn append_pending_members(
     pending_subs: &[&str],
     excluded: &[ExcludedProxyGroupMember],
     members: &mut Vec<ProxyGroupMember>,
+    preserved_keys: &mut HashSet<String>,
     truncated: &mut bool,
 ) {
     let selected = group.selected_member_key.as_deref();
@@ -1235,17 +1245,23 @@ fn append_pending_members(
             }
         }
         let mut anchor = member.clone();
-        // A live excluded profile id stays on the anchor: it keeps the key
-        // reserved for that exact profile, so a same-owner identity twin with
-        // different credentials cannot inherit the selection while it is
-        // unbuildable. A profile merely filtered out or moved away is not a
-        // member of this resolution: the anchor fails closed without it.
-        let live_excluded = member
+        // The exact live binding survives membership ineligibility: keeping the
+        // id reserves the key for that profile alone, so a same-owner identity
+        // twin can never reclaim it. A profile outside the resolution is also
+        // marked non-runnable; an excluded one stays listed so compile reports
+        // it as incompatible. Any other preserved member is an unresolved
+        // snapshot and clears its dead id.
+        let live_id = member
             .profile_id
             .as_deref()
-            .is_some_and(|id| excluded_ids.contains(id));
-        if !live_excluded {
-            anchor.profile_id = None;
+            .filter(|id| state.profiles.iter().any(|p| p.meta().id == *id));
+        match (selected_preserved, live_id) {
+            (true, Some(id)) => {
+                if !excluded_ids.contains(id) {
+                    preserved_keys.insert(anchor.key.clone());
+                }
+            }
+            _ => anchor.profile_id = None,
         }
         taken_keys.insert(anchor.key.clone());
         pending.push(anchor);
@@ -1704,7 +1720,37 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
         if let Err(e) = validated_probe_options(group) {
             errors.push(format!("proxy group \"{}\": {e}", group.id));
         }
+        let dynamic_resolution = match &group.membership {
+            ProxyGroupMembership::Explicit => None,
+            _ => resolve_proxy_group_members_inner(state, group, false).ok(),
+        };
         for member in &group.members {
+            if let Some(outcome) = &dynamic_resolution {
+                // Dynamic availability is what the resolver (and compile)
+                // says it is: the identity fallback would re-find a profile
+                // the filter or a moved folder already dropped.
+                let runnable = outcome
+                    .members
+                    .iter()
+                    .find(|m| m.key == member.key)
+                    .filter(|m| !outcome.preserved_keys.contains(&m.key))
+                    .and_then(|m| m.profile_id.as_deref())
+                    .and_then(|id| by_id.get(id).copied());
+                match runnable {
+                    None => errors.push(format!(
+                        "proxy group \"{}\" member \"{}\" is unavailable",
+                        group.id, member.key
+                    )),
+                    Some(profile) => {
+                        if let Some(reason) =
+                            member_incompatibility_reason_indexed(profile, &by_id, group.engine)
+                        {
+                            errors.push(format!("proxy group \"{}\": {reason}", group.id));
+                        }
+                    }
+                }
+                continue;
+            }
             match resolve_member_profile_scoped(state, member, &group.origin) {
                 None => errors.push(format!(
                     "proxy group \"{}\" member \"{}\" is unavailable",
@@ -3339,6 +3385,86 @@ mod tests {
                 .profile_id
                 .as_deref(),
             Some("a-orig")
+        );
+    }
+
+    #[test]
+    fn a_moved_selected_profile_keeps_its_key_from_a_same_owner_twin() {
+        let mut state = default_app_state();
+        state.subscriptions.push(subscription("sA"));
+        state.groups.push(crate::state::Group {
+            id: "g-other".into(),
+            name: "Other".into(),
+            sub_id: None,
+        });
+        let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&saved);
+        let selected_key = identity.deterministic_key();
+        let mut moved = saved.clone();
+        moved.meta_mut().group_id = "g-other".into();
+        moved.meta_mut().sub_id = Some("sA".into());
+        // Same owner and identity, but a different profile id.
+        let mut twin = saved.clone();
+        twin.meta_mut().id = "a-twin".into();
+        twin.meta_mut().group_id = "g-main".into();
+        twin.meta_mut().sub_id = Some("sA".into());
+        state.profiles = vec![moved, twin];
+        let group = ProxyGroup {
+            membership: dynamic(&["g-main"], &[], None),
+            members: vec![stored_member(
+                &selected_key,
+                Some("saved"),
+                &saved,
+                Some("sA"),
+            )],
+            selected_member_key: Some(selected_key.clone()),
+            ..explicit_group(vec![])
+        };
+        state.proxy_groups = vec![group];
+
+        fixup_proxy_groups(&mut state);
+        let fixed = &state.proxy_groups[0];
+        assert_eq!(
+            fixed
+                .member_by_key(&selected_key)
+                .unwrap()
+                .profile_id
+                .as_deref(),
+            Some("saved"),
+            "the exact live binding survives"
+        );
+        assert!(
+            resolve_proxy_group_members(&state, fixed)
+                .unwrap()
+                .preserved_keys
+                .contains(&selected_key),
+            "the moved profile is preserved as non-runnable"
+        );
+        assert!(
+            fixed
+                .members
+                .iter()
+                .filter(|m| m.profile_id.as_deref() == Some("a-twin"))
+                .all(|m| m.key != selected_key),
+            "the same-owner twin never takes the key"
+        );
+
+        // The original returns to the folder: it reclaims its own key.
+        state
+            .profiles
+            .iter_mut()
+            .find(|p| p.meta().id == "saved")
+            .unwrap()
+            .meta_mut()
+            .group_id = "g-main".into();
+        fixup_proxy_groups(&mut state);
+        assert_eq!(
+            state.proxy_groups[0]
+                .selected_member()
+                .unwrap()
+                .profile_id
+                .as_deref(),
+            Some("saved")
         );
     }
 
