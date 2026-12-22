@@ -1422,6 +1422,7 @@ const vi = {
     "Tuyến là bộ quy tắc mà một hồ sơ dùng: các khối được kiểm tra từ trên xuống, quy tắc khớp đầu tiên được áp dụng. Hồ sơ không thuộc tuyến nào khác sẽ dùng tuyến mặc định.",
   "routes.default": "Mặc định",
   "routes.new": "Tuyến mới",
+  "routes.missing": "Tuyến này không còn tồn tại. Hãy đóng trình chỉnh sửa và chọn tuyến khác.",
   "routes.newName": "Tuyến {n}",
   "routes.name": "Tên",
   "routes.create": "Tạo",

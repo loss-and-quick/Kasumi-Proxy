@@ -1451,6 +1451,7 @@ const en = {
     "A route is the set of rules a profile runs with: its blocks are checked top to bottom and the first matching rule wins. Profiles no other route takes use the default route.",
   "routes.default": "Default",
   "routes.new": "New route",
+  "routes.missing": "This route no longer exists. Close this editor and select another route.",
   "routes.newName": "Route {n}",
   "routes.name": "Name",
   "routes.create": "Create",

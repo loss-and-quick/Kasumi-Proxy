@@ -1476,6 +1476,7 @@ const es = {
     "Una ruta son las reglas con las que funciona un perfil: sus bloques se revisan de arriba abajo y gana la primera regla que coincide. Los perfiles que ninguna otra ruta toma usan la ruta predeterminada.",
   "routes.default": "Predeterminada",
   "routes.new": "Nueva ruta",
+  "routes.missing": "Esta ruta ya no existe. Cierra el editor y selecciona otra ruta.",
   "routes.newName": "Ruta {n}",
   "routes.name": "Nombre",
   "routes.create": "Crear",

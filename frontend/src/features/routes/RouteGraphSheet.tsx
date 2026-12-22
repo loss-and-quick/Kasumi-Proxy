@@ -38,6 +38,7 @@ import { useIsWide } from "../../lib/useIsWide";
 import { useAppStore } from "../../store/useAppStore";
 import { useProfileLabels } from "../profiles/labels";
 import {
+  blockConnectionPlacement,
   blockNodeId,
   buildRouteGraph,
   deletedRouteBlockIds,
@@ -322,7 +323,9 @@ export function RouteGraphSheet({
         notify(t("routes.graph.connectHint", { route: routeName(selected, t) }));
         return;
       }
-      placement = { kind: "after", id: source.blockId };
+      const at = blockConnectionPlacement(source.blockId, blockId);
+      if (!at) return;
+      placement = at;
     }
     void runWrite(() => placeRouteBlock(selected.id, blockId, placement, stateRevision));
   };

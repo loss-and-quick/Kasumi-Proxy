@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  blockConnectionPlacement,
   buildRouteGraph,
   deletedRouteBlockIds,
   startConnectionPlacement,
@@ -246,6 +247,8 @@ describe("routes", () => {
     expect(startConnectionPlacement(["a", "b"], "a")).toBeNull();
     expect(startConnectionPlacement(["a", "b"], "b")).toEqual({ kind: "before", id: "a" });
     expect(startConnectionPlacement([], "b")).toEqual({ kind: "end" });
+    expect(blockConnectionPlacement("a", "a")).toBeNull();
+    expect(blockConnectionPlacement("a", "b")).toEqual({ kind: "after", id: "a" });
   });
 
   it("maps a rule placement onto the block chain", () => {

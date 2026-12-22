@@ -1364,6 +1364,7 @@ const zh = {
     "路由就是配置运行时使用的规则：其中的规则块从上到下依次检查，第一条匹配的规则生效。不属于其他路由的配置使用默认路由。",
   "routes.default": "默认",
   "routes.new": "新建路由",
+  "routes.missing": "此路由已不存在。请关闭编辑器并选择其他路由。",
   "routes.newName": "路由 {n}",
   "routes.name": "名称",
   "routes.create": "创建",

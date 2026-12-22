@@ -9,7 +9,6 @@ import { lazy, Suspense, useState } from "react";
 import {
   Btn,
   confirm,
-  Field,
   Icon,
   IconBtn,
   routeOrderKey,
@@ -21,6 +20,7 @@ import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { type RuleBlock, routesUsing } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
+import { BlockNameField } from "./BlockNameField";
 import { routeName } from "./labels";
 import { RuleList } from "./RuleList";
 
@@ -144,16 +144,15 @@ export function RuleBlockSheet({
           />
         }
       >
-        <Field
-          commitOnBlur
-          mono={false}
+        <BlockNameField
+          blockId={block.id}
+          name={block.name}
+          revision={revision}
+          locked={rules.locked}
           label={t("routes.block.name")}
-          value={block.name}
-          readOnly={rules.locked}
-          onChange={(name) => {
-            if (name.trim() && name.trim() !== block.name)
-              rules.run(() => renameRuleBlock(block.id, name.trim(), revision));
-          }}
+          onRename={(id, name, baseRevision) =>
+            rules.run(() => renameRuleBlock(id, name, baseRevision))
+          }
         />
         {elsewhere.length > 0 && (
           <div className="route-shared-note">

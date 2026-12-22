@@ -1469,6 +1469,7 @@ const pt = {
     "Uma rota são as regras com que um perfil funciona: seus blocos são verificados de cima para baixo e vale a primeira regra que corresponder. Perfis que nenhuma outra rota pega usam a rota padrão.",
   "routes.default": "Padrão",
   "routes.new": "Nova rota",
+  "routes.missing": "Esta rota não existe mais. Feche o editor e selecione outra rota.",
   "routes.newName": "Rota {n}",
   "routes.name": "Nome",
   "routes.create": "Criar",

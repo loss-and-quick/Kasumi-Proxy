@@ -35,6 +35,7 @@ import {
 import { useAppStore } from "../../store/useAppStore";
 import { useOrderedProfiles } from "../profiles/order";
 import { routeName } from "./labels";
+import { canSaveRouteDraft } from "./routeSave";
 
 const SEARCH_FROM = 8;
 
@@ -60,6 +61,7 @@ export function RouteSheet({
   const saveRoute = useAppStore((s) => s.saveRoute);
   const addRoute = useAppStore((s) => s.addRoute);
   const removeRoute = useAppStore((s) => s.removeRoute);
+  const notify = useAppStore((s) => s.notify);
 
   const revision = useAppStore((s) => s.stateRevision);
   const [opening] = useState(() => ({ route: routes.find((r) => r.id === routeId), revision }));
@@ -113,7 +115,8 @@ export function RouteSheet({
     return next;
   };
 
-  const save = () =>
+  const save = () => {
+    if (!canSaveRouteDraft(routeId, !!route, () => notify(t("routes.missing")))) return;
     routeOrder.run(async () => {
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
@@ -134,6 +137,7 @@ export function RouteSheet({
       }
       onClose();
     });
+  };
 
   const remove = async () => {
     if (!route) return;

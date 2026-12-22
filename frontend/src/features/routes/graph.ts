@@ -55,6 +55,13 @@ export function startConnectionPlacement(
   if (ids[0] === targetId) return null;
   return ids[0] === undefined ? { kind: "end" } : { kind: "before", id: ids[0] };
 }
+export function blockConnectionPlacement(
+  sourceId: string,
+  targetId: string,
+): import("../../generated/bindings").BlockPlacement | null {
+  return sourceId === targetId ? null : { kind: "after", id: sourceId };
+}
+
 /** Outbound node identity is the typed target (kind + id), so a profile
  *  literally named `group:foo` and proxy group `foo` never collapse into one
  *  node even though their legacy tags coincide. */
