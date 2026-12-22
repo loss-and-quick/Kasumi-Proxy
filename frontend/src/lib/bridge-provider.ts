@@ -109,6 +109,9 @@ export const bridge: Bridge = {
   async mutate(intent) {
     return (await loadBridge()).mutate(intent);
   },
+  async mutateAtRevision(expectedRevision, intent) {
+    return (await loadBridge()).mutateAtRevision(expectedRevision, intent);
+  },
   async fetchSubscription(url, opts) {
     return (await loadBridge()).fetchSubscription(url, opts);
   },

@@ -60,11 +60,15 @@ export function errorMessage(error: unknown): string {
 }
 
 /** A failed write the store has already told the user about, so a caller that
- *  catches it for control flow doesn't toast it a second time. */
+ *  catches it for control flow doesn't toast it a second time. The original
+ *  failure is kept as `cause`, so a caller can still inspect its typed code. */
 export class ReportedError extends Error {
+  readonly cause: unknown;
+
   constructor(cause: unknown) {
     super(errorMessage(cause));
     this.name = "ReportedError";
+    this.cause = cause;
   }
 }
 

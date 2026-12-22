@@ -217,6 +217,7 @@ function createBridgeMock(): BridgeMock {
     // Wired in beforeEach to run the real applyMutation against the live store
     // state (so tests validate the canonical mutation logic too).
     mutate: vi.fn(async (_intent) => snap(makeState(), ++mockRevision)),
+    mutateAtRevision: vi.fn<Bridge["mutateAtRevision"]>(),
     fetchSubscription: vi.fn(
       async (_url: string, _opts?: { userAgent?: string; allowInsecure?: boolean }) => [],
     ),
@@ -3339,6 +3340,186 @@ describe("useAppStore", () => {
         reason: "default",
       }),
     );
+  });
+
+  it("moveRoutingRule sends a conditional write at the captured revision and never falls back to the legacy mutate", async () => {
+    useAppStore.setState({
+      ruleBlocks: [
+        {
+          id: "b1",
+          name: "B",
+          rules: [
+            { id: "r1", remarks: "r1", enabled: true, outboundTag: "proxy" },
+            { id: "r2", remarks: "r2", enabled: true, outboundTag: "proxy" },
+          ],
+        },
+      ],
+      stateRevision: 7,
+      toasts: [],
+    });
+    bridge.mutateAtRevision.mockResolvedValue(
+      snap(
+        makeState({
+          ruleBlocks: [
+            {
+              id: "b1",
+              name: "B",
+              rules: [
+                { id: "r2", remarks: "r2", enabled: true, outboundTag: "proxy" },
+                { id: "r1", remarks: "r1", enabled: true, outboundTag: "proxy" },
+              ],
+            },
+          ],
+        }),
+        8,
+      ),
+    );
+
+    await useAppStore.getState().moveRoutingRule("b1", "r2", { kind: "before", id: "r1" }, 7);
+
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(7, {
+      kind: "moveRoutingRule",
+      blockId: "b1",
+      id: "r2",
+      placement: { kind: "before", id: "r1" },
+    });
+    expect(bridge.mutate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().stateRevision).toBe(8);
+  });
+
+  it("a conditional conflict reports a non-commit and keeps the typed cause", async () => {
+    const { CommandFailure, ReportedError } = await import("./errors");
+    const conflict = new CommandFailure("revisionConflict", "state changed concurrently");
+    useAppStore.setState({ ruleBlocks: [], stateRevision: 5, toasts: [] });
+    bridge.mutateAtRevision.mockRejectedValue(conflict);
+    bridge.readState.mockResolvedValue(snap(makeState({}), 9));
+
+    const error = await useAppStore
+      .getState()
+      .moveRoutingRule("b1", "r1", { kind: "append" }, 5)
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+    expect(error).toBeInstanceOf(ReportedError);
+    if (!(error instanceof ReportedError)) throw new Error("expected ReportedError");
+    // The original failure survives as both message and typed cause.
+    expect(error.message).toBe("state changed concurrently");
+    expect(error.cause).toBe(conflict);
+    expect((error.cause as InstanceType<typeof CommandFailure>).code).toBe("revisionConflict");
+    const notice = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(notice).toContain("not applied");
+    expect(notice).not.toContain("Couldn't save");
+    expect(bridge.readState).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().stateRevision).toBe(9);
+  });
+
+  it("a lost conditional reply shows a neutral notice, recovers canonical order and never falls back", async () => {
+    const { ReportedError } = await import("./errors");
+    const lost = new Error("channel closed");
+    const block = (ids: string[]) => ({
+      id: "b1",
+      name: "B",
+      rules: ids.map((id) => ({ id, remarks: id, enabled: true, outboundTag: "proxy" })),
+    });
+    useAppStore.setState({
+      ruleBlocks: [block(["r1", "r2"])],
+      stateRevision: 5,
+      toasts: [],
+    });
+    bridge.mutateAtRevision.mockRejectedValue(lost);
+    bridge.readState.mockResolvedValue(snap(makeState({ ruleBlocks: [block(["r2", "r1"])] }), 6));
+
+    const error = await useAppStore
+      .getState()
+      .moveRoutingRule("b1", "r2", { kind: "before", id: "r1" }, 5)
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+    expect(error).toBeInstanceOf(ReportedError);
+    if (!(error instanceof ReportedError)) throw new Error("expected ReportedError");
+    expect(error.message).toBe("channel closed");
+    expect(error.cause).toBe(lost);
+    const notice = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    // Atomic on the backend does not mean the client knows the outcome.
+    expect(notice).toContain("could not be confirmed");
+    expect(notice).not.toContain("Couldn't save");
+    // The canonical re-read is rendered and nothing was replayed.
+    expect(useAppStore.getState().ruleBlocks[0].rules.map((r) => r.id)).toEqual(["r2", "r1"]);
+    expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    expect(bridge.readState).toHaveBeenCalledTimes(1);
+    expect(bridge.mutate).not.toHaveBeenCalled();
+  });
+
+  it("a definitive conditional rejection keeps the save-failed notice", async () => {
+    const { CommandFailure } = await import("./errors");
+    const rejected = new CommandFailure("stateUnreadable", "cannot read state");
+    useAppStore.setState({ ruleBlocks: [], stateRevision: 5, toasts: [] });
+    bridge.mutateAtRevision.mockRejectedValue(rejected);
+    bridge.readState.mockResolvedValue(snap(makeState({}), 5));
+
+    await expect(
+      useAppStore.getState().moveRoutingRule("b1", "r1", { kind: "append" }, 5),
+    ).rejects.toThrow("cannot read state");
+
+    const notice = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(notice).toContain("Couldn't save");
+    expect(notice).toContain("cannot read state");
+  });
+
+  it("a legacy failed write keeps the existing save-failed notice", async () => {
+    useAppStore.setState({ ruleBlocks: [], toasts: [] });
+    bridge.mutate.mockRejectedValue(new Error("write failed"));
+    bridge.readState.mockResolvedValue(snap(makeState({}), 1));
+
+    await expect(useAppStore.getState().reorderRoutingRules("b1", 0, 1)).rejects.toThrow(
+      "write failed",
+    );
+
+    const notice = useAppStore.getState().toasts.at(-1)?.msg ?? "";
+    expect(notice).toContain("Couldn't save");
+    expect(notice).toContain("write failed");
+  });
+
+  it("bounds the recovery read of a failed conditional write and drops a late old snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      const { CommandFailure } = await import("./errors");
+      useAppStore.setState({ ruleBlocks: [], stateRevision: 5, toasts: [] });
+      bridge.mutateAtRevision.mockRejectedValue(
+        new CommandFailure("revisionConflict", "state changed concurrently"),
+      );
+      let release!: (snapshot: StateSnapshot) => void;
+      bridge.readState
+        .mockReturnValueOnce(
+          new Promise<StateSnapshot>((resolve) => {
+            release = resolve;
+          }),
+        )
+        .mockResolvedValueOnce(snap(makeState({}), 12));
+
+      const write = useAppStore.getState().moveRoutingRule("b1", "r1", { kind: "append" }, 5);
+      const failure = expect(write).rejects.toThrow("state changed concurrently");
+      // One deadline ends the caller's wait; the read itself is not retried.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failure;
+      expect(bridge.readState).toHaveBeenCalledTimes(1);
+
+      // A newer generation lands while the old recovery read is still pending.
+      await useAppStore.getState().refreshState();
+      expect(useAppStore.getState().stateRevision).toBe(12);
+
+      // The late, older snapshot is applied through the revision guard, which
+      // drops it rather than letting it regress the store.
+      release(snap(makeState({}), 9));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useAppStore.getState().stateRevision).toBe(12);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("moveProfiles detaches subId unless moving into the subscription's effective group", async () => {

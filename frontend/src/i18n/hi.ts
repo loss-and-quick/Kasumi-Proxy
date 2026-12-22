@@ -1319,6 +1319,9 @@ const hi = {
   "store.service.selectActiveFirst": "पहले एक सक्रिय प्रोफ़ाइल चुनें",
   "store.service.error": "सेवा त्रुटि: {error}",
   "store.write.failed": "सहेजा नहीं जा सका: {error}",
+  "store.write.revisionConflict":
+    "मूव सहेजने से पहले स्थिति बदल गई, इसलिए इसे लागू नहीं किया गया। सूची देखें और फिर प्रयास करें।",
+  "store.write.unconfirmed": "सहेजना पुष्ट नहीं हो सका। फिर प्रयास करने से पहले सूची देखें।",
   "store.routingEditNoRestart": "सक्रिय प्रोफ़ाइल का रूट नहीं बदला — पुनरारंभ की आवश्यकता नहीं",
   "store.service.restarted": "पुनः प्रारंभ किया गया",
   "store.service.stoppedProfileRemoved": "सेवा रोक दी गई क्योंकि सक्रिय प्रोफ़ाइल हटा दी गई थी",

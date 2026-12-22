@@ -12,6 +12,7 @@ import type {
   Profile,
   Route,
   Route_Serialize,
+  RulePlacement,
   TestKind,
 } from "../generated/bindings";
 import { SCHEMA_VERSION } from "../generated/defaults";
@@ -636,7 +637,23 @@ interface Store extends AppState {
   addRoutingRule: (blockId: string, rule: RoutingRule) => Promise<void>;
   updateRoutingRule: (blockId: string, id: string, patch: Partial<RoutingRule>) => Promise<void>;
   removeRoutingRule: (blockId: string, id: string) => Promise<void>;
+  /**
+   * Legacy index-based reorder, kept for paths not yet migrated (quick-add
+   * insert, programmatic edits). Drag reordering uses `moveRoutingRule`, which
+   * is id-addressed and revision-guarded.
+   */
   reorderRoutingRules: (blockId: string, from: number, to: number) => Promise<void>;
+  /**
+   * Move one rule by stable id to `placement`, conditional on the state being
+   * at `expectedRevision`. A conflict rejects with a typed error and the list
+   * re-reads canonical state; the move is never replayed.
+   */
+  moveRoutingRule: (
+    blockId: string,
+    id: string,
+    placement: RulePlacement,
+    expectedRevision: number,
+  ) => Promise<void>;
   importRoutingRules: (
     blockId: string,
     rules: RoutingRule[],
@@ -830,6 +847,7 @@ export const useAppStore = create<Store>((set, get) => {
     "upsertRoutingRule",
     "removeRoutingRule",
     "reorderRoutingRules",
+    "moveRoutingRule",
     "importRoutingRules",
   ]);
   const routingEditTouchesRunningPath = (
@@ -866,6 +884,7 @@ export const useAppStore = create<Store>((set, get) => {
       case "upsertRoutingRule":
       case "removeRoutingRule":
       case "reorderRoutingRules":
+      case "moveRoutingRule":
       case "importRoutingRules":
         return uses(intent.blockId);
       default:
@@ -917,11 +936,36 @@ export const useAppStore = create<Store>((set, get) => {
   // through the same revision guard as every other apply, so when a newer
   // dispatch (or a daemon-driven refresh) has since landed, this older
   // snapshot is dropped instead of overwriting it.
-  const rehydrateAfterFailedWrite = async (): Promise<void> => {
+  //
+  // A conditional write is atomic on the backend, but that is the backend's
+  // guarantee, not this client's knowledge: only a typed conflict proves the
+  // intent was not applied. Its recovery read is bounded because a stalled
+  // transport must not hold the caller (and the list's edit lock) forever;
+  // the read itself is not cancelled, so a late reply still applies through
+  // applyState's revision guard. The legacy path keeps its unbounded wait.
+  const CONDITIONAL_RECOVERY_DEADLINE_MS = 5_000;
+  const rehydrateAfterFailedWrite = async (deadlineMs?: number): Promise<void> => {
+    const read = bridge
+      .readState()
+      .then((snapshot) => {
+        applyState(snapshot);
+      })
+      .catch((e: unknown) => {
+        logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+      });
+    if (deadlineMs === undefined) {
+      await read;
+      return;
+    }
+    // One deadline, no retries: the caller keeps its original write error.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, deadlineMs);
+    });
     try {
-      applyState(await bridge.readState());
-    } catch (e: unknown) {
-      logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+      await Promise.race([read, deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   };
   // The persisted slice as the store currently holds it — the canonical state
@@ -943,14 +987,39 @@ export const useAppStore = create<Store>((set, get) => {
       version: s.version,
     };
   };
+  /** The user-facing notice for a failed write. Legacy writes keep their one
+   *  message. A conditional write says only what the client knows: a typed
+   *  conflict is a known non-commit, a typed rejection keeps the save-failed
+   *  copy, and a plain or unknown transport failure is ambiguous (the commit
+   *  may have landed and only its reply been lost). */
+  const writeFailureNotice = (error: unknown, conditional: boolean): string => {
+    if (!conditional) {
+      return translateCurrent("store.write.failed", { error: errorMessage(error) });
+    }
+    const code = errorCode(error);
+    if (code === "revisionConflict") {
+      return translateCurrent("store.write.revisionConflict");
+    }
+    if (code !== null && code !== "outcomeUnknown") {
+      return translateCurrent("store.write.failed", { error: errorMessage(error) });
+    }
+    return translateCurrent("store.write.unconfirmed");
+  };
   const mutateState = (
     intent: MutationIntent,
-    opts: { notifyRouting?: boolean } = {},
+    opts: {
+      notifyRouting?: boolean;
+      /** Send as a conditional write against this revision (never falls back). */
+      expectedRevision?: number;
+    } = {},
   ): Promise<AppState> => {
-    const { notifyRouting = true } = opts;
+    const { notifyRouting = true, expectedRevision } = opts;
     const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
-    return bridge
-      .mutate(intent)
+    const write =
+      expectedRevision === undefined
+        ? bridge.mutate(intent)
+        : bridge.mutateAtRevision(expectedRevision, intent);
+    return write
       .then((snapshot) => {
         applyState(snapshot);
         if (notifyRouting) {
@@ -965,13 +1034,17 @@ export const useAppStore = create<Store>((set, get) => {
         return currentAppState();
       })
       .catch(async (e: unknown) => {
-        get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite();
+        get().notify(writeFailureNotice(e, expectedRevision !== undefined));
+        await rehydrateAfterFailedWrite(
+          expectedRevision === undefined ? undefined : CONDITIONAL_RECOVERY_DEADLINE_MS,
+        );
         throw new ReportedError(e);
       });
   };
-  const mutate = (intent: MutationIntent, opts?: { notifyRouting?: boolean }): Promise<void> =>
-    mutateState(intent, opts).then(() => undefined);
+  const mutate = (
+    intent: MutationIntent,
+    opts?: { notifyRouting?: boolean; expectedRevision?: number },
+  ): Promise<void> => mutateState(intent, opts).then(() => undefined);
   // Settings edits are merged and written in order. Each write sends the whole
   // settings block, built from the store, which only updates once the backend
   // answers; two edits in a row (or in one tick) would otherwise each start from
@@ -2246,6 +2319,9 @@ export const useAppStore = create<Store>((set, get) => {
     },
     reorderRoutingRules(blockId, from, to) {
       return mutate({ kind: "reorderRoutingRules", blockId, from, to });
+    },
+    moveRoutingRule(blockId, id, placement, expectedRevision) {
+      return mutate({ kind: "moveRoutingRule", blockId, id, placement }, { expectedRevision });
     },
     importRoutingRules(blockId, rules, mode) {
       // Re-id imported rules so they never collide with existing ones.

@@ -28,6 +28,7 @@ import type {
   AppState,
   Bridge,
   ConnectionProbe,
+  MutationIntent,
   ProbeTlsCertRequest,
   ProxyGroup,
   ProxyGroupMember,
@@ -515,6 +516,106 @@ export function diagnosticScopePlan(resolved: {
   return { memberProfileIds, unavailableMembers };
 }
 
+/** Apply one mutation serialized against every other mock write. With
+ *  `expectedRevision`, the check runs inside the same transition as the write,
+ *  so a concurrent commit between the caller's read and this write fails with a
+ *  typed conflict instead of being applied to newer state. */
+function runMockMutation(
+  requested: MutationIntent,
+  expectedRevision?: number,
+): Promise<StateSnapshot> {
+  return serialized(async () => {
+    if (expectedRevision !== undefined && expectedRevision !== revision) {
+      throw new CommandFailure(
+        "revisionConflict",
+        `state changed concurrently (expected revision ${expectedRevision}, found ${revision})`,
+      );
+    }
+
+    state = await wasm.applyMutation(state, requested, false);
+    revision += 1;
+    if (requested.kind === "setSettings" && serviceState.state === "connected") {
+      serviceState = { ...serviceState, pendingRestart: true };
+    }
+    // Proxy-group structure edits follow the ordinary restart policy; a
+    // member selection is the live operation and never waits for one — it
+    // lands in the simulated core now, or fails beside the old member.
+    const up = serviceState.state !== "stopped" && serviceState.state !== "failed";
+    const structural = [
+      "upsertProxyGroup",
+      "removeProxyGroup",
+      "cloneProxyGroup",
+      "reorderProxyGroups",
+      "setActiveTarget",
+      "setRoutingRuleTarget",
+      "setRouteFinalTarget",
+    ].includes(requested.kind);
+    // Desires worth publishing for groups whose SAVED mode still matches
+    // the launched mode: a saved mode change applies at restart, so until
+    // then the running projection keeps its previous desire. Every other
+    // manual sibling keeps its committed desire across rebuilds — never
+    // its launch-time one.
+    // An unset selection desires the saved membership's first resolved
+    // member (the backend's compiled initial member), not the launched
+    // configuration's — a reorder of the saved group is a pending change
+    // the status must show, not hide behind the launched first member.
+    const committedDesires = async (): Promise<Map<string, string | null>> =>
+      new Map(
+        await Promise.all(
+          (state.proxyGroups ?? [])
+            .filter(
+              (g) =>
+                g.mode === "manual" &&
+                launchedSnapshot?.proxyGroups?.find((lg) => lg.id === g.id)?.mode === "manual",
+            )
+            .map(async (g): Promise<[string, string | null]> => {
+              if (g.selectedMemberKey) return [g.id, g.selectedMemberKey];
+              const resolved = await wasm.resolveProxyGroupMembers(state, g.id).catch(() => null);
+              const first = (resolved?.members ?? g.members).find(
+                (m) => m.profileId != null && !m.withdrawn,
+              );
+              return [g.id, first?.key ?? g.members[0]?.key ?? null];
+            }),
+        ),
+      );
+    if (up && requested.kind === "setProxyGroupMemberSelection") {
+      // Live switching applies to the launched configuration: membership
+      // resolves against what the core started with, and only the desire
+      // comes from the just-committed state. A group the launch did not
+      // materialize is untouched.
+      if (launchedSnapshot) {
+        serviceState = {
+          ...serviceState,
+          proxyGroups: await buildGroupRuntimeStatuses(
+            launchedSnapshot,
+            serviceState.proxyGroups ?? [],
+            requested.groupId,
+            { desiredByGroup: await committedDesires() },
+          ),
+        };
+      }
+    } else if (up && structural) {
+      // Structural edits wait for restart: mode, members and reachability
+      // stay launched, but a Manual selection changed by the edit is the
+      // backend's committed desire — publish it beside the still-effective
+      // launched member (desired != effective until restart).
+      serviceState = {
+        ...serviceState,
+        pendingRestart: true,
+        proxyGroups: launchedSnapshot
+          ? await buildGroupRuntimeStatuses(
+              launchedSnapshot,
+              serviceState.proxyGroups ?? [],
+              undefined,
+              { desiredByGroup: await committedDesires() },
+            )
+          : (serviceState.proxyGroups ?? []),
+      };
+    }
+    return snapshotReply();
+  });
+}
+
 export const mockBridge: Bridge = {
   start(profileId?: string) {
     return serialized(() => simStart(profileId));
@@ -714,90 +815,11 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
 
   mutate(intent) {
     // The caller may still hold the intent it passed: write what it said at the time.
-    const requested = structuredClone(intent);
-    return serialized(async () => {
-      state = await wasm.applyMutation(state, requested, false);
-      revision += 1;
-      if (requested.kind === "setSettings" && serviceState.state === "connected") {
-        serviceState = { ...serviceState, pendingRestart: true };
-      }
-      // Proxy-group structure edits follow the ordinary restart policy; a
-      // member selection is the live operation and never waits for one — it
-      // lands in the simulated core now, or fails beside the old member.
-      const up = serviceState.state !== "stopped" && serviceState.state !== "failed";
-      const structural = [
-        "upsertProxyGroup",
-        "removeProxyGroup",
-        "cloneProxyGroup",
-        "reorderProxyGroups",
-        "setActiveTarget",
-        "setRoutingRuleTarget",
-        "setRouteFinalTarget",
-      ].includes(requested.kind);
-      // Desires worth publishing for groups whose SAVED mode still matches
-      // the launched mode: a saved mode change applies at restart, so until
-      // then the running projection keeps its previous desire. Every other
-      // manual sibling keeps its committed desire across rebuilds — never
-      // its launch-time one.
-      // An unset selection desires the saved membership's first resolved
-      // member (the backend's compiled initial member), not the launched
-      // configuration's — a reorder of the saved group is a pending change
-      // the status must show, not hide behind the launched first member.
-      const committedDesires = async (): Promise<Map<string, string | null>> =>
-        new Map(
-          await Promise.all(
-            (state.proxyGroups ?? [])
-              .filter(
-                (g) =>
-                  g.mode === "manual" &&
-                  launchedSnapshot?.proxyGroups?.find((lg) => lg.id === g.id)?.mode === "manual",
-              )
-              .map(async (g): Promise<[string, string | null]> => {
-                if (g.selectedMemberKey) return [g.id, g.selectedMemberKey];
-                const resolved = await wasm.resolveProxyGroupMembers(state, g.id).catch(() => null);
-                const first = (resolved?.members ?? g.members).find(
-                  (m) => m.profileId != null && !m.withdrawn,
-                );
-                return [g.id, first?.key ?? g.members[0]?.key ?? null];
-              }),
-          ),
-        );
-      if (up && requested.kind === "setProxyGroupMemberSelection") {
-        // Live switching applies to the launched configuration: membership
-        // resolves against what the core started with, and only the desire
-        // comes from the just-committed state. A group the launch did not
-        // materialize is untouched.
-        if (launchedSnapshot) {
-          serviceState = {
-            ...serviceState,
-            proxyGroups: await buildGroupRuntimeStatuses(
-              launchedSnapshot,
-              serviceState.proxyGroups ?? [],
-              requested.groupId,
-              { desiredByGroup: await committedDesires() },
-            ),
-          };
-        }
-      } else if (up && structural) {
-        // Structural edits wait for restart: mode, members and reachability
-        // stay launched, but a Manual selection changed by the edit is the
-        // backend's committed desire — publish it beside the still-effective
-        // launched member (desired != effective until restart).
-        serviceState = {
-          ...serviceState,
-          pendingRestart: true,
-          proxyGroups: launchedSnapshot
-            ? await buildGroupRuntimeStatuses(
-                launchedSnapshot,
-                serviceState.proxyGroups ?? [],
-                undefined,
-                { desiredByGroup: await committedDesires() },
-              )
-            : (serviceState.proxyGroups ?? []),
-        };
-      }
-      return snapshotReply();
-    });
+    return runMockMutation(structuredClone(intent));
+  },
+
+  mutateAtRevision(expectedRevision, intent) {
+    return runMockMutation(structuredClone(intent), expectedRevision);
   },
 
   async fetchSubscription(url: string): Promise<Profile[]> {

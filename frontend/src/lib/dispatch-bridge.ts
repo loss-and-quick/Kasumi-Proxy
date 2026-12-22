@@ -281,6 +281,9 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
     async mutate(intent) {
       return asState(await dispatch({ cmd: "mutate", intent }));
     },
+    async mutateAtRevision(expectedRevision, intent) {
+      return asState(await dispatch({ cmd: "mutateAtRevision", expectedRevision, intent }));
+    },
 
     async fetchSubscription(url, opts) {
       const profiles = await dispatch({

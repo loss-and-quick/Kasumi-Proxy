@@ -1521,6 +1521,10 @@ const ru = {
   "store.service.selectActiveFirst": "Сначала выберите активный профиль",
   "store.service.error": "Ошибка сервиса: {error}",
   "store.write.failed": "Не удалось сохранить: {error}",
+  "store.write.revisionConflict":
+    "Состояние изменилось до сохранения перемещения, поэтому оно не применено. Проверьте список и попробуйте снова.",
+  "store.write.unconfirmed":
+    "Не удалось подтвердить сохранение. Проверьте список перед повторной попыткой.",
   "store.routingEditNoRestart": "Маршрут запущенного профиля не затронут — перезапуск не нужен",
   "store.service.restarted": "Перезапущено",
   "store.service.stoppedProfileRemoved":

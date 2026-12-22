@@ -46,6 +46,27 @@ a reply has no evidence about which generation the backend now holds.
   the next envelope when its snapshot changed under it is backend-internal
   revision handling, not a client retry, and it is unaffected by this policy.
 
+## Conditional writes
+
+`MutateAtRevision` is the fail-closed form the interactive rule-reordering path
+uses: the backend reads one snapshot, applies the intent to it, and commits only
+if the persisted revision is still the expected one. A concurrent writer (in the
+same process or another) makes the whole command return a typed
+`revisionConflict` with nothing written, no re-derivation on the newer state and
+no post-commit side effects; the frontend re-reads canonical state and keeps the
+original error. It never falls back to the legacy command or replays the intent.
+
+The plain `Mutate` command and the index-based `reorderRoutingRules` intent
+remain the legacy paths for actions not yet migrated; their existing retry and
+reconciliation behavior is unchanged.
+
+Atomicity is the backend's guarantee, not the client's knowledge. A typed
+`revisionConflict` proves nothing was written, but a lost reply is still
+ambiguous: the commit may have landed. The frontend therefore re-reads canonical
+state, keeps the original error and shows a neutral "could not be confirmed"
+notice instead of claiming the move failed. That recovery read is bounded for
+this path only; a stalled write RPC itself is still unbounded.
+
 ## Backup replace
 
 A replace stops the service before dispatching, so a running core never reads
