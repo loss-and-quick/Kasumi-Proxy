@@ -1413,6 +1413,10 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                 follow_all(&subs, sub_ids);
             }
         }
+        let explicit_membership = matches!(
+            group.membership,
+            crate::proxy_group::ProxyGroupMembership::Explicit
+        );
         for member in &mut group.members {
             // Ownership of an unresolved member follows the same subscription
             // merge: a kept source would otherwise look pending forever and the
@@ -1436,17 +1440,20 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                     .find(|p| p.meta().id == remapped)
                     .and_then(|p| p.meta().sub_id.clone());
                 let had_owner = member.source_sub_id.is_some();
+                let same_id = member.profile_id.as_deref() == Some(remapped.as_str());
                 let owner_ok = match (member.source_sub_id.as_deref(), dest_owner.as_deref()) {
                     // A detached profile (no subscription owner) is the exact
-                    // binding the member recorded: the move cleared the
-                    // profile's owner, not the member's.
-                    (Some(_), None) => true,
+                    // binding only when the id did not change: an identity
+                    // match to another unowned profile is not the selection.
+                    (Some(_), None) => same_id,
                     (Some(owner), Some(dest)) => owner == dest,
                     (None, _) => true,
                 };
                 if owner_ok {
                     member.profile_id = Some(remapped);
-                    if had_owner && dest_owner.is_none() {
+                    // A dynamic group's owner is the restorable anchor: only
+                    // an explicit list materialized the member past it.
+                    if had_owner && dest_owner.is_none() && explicit_membership {
                         member.source_sub_id = None;
                     }
                 } else {
@@ -3977,6 +3984,197 @@ mod tests {
         );
         assert_eq!(kept.source_sub_id, None, "the stale owner is normalized");
         assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn merge_backup_keeps_a_dynamic_anchor_owner_for_a_detached_profile() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut s = base();
+        s.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let mut detached =
+            crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        detached.meta_mut().id = "detached".into();
+        // Moved outside the dynamic group's folder.
+        detached.meta_mut().group_id = "g-other".into();
+        detached.meta_mut().sub_id = None;
+        s.groups.push(Group {
+            id: "g-other".into(),
+            name: "Other".into(),
+            sub_id: None,
+        });
+        s.profiles.push(detached.clone());
+
+        let mut incoming = default_app_state();
+        incoming.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        let mut backup_profile = detached.clone();
+        backup_profile.meta_mut().sub_id = Some("sA".into());
+        incoming.profiles.push(backup_profile);
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup-dynamic".into(),
+            name: "Dynamic".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Dynamic {
+                folder_ids: vec!["g-main".into()],
+                sub_ids: vec![],
+                filter: None,
+            },
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("detached".into()),
+                identity: ProfileIdentity::from_profile(&detached),
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+                preserved: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+
+        let mut next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup-dynamic")
+            .unwrap();
+        let kept = group.member_by_key("k1").expect("selected member kept");
+        assert_eq!(kept.profile_id.as_deref(), Some("detached"));
+        assert_eq!(
+            kept.source_sub_id.as_deref(),
+            Some("sA"),
+            "a dynamic anchor keeps its owner for restoration"
+        );
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+        crate::state::apply_write_fixups(&mut next);
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup-dynamic")
+            .unwrap();
+        assert!(group.member_by_key("k1").is_some());
+    }
+
+    #[test]
+    fn merge_backup_rejects_an_unowned_identity_twin() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut s = base();
+        s.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        // An unowned look-alike, not the profile the backup selected.
+        let mut twin = crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        twin.meta_mut().id = "u-live".into();
+        twin.meta_mut().group_id = "g-main".into();
+        twin.meta_mut().sub_id = None;
+        s.profiles.push(twin.clone());
+
+        let mut incoming = default_app_state();
+        incoming.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut backup_profile = twin.clone();
+        backup_profile.meta_mut().id = "a-backup".into();
+        backup_profile.meta_mut().sub_id = Some("sA".into());
+        incoming.profiles.push(backup_profile);
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup-twin".into(),
+            name: "Twin".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("a-backup".into()),
+                identity: ProfileIdentity::from_profile(&twin),
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+                preserved: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+
+        let mut next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup-twin")
+            .unwrap();
+        let kept = group.member_by_key("k1").expect("selected member kept");
+        assert_eq!(
+            kept.profile_id, None,
+            "an unowned identity-only twin is not the selection"
+        );
+        assert_eq!(kept.source_sub_id.as_deref(), Some("sA"));
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
+
+        // The real owner can still supply the profile later.
+        let mut fetched =
+            crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        fetched.meta_mut().id = "a-new".into();
+        fetched.meta_mut().group_id = "g-main".into();
+        fetched.meta_mut().sub_id = Some("sA".into());
+        next.profiles.push(fetched);
+        crate::state::apply_write_fixups(&mut next);
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup-twin")
+            .unwrap();
+        assert_eq!(
+            group.selected_member().unwrap().profile_id.as_deref(),
+            Some("a-new")
+        );
     }
 
     #[test]
