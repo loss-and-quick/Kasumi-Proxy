@@ -739,6 +739,7 @@ export const ProxyGroupMember_SerializeSchema = z.object({
 	sourceTag: z.string().nullable().optional(),
 	sourceSubId: z.string().nullable().optional(),
 	withdrawn: z.boolean().optional(),
+	preserved: z.boolean().optional(),
 });
 export type ProxyGroupMember_Serialize = z.infer<typeof ProxyGroupMember_SerializeSchema>;
 
@@ -1342,6 +1343,7 @@ export const ProxyGroupMember_DeserializeSchema = z.object({
 	sourceTag: z.string().nullable().optional(),
 	sourceSubId: z.string().nullable().optional(),
 	withdrawn: z.boolean().optional(),
+	preserved: z.boolean().optional(),
 });
 export type ProxyGroupMember_Deserialize = z.infer<typeof ProxyGroupMember_DeserializeSchema>;
 

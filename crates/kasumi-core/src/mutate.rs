@@ -3614,6 +3614,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         };
         let group = |id: &str| ProxyGroup {
             id: id.into(),
@@ -3713,6 +3714,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("s-old".into()),
                 withdrawn: false,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
@@ -3790,6 +3792,7 @@ mod tests {
                 source_tag: Some("a".into()),
                 withdrawn: false,
                 source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
@@ -3870,6 +3873,7 @@ mod tests {
                 source_tag: None,
                 withdrawn: false,
                 source_sub_id: None,
+                preserved: false,
             });
             assert!(
                 run_mutation_in_memory(
@@ -4143,6 +4147,7 @@ mod tests {
             source_tag: None,
             source_sub_id: None,
             withdrawn: false,
+            preserved: false,
         };
         let mut s = base();
         s.profiles = vec![with_id("trojan://pw@a.com:443#A", "p-kept", "g-main")];
@@ -4198,6 +4203,7 @@ mod tests {
             source_tag: None,
             source_sub_id: Some("s-old".into()),
             withdrawn: false,
+            preserved: false,
         };
         let sub = |id: &str| Subscription {
             id: id.into(),

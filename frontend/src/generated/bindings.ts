@@ -1940,6 +1940,13 @@ export type ProxyGroupMember_Deserialize = {
 	 *  key never changed. Unset on user-authored members.
 	 */
 	withdrawn?: boolean,
+	/**
+	 *  True when this member only holds a Manual key: its exact profile is
+	 *  outside the current membership (filtered out or moved), so it must not
+	 *  run or be pinged, while its stored id keeps the key reserved for that
+	 *  exact profile. Cleared once that profile returns or the selection moves.
+	 */
+	preserved?: boolean,
 };
 
 /**  One member of a proxy group. */
@@ -1975,6 +1982,13 @@ export type ProxyGroupMember_Serialize = {
 	 *  key never changed. Unset on user-authored members.
 	 */
 	withdrawn?: boolean,
+	/**
+	 *  True when this member only holds a Manual key: its exact profile is
+	 *  outside the current membership (filtered out or moved), so it must not
+	 *  run or be pinged, while its stored id keeps the key reserved for that
+	 *  exact profile. Cleared once that profile returns or the selection moves.
+	 */
+	preserved?: boolean,
 };
 
 /**  How a proxy group's members are determined. */

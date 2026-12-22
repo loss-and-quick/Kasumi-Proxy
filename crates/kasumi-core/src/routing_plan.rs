@@ -1010,7 +1010,7 @@ fn compile_group(
         }
         // A preserved anchor holds its key while its profile is outside this
         // resolution: it must not run, and the Manual selection stays missing.
-        if outcome.preserved_keys.contains(&member.key) {
+        if member.preserved {
             continue;
         }
         // A snapshot preserved for a not-yet-fetched source is not runnable
@@ -1055,6 +1055,16 @@ fn compile_group(
         });
     }
     if members.is_empty() {
+        // The selected anchor held its key but could not run: this is a
+        // missing selection, not a group without members.
+        if let Some(key) = group.selected_member_key.as_deref()
+            && outcome.members.iter().any(|m| m.key == key && m.preserved)
+        {
+            return Err(GroupBuildError::MissingInitialSelection {
+                id: group.id.clone(),
+                key: key.to_string(),
+            });
+        }
         return Err(GroupBuildError::EmptyGroup {
             id: group.id.clone(),
         });
@@ -1188,6 +1198,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         }
     }
 
@@ -1302,6 +1313,7 @@ mod tests {
             source_tag: None,
             source_sub_id: Some("s1".into()),
             withdrawn: false,
+            preserved: false,
         }];
         let outcome = resolve_proxy_group_members(&state, &g).unwrap();
         assert!(outcome.members.iter().any(|m| m.key == "pending"));
@@ -1365,6 +1377,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: None,
                     withdrawn: false,
+                    preserved: false,
                 },
             ],
         );
@@ -1427,6 +1440,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("sA".into()),
                 withdrawn: false,
+                preserved: false,
             }],
         );
         g.membership = ProxyGroupMembership::Dynamic {
@@ -1574,6 +1588,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("sA".into()),
                 withdrawn: false,
+                preserved: false,
             }],
         );
         g.membership = ProxyGroupMembership::Dynamic {
@@ -1661,6 +1676,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: Some("sA".into()),
                     withdrawn: false,
+                    preserved: false,
                 }],
             );
             g.membership = ProxyGroupMembership::Dynamic {
@@ -1698,7 +1714,12 @@ mod tests {
             );
             let outcome = resolve_proxy_group_members(&state, fixed).unwrap();
             assert!(
-                outcome.preserved_keys.contains(&selected_key),
+                outcome
+                    .members
+                    .iter()
+                    .find(|m| m.key == selected_key)
+                    .unwrap()
+                    .preserved,
                 "{case}: the anchor is preserved, not routed"
             );
             assert!(
@@ -1708,6 +1729,64 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn a_preserved_only_selection_reports_missing_selection_not_empty_group() {
+        let mut state = default_app_state();
+        state.subscriptions.push(crate::state::Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            group_id: Some("g-main".into()),
+            ..Default::default()
+        });
+        state.groups.push(crate::state::Group {
+            id: "g-other".into(),
+            name: "Other".into(),
+            sub_id: None,
+        });
+        let saved = profile("saved", "vless://u@twin.example:443?type=tcp#Twin");
+        let identity = ProfileIdentity::from_profile(&saved);
+        let selected_key = identity.deterministic_key();
+        let mut saved = saved;
+        saved.meta_mut().group_id = "g-other".into();
+        saved.meta_mut().sub_id = Some("sA".into());
+        state.profiles = vec![saved];
+        let mut g = group(
+            "pg1",
+            CoreEngine::Xray,
+            ProxyGroupMode::Manual,
+            vec![ProxyGroupMember {
+                key: selected_key.clone(),
+                profile_id: Some("saved".into()),
+                identity,
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+                preserved: false,
+            }],
+        );
+        g.membership = ProxyGroupMembership::Dynamic {
+            folder_ids: vec!["g-main".into()],
+            sub_ids: vec![],
+            filter: None,
+        };
+        g.selected_member_key = Some(selected_key.clone());
+        state.proxy_groups = vec![g];
+        let rules = vec![rule("r1", RouteTarget::proxy_group("pg1"))];
+        let err = compile_routing_plan(
+            &state,
+            CoreEngine::Xray,
+            Some(&ActiveTarget::proxy_group("pg1")),
+            &rules,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GroupBuildError::MissingInitialSelection { ref key, .. } if key == &selected_key),
+            "{err:?}"
+        );
     }
 
     #[test]

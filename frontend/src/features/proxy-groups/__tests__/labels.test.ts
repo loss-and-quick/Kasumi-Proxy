@@ -20,12 +20,13 @@ import {
   unavailableReasonText,
 } from "../labels";
 
-const member = (key: string, profileId: string | null, withdrawn = false) => ({
+const member = (key: string, profileId: string | null, withdrawn = false, preserved = false) => ({
   key,
   profileId,
   identity: { protocol: "trojan" as const, address: "a.example", port: 443, remarks: key },
   sourceTag: null,
   ...(withdrawn ? { withdrawn: true } : {}),
+  ...(preserved ? { preserved: true } : {}),
 });
 
 const group = (patch: Partial<ProxyGroup> = {}): ProxyGroup =>
@@ -130,6 +131,7 @@ describe("memberUnavailableReason", () => {
   it("distinguishes withdrawn, unavailable and resolved members", () => {
     expect(memberUnavailableReason(member("k", "p-a", true))).toBe("withdrawn");
     expect(memberUnavailableReason(member("k", null))).toBe("unavailable");
+    expect(memberUnavailableReason(member("k", "p-a", false, true))).toBe("unavailable");
     expect(memberUnavailableReason(member("k", "p-a"))).toBeNull();
   });
 });

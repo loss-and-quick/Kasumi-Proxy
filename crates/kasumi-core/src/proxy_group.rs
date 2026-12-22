@@ -475,6 +475,12 @@ pub struct ProxyGroupMember {
     /// key never changed. Unset on user-authored members.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// True when this member only holds a Manual key: its exact profile is
+    /// outside the current membership (filtered out or moved), so it must not
+    /// run or be pinged, while its stored id keeps the key reserved for that
+    /// exact profile. Cleared once that profile returns or the selection moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserved: bool,
 }
 
 impl ProxyGroupMember {
@@ -586,11 +592,6 @@ pub struct ResolvedProxyGroupMembers {
     pub excluded: Vec<ExcludedProxyGroupMember>,
     pub unavailable: Vec<ExcludedProxyGroupMember>,
     pub truncated: bool,
-    /// Members kept only to hold their key: their stored profile is outside
-    /// this resolution (filtered out or moved), so they must not run.
-    #[serde(skip)]
-    #[specta(skip)]
-    pub preserved_keys: HashSet<String>,
 }
 
 /// The structured cause of an `Unbuildable` member, so pickers can
@@ -901,7 +902,6 @@ fn resolve_explicit(
         members,
         excluded,
         truncated: false,
-        preserved_keys: HashSet::new(),
     }
 }
 
@@ -1132,16 +1132,15 @@ fn resolve_dynamic(
             // subscription: ownership must not depend on the membership kind.
             source_sub_id: profile.meta().sub_id.clone(),
             withdrawn: false,
+            preserved: false,
         });
     }
-    let mut preserved_keys = HashSet::new();
     append_pending_members(
         state,
         group,
         &pending_subs,
         &excluded,
         &mut members,
-        &mut preserved_keys,
         &mut truncated,
     );
     Ok(ResolvedProxyGroupMembers {
@@ -1153,7 +1152,6 @@ fn resolve_dynamic(
         members,
         excluded,
         truncated,
-        preserved_keys,
     })
 }
 
@@ -1173,7 +1171,6 @@ fn append_pending_members(
     pending_subs: &[&str],
     excluded: &[ExcludedProxyGroupMember],
     members: &mut Vec<ProxyGroupMember>,
-    preserved_keys: &mut HashSet<String>,
     truncated: &mut bool,
 ) {
     let selected = group.selected_member_key.as_deref();
@@ -1257,11 +1254,12 @@ fn append_pending_members(
             .filter(|id| state.profiles.iter().any(|p| p.meta().id == *id));
         match (selected_preserved, live_id) {
             (true, Some(id)) => {
-                if !excluded_ids.contains(id) {
-                    preserved_keys.insert(anchor.key.clone());
-                }
+                anchor.preserved = !excluded_ids.contains(id);
             }
-            _ => anchor.profile_id = None,
+            _ => {
+                anchor.profile_id = None;
+                anchor.preserved = false;
+            }
         }
         taken_keys.insert(anchor.key.clone());
         pending.push(anchor);
@@ -1733,7 +1731,7 @@ pub fn proxy_group_target_errors(state: &AppState) -> Vec<String> {
                     .members
                     .iter()
                     .find(|m| m.key == member.key)
-                    .filter(|m| !outcome.preserved_keys.contains(&m.key))
+                    .filter(|m| !m.preserved)
                     .and_then(|m| m.profile_id.as_deref())
                     .and_then(|id| by_id.get(id).copied());
                 match runnable {
@@ -2392,6 +2390,7 @@ fn reconcile_provider_group(
             source_tag: Some(entry.source_tag.clone()),
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         });
     }
     // Members the provider stopped offering stay listed, unavailable, so a
@@ -2542,6 +2541,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         }
     }
 
@@ -2820,6 +2820,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: Some("s1".into()),
                     withdrawn: false,
+                    preserved: false,
                 },
                 ProxyGroupMember {
                     key: selected_key.clone(),
@@ -2829,6 +2830,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: Some("s1".into()),
                     withdrawn: false,
+                    preserved: false,
                 },
             ],
             selected_member_key: Some(selected_key.clone()),
@@ -2874,6 +2876,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: None,
                 withdrawn: false,
+                preserved: false,
             }],
             selected_member_key: Some("sel".into()),
             ..explicit_group(vec![])
@@ -2928,6 +2931,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("sA".into()),
                 withdrawn: false,
+                preserved: false,
             }],
             selected_member_key: Some(pending_key.clone()),
             ..explicit_group(vec![])
@@ -3045,6 +3049,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: None,
                 withdrawn: false,
+                preserved: false,
             }],
             selected_member_key: Some(stored_key.clone()),
             ..explicit_group(vec![])
@@ -3100,6 +3105,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("s1".into()),
                 withdrawn: false,
+                preserved: false,
             }],
             selected_member_key: Some(saved_key.clone()),
             ..explicit_group(vec![])
@@ -3436,8 +3442,11 @@ mod tests {
         assert!(
             resolve_proxy_group_members(&state, fixed)
                 .unwrap()
-                .preserved_keys
-                .contains(&selected_key),
+                .members
+                .iter()
+                .find(|m| m.key == selected_key)
+                .unwrap()
+                .preserved,
             "the moved profile is preserved as non-runnable"
         );
         assert!(
@@ -3544,6 +3553,7 @@ mod tests {
             source_tag: None,
             source_sub_id: Some("s1".into()),
             withdrawn: false,
+            preserved: false,
         }];
         group.selected_member_key = Some("saved".into());
         state.proxy_groups = vec![group];
@@ -3577,6 +3587,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         }];
         group.selected_member_key = Some("sub-key".into());
         state.proxy_groups = vec![group];
@@ -3636,6 +3647,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         };
         let group = ProxyGroup {
             membership: dynamic(&["g-main"], &["s1"], None),
@@ -3718,6 +3730,7 @@ mod tests {
             source_tag: None,
             source_sub_id: source_sub_id.map(str::to_string),
             withdrawn: false,
+            preserved: false,
         }
     }
 
@@ -3822,6 +3835,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: Some("s1".into()),
                     withdrawn: false,
+                    preserved: false,
                 },
                 ProxyGroupMember {
                     key: "k2".into(),
@@ -3830,6 +3844,7 @@ mod tests {
                     source_tag: None,
                     source_sub_id: Some("s2".into()),
                     withdrawn: false,
+                    preserved: false,
                 },
             ];
             group.selected_member_key = Some("k1".into());
@@ -4000,6 +4015,7 @@ mod tests {
             source_tag: None,
             source_sub_id: None,
             withdrawn: false,
+            preserved: false,
         }];
         group.selected_member_key = Some(pending_key.clone());
         let outcome = resolve_proxy_group_members(&state, &group).unwrap();
@@ -4065,6 +4081,7 @@ mod tests {
                 source_tag: None,
                 source_sub_id: Some("s1".into()),
                 withdrawn: false,
+                preserved: false,
             }];
             group.selected_member_key = Some("k1".into());
             let outcome = resolve_proxy_group_members(&state, &group).unwrap();
@@ -4413,6 +4430,7 @@ mod tests {
             source_tag: Some(key.into()),
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         };
         state.proxy_groups = vec![explicit_group(vec![
             unresolved("k-custom", &custom),

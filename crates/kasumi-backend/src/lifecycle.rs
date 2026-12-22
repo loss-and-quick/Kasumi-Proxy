@@ -1592,6 +1592,7 @@ mod tests {
             source_tag: None,
             withdrawn: false,
             source_sub_id: None,
+            preserved: false,
         };
         let mut state = default_app_state();
         state.profiles = vec![m1.clone(), m2.clone()];

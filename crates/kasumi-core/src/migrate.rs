@@ -300,19 +300,18 @@ fn migrate_v5_to_v6(v: &mut Value) {
 /// Fold one legacy single source id into its list form, dropping empties and
 /// repeats while keeping order.
 fn fold_source_ids(membership: &mut Map<String, Value>, single: &str, list: &str) {
-    let mut ids: Vec<Value> = membership
+    let plural: Vec<Value> = membership
         .remove(list)
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default();
-    match membership.remove(single) {
-        Some(Value::String(id)) => ids.insert(0, Value::String(id)),
-        Some(Value::Array(more)) => {
-            for id in more.into_iter().rev() {
-                ids.insert(0, id);
-            }
-        }
-        _ => {}
-    }
+    // The declared legacy singular source is authoritative: a hand-edited or
+    // partially migrated document may carry both, and the old build only read
+    // the singular one.
+    let mut ids = match membership.remove(single) {
+        Some(Value::String(id)) => vec![Value::String(id)],
+        Some(Value::Array(more)) => more,
+        _ => plural,
+    };
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| {
         id.as_str()
@@ -1113,6 +1112,38 @@ mod tests {
         assert_eq!(
             state.proxy_groups[0].selected_member_key.as_deref(),
             Some("k1")
+        );
+    }
+
+    #[test]
+    fn v6_to_v7_prefers_the_legacy_singular_source_over_a_plural_list() {
+        let mut doc = serde_json::to_value(crate::state::default_app_state()).unwrap();
+        doc["schemaVersion"] = json!(6);
+        doc["proxyGroups"] = json!([
+            {
+                "id": "pg-f", "name": "F", "engine": "xray", "mode": "manual",
+                "membership": {
+                    "kind": "folder", "folderId": "g-main",
+                    "folderIds": ["g-extra", "g-main"]
+                },
+                "members": [], "selectedMemberKey": null
+            },
+            {
+                "id": "pg-s", "name": "S", "engine": "xray", "mode": "manual",
+                "membership": {
+                    "kind": "subscription", "subId": "s1", "subIds": ["s2"]
+                },
+                "members": [], "selectedMemberKey": null
+            }
+        ]);
+        migrate_app_state(&mut doc);
+        assert_eq!(
+            doc["proxyGroups"][0]["membership"],
+            json!({ "kind": "folder", "folderIds": ["g-main"] })
+        );
+        assert_eq!(
+            doc["proxyGroups"][1]["membership"],
+            json!({ "kind": "subscription", "subIds": ["s1"] })
         );
     }
 

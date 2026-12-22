@@ -136,13 +136,14 @@ export function unavailableReasonText(
   }
 }
 
-/** Why a member row reads as unavailable: no resolved profile, or the
- *  provider withdrew it. `null` when it resolves. */
+/** Why a member row reads as unavailable: no resolved profile, the
+ *  provider withdrew it, or its key is preserved for a profile outside the
+ *  current membership. `null` when it resolves. */
 export function memberUnavailableReason(
   member: ProxyGroupMember,
 ): "withdrawn" | "unavailable" | null {
   if (member.withdrawn) return "withdrawn";
-  if (member.profileId == null) return "unavailable";
+  if (member.preserved || member.profileId == null) return "unavailable";
   return null;
 }
 

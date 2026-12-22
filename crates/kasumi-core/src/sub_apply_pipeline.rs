@@ -697,6 +697,7 @@ mod tests {
                 source_tag: Some("Zed".into()),
                 withdrawn: false,
                 source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: None,
             probe_url: Some("https://probe.example/check".into()),

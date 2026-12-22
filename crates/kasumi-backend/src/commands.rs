@@ -213,7 +213,7 @@ pub(crate) fn check_diagnostic_scope(
     let is_member = resolved
         .members
         .iter()
-        .any(|m| !m.withdrawn && m.profile_id.as_deref() == Some(profile_id));
+        .any(|m| !m.withdrawn && !m.preserved && m.profile_id.as_deref() == Some(profile_id));
     if !is_member {
         return Err(CommandError::diagnostic_scope_stale(
             &scope.group_id,
@@ -1183,7 +1183,7 @@ pub async fn dispatch(
                     unavailable_members += 1;
                     continue;
                 };
-                if member.withdrawn {
+                if member.withdrawn || member.preserved {
                     unavailable_members += 1;
                     continue;
                 }
@@ -2080,6 +2080,7 @@ mod tests {
                 source_tag: None,
                 withdrawn: false,
                 source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
@@ -2098,8 +2099,18 @@ mod tests {
         unavailable.identity.address = "gone.example".into();
         unavailable.identity.remarks = "Gone".into();
         group.members.push(unavailable);
+        // A preserved anchor keeps its live id but must not be admitted.
+        let mut preserved_profile = crate::testutil::vless_at(444);
+        preserved_profile.meta_mut().id = "m2".into();
+        let mut preserved = group.members[0].clone();
+        preserved.key = "k3".into();
+        preserved.profile_id = Some("m2".into());
+        preserved.identity =
+            kasumi_core::proxy_group::ProfileIdentity::from_profile(&preserved_profile);
+        preserved.preserved = true;
+        group.members.push(preserved);
         let mut state = default_app_state();
-        state.profiles = vec![member_profile];
+        state.profiles = vec![member_profile, preserved_profile];
         state.proxy_groups = vec![group];
 
         let lock = crate::state::StateWriteLock::new();
@@ -2136,7 +2147,7 @@ mod tests {
         };
         assert_eq!(reply.revision, revision);
         assert_eq!(reply.member_profile_ids, vec!["m1".to_string()]);
-        assert_eq!(reply.unavailable_members, 1);
+        assert_eq!(reply.unavailable_members, 2);
 
         // Every probe re-checks the same named snapshot: a stale revision or a
         // profile that is no longer a member is refused before any test core.
@@ -2145,6 +2156,14 @@ mod tests {
             expected_revision: revision,
         };
         validate_diagnostic_scope(&p, &current, "m1").await.unwrap();
+        let preserved = validate_diagnostic_scope(&p, &current, "m2")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            preserved.code,
+            CommandErrorCode::RevisionConflict,
+            "{preserved}"
+        );
         let stale = validate_diagnostic_scope(
             &p,
             &DiagnosticScopeInput {
@@ -2288,6 +2307,7 @@ mod tests {
                 source_tag: None,
                 withdrawn: false,
                 source_sub_id: None,
+                preserved: false,
             }],
             selected_member_key: Some("k1".into()),
             probe_url: None,
