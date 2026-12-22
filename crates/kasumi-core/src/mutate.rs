@@ -1430,12 +1430,28 @@ fn merge_backup(state: &mut AppState, incoming: &AppState) {
                 .and_then(|id| profiles.get(id))
                 .cloned();
             if let Some(remapped) = remapped {
-                let owner_ok = member.source_sub_id.as_deref().is_none_or(|owner| {
-                    state.profiles.iter().any(|p| {
-                        p.meta().id == remapped && p.meta().sub_id.as_deref() == Some(owner)
-                    })
-                });
-                member.profile_id = owner_ok.then_some(remapped);
+                let dest_owner = state
+                    .profiles
+                    .iter()
+                    .find(|p| p.meta().id == remapped)
+                    .and_then(|p| p.meta().sub_id.clone());
+                let had_owner = member.source_sub_id.is_some();
+                let owner_ok = match (member.source_sub_id.as_deref(), dest_owner.as_deref()) {
+                    // A detached profile (no subscription owner) is the exact
+                    // binding the member recorded: the move cleared the
+                    // profile's owner, not the member's.
+                    (Some(_), None) => true,
+                    (Some(owner), Some(dest)) => owner == dest,
+                    (None, _) => true,
+                };
+                if owner_ok {
+                    member.profile_id = Some(remapped);
+                    if had_owner && dest_owner.is_none() {
+                        member.source_sub_id = None;
+                    }
+                } else {
+                    member.profile_id = None;
+                }
             }
         }
         // Two incoming snapshots can merge onto the same kept profile. Keep
@@ -3882,6 +3898,85 @@ mod tests {
             group.selected_member().unwrap().profile_id.as_deref(),
             Some("a-new")
         );
+    }
+
+    #[test]
+    fn merge_backup_keeps_a_detached_selected_profile_binding() {
+        use crate::proxy_group::{
+            ProfileIdentity, ProxyGroup, ProxyGroupMember, ProxyGroupMembership, ProxyGroupMode,
+            ProxyGroupOrigin,
+        };
+        let mut s = base();
+        s.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        // The user moved the selected profile out of its subscription: the
+        // profile is detached (sub_id None) but still present here.
+        let mut detached =
+            crate::share::parse_share_link("trojan://pw-a@a.com:443#A", None).unwrap();
+        detached.meta_mut().id = "detached".into();
+        detached.meta_mut().group_id = "g-main".into();
+        detached.meta_mut().sub_id = None;
+        s.profiles.push(detached.clone());
+
+        let mut incoming = default_app_state();
+        incoming.subscriptions.push(Subscription {
+            id: "sA".into(),
+            remarks: "A".into(),
+            url: "https://sA.example/sub".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut backup_profile = detached.clone();
+        backup_profile.meta_mut().sub_id = Some("sA".into());
+        incoming.profiles.push(backup_profile);
+        incoming.proxy_groups.push(ProxyGroup {
+            id: "pg-backup-detached".into(),
+            name: "Detached".into(),
+            engine: crate::enums::CoreEngine::Xray,
+            origin: ProxyGroupOrigin::User,
+            mode: ProxyGroupMode::Manual,
+            membership: ProxyGroupMembership::Explicit,
+            members: vec![ProxyGroupMember {
+                key: "k1".into(),
+                profile_id: Some("detached".into()),
+                identity: ProfileIdentity::from_profile(&detached),
+                source_tag: None,
+                source_sub_id: Some("sA".into()),
+                withdrawn: false,
+                preserved: false,
+            }],
+            selected_member_key: Some("k1".into()),
+            probe_url: None,
+            probe_interval_secs: None,
+        });
+
+        let next = run_mutation_in_memory(
+            &s,
+            &MutationIntent::ImportBackup {
+                incoming: Box::new(incoming),
+                mode: ImportMode::Merge,
+            },
+            false,
+        )
+        .unwrap();
+        let group = next
+            .proxy_groups
+            .iter()
+            .find(|g| g.id == "pg-backup-detached")
+            .unwrap();
+        let kept = group.member_by_key("k1").expect("selected member kept");
+        assert_eq!(
+            kept.profile_id.as_deref(),
+            Some("detached"),
+            "a detached profile keeps the selected binding"
+        );
+        assert_eq!(kept.source_sub_id, None, "the stale owner is normalized");
+        assert_eq!(group.selected_member_key.as_deref(), Some("k1"));
     }
 
     #[test]
