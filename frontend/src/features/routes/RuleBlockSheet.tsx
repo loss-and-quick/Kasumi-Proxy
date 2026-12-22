@@ -54,7 +54,7 @@ export function RuleBlockSheet({
   const renameRuleBlock = useAppStore((s) => s.renameRuleBlock);
   const removeRuleBlock = useAppStore((s) => s.removeRuleBlock);
   const forkRuleBlock = useAppStore((s) => s.forkRuleBlock);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const addRoutingRule = useAppStore((s) => s.addRoutingRule);
   const updateRoutingRule = useAppStore((s) => s.updateRoutingRule);
   const removeRoutingRule = useAppStore((s) => s.removeRoutingRule);
@@ -85,15 +85,13 @@ export function RuleBlockSheet({
 
   const takeOutOfRoute = () => {
     if (!route) return;
-    if (
-      routeOrder.run(() =>
-        saveRoute({
-          ...route,
-          blocks: routeBlocks(route).filter((ref) => ref.blockId !== block.id),
-        }),
-      )
-    )
+    routeOrder.run(async () => {
+      await editRoute(route.id, (current) => ({
+        ...current,
+        blocks: routeBlocks(current).filter((ref) => ref.blockId !== block.id),
+      }));
       onClose();
+    });
   };
 
   const deleteBlock = async () => {

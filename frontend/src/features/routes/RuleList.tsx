@@ -71,9 +71,9 @@ export function RuleList({
   };
   // Scoped to the block: switching blocks never shows another block's order.
   const order = useTransientOrder(rules, (rule) => rule.id, ruleOrderKey(block.id));
-  const { locked, items: orderedRules } = order;
+  const { locked, reorderBlocked, items: orderedRules } = order;
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (locked || !over || active.id === over.id) return;
+    if (reorderBlocked || !over || active.id === over.id) return;
     // Canonical indices: a reorder is relative, and a second drop while one is
     // pending is refused instead of being compounded onto it.
     const from = rules.findIndex((r) => r.id === active.id);
@@ -109,7 +109,7 @@ export function RuleList({
               strategy={verticalListSortingStrategy}
             >
               {orderedRules.map((rule, index) => (
-                <Sortable key={rule.id} id={rule.id} disabled={locked}>
+                <Sortable key={rule.id} id={rule.id} disabled={reorderBlocked}>
                   {(bindings) => (
                     <ListRow
                       drag={{ bindings, label: t("settings.routingReorder") }}

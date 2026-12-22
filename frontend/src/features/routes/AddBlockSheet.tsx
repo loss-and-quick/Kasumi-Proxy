@@ -32,7 +32,7 @@ export function AddBlockSheet({
   const formatters = useFormatters();
   const routes = useAppStore((s) => s.routes);
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const editRoute = useAppStore((s) => s.editRoute);
   const addRuleBlock = useAppStore((s) => s.addRuleBlock);
   const [query, setQuery] = useState("");
   // Held until a route write answers, so a drop cannot overtake it.
@@ -41,15 +41,38 @@ export function AddBlockSheet({
   const route = routes.find((r) => r.id === routeId);
   if (!route) return null;
   const inRoute = new Set(routeBlocks(route).map((r) => r.blockId));
+  // The gap the sheet was opened for, as stable neighbours: after a canonical
+  // re-read the numeric index may point somewhere else.
+  const placement = () => {
+    const onScreen = routeBlocks(route);
+    return {
+      routeId,
+      beforeId: onScreen[index - 1]?.blockId ?? null,
+      afterId: onScreen[index]?.blockId ?? null,
+    };
+  };
   const q = query.trim().toLowerCase();
   const available = ruleBlocks
     .filter((b) => !inRoute.has(b.id))
     .filter((b) => !q || b.name.toLowerCase().includes(q));
 
   const insertExisting = (blockId: string) => {
-    const blocks = [...routeBlocks(route)];
-    blocks.splice(index, 0, { blockId, enabled: true });
-    if (runWrite(() => saveRoute({ ...route, blocks }))) onClose();
+    // Anchor the insertion to the neighbour on screen instead of the index:
+    // after a canonical re-read the list may have moved.
+    const onScreen = routeBlocks(route);
+    const beforeId = onScreen[index - 1]?.blockId;
+    const afterId = onScreen[index]?.blockId;
+    runWrite(async () => {
+      await editRoute(routeId, (current) => {
+        const blocks = [...routeBlocks(current)];
+        const after = afterId ? blocks.findIndex((r) => r.blockId === afterId) : -1;
+        const before = beforeId ? blocks.findIndex((r) => r.blockId === beforeId) : -1;
+        const at = after >= 0 ? after : before >= 0 ? before + 1 : blocks.length;
+        blocks.splice(at, 0, { blockId, enabled: true });
+        return { ...current, blocks };
+      });
+      onClose();
+    });
   };
 
   return (
@@ -61,7 +84,7 @@ export function AddBlockSheet({
         sub={t("routes.block.newEmptySub")}
         onClick={() =>
           runWrite(async () => {
-            onCreated(await addRuleBlock(t("routes.block.newName"), [], { routeId, index }));
+            onCreated(await addRuleBlock(t("routes.block.newName"), [], placement()));
           })
         }
       />
@@ -120,7 +143,7 @@ export function AddBlockSheet({
             else if (same) insertExisting(same.id);
             else
               runWrite(async () => {
-                await addRuleBlock(name, rules, { routeId, index });
+                await addRuleBlock(name, rules, placement());
                 onClose();
               });
           }}

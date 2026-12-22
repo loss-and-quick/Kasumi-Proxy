@@ -1377,6 +1377,10 @@ const es = {
   "store.service.selectActiveFirst": "Selecciona primero un perfil activo",
   "store.service.error": "Error del servicio: {error}",
   "store.write.failed": "No se pudo guardar: {error}",
+  "store.write.unconfirmed":
+    "No se pudieron confirmar los ajustes guardados; el cambio no se aplicó.",
+  "store.write.placementUnconfirmed":
+    "Se guardó, pero no se pudo confirmar la posición; revisa la lista.",
   "store.routingEditNoRestart":
     "La ruta del perfil en ejecución no cambia: no hace falta reiniciar",
   "store.service.restarted": "Reiniciado",

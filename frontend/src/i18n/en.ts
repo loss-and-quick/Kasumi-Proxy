@@ -1378,6 +1378,9 @@ const en = {
   "store.service.selectActiveFirst": "Select an active profile first",
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
+  "store.write.unconfirmed": "Couldn't confirm the saved settings; the edit was not applied.",
+  "store.write.placementUnconfirmed":
+    "Saved, but the position could not be confirmed; check the list.",
   "store.routingEditNoRestart": "The running profile's route is untouched — no restart needed",
   "store.service.restarted": "Restarted",
   "store.service.stoppedProfileRemoved": "Service stopped because the active profile was removed",

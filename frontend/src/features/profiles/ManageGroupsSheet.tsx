@@ -49,7 +49,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   // The rows keep the dropped order while the backend answers; the projection
   // holds ids, so a rename or a group added elsewhere still shows through.
   const order = useTransientOrder(groups, (g) => g.id, "folders");
-  const { locked, items: orderedGroups } = order;
+  const { locked, reorderBlocked, items: orderedGroups } = order;
   // g-main stays pinned at the top and out of the sortable set.
   const mainGroup = orderedGroups.find((g) => g.id === "g-main");
   const sortableGroups = orderedGroups.filter((g) => g.id !== "g-main");
@@ -67,7 +67,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   }
 
   function onDragEnd({ active, over }: DragEndEvent) {
-    if (locked || !over || active.id === over.id) return;
+    if (reorderBlocked || !over || active.id === over.id) return;
     // Canonical indices: a reorder is relative, and a second drop while one is
     // pending is refused instead of being compounded onto it.
     const from = groups.findIndex((g) => g.id === active.id);
@@ -198,7 +198,7 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
         <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
           {mainGroup && <div key={mainGroup.id}>{renderRow(mainGroup)}</div>}
           {sortableGroups.map((group) => (
-            <Sortable key={group.id} id={group.id} disabled={locked}>
+            <Sortable key={group.id} id={group.id} disabled={reorderBlocked}>
               {(bindings) => renderRow(group, bindings)}
             </Sortable>
           ))}
