@@ -11,6 +11,7 @@ import {
   DEFAULT_ROUTE_ID,
   newRoute,
   type RuleBlock,
+  routeCopyInit,
 } from "../routes";
 
 const rule = (id: string, fields: Partial<RoutingRule> = {}): RoutingRule => ({
@@ -218,5 +219,25 @@ describe("routes", () => {
     );
     expect(asProfile.nodes.some((n) => n.id === "out:profile:group:foo")).toBe(true);
     expect(asProfile.nodes.some((n) => n.id === "out:proxyGroup:foo")).toBe(false);
+  });
+});
+
+describe("routeCopyInit", () => {
+  it("carries the blocks and the typed final target with its legacy pair", () => {
+    const source = route("a", ["b1"], {
+      finalOutbound: "group:g1",
+      finalTarget: { kind: "proxyGroup", id: "g1" },
+    });
+    expect(routeCopyInit(source)).toEqual({
+      blocks: [{ blockId: "b1", enabled: true }],
+      finalOutbound: "group:g1",
+      finalTarget: { kind: "proxyGroup", id: "g1" },
+    });
+  });
+
+  it("leaves a legacy-only source without a typed target", () => {
+    const source = route("b", [], { finalOutbound: "direct" });
+    expect(routeCopyInit(source).finalTarget).toBeUndefined();
+    expect(routeCopyInit(source).finalOutbound).toBe("direct");
   });
 });

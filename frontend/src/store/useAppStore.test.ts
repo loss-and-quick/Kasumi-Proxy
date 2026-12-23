@@ -1590,6 +1590,16 @@ describe("useAppStore", () => {
     expect(ruleBlocks.find((b) => b.id === copy)?.rules.map((r) => r.remarks)).toEqual(["Ads"]);
   });
 
+  it("a route created with a typed final target keeps it", async () => {
+    useAppStore.setState({ ...makeState() });
+    const work = await useAppStore.getState().addRoute("Work", {
+      finalOutbound: "direct",
+      finalTarget: { kind: "direct" },
+    });
+    const created = useAppStore.getState().routes.find((r) => r.id === work);
+    expect(created?.finalTarget).toEqual({ kind: "direct" });
+  });
+
   it("picking a route for a profile takes it off the route it was on", async () => {
     const p = makeVless({ meta: { id: "p1" } });
     useAppStore.setState({ ...makeState({ profiles: [p] }) });

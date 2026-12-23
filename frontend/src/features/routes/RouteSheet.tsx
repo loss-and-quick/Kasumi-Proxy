@@ -27,8 +27,8 @@ import { profileEndpointLabel, profileSearchText } from "../../lib/profile-utils
 import {
   isDefaultRoute,
   routeBlocks,
+  routeCopyInit,
   routeEnabled,
-  routeFinal,
   routeGroups,
   routeProfiles,
 } from "../../lib/routes";
@@ -120,9 +120,7 @@ export function RouteSheet({
       } else {
         const id = await addRoute(trimmed, {
           ...scope,
-          ...(start === "copy"
-            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-            : {}),
+          ...(start === "copy" ? routeCopyInit(copyFrom) : {}),
         });
         onCreated(id);
       }

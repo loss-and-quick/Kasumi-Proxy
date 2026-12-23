@@ -34,6 +34,16 @@ export const routeEnabled = (route: Route) => route.enabled ?? true;
 export const refEnabled = (ref: RouteBlockRef) => ref.enabled ?? true;
 export const routeFinal = (route: Route) => route.finalOutbound || PROXY_OUTBOUND;
 
+/** Start-from copy init: the source route's blocks plus its final
+ *  destination as the consistent typed+legacy pair. */
+export function routeCopyInit(route: Route): Partial<Route_Serialize> {
+  return {
+    blocks: routeBlocks(route),
+    finalOutbound: routeFinal(route),
+    finalTarget: route.finalTarget,
+  };
+}
+
 export function newRoute(id: string, name: string): Route_Serialize {
   return {
     id,
