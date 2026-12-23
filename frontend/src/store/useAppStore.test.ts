@@ -309,6 +309,17 @@ function createBridgeMock(): BridgeMock {
       skippedProfiles: 0,
       revision: ++mockRevision,
     })),
+    importBackupAtRevision: vi.fn(
+      async (
+        _expectedRevision: number,
+        backup: AppState_Serialize,
+        _mode: "merge" | "replace",
+      ) => ({
+        state: backup,
+        skippedProfiles: 0,
+        revision: ++mockRevision,
+      }),
+    ),
   };
 }
 
@@ -374,6 +385,11 @@ beforeEach(async () => {
       revision: applied.revision,
     };
   });
+  // The conditional restore routes through the same emulation; tests that
+  // reject it use mockRejectedValueOnce on this method directly.
+  bridge.importBackupAtRevision.mockImplementation(async (_rev, incoming, mode) =>
+    bridge.importBackup(incoming, mode),
+  );
 });
 
 describe("useAppStore", () => {
@@ -1270,6 +1286,7 @@ describe("useAppStore", () => {
       await useAppStore.getState().hydrate();
       expect(bridge.mutate).not.toHaveBeenCalled();
       expect(bridge.importBackup).not.toHaveBeenCalled();
+      expect(bridge.importBackupAtRevision).not.toHaveBeenCalled();
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["a", "b", "c"]);
     });
 
@@ -1315,7 +1332,7 @@ describe("useAppStore", () => {
       expect(cloneIds[1]).not.toBe(cloneIds[0]);
     });
 
-    it("an ambiguous backup Replace re-reads canonical state and does not restart the service", async () => {
+    it("an ambiguous backup Replace re-reads canonical state and never stops the service from the client", async () => {
       const p1 = makeVless({ meta: { id: "p1" } });
       useAppStore.setState({
         ...makeState({ profiles: [p1], activeId: "p1" }),
@@ -1328,10 +1345,12 @@ describe("useAppStore", () => {
         useAppStore.getState().importBackup(JSON.stringify(makeState()), "replace"),
       ).rejects.toThrow("response lost");
 
-      expect(bridge.importBackup).toHaveBeenCalledTimes(1);
-      expect(bridge.stop).toHaveBeenCalledTimes(1);
+      expect(bridge.importBackupAtRevision).toHaveBeenCalledTimes(1);
+      // The conditional replace stops the service only after its commit
+      // lands (backend side); an ambiguous outcome stops nothing here.
+      expect(bridge.stop).not.toHaveBeenCalled();
       expect(bridge.start).not.toHaveBeenCalled();
-      expect(useAppStore.getState().service.state).toBe("stopped");
+      expect(useAppStore.getState().service.state).toBe("connected");
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["imported"]);
     });
 
@@ -1347,6 +1366,34 @@ describe("useAppStore", () => {
       expect(bridge.importBackup).toHaveBeenCalledTimes(1);
       expect(bridge.start).not.toHaveBeenCalled();
       expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["merged"]);
+    });
+
+    it("a stale conditional backup import conflicts without stopping the service or falling back", async () => {
+      const { CommandFailure } = await import("./errors");
+      useAppStore.setState({
+        ...makeState({ profiles: [makeVless({ meta: { id: "p1" } })], activeId: "p1" }),
+        stateRevision: 7,
+        service: { ...DEFAULT_STATUS, state: "connected", activeId: "p1" },
+        toasts: [],
+      });
+      bridge.readState.mockResolvedValue(snap(makeState({ groups: [group("current")] }), 9));
+      bridge.importBackupAtRevision.mockRejectedValueOnce(
+        new CommandFailure("revisionConflict", "state changed concurrently"),
+      );
+
+      await expect(
+        useAppStore.getState().importBackup(JSON.stringify(makeState()), "replace"),
+      ).rejects.toThrow("state changed concurrently");
+
+      expect(bridge.importBackupAtRevision).toHaveBeenCalledTimes(1);
+      expect(bridge.importBackupAtRevision.mock.calls[0][0]).toBe(7);
+      expect(bridge.importBackup).not.toHaveBeenCalled();
+      expect(bridge.stop).not.toHaveBeenCalled();
+      expect(bridge.start).not.toHaveBeenCalled();
+      expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
+        expect.stringContaining("State changed before"),
+      ]);
+      expect(useAppStore.getState().groups.map((g) => g.id)).toEqual(["current"]);
     });
 
     it("a delayed re-read from a failed write does not overwrite a newer successful write", async () => {
@@ -1845,6 +1892,7 @@ describe("useAppStore", () => {
     expect(bridge.stop).not.toHaveBeenCalled();
     expect(bridge.mutate).not.toHaveBeenCalled();
     expect(bridge.importBackup).not.toHaveBeenCalled();
+    expect(bridge.importBackupAtRevision).not.toHaveBeenCalled();
     expect(useAppStore.getState().toasts.map((x) => x.msg)).toEqual([
       "This backup is from a newer app version. Update the app to restore it",
     ]);

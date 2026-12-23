@@ -1605,7 +1605,6 @@ const ar = {
   "store.service.stoppedSubRemoved": "تم إيقاف الخدمة لأن اشتراك الملف التعريفي النشط تمت إزالته",
   "store.service.stoppedProviderConfigs":
     "تم إيقاف الخدمة لأن الملف التعريفي النشط كان أحد إعدادات Xray المحذوفة من المزوّد",
-  "store.service.stoppedBeforeBackupRestore": "تم إيقاف الخدمة قبل استعادة النسخة الاحتياطية",
   "store.profile.copySuffix": "copy",
   "store.profile.imported": plural("count", {
     zero: "لم يتم استيراد أي ملف تعريف",

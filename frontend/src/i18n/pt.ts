@@ -1390,7 +1390,6 @@ const pt = {
     "O serviço foi parado porque a assinatura do perfil ativo foi removida",
   "store.service.stoppedProviderConfigs":
     "O serviço foi parado porque o perfil ativo era uma das configurações do Xray do provedor que foram removidas",
-  "store.service.stoppedBeforeBackupRestore": "O serviço foi parado antes da restauração do backup",
   "store.profile.copySuffix": "cópia",
   "store.profile.imported": plural("count", {
     one: "# perfil importado",

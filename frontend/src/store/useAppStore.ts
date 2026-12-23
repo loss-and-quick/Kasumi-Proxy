@@ -2682,24 +2682,25 @@ export const useAppStore = create<Store>((set, get) => {
       const raw = parsedJson as Record<string, unknown>;
       const hasRoutes = "routes" in raw;
       const keepRoutes = !hasRoutes && !("routingRules" in raw);
+      // Capture the kept slices and the revision they were read at together:
+      // the conditional import dispatches against exactly this snapshot, and
+      // a replace stops the service only after its commit lands.
+      const base = get();
       const incoming: AppState_Serialize = {
         ...parsedState,
         // Possibly an older shape; the backend migrates them before typing them.
         profiles: (profiles ?? []) as Profile[],
-        ruleBlocks: keepRoutes ? get().ruleBlocks : (parsedState.ruleBlocks ?? []),
-        routes: keepRoutes ? get().routes : (parsedState.routes ?? []),
+        ruleBlocks: keepRoutes ? base.ruleBlocks : (parsedState.ruleBlocks ?? []),
+        routes: keepRoutes ? base.routes : (parsedState.routes ?? []),
         routingRules: hasRoutes ? undefined : parsedState.routingRules,
-        assetFiles: "assetFiles" in raw ? parsedState.assetFiles : get().assetFiles,
+        assetFiles: "assetFiles" in raw ? parsedState.assetFiles : base.assetFiles,
       };
-      if (mode === "replace" && isServiceUp(get().service.state)) {
-        await stopServiceIfRunning(translateCurrent("store.service.stoppedBeforeBackupRestore"));
-      }
       let restored: BackupRestored;
       try {
-        restored = await bridge.importBackup(incoming, mode);
+        restored = await bridge.importBackupAtRevision(base.stateRevision, incoming, mode);
       } catch (e: unknown) {
-        get().notify(translateCurrent("store.write.failed", { error: errorMessage(e) }));
-        await rehydrateAfterFailedWrite();
+        get().notify(writeFailureNotice(e, true));
+        await rehydrateAfterFailedWrite(CONDITIONAL_RECOVERY_DEADLINE_MS);
         throw new ReportedError(e);
       }
       applyState({ revision: restored.revision, state: restored.state });
