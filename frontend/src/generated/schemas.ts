@@ -1687,6 +1687,9 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	id: z.string(),
 	message: z.string(),
 }), z.object({
+	kind: z.literal("updateRoute"),
+	route: Route_SerializeSchema,
+}), z.object({
 	kind: z.literal("upsertAssetFile"),
 	asset: AssetFileSchema,
 }), z.object({
@@ -2110,6 +2113,9 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("setSubError"),
 	id: z.string(),
 	message: z.string(),
+}), z.object({
+	kind: z.literal("updateRoute"),
+	route: Route_DeserializeSchema,
 }), z.object({
 	kind: z.literal("upsertAssetFile"),
 	asset: AssetFileSchema,

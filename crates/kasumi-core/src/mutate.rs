@@ -324,6 +324,11 @@ pub enum MutationIntent {
     UpsertRoute {
         route: Box<Route>,
     },
+    /// Replace an existing route; a missing id is rejected instead of
+    /// inserted, so editing a deleted route cannot resurrect it.
+    UpdateRoute {
+        route: Box<Route>,
+    },
     /// Remove a route; its profiles fall back to their group's route or the
     /// default. The default route stays.
     RemoveRoute {
@@ -738,7 +743,12 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
         MutationIntent::UpsertRoutingRule { block_id, rule } => {
             validate_saved_rule_target(state, block_id, rule)
         }
-        MutationIntent::UpsertRoute { route } => {
+        MutationIntent::UpsertRoute { route } | MutationIntent::UpdateRoute { route } => {
+            if matches!(intent, MutationIntent::UpdateRoute { .. })
+                && !state.routes.iter().any(|r| r.id == route.id)
+            {
+                return Err(format!("route not found: {}", route.id));
+            }
             let effective =
                 effective_saved_target(state, &route.final_target, &route.final_outbound);
             if effective.is_group() {
@@ -1545,7 +1555,7 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 r.blocks.retain(|b| b.block_id != *id);
             }
         }
-        MutationIntent::UpsertRoute { route } => {
+        MutationIntent::UpsertRoute { route } | MutationIntent::UpdateRoute { route } => {
             upsert_route(state, (**route).clone());
         }
         MutationIntent::RemoveRoute { id } => {
@@ -3610,6 +3620,44 @@ mod tests {
         apply_mutation(&mut s, &MutationIntent::RemoveRuleBlock { id: "b1".into() });
         assert!(s.rule_blocks.is_empty());
         assert!(s.routes.iter().all(|r| r.blocks.is_empty()));
+    }
+
+    #[test]
+    fn update_route_rejects_a_missing_route_instead_of_inserting_it() {
+        let s = with_block(&[]);
+        let ghost = Route {
+            id: "gone".into(),
+            name: "Ghost".into(),
+            ..crate::route::default_route()
+        };
+        let intent = MutationIntent::UpdateRoute {
+            route: Box::new(ghost.clone()),
+        };
+        assert!(run_mutation_in_memory(&s, &intent, false).is_err());
+        assert!(s.routes.iter().all(|r| r.id != "gone"));
+        // Upsert still creates, and update then replaces it in place.
+        let created = run_mutation_in_memory(
+            &s,
+            &MutationIntent::UpsertRoute {
+                route: Box::new(ghost.clone()),
+            },
+            false,
+        )
+        .unwrap();
+        let mut renamed = ghost;
+        renamed.name = "Renamed".into();
+        let updated = run_mutation_in_memory(
+            &created,
+            &MutationIntent::UpdateRoute {
+                route: Box::new(renamed),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            updated.routes.iter().find(|r| r.id == "gone").unwrap().name,
+            "Renamed"
+        );
     }
 
     #[test]

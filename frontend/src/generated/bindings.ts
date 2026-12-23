@@ -1546,6 +1546,11 @@ createGroup?: NewGroup | null }) & { accept?: never; activate?: never; activeId?
  */
 ({ kind: "upsertRoute"; route: Route_Deserialize }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**
+ *  Replace an existing route; a missing id is rejected instead of
+ *  inserted, so editing a deleted route cannot resurrect it.
+ */
+({ kind: "updateRoute"; route: Route_Deserialize }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
+/**
  *  Remove a route; its profiles fall back to their group's route or the
  *  default. The default route stays.
  */
@@ -1733,6 +1738,11 @@ createGroup?: NewGroup | null }) & { accept?: never; activate?: never; activeId?
  *  every other route.
  */
 ({ kind: "upsertRoute"; route: Route_Serialize }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
+/**
+ *  Replace an existing route; a missing id is rejected instead of
+ *  inserted, so editing a deleted route cannot resurrect it.
+ */
+({ kind: "updateRoute"; route: Route_Serialize }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**
  *  Remove a route; its profiles fall back to their group's route or the
  *  default. The default route stays.
