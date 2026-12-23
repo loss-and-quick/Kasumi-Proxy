@@ -1590,7 +1590,7 @@ describe("useAppStore", () => {
     expect(ruleBlocks.find((b) => b.id === copy)?.rules.map((r) => r.remarks)).toEqual(["Ads"]);
   });
 
-  it("a route created with a typed final target keeps it (copy-route carries finalTarget)", async () => {
+  it("a route created with a typed final target keeps it", async () => {
     useAppStore.setState({ ...makeState() });
     const work = await useAppStore.getState().addRoute("Work", {
       finalOutbound: "direct",
