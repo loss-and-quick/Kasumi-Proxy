@@ -749,6 +749,34 @@ async fn mutate_at_revision_commits_on_the_expected_generation() {
 }
 
 #[tokio::test]
+async fn mutate_at_revision_reports_validation_failures_as_rejected() {
+    use kasumi_core::mutate::{MutationIntent, RulePlacement};
+    let (platform, _d) = RecordingPlatform::new();
+    let revision = seed_rules(&platform, &["r1", "r2"]).await;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    // The anchor is gone: a definitive validation rejection, not an
+    // ambiguous outcome, and nothing is written.
+    let error = svc
+        .dispatch(Command::MutateAtRevision {
+            expected_revision: revision,
+            intent: Box::new(MutationIntent::MoveRoutingRule {
+                block_id: "b1".into(),
+                id: "r2".into(),
+                placement: RulePlacement::Before { id: "gone".into() },
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Rejected);
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(rule_ids(&snapshot.state), vec!["r1", "r2"]);
+}
+
+#[tokio::test]
 async fn create_routing_rule_lands_before_a_catch_all_through_the_conditional_write() {
     use kasumi_core::mutate::MutationIntent;
     let (platform, _d) = RecordingPlatform::new();

@@ -672,7 +672,13 @@ export type CommandErrorCode = "stateUnreadable" | "stateSchemaTooNew" | "revisi
  *  Superseded: the caller shows the fetch failure but must not record it
  *  against the subscription by id.
  */
-"errorSaveFailed" | "outcomeUnknown";
+"errorSaveFailed" | "outcomeUnknown" |
+/**
+ *  The write was definitively rejected before anything committed
+ *  (validation or a pre-commit failure on a conditional write):
+ *  nothing was applied, and the message says why.
+ */
+"rejected";
 
 /**  One client request. The tag `cmd` selects the variant; fields are its inputs. */
 export type Command_Deserialize = ({ cmd: "readState" }) & { allowInsecure?: never; alpn?: never; backup?: never; blocks?: never; count?: never; disableSni?: never; draft?: never; expectedRevision?: never; filename?: never; groupId?: never; host?: never; input?: never; insecure?: never; intent?: never; kind?: never; lines?: never; maxKb?: never; mode?: never; pattern?: never; port?: never; profile?: never; profileId?: never; profileIds?: never; profiles?: never; protocol?: never; route?: never; rules?: never; scope?: never; settings?: never; sni?: never; span?: never; start?: never; state?: never; subId?: never; takenNames?: never; target?: never; text?: never; url?: never; userAgent?: never } |

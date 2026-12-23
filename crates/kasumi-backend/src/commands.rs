@@ -96,6 +96,10 @@ pub enum CommandErrorCode {
     /// against the subscription by id.
     ErrorSaveFailed,
     OutcomeUnknown,
+    /// The write was definitively rejected before anything committed
+    /// (validation or a pre-commit failure on a conditional write):
+    /// nothing was applied, and the message says why.
+    Rejected,
 }
 
 impl fmt::Display for CommandErrorCode {
@@ -107,6 +111,7 @@ impl fmt::Display for CommandErrorCode {
             CommandErrorCode::Superseded => "superseded",
             CommandErrorCode::ErrorSaveFailed => "error-save-failed",
             CommandErrorCode::OutcomeUnknown => "outcome-unknown",
+            CommandErrorCode::Rejected => "rejected",
         };
         write!(f, "{name}")
     }
@@ -146,6 +151,15 @@ impl CommandError {
             message: format!(
                 "state changed concurrently (expected revision {expected}, found {actual})"
             ),
+        }
+    }
+
+    /// A definitive pre-commit rejection: validation failed or the commit
+    /// never started, so nothing was applied and the message is the reason.
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self {
+            code: CommandErrorCode::Rejected,
+            message: message.into(),
         }
     }
 
@@ -1386,9 +1400,12 @@ pub(crate) async fn run_mutation_at_revision(
             actual_revision,
         ));
     }
+    // Validation and pre-commit failures on this path are definitive
+    // rejections (nothing committed), not ambiguous outcomes: report them
+    // as such instead of the generic mapping the legacy retry path uses.
     let mut next =
         kasumi_core::mutate::run_mutation_in_memory(&prev, intent, platform.supports_proxy_modes())
-            .map_err(err)?;
+            .map_err(CommandError::rejected)?;
     match persist_with_chain(platform, &prev, &mut next, write, expected_revision).await {
         Ok(outcome) => Ok(crate::state::CommittedState::from_outcome(
             &outcome, next, origin,
@@ -1398,7 +1415,9 @@ pub(crate) async fn run_mutation_at_revision(
         Err(crate::state::StateCommitError::StaleRevision { actual, .. }) => {
             Err(CommandError::revision_conflict(expected_revision, actual))
         }
-        Err(crate::state::StateCommitError::PreCommit(e)) => Err(err(e.to_string())),
+        Err(crate::state::StateCommitError::PreCommit(e)) => {
+            Err(CommandError::rejected(e.to_string()))
+        }
     }
 }
 
