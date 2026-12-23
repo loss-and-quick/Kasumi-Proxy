@@ -650,11 +650,13 @@ interface Store extends AppState {
    * catch-all rule unless it matches everything itself. One write, no probe.
    */
   addRoutingRule: (blockId: string, rule: RoutingRule, expectedRevision?: number) => Promise<void>;
-  /** Change a rule in place; a rule that is gone is rejected, never re-added. */
+  /** Replace a rule with the complete edited rule; a rule that is gone is
+   *  rejected by the backend, never re-added. Cleared conditions stay
+   *  cleared because nothing is merged back from the stored rule. */
   updateRoutingRule: (
     blockId: string,
     id: string,
-    patch: Partial<RoutingRule>,
+    rule: RoutingRule,
     expectedRevision?: number,
   ) => Promise<void>;
   removeRoutingRule: (blockId: string, id: string, expectedRevision?: number) => Promise<void>;
@@ -700,6 +702,8 @@ interface Store extends AppState {
     routeId: string,
     expectedRevision?: number,
     source?: RuleBlock,
+    /** Caller-generated copy id, so an ambiguous outcome can be reconciled by exact id. */
+    newBlockId?: string,
   ) => Promise<string>;
   /** Put a block at `placement` in a route (insert or move), keeping its enabled flag. */
   placeRouteBlock: (
@@ -2379,24 +2383,8 @@ export const useAppStore = create<Store>((set, get) => {
       }
       announceRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
-    updateRoutingRule(blockId, id, rulePatch, expectedRevision) {
-      const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
-      if (
-        !rule &&
-        !(
-          rulePatch.id &&
-          rulePatch.remarks !== undefined &&
-          rulePatch.enabled !== undefined &&
-          rulePatch.outboundTag !== undefined
-        )
-      ) {
-        return Promise.reject(new Error("routing rule not found"));
-      }
-      const replacement = { ...rule, ...rulePatch } as RoutingRule;
-      return mutate(
-        { kind: "editRoutingRule", blockId, id, rule: replacement },
-        { expectedRevision },
-      );
+    updateRoutingRule(blockId, id, rule, expectedRevision) {
+      return mutate({ kind: "editRoutingRule", blockId, id, rule }, { expectedRevision });
     },
     removeRoutingRule(blockId, id, expectedRevision) {
       return mutate({ kind: "removeRoutingRule", blockId, id }, { expectedRevision });
@@ -2438,13 +2426,13 @@ export const useAppStore = create<Store>((set, get) => {
     removeRuleBlock(id, expectedRevision) {
       return mutate({ kind: "removeRuleBlock", id }, { expectedRevision });
     },
-    async forkRuleBlock(blockId, routeId, expectedRevision, source) {
+    async forkRuleBlock(blockId, routeId, expectedRevision, source, newBlockId) {
       const block = source ?? blockOf(blockId);
       if (!block) throw new Error("rule block not found");
       // The copy's ids and translated name are made once, here: the Rust intent
       // stays pure and just validates and applies them.
       const newBlock = {
-        id: uid(),
+        id: newBlockId ?? uid(),
         name: translateCurrent("routes.block.copyName", { name: block.name }),
         rules: block.rules.map((rule) => ({ ...rule, id: uid() })),
       };

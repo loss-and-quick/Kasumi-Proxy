@@ -3497,7 +3497,13 @@ describe("useAppStore", () => {
           id: "b1",
           name: "B",
           rules: [
-            { id: "r1", remarks: "one", enabled: true, outboundTag: "proxy" },
+            {
+              id: "r1",
+              remarks: "one",
+              enabled: true,
+              outboundTag: "proxy",
+              domain: ["example.com"],
+            },
             { id: "all", remarks: "All", enabled: true, outboundTag: "proxy", port: "0-65535" },
           ],
         },
@@ -3505,11 +3511,19 @@ describe("useAppStore", () => {
       toasts: [],
     });
     bridge.mutate.mockClear();
-    await useAppStore.getState().updateRoutingRule("b1", "r1", { remarks: "edited" });
+    // The complete replacement omits the domain condition: it stays cleared
+    // instead of being merged back from the stored rule.
+    await useAppStore.getState().updateRoutingRule("b1", "r1", {
+      id: "r1",
+      remarks: "edited",
+      enabled: true,
+      outboundTag: "proxy",
+    });
     expect(bridge.mutate.mock.calls.map(([intent]) => intent.kind)).toEqual(["editRoutingRule"]);
     const rules = useAppStore.getState().ruleBlocks[0].rules;
     expect(rules.map((r) => r.id)).toEqual(["r1", "all"]);
     expect(rules[0].remarks).toBe("edited");
+    expect(rules[0].domain).toBeUndefined();
   });
 
   it("placeRouteBlock sends one conditional write at the rendered revision", async () => {
