@@ -179,7 +179,12 @@ export function RuleList({
                           disabled={locked}
                           onChange={(value) =>
                             order.run(() =>
-                              updateRoutingRule(block.id, rule.id, { enabled: value }),
+                              updateRoutingRule(
+                                block.id,
+                                rule.id,
+                                { ...rule, enabled: value },
+                                stateRevision,
+                              ),
                             )
                           }
                           label={rule.remarks}
@@ -214,7 +219,9 @@ export function RuleList({
             icon={quick.icon}
             disabled={locked}
             onClick={() =>
-              order.run(() => addRoutingRule(block.id, makeQuickRule(quick, t(quick.labelKey))))
+              order.run(() =>
+                addRoutingRule(block.id, makeQuickRule(quick, t(quick.labelKey)), stateRevision),
+              )
             }
           >
             {t(quick.labelKey)}

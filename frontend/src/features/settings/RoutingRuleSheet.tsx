@@ -87,12 +87,23 @@ export function ruleTargetForDraft(draft: { target: RouteTarget }): RouteTarget 
 
 export function RoutingRuleSheet({
   open,
+  locked = false,
+  conflict,
   rule,
   onClose,
   onSave,
   onDelete,
 }: {
   open: boolean;
+  /** A save/delete for this sheet is in flight: the draft is frozen until it settles. */
+  locked?: boolean;
+  /** A definite revision conflict: the operator reconciles explicitly
+   *  (reload the canonical rule, or overwrite it with this draft). */
+  conflict?: {
+    canonical: RoutingRule | null;
+    onReload: (() => void) | null;
+    onOverwrite: (() => void) | null;
+  } | null;
   rule: RoutingRule | null;
   onClose: () => void;
   onSave: (rule: RoutingRule) => void;
@@ -159,6 +170,7 @@ export function RoutingRuleSheet({
     !!draft.network;
 
   const save = () => {
+    if (locked) return;
     const domain = normalizeList(draft.domainText);
     const ip = normalizeList(draft.ipText);
     const protocol = normalizeList(draft.protocolText);
@@ -183,7 +195,6 @@ export function RoutingRuleSheet({
       ...(sourceIp ? { sourceIp } : {}),
     };
     onSave(next);
-    onClose();
   };
 
   return (
@@ -192,11 +203,30 @@ export function RoutingRuleSheet({
       title={rule ? t("routingSheet.editTitle") : t("routingSheet.newTitle")}
       onClose={onClose}
       headRight={
-        <Btn variant="filled" sm icon="check" onClick={save} disabled={!hasCondition}>
+        <Btn variant="filled" sm icon="check" onClick={save} disabled={locked || !hasCondition}>
           {t("routingSheet.save")}
         </Btn>
       }
     >
+      {conflict && (
+        <div className="hint warn" style={{ marginBottom: 10 }}>
+          {t("routingSheet.conflictTitle")} {t("routingSheet.conflictBody")}
+          {(conflict.onReload || conflict.onOverwrite) && (
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              {conflict.onReload && (
+                <Btn variant="tonal" sm disabled={locked} onClick={conflict.onReload}>
+                  {t("routingSheet.conflictReload")}
+                </Btn>
+              )}
+              {conflict.onOverwrite && (
+                <Btn variant="outline" sm disabled={locked} onClick={conflict.onOverwrite}>
+                  {t("routingSheet.conflictOverwrite")}
+                </Btn>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {!hasCondition && (
         <div className="hint" style={{ marginBottom: 10 }}>
           {t("routingSheet.needCondition")}
@@ -204,6 +234,7 @@ export function RoutingRuleSheet({
       )}
       <Field
         label={t("routingSheet.name")}
+        readOnly={locked}
         value={draft.remarks}
         onChange={(value) => setDraft((current) => ({ ...current, remarks: value }))}
         mono={false}
@@ -211,6 +242,7 @@ export function RoutingRuleSheet({
       <div className="field-label">{t("routingSheet.outbound")}</div>
       <Segmented
         ariaLabel={t("routingSheet.outbound")}
+        disabled={locked}
         value={outboundKind}
         onChange={(kind) => {
           // The segment stays where it was until a profile/group is picked.
@@ -253,7 +285,9 @@ export function RoutingRuleSheet({
             value={draft.outboundTag}
             deletedLabel={t("routes.out.deleted")}
             expanded={picking}
-            onClick={() => setPicking(true)}
+            onClick={() => {
+              if (!locked) setPicking(true);
+            }}
           />
           {!labels.has(draft.outboundTag) ? (
             <div className="hint warn" style={{ marginTop: 6 }}>
@@ -277,6 +311,7 @@ export function RoutingRuleSheet({
             className="select-trigger"
             aria-haspopup="dialog"
             aria-expanded={pickingGroup}
+            disabled={locked}
             onClick={() => setPickingGroup(true)}
           >
             <span className="select-value picker-trigger-value">
@@ -316,11 +351,14 @@ export function RoutingRuleSheet({
         icon="toggle_on"
         title={t("routingSheet.enabled")}
         on={draft.enabled}
-        onChange={(value) => setDraft((current) => ({ ...current, enabled: value }))}
+        onChange={(value) => {
+          if (!locked) setDraft((current) => ({ ...current, enabled: value }));
+        }}
       />
       <div style={{ height: 12 }} />
       <Field
         area
+        readOnly={locked}
         label={t("routingSheet.domains")}
         value={draft.domainText}
         onChange={(value) => setDraft((current) => ({ ...current, domainText: value }))}
@@ -329,6 +367,7 @@ export function RoutingRuleSheet({
       />
       <Field
         area
+        readOnly={locked}
         label={t("routingSheet.ips")}
         value={draft.ipText}
         onChange={(value) => setDraft((current) => ({ ...current, ipText: value }))}
@@ -337,6 +376,7 @@ export function RoutingRuleSheet({
       />
       <Field
         label={t("routingSheet.port")}
+        readOnly={locked}
         value={draft.port}
         onChange={(value) => setDraft((current) => ({ ...current, port: value }))}
         placeholder={t("routingSheet.portPh")}
@@ -345,6 +385,7 @@ export function RoutingRuleSheet({
       <div className="field-label">{t("routingSheet.network")}</div>
       <Segmented
         ariaLabel={t("routingSheet.network")}
+        disabled={locked}
         value={draft.network}
         onChange={(v) => setDraft((current) => ({ ...current, network: v }))}
         options={[
@@ -357,6 +398,7 @@ export function RoutingRuleSheet({
       <div style={{ height: 12 }} />
       <Field
         area
+        readOnly={locked}
         label={t("routingSheet.protocols")}
         value={draft.protocolText}
         onChange={(value) => setDraft((current) => ({ ...current, protocolText: value }))}
@@ -365,6 +407,7 @@ export function RoutingRuleSheet({
       />
       <Field
         area
+        readOnly={locked}
         label={t("routingSheet.processes")}
         value={draft.processText}
         onChange={(value) => setDraft((current) => ({ ...current, processText: value }))}
@@ -376,6 +419,7 @@ export function RoutingRuleSheet({
       {(!isDesktop || draft.packageText.trim() !== "") && (
         <Field
           area
+          readOnly={locked}
           label={t("routingSheet.packages")}
           value={draft.packageText}
           onChange={(value) => setDraft((current) => ({ ...current, packageText: value }))}
@@ -385,6 +429,7 @@ export function RoutingRuleSheet({
       )}
       <Field
         area
+        readOnly={locked}
         label={t("routingSheet.sourceIps")}
         value={draft.sourceIpText}
         onChange={(value) => setDraft((current) => ({ ...current, sourceIpText: value }))}
@@ -421,6 +466,7 @@ export function RoutingRuleSheet({
           <Btn
             variant="error"
             icon="delete"
+            disabled={locked}
             onClick={async () => {
               const ok = await confirm({
                 title: t("confirm.ruleDelete.title"),
@@ -429,7 +475,6 @@ export function RoutingRuleSheet({
               });
               if (!ok) return;
               onDelete(rule.id);
-              onClose();
             }}
           >
             {t("routingSheet.delete")}

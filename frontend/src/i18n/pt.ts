@@ -1217,6 +1217,11 @@ const pt = {
   "routingSheet.sourceIpsHint":
     "Endereços ou CIDRs dos dispositivos que usam a porta de proxy compartilhada.",
   "routingSheet.delete": "Excluir",
+  "routingSheet.conflictTitle": "Esta regra mudou noutro lugar desde que a abriu.",
+  "routingSheet.conflictBody":
+    "O seu rascunho está intacto. Recarregá-lo descarta-o; manter o seu rascunho apenas limpa este aviso, e a regra é guardada quando premir Guardar.",
+  "routingSheet.conflictReload": "Recarregar a regra atual",
+  "routingSheet.conflictOverwrite": "Manter o meu rascunho",
   // asset file sheet
   "assetSheet.addTitle": "Adicionar arquivo de recurso",
   "assetSheet.editTitle": "Editar arquivo de recurso",
@@ -1372,7 +1377,7 @@ const pt = {
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
   "store.write.revisionConflict":
-    "O estado mudou antes de salvar a movimentação, então ela não foi aplicada. Verifique a lista e tente novamente.",
+    "O estado mudou antes de a gravação ser concluída, então ela não foi aplicada. Verifique a lista e tente novamente.",
   "store.write.unconfirmed":
     "Não foi possível confirmar o salvamento. Verifique a lista antes de tentar novamente.",
   "store.routingEditNoRestart":
@@ -1469,11 +1474,17 @@ const pt = {
     "Uma rota são as regras com que um perfil funciona: seus blocos são verificados de cima para baixo e vale a primeira regra que corresponder. Perfis que nenhuma outra rota pega usam a rota padrão.",
   "routes.default": "Padrão",
   "routes.new": "Nova rota",
+  "routes.missing": "Esta rota não existe mais. Feche o editor e selecione outra rota.",
   "routes.newName": "Rota {n}",
   "routes.name": "Nome",
   "routes.create": "Criar",
   "routes.delete": "Excluir rota",
   "routes.deleteTitle": "Excluir a rota “{name}”?",
+  "routes.conflictTitle": "Esta rota mudou noutro lugar desde que a abriu.",
+  "routes.conflictBody":
+    "Os campos que não editou mostram agora a rota atual; os que editou mantêm os seus valores. Guardar sobrescreve os campos alterados com as suas escolhas.",
+  "routes.conflictUnreconciled":
+    "O estado mudou noutro lugar, mas a rota atual ainda não pôde ser carregada. Feche e reabra este formulário para a rever antes de guardar; as suas entradas mantêm-se aqui.",
   "routes.deleteBody":
     "Seus perfis voltam para a rota do grupo ou para a padrão. Os blocos continuam.",
   "routes.discardTitle": "Descartar as alterações desta rota?",

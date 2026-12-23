@@ -60,6 +60,21 @@ The plain `Mutate` command and the index-based `reorderRoutingRules` intent
 remain the legacy paths for actions not yet migrated; their existing retry and
 reconciliation behavior is unchanged.
 
+The routing sheets use id-addressed intents instead of shipping a whole route
+back from a captured render: putting, moving, switching or removing a block in
+a route, creating a block together with its place in a route, forking a shared
+block for one route and inserting or editing a rule. Each is one commit, so a
+rejected intent leaves no half-made block or orphaned reference behind, and
+their structural writes are conditional on the revision the sheet was rendered
+from. Route and rule editors retain their opening revision with their drafts;
+concurrent changes reject the save instead of being overwritten. Graph edge
+removals are one validated batch at the displayed revision. Legacy store callers
+that omit an expected revision still use plain `Mutate` and are not guarded.
+A new rule is placed by the backend above the block's first enabled
+catch-all rule (the same classifier the catch-all report uses) unless the rule
+itself matches every connection; a creating intent never replaces an existing
+rule and an editing intent never re-adds a rule that is gone.
+
 Atomicity is the backend's guarantee, not the client's knowledge. A typed
 `revisionConflict` proves nothing was written, but a lost reply is still
 ambiguous: the commit may have landed. The frontend therefore re-reads canonical

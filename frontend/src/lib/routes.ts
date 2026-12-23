@@ -6,6 +6,7 @@
 // ============================================================
 
 import type {
+  BlockPlacement,
   Route,
   Route_Serialize,
   RouteBlockRef,
@@ -45,6 +46,24 @@ export function newRoute(id: string, name: string): Route_Serialize {
     finalOutbound: PROXY_OUTBOUND,
     sourceSubId: null,
   };
+}
+
+/** The placement that puts a block at `index` of `ids`, addressed by the
+ *  stable id of the block now there (or the end). */
+export function placementAt(ids: readonly string[], index: number): BlockPlacement {
+  const anchor = ids[index];
+  return anchor === undefined ? { kind: "end" } : { kind: "before", id: anchor };
+}
+
+/** A rule placement as the block placement it means on a route chain. */
+export function blockPlacement(placement: {
+  kind: "before" | "after" | "append";
+  id?: string;
+}): BlockPlacement {
+  if (placement.kind === "append" || placement.id === undefined) return { kind: "end" };
+  return placement.kind === "after"
+    ? { kind: "after", id: placement.id }
+    : { kind: "before", id: placement.id };
 }
 
 /** The routes a block sits in. */

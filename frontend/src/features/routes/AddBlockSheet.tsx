@@ -6,6 +6,7 @@
 
 import { useState } from "react";
 import { Icon, ListRow, routeOrderKey, SectionLabel, Sheet, useListWrite } from "../../components";
+import type { BlockPlacement } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { routeBlocks, routesUsing, sameBlock } from "../../lib/routes";
 import { useAppStore } from "../../store/useAppStore";
@@ -17,13 +18,15 @@ const SEARCH_FROM = 6;
 
 export function AddBlockSheet({
   routeId,
-  index,
+  placement,
+  revision,
   onClose,
   onCreated,
 }: {
   routeId: string;
-  /** Where in the route the block goes. */
-  index: number;
+  /** Where in the route the block goes, fixed by stable id when the sheet opened. */
+  placement: BlockPlacement;
+  revision: number;
   onClose: () => void;
   /** A new empty block was made: open it to add rules. */
   onCreated: (blockId: string) => void;
@@ -32,7 +35,7 @@ export function AddBlockSheet({
   const formatters = useFormatters();
   const routes = useAppStore((s) => s.routes);
   const ruleBlocks = useAppStore((s) => s.ruleBlocks);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const placeRouteBlock = useAppStore((s) => s.placeRouteBlock);
   const addRuleBlock = useAppStore((s) => s.addRuleBlock);
   const [query, setQuery] = useState("");
   // Held until a route write answers, so a drop cannot overtake it.
@@ -47,9 +50,10 @@ export function AddBlockSheet({
     .filter((b) => !q || b.name.toLowerCase().includes(q));
 
   const insertExisting = (blockId: string) => {
-    const blocks = [...routeBlocks(route)];
-    blocks.splice(index, 0, { blockId, enabled: true });
-    if (runWrite(() => saveRoute({ ...route, blocks }))) onClose();
+    void runWrite(async () => {
+      await placeRouteBlock(routeId, blockId, placement, revision);
+      onClose();
+    });
   };
 
   return (
@@ -60,8 +64,14 @@ export function AddBlockSheet({
         title={t("routes.block.newEmpty")}
         sub={t("routes.block.newEmptySub")}
         onClick={() =>
-          runWrite(async () => {
-            onCreated(await addRuleBlock(t("routes.block.newName"), [], { routeId, index }));
+          void runWrite(async () => {
+            onCreated(
+              await addRuleBlock(t("routes.block.newName"), [], {
+                routeId,
+                placement,
+                expectedRevision: revision,
+              }),
+            );
           })
         }
       />
@@ -118,11 +128,16 @@ export function AddBlockSheet({
             const same = ruleBlocks.find((b) => sameBlock(b, { name, rules }));
             if (same && inRoute.has(same.id)) onClose();
             else if (same) insertExisting(same.id);
-            else
-              runWrite(async () => {
-                await addRuleBlock(name, rules, { routeId, index });
+            else {
+              void runWrite(async () => {
+                await addRuleBlock(name, rules, {
+                  routeId,
+                  placement,
+                  expectedRevision: revision,
+                });
                 onClose();
               });
+            }
           }}
         />
       ))}

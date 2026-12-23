@@ -1180,6 +1180,11 @@ const vi = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "Địa chỉ hoặc CIDR của các thiết bị dùng cổng proxy chia sẻ.",
   "routingSheet.delete": "Xóa",
+  "routingSheet.conflictTitle": "Quy tắc này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
+  "routingSheet.conflictBody":
+    "Bản nháp của bạn không bị ảnh hưởng. Tải lại sẽ loại bỏ nó; giữ bản nháp chỉ xóa thông báo này, và quy tắc được lưu khi bạn nhấn Lưu.",
+  "routingSheet.conflictReload": "Tải lại quy tắc hiện tại",
+  "routingSheet.conflictOverwrite": "Giữ bản nháp của tôi",
   // asset file sheet
   "assetSheet.addTitle": "Thêm tệp tài nguyên",
   "assetSheet.editTitle": "Chỉnh sửa tệp tài nguyên",
@@ -1331,7 +1336,7 @@ const vi = {
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
   "store.write.revisionConflict":
-    "Trạng thái đã thay đổi trước khi lưu thao tác di chuyển nên nó chưa được áp dụng. Hãy kiểm tra danh sách và thử lại.",
+    "Trạng thái đã thay đổi trước khi lưu hoàn tất nên nó chưa được áp dụng. Hãy kiểm tra danh sách và thử lại.",
   "store.write.unconfirmed": "Không thể xác nhận đã lưu. Hãy kiểm tra danh sách trước khi thử lại.",
   "store.routingEditNoRestart":
     "Tuyến của hồ sơ đang chạy không bị ảnh hưởng — không cần khởi động lại",
@@ -1422,11 +1427,17 @@ const vi = {
     "Tuyến là bộ quy tắc mà một hồ sơ dùng: các khối được kiểm tra từ trên xuống, quy tắc khớp đầu tiên được áp dụng. Hồ sơ không thuộc tuyến nào khác sẽ dùng tuyến mặc định.",
   "routes.default": "Mặc định",
   "routes.new": "Tuyến mới",
+  "routes.missing": "Tuyến này không còn tồn tại. Hãy đóng trình chỉnh sửa và chọn tuyến khác.",
   "routes.newName": "Tuyến {n}",
   "routes.name": "Tên",
   "routes.create": "Tạo",
   "routes.delete": "Xóa tuyến",
   "routes.deleteTitle": "Xóa tuyến “{name}”?",
+  "routes.conflictTitle": "Tuyến này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
+  "routes.conflictBody":
+    "Các trường bạn không sửa giờ hiển thị tuyến hiện tại; các trường bạn đã sửa giữ nguyên giá trị của bạn. Lưu sẽ ghi đè các trường đã thay đổi bằng lựa chọn của bạn.",
+  "routes.conflictUnreconciled":
+    "Trạng thái đã thay đổi ở nơi khác nhưng chưa tải được tuyến hiện tại. Hãy đóng và mở lại biểu mẫu này để xem xét trước khi lưu; dữ liệu bạn nhập vẫn được giữ tại đây.",
   "routes.deleteBody":
     "Các hồ sơ của nó quay về tuyến của nhóm hoặc tuyến mặc định. Các khối vẫn được giữ.",
   "routes.discardTitle": "Bỏ các thay đổi của tuyến này?",

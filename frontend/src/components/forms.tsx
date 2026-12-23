@@ -134,6 +134,9 @@ export function Field({
   min,
   commitOnBlur,
   readOnly,
+  onFocus,
+  onBlur,
+  onKeyDown,
 }: {
   label?: string;
   value: string | number;
@@ -151,6 +154,9 @@ export function Field({
    *  number field can be cleared while retyping without saving 0. */
   commitOnBlur?: boolean;
   readOnly?: boolean;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const id = useId();
@@ -163,7 +169,10 @@ export function Field({
     if (type === "number" && draft.trim() === "") return;
     if (draft !== String(value)) onChange(draft);
   };
-  const lazy = commitOnBlur ? { onBlur: commit } : null;
+  const handleBlur = () => {
+    if (commitOnBlur) commit();
+    onBlur?.();
+  };
   return (
     <div className="field">
       {label && (
@@ -180,7 +189,8 @@ export function Field({
           readOnly={readOnly}
           placeholder={placeholder}
           onChange={(e) => edit(e.target.value)}
-          {...lazy}
+          onFocus={onFocus}
+          onBlur={handleBlur}
         />
       ) : (
         <input
@@ -196,15 +206,16 @@ export function Field({
           readOnly={readOnly}
           placeholder={placeholder}
           onChange={(e) => edit(e.target.value)}
+          onFocus={onFocus}
+          onBlur={handleBlur}
           onKeyDown={
             commitOnBlur
               ? (e) => {
                   if (e.key === "Enter") e.currentTarget.blur();
                 }
-              : undefined
+              : onKeyDown
           }
           onWheel={type === "number" ? blurOnWheel : undefined}
-          {...lazy}
         />
       )}
       {error ? (

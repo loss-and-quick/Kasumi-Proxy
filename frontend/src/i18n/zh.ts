@@ -1129,6 +1129,11 @@ const zh = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "使用共享代理端口的设备的地址或 CIDR。",
   "routingSheet.delete": "删除",
+  "routingSheet.conflictTitle": "此规则自你打开后已在别处更改。",
+  "routingSheet.conflictBody":
+    "你的草稿未受影响。重新加载将丢弃它；保留草稿仅清除此提示，规则将在你按下保存时保存。",
+  "routingSheet.conflictReload": "重新加载当前规则",
+  "routingSheet.conflictOverwrite": "保留我的草稿",
   // asset file sheet
   "assetSheet.addTitle": "添加资源文件",
   "assetSheet.editTitle": "编辑资源文件",
@@ -1276,7 +1281,7 @@ const zh = {
   "store.service.selectActiveFirst": "请先选择活动配置",
   "store.service.error": "服务错误：{error}",
   "store.write.failed": "保存失败：{error}",
-  "store.write.revisionConflict": "在保存移动之前状态已更改，因此未应用。请检查列表后重试。",
+  "store.write.revisionConflict": "保存完成之前状态已更改，因此未应用。请检查列表后重试。",
   "store.write.unconfirmed": "无法确认是否已保存。请检查列表后再试。",
   "store.routingEditNoRestart": "运行中档案的路由未受影响 — 无需重启",
   "store.service.restarted": "已重启",
@@ -1364,11 +1369,17 @@ const zh = {
     "路由就是配置运行时使用的规则：其中的规则块从上到下依次检查，第一条匹配的规则生效。不属于其他路由的配置使用默认路由。",
   "routes.default": "默认",
   "routes.new": "新建路由",
+  "routes.missing": "此路由已不存在。请关闭编辑器并选择其他路由。",
   "routes.newName": "路由 {n}",
   "routes.name": "名称",
   "routes.create": "创建",
   "routes.delete": "删除路由",
   "routes.deleteTitle": "删除路由“{name}”？",
+  "routes.conflictTitle": "此路由自你打开后已在别处更改。",
+  "routes.conflictBody":
+    "你未编辑的字段现已显示当前路由；你编辑的字段保留你的值。保存将以你的选择覆盖已更改的字段。",
+  "routes.conflictUnreconciled":
+    "状态已在别处更改，但当前路由尚无法加载。请关闭并重新打开此表单以便在保存前查看；你在此输入的内容已保留。",
   "routes.deleteBody": "其配置将回到所在分组的路由或默认路由。规则块会保留。",
   "routes.discardTitle": "放弃对此路由的修改？",
   "routes.enabled": "启用路由",

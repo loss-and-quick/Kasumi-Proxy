@@ -32,6 +32,8 @@ export function TargetPickerSheet({
   value,
   includeBuiltins = true,
   includeProfiles = true,
+  closeOnPick = true,
+  disabled = false,
   onPick,
   onClose,
 }: {
@@ -39,6 +41,9 @@ export function TargetPickerSheet({
   value: RouteTarget;
   includeBuiltins?: boolean;
   includeProfiles?: boolean;
+  closeOnPick?: boolean;
+  /** A write is in flight: choices stay visible but cannot be picked. */
+  disabled?: boolean;
   onPick: (target: RouteTarget) => void;
   onClose: () => void;
 }) {
@@ -73,8 +78,9 @@ export function TargetPickerSheet({
     : groups;
 
   const pick = (target: RouteTarget) => {
+    if (disabled) return;
     onPick(target);
-    onClose();
+    if (closeOnPick) onClose();
   };
 
   const builtinRows: { target: RouteTarget; label: string; icon: string }[] = includeBuiltins
@@ -117,7 +123,7 @@ export function TargetPickerSheet({
           {builtinRows.map(({ target, label, icon }) =>
             row(
               JSON.stringify(value) === JSON.stringify(target),
-              false,
+              disabled,
               undefined,
               () => pick(target),
               <>
@@ -140,7 +146,7 @@ export function TargetPickerSheet({
             const selected = value.kind === "proxyGroup" && value.id === group.id;
             return row(
               selected,
-              false,
+              disabled,
               why,
               () => pick({ kind: "proxyGroup", id: group.id }),
               <>
@@ -173,7 +179,7 @@ export function TargetPickerSheet({
                   const selected = value.kind === "profile" && value.id === p.meta.id;
                   return row(
                     selected,
-                    false,
+                    disabled,
                     undefined,
                     () => pick({ kind: "profile", id: p.meta.id }),
                     <>

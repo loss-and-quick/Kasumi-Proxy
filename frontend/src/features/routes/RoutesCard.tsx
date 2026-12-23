@@ -7,7 +7,7 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import {
   Btn,
   Card,
@@ -21,11 +21,13 @@ import {
   useSortableSensors,
   useTransientOrder,
 } from "../../components";
-import type { Route, RouteTarget } from "../../generated/bindings";
+import type { BlockPlacement, RouteTarget } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import {
+  blockPlacement,
   catchAllBlockIndex,
   isDefaultRoute,
+  placementAt,
   refEnabled,
   routeBlocks,
   routeEnabled,
@@ -43,6 +45,7 @@ import {
   scopeSummary,
   useTargetFallbackText,
 } from "./labels";
+import { resolveRuleMove } from "./ruleMove";
 import { useRoutesView } from "./viewState";
 
 const RuleBlockSheet = lazy(() =>
@@ -91,7 +94,10 @@ export function RoutesCard() {
   const profiles = useAppStore((s) => s.profiles);
   const labels = useProfileLabels();
   const groups = useAppStore((s) => s.groups);
-  const saveRoute = useAppStore((s) => s.saveRoute);
+  const placeRouteBlock = useAppStore((s) => s.placeRouteBlock);
+  const setRouteBlockEnabled = useAppStore((s) => s.setRouteBlockEnabled);
+  // The revision this card was rendered from: chain writes are conditional on it.
+  const stateRevision = useAppStore((s) => s.stateRevision);
   const setRouteFinalTarget = useAppStore((s) => s.setRouteFinalTarget);
   const proxyGroups = useAppStore((s) => s.proxyGroups) ?? [];
   const activeId = useAppStore((s) => s.activeId);
@@ -103,17 +109,32 @@ export function RoutesCard() {
   const fallbackText = useTargetFallbackText();
 
   const [blockSheet, setBlockSheet] = useState<string | null>(null);
-  const [addAt, setAddAt] = useState<number | null>(null);
+  const [addAt, setAddAt] = useState<{
+    routeId: string;
+    placement: BlockPlacement;
+    revision: number;
+  } | null>(null);
   const [routeSheet, setRouteSheet] = useState<{ routeId: string | null } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
-  const [pickingFinal, setPickingFinal] = useState(false);
+  const [pickingFinal, setPickingFinal] = useState<{
+    routeId: string;
+    revision: number;
+    target: RouteTarget;
+  } | null>(null);
+  const addAtRef = useRef(addAt);
+  useLayoutEffect(() => {
+    addAtRef.current = addAt;
+  });
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
   // The pending order is scoped to the route it was dropped in, so switching
   // routes never shows (or saves) another route's order.
   const refs = route ? routeBlocks(route) : [];
   const order = useTransientOrder(refs, (ref) => ref.blockId, routeOrderKey(route?.id ?? ""));
+  // The order and revision a drag started against: a chain that changed
+  // mid-drag is cancelled, never reinterpreted against another order.
+  const dragBase = useRef<{ ids: string[]; revision: number } | null>(null);
   if (!route) return null;
 
   const active = profiles.find((p) => p.meta.id === activeId);
@@ -127,21 +148,25 @@ export function RoutesCard() {
     routeTargetForRule({ target: route.finalTarget, outboundTag: routeFinal(route) }, labels),
   );
 
-  const update = (patch: Partial<Route>) => saveRoute({ ...route, ...patch });
+  const onDragStart = () => {
+    dragBase.current = { ids: refs.map((r) => r.blockId), revision: stateRevision };
+  };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
-    // A drop while another write is on its way would be built from stale refs.
-    if (locked) return;
-    // Canonical indices: a second drop while one is pending is refused instead
-    // of being compounded onto the relative reorder already on its way.
-    const from = refs.findIndex((r) => r.blockId === active.id);
-    const to = refs.findIndex((r) => r.blockId === over.id);
-    if (from < 0 || to < 0) return;
-    const next = [...refs];
-    const [moved] = next.splice(from, 1);
-    if (!moved) return;
-    next.splice(to, 0, moved);
-    order.move(from, to, () => update({ blocks: next }));
+    const base = dragBase.current;
+    dragBase.current = null;
+    if (!over || active.id === over.id || locked || !base) return;
+    const move = resolveRuleMove(
+      base,
+      { ids: refs.map((r) => r.blockId), revision: stateRevision },
+      String(active.id),
+      String(over.id),
+    );
+    if (!move) return;
+    // The same id-addressed, revision-guarded write as a single-chain move:
+    // the whole route is never shipped back from a captured snapshot.
+    order.move(move.from, move.to, () =>
+      placeRouteBlock(route.id, String(active.id), blockPlacement(move.placement), base.revision),
+    );
   };
 
   // The typed final target; the legacy string is only read when a route
@@ -159,10 +184,20 @@ export function RoutesCard() {
       className="route-insert"
       title={t("routes.block.insertHere")}
       aria-label={t("routes.block.insertHere")}
-      // The index means a place in the shown chain; while a drop is projected
-      // it is not yet a canonical index.
+      // The place is fixed to the block now at that index: a chain that moves
+      // before the sheet saves is the backend's missing-anchor error, never a
+      // silent append. While a drop is projected the index is not canonical yet.
       disabled={locked}
-      onClick={() => setAddAt(index)}
+      onClick={() =>
+        setAddAt({
+          routeId: route.id,
+          placement: placementAt(
+            refs.map((r) => r.blockId),
+            index,
+          ),
+          revision: stateRevision,
+        })
+      }
     >
       <Icon name="add" />
     </button>
@@ -235,7 +270,12 @@ export function RoutesCard() {
           {t("routes.chain.start")}
         </div>
         {refs.length === 0 && <div className="route-empty">{t("routes.chain.empty")}</div>}
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragStart={onDragStart}
+          onDragEnd={onDragEnd}
+        >
           <SortableContext
             items={orderedRefs.map((r) => r.blockId)}
             strategy={verticalListSortingStrategy}
@@ -282,13 +322,9 @@ export function RoutesCard() {
                             disabled={locked}
                             onChange={(enabled) => {
                               if (locked) return;
-                              // No drop can be pending here, so these are the
-                              // canonical refs (an absolute upsert would otherwise
-                              // carry the old order).
-                              const blocks = refs.map((r) =>
-                                r.blockId === ref.blockId ? { ...r, enabled } : r,
+                              order.run(() =>
+                                setRouteBlockEnabled(route.id, ref.blockId, enabled, stateRevision),
                               );
-                              order.run(() => update({ blocks }));
                             }}
                             label={block.name}
                           />
@@ -319,9 +355,11 @@ export function RoutesCard() {
             type="button"
             className="select-trigger"
             aria-haspopup="dialog"
-            aria-expanded={pickingFinal}
+            aria-expanded={pickingFinal !== null}
             disabled={locked}
-            onClick={() => setPickingFinal(true)}
+            onClick={() =>
+              setPickingFinal({ routeId: route.id, revision: stateRevision, target: finalTarget })
+            }
           >
             <span className="select-value picker-trigger-value">
               <span
@@ -342,7 +380,9 @@ export function RoutesCard() {
         sm
         icon="add"
         disabled={locked}
-        onClick={() => setAddAt(refs.length)}
+        onClick={() =>
+          setAddAt({ routeId: route.id, placement: { kind: "end" }, revision: stateRevision })
+        }
         style={{ marginTop: 12 }}
       >
         {t("routes.block.add")}
@@ -360,6 +400,7 @@ export function RoutesCard() {
         )}
         {blockSheet && (
           <RuleBlockSheet
+            key={blockSheet}
             blockId={blockSheet}
             routeId={route.id}
             onClose={() => setBlockSheet(null)}
@@ -368,29 +409,46 @@ export function RoutesCard() {
         )}
         {addAt !== null && (
           <AddBlockSheet
-            routeId={route.id}
-            index={addAt}
-            onClose={() => setAddAt(null)}
+            routeId={addAt.routeId}
+            placement={addAt.placement}
+            revision={addAt.revision}
+            onClose={() => setAddAt((cur) => (cur === addAt ? null : cur))}
             onCreated={(id) => {
-              setAddAt(null);
-              setBlockSheet(id);
+              // Bind the delayed completion to the opening that started it:
+              // a stale insertion must not clear (or navigate away from) a
+              // replacement add-block sheet opened meanwhile.
+              if (addAtRef.current === addAt) {
+                setAddAt(null);
+                setBlockSheet(id);
+              }
             }}
           />
         )}
         {routeSheet && (
           <RouteSheet
+            key={routeSheet.routeId ?? "create"}
             routeId={routeSheet.routeId}
             copyFrom={route}
             onClose={() => setRouteSheet(null)}
             onCreated={setRouteId}
           />
         )}
-        {pickingFinal && (
+        {pickingFinal !== null && (
           <TargetPickerSheet
             title={t("routes.final.title")}
-            value={finalTarget}
-            onPick={(target) => order.run(() => setRouteFinalTarget(route.id, target))}
-            onClose={() => setPickingFinal(false)}
+            value={pickingFinal.target}
+            closeOnPick={false}
+            disabled={order.locked}
+            onPick={(target) => {
+              const started = pickingFinal;
+              order.run(async () => {
+                await setRouteFinalTarget(started.routeId, target, started.revision);
+                // Close only the picker that started the write; a picker
+                // opened meanwhile for another route stays open.
+                setPickingFinal((cur) => (cur === started ? null : cur));
+              });
+            }}
+            onClose={() => setPickingFinal(null)}
           />
         )}
         {shareOpen && (

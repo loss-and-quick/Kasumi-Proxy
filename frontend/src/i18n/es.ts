@@ -1223,6 +1223,11 @@ const es = {
   "routingSheet.sourceIpsHint":
     "Direcciones o CIDR de los dispositivos que usan el puerto proxy compartido.",
   "routingSheet.delete": "Eliminar",
+  "routingSheet.conflictTitle": "Esta regla cambió en otro lugar desde que la abriste.",
+  "routingSheet.conflictBody":
+    "Tu borrador está intacto. Recargarla lo descarta; conservar tu borrador solo borra este aviso, y la regla se guarda al pulsar Guardar.",
+  "routingSheet.conflictReload": "Recargar la regla actual",
+  "routingSheet.conflictOverwrite": "Conservar mi borrador",
   // asset file sheet
   "assetSheet.addTitle": "Añadir archivo de recursos",
   "assetSheet.editTitle": "Editar archivo de recursos",
@@ -1378,7 +1383,7 @@ const es = {
   "store.service.error": "Error del servicio: {error}",
   "store.write.failed": "No se pudo guardar: {error}",
   "store.write.revisionConflict":
-    "El estado cambió antes de guardar el movimiento, así que no se aplicó. Revisa la lista e inténtalo de nuevo.",
+    "El estado cambió antes de que se completara el guardado, así que no se aplicó. Revisa la lista e inténtalo de nuevo.",
   "store.write.unconfirmed":
     "No se pudo confirmar el guardado. Revisa la lista antes de reintentar.",
   "store.routingEditNoRestart":
@@ -1476,11 +1481,17 @@ const es = {
     "Una ruta son las reglas con las que funciona un perfil: sus bloques se revisan de arriba abajo y gana la primera regla que coincide. Los perfiles que ninguna otra ruta toma usan la ruta predeterminada.",
   "routes.default": "Predeterminada",
   "routes.new": "Nueva ruta",
+  "routes.missing": "Esta ruta ya no existe. Cierra el editor y selecciona otra ruta.",
   "routes.newName": "Ruta {n}",
   "routes.name": "Nombre",
   "routes.create": "Crear",
   "routes.delete": "Eliminar ruta",
   "routes.deleteTitle": "¿Eliminar la ruta «{name}»?",
+  "routes.conflictTitle": "Esta ruta cambió en otro lugar desde que la abriste.",
+  "routes.conflictBody":
+    "Los campos que no editaste muestran ahora la ruta actual; los que editaste conservan tus valores. Guardar sobrescribe los campos cambiados con tus elecciones.",
+  "routes.conflictUnreconciled":
+    "El estado cambió en otro lugar, pero aún no se pudo cargar la ruta actual. Cierre y vuelva a abrir este formulario para revisarla antes de guardar; sus datos se conservan aquí.",
   "routes.deleteBody":
     "Sus perfiles vuelven a la ruta de su grupo o a la predeterminada. Los bloques se conservan.",
   "routes.discardTitle": "¿Descartar los cambios de esta ruta?",

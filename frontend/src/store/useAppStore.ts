@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import type {
   AppState_Serialize,
+  BlockPlacement,
   DiagnosticScopeInput,
   Profile,
   Route,
@@ -44,7 +45,13 @@ import { bridge } from "../lib/bridge-provider";
 import { BASE_GROUP_ID, type GroupChoice } from "../lib/groups";
 import { showNativeToast } from "../lib/ksu-webui";
 import { errorStack, logError, logWarn } from "../lib/logger";
-import { type CatchAllRules, newRoute, type RoutePackage, routeBlocks } from "../lib/routes";
+import {
+  type CatchAllRules,
+  newRoute,
+  type RoutePackage,
+  type RuleBlock,
+  routeBlocks,
+} from "../lib/routes";
 import { trimRustWhitespace, uid } from "../lib/utils";
 import type { ActivityEvent } from "./activity";
 import { ActivityService } from "./activity";
@@ -607,7 +614,11 @@ interface Store extends AppState {
    * leaves desired-vs-effective divergence to the status frame.
    */
   switchProxyGroupMember: (groupId: string, memberKey: string) => Promise<boolean>;
-  setRouteFinalTarget: (routeId: string, target: RouteTarget) => Promise<void>;
+  setRouteFinalTarget: (
+    routeId: string,
+    target: RouteTarget,
+    expectedRevision?: number,
+  ) => Promise<void>;
   setRoutingRuleTarget: (blockId: string, ruleId: string, target: RouteTarget) => Promise<void>;
 
   // subscriptions
@@ -634,9 +645,21 @@ interface Store extends AppState {
   updateAllSubs: () => Promise<void>;
 
   // routing rules (each lives in a block)
-  addRoutingRule: (blockId: string, rule: RoutingRule) => Promise<void>;
-  updateRoutingRule: (blockId: string, id: string, patch: Partial<RoutingRule>) => Promise<void>;
-  removeRoutingRule: (blockId: string, id: string) => Promise<void>;
+  /**
+   * Add a new rule: the backend places it above the block's first enabled
+   * catch-all rule unless it matches everything itself. One write, no probe.
+   */
+  addRoutingRule: (blockId: string, rule: RoutingRule, expectedRevision?: number) => Promise<void>;
+  /** Replace a rule with the complete edited rule; a rule that is gone is
+   *  rejected by the backend, never re-added. Cleared conditions stay
+   *  cleared because nothing is merged back from the stored rule. */
+  updateRoutingRule: (
+    blockId: string,
+    id: string,
+    rule: RoutingRule,
+    expectedRevision?: number,
+  ) => Promise<void>;
+  removeRoutingRule: (blockId: string, id: string, expectedRevision?: number) => Promise<void>;
   /**
    * Legacy index-based reorder, kept for paths not yet migrated (quick-add
    * insert, programmatic edits). Drag reordering uses `moveRoutingRule`, which
@@ -658,22 +681,58 @@ interface Store extends AppState {
     blockId: string,
     rules: RoutingRule[],
     mode: "merge" | "replace",
+    expectedRevision?: number,
   ) => Promise<void>;
 
   // rule blocks and routes
-  /** Create a block and, with `place`, put it into that route (at `index`, else last). */
+  /**
+   * Create a block and, with `place`, put it into that route at `placement` in
+   * the same write. `expectedRevision` makes that write fail closed.
+   */
   addRuleBlock: (
     name: string,
     rules?: RoutingRule[],
-    place?: { routeId: string; index?: number },
+    place?: { routeId: string; placement: BlockPlacement; expectedRevision?: number },
   ) => Promise<string>;
-  renameRuleBlock: (id: string, name: string) => Promise<void>;
-  removeRuleBlock: (id: string) => Promise<void>;
-  /** Give `routeId` its own copy of a shared block; other routes keep the original. */
-  forkRuleBlock: (blockId: string, routeId: string) => Promise<string>;
-  saveRoute: (route: Route_Serialize) => Promise<void>;
-  addRoute: (name: string, init?: Partial<Route_Serialize>) => Promise<string>;
-  removeRoute: (id: string) => Promise<void>;
+  renameRuleBlock: (id: string, name: string, expectedRevision?: number) => Promise<void>;
+  removeRuleBlock: (id: string, expectedRevision?: number) => Promise<void>;
+  /** Give `routeId` its own copy of a shared block in one write; other routes keep the original. */
+  forkRuleBlock: (
+    blockId: string,
+    routeId: string,
+    expectedRevision?: number,
+    source?: RuleBlock,
+    /** Caller-generated copy id, so an ambiguous outcome can be reconciled by exact id. */
+    newBlockId?: string,
+  ) => Promise<string>;
+  /** Put a block at `placement` in a route (insert or move), keeping its enabled flag. */
+  placeRouteBlock: (
+    routeId: string,
+    blockId: string,
+    placement: BlockPlacement,
+    expectedRevision?: number,
+  ) => Promise<void>;
+  /** Take a block out of one route; the block itself stays. */
+  removeRouteBlock: (routeId: string, blockId: string, expectedRevision?: number) => Promise<void>;
+  /** Switch a block on or off inside one route. */
+  setRouteBlockEnabled: (
+    routeId: string,
+    blockId: string,
+    enabled: boolean,
+    expectedRevision?: number,
+  ) => Promise<void>;
+  saveRoute: (route: Route_Serialize, expectedRevision?: number) => Promise<void>;
+  removeRouteBlocks: (
+    routeId: string,
+    blockIds: string[],
+    expectedRevision: number,
+  ) => Promise<void>;
+  addRoute: (
+    name: string,
+    init?: Partial<Route_Serialize>,
+    expectedRevision?: number,
+  ) => Promise<string>;
+  removeRoute: (id: string, expectedRevision?: number) => Promise<void>;
   /** Run a profile with `routeId`; `null` leaves it to its group's route or the default. */
   setProfileRoute: (profileId: string, routeId: string | null) => Promise<void>;
   /** Add a route shared as a package; blocks identical to the user's own are reused. */
@@ -840,6 +899,7 @@ export const useAppStore = create<Store>((set, get) => {
   // that do reach it flip pending_restart and the status frame toasts the cue.
   const ROUTING_KINDS = new Set([
     "upsertRoute",
+    "updateRoute",
     "removeRoute",
     "setProfileRoute",
     "upsertRuleBlock",
@@ -848,6 +908,15 @@ export const useAppStore = create<Store>((set, get) => {
     "removeRoutingRule",
     "reorderRoutingRules",
     "moveRoutingRule",
+    "createRoutingRule",
+    "editRoutingRule",
+    "createRuleBlockInRoute",
+    "forkRuleBlockInRoute",
+    "placeRouteBlock",
+    "removeRouteBlock",
+    "setRouteBlockEnabled",
+    "removeRouteBlocks",
+    "renameRuleBlock",
     "importRoutingRules",
   ]);
   const routingEditTouchesRunningPath = (
@@ -872,6 +941,7 @@ export const useAppStore = create<Store>((set, get) => {
       routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId);
     switch (intent.kind) {
       case "upsertRoute":
+      case "updateRoute":
         return intent.route.id === nextRouteId || intent.route.id === prevRouteId;
       case "removeRoute":
         return intent.id === nextRouteId || intent.id === prevRouteId;
@@ -879,14 +949,26 @@ export const useAppStore = create<Store>((set, get) => {
         return intent.profileId === activeId;
       case "upsertRuleBlock":
         return uses(intent.block.id);
+      case "renameRuleBlock":
+        return uses(intent.id);
       case "removeRuleBlock":
         return uses(intent.id);
       case "upsertRoutingRule":
       case "removeRoutingRule":
       case "reorderRoutingRules":
       case "moveRoutingRule":
+      case "createRoutingRule":
+      case "editRoutingRule":
       case "importRoutingRules":
         return uses(intent.blockId);
+      case "createRuleBlockInRoute":
+      case "forkRuleBlockInRoute":
+        return intent.routeId === nextRouteId || intent.routeId === prevRouteId;
+      case "placeRouteBlock":
+      case "removeRouteBlock":
+      case "setRouteBlockEnabled":
+      case "removeRouteBlocks":
+        return intent.routeId === nextRouteId || intent.routeId === prevRouteId;
       default:
         return true;
     }
@@ -2159,8 +2241,8 @@ export const useAppStore = create<Store>((set, get) => {
       );
       return false;
     },
-    setRouteFinalTarget(routeId, target) {
-      return mutate({ kind: "setRouteFinalTarget", routeId, target });
+    setRouteFinalTarget(routeId, target, expectedRevision) {
+      return mutate({ kind: "setRouteFinalTarget", routeId, target }, { expectedRevision });
     },
     setRoutingRuleTarget(blockId, ruleId, target) {
       return mutate({ kind: "setRoutingRuleTarget", blockId, ruleId, target });
@@ -2283,39 +2365,29 @@ export const useAppStore = create<Store>((set, get) => {
       for (const sub of enabled) await get().updateSub(sub.id);
     },
 
-    async addRoutingRule(blockId, rule) {
+    async addRoutingRule(blockId, rule, expectedRevision) {
       const before = blockOf(blockId)?.rules ?? [];
-      const isNew = !before.some((r) => r.id === rule.id);
       const caught = get().catchAllRules[blockId] ?? [];
-      const catchAll = before.findIndex((r) => caught.includes(r.id));
+      // The catch-all the backend will place the new rule above, if any: the
+      // same classifier reports these ids, so the notice names the real anchor.
+      const anchor = before.find((r) => r.enabled && caught.includes(r.id));
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
-      const firstIntent: MutationIntent = { kind: "upsertRoutingRule", blockId, rule };
-      await mutate(firstIntent, { notifyRouting: false });
+      const intent: MutationIntent = { kind: "createRoutingRule", blockId, rule };
+      await mutate(intent, { notifyRouting: false, expectedRevision });
+      const rules = blockOf(blockId)?.rules ?? [];
+      const at = rules.findIndex((r) => r.id === rule.id);
       // Appended below a rule that matches everything, a new rule would never
-      // match; it goes just above that rule instead.
-      let finalIntent: MutationIntent = firstIntent;
-      if (isNew && catchAll >= 0) {
-        const [itself] = await bridge.catchAllRules([rule]).catch(() => [false]);
-        if (!itself) {
-          const at = blockOf(blockId)?.rules.findIndex((r) => r.id === rule.id) ?? -1;
-          if (at > catchAll) {
-            finalIntent = { kind: "reorderRoutingRules", blockId, from: at, to: catchAll };
-            await mutate(finalIntent, { notifyRouting: false });
-            get().notify(
-              translateCurrent("store.rule.addedAboveCatchAll", { name: before[catchAll].remarks }),
-            );
-          }
-        }
+      // match; the backend puts it just above that rule instead.
+      if (anchor && at >= 0 && rules[at + 1]?.id === anchor.id) {
+        get().notify(translateCurrent("store.rule.addedAboveCatchAll", { name: anchor.remarks }));
       }
-      announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
+      announceRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
     },
-    updateRoutingRule(blockId, id, rulePatch) {
-      const rule = blockOf(blockId)?.rules.find((r) => r.id === id);
-      if (!rule) return Promise.resolve();
-      return mutate({ kind: "upsertRoutingRule", blockId, rule: { ...rule, ...rulePatch } });
+    updateRoutingRule(blockId, id, rule, expectedRevision) {
+      return mutate({ kind: "editRoutingRule", blockId, id, rule }, { expectedRevision });
     },
-    removeRoutingRule(blockId, id) {
-      return mutate({ kind: "removeRoutingRule", blockId, id });
+    removeRoutingRule(blockId, id, expectedRevision) {
+      return mutate({ kind: "removeRoutingRule", blockId, id }, { expectedRevision });
     },
     reorderRoutingRules(blockId, from, to) {
       return mutate({ kind: "reorderRoutingRules", blockId, from, to });
@@ -2323,64 +2395,83 @@ export const useAppStore = create<Store>((set, get) => {
     moveRoutingRule(blockId, id, placement, expectedRevision) {
       return mutate({ kind: "moveRoutingRule", blockId, id, placement }, { expectedRevision });
     },
-    importRoutingRules(blockId, rules, mode) {
+    importRoutingRules(blockId, rules, mode, expectedRevision) {
       // Re-id imported rules so they never collide with existing ones.
       const incoming = rules.map((rule) => ({ ...rule, id: uid() }));
-      return mutate({ kind: "importRoutingRules", blockId, rules: incoming, mode });
+      return mutate(
+        { kind: "importRoutingRules", blockId, rules: incoming, mode },
+        { expectedRevision },
+      );
     },
 
     async addRuleBlock(name, rules = [], place) {
       const id = uid();
       const block = { id, name, rules: rules.map((rule) => ({ ...rule, id: uid() })) };
       const { prevRouteId, prevActiveRoute, assignmentsSettled } = captureRoutingContext();
-      const blockIntent: MutationIntent = { kind: "upsertRuleBlock", block };
-      await mutate(blockIntent, { notifyRouting: false });
-      const route = place && get().routes.find((r) => r.id === place.routeId);
-      let finalIntent: MutationIntent = blockIntent;
-      if (route) {
-        const refs = [...routeBlocks(route)];
-        refs.splice(place.index ?? refs.length, 0, { blockId: id, enabled: true });
-        finalIntent = { kind: "upsertRoute", route: { ...route, blocks: refs } };
-        await mutate(finalIntent, { notifyRouting: false });
-      }
-      announceRoutingIfUntouched(finalIntent, prevRouteId, prevActiveRoute, assignmentsSettled);
+      const intent: MutationIntent = place
+        ? {
+            kind: "createRuleBlockInRoute",
+            block,
+            routeId: place.routeId,
+            placement: place.placement,
+          }
+        : { kind: "upsertRuleBlock", block };
+      await mutate(intent, { notifyRouting: false, expectedRevision: place?.expectedRevision });
+      announceRoutingIfUntouched(intent, prevRouteId, prevActiveRoute, assignmentsSettled);
       return id;
     },
-    renameRuleBlock(id, name) {
-      const block = blockOf(id);
-      if (!block) return Promise.resolve();
-      return mutate({ kind: "upsertRuleBlock", block: { ...block, name } });
+    renameRuleBlock(id, name, expectedRevision) {
+      return mutate({ kind: "renameRuleBlock", id, name }, { expectedRevision });
     },
-    removeRuleBlock(id) {
-      return mutate({ kind: "removeRuleBlock", id });
+    removeRuleBlock(id, expectedRevision) {
+      return mutate({ kind: "removeRuleBlock", id }, { expectedRevision });
     },
-    async forkRuleBlock(blockId, routeId) {
-      const block = blockOf(blockId);
-      const route = get().routes.find((r) => r.id === routeId);
-      if (!block || !route) return blockId;
-      const id = uid();
-      const copy = {
-        id,
+    async forkRuleBlock(blockId, routeId, expectedRevision, source, newBlockId) {
+      const block = source ?? blockOf(blockId);
+      if (!block) throw new Error("rule block not found");
+      // The copy's ids and translated name are made once, here: the Rust intent
+      // stays pure and just validates and applies them.
+      const newBlock = {
+        id: newBlockId ?? uid(),
         name: translateCurrent("routes.block.copyName", { name: block.name }),
         rules: block.rules.map((rule) => ({ ...rule, id: uid() })),
       };
-      await mutate({ kind: "upsertRuleBlock", block: copy });
-      const blocks = routeBlocks(route).map((ref) =>
-        ref.blockId === blockId ? { ...ref, blockId: id } : ref,
+      await mutate(
+        { kind: "forkRuleBlockInRoute", blockId, routeId, newBlock },
+        { expectedRevision },
       );
-      await mutate({ kind: "upsertRoute", route: { ...route, blocks } });
-      return id;
+      return newBlock.id;
     },
-    saveRoute(route) {
-      return mutate({ kind: "upsertRoute", route });
+    placeRouteBlock(routeId, blockId, placement, expectedRevision) {
+      return mutate({ kind: "placeRouteBlock", routeId, blockId, placement }, { expectedRevision });
     },
-    async addRoute(name, init = {}) {
+    removeRouteBlock(routeId, blockId, expectedRevision) {
+      return mutate({ kind: "removeRouteBlock", routeId, blockId }, { expectedRevision });
+    },
+    setRouteBlockEnabled(routeId, blockId, enabled, expectedRevision) {
+      return mutate(
+        { kind: "setRouteBlockEnabled", routeId, blockId, enabled },
+        { expectedRevision },
+      );
+    },
+    saveRoute(route, expectedRevision) {
+      // Edits only: a route deleted meanwhile is rejected by the backend
+      // instead of being resurrected under its id. Creation stays upsert.
+      return mutate({ kind: "updateRoute", route }, { expectedRevision });
+    },
+    removeRouteBlocks(routeId, blockIds, expectedRevision) {
+      return mutate({ kind: "removeRouteBlocks", routeId, blockIds }, { expectedRevision });
+    },
+    async addRoute(name, init = {}, expectedRevision) {
       const id = uid();
-      await mutate({ kind: "upsertRoute", route: { ...newRoute(id, name), ...init, id } });
+      await mutate(
+        { kind: "upsertRoute", route: { ...newRoute(id, name), ...init, id } },
+        { expectedRevision },
+      );
       return id;
     },
-    removeRoute(id) {
-      return mutate({ kind: "removeRoute", id });
+    removeRoute(id, expectedRevision) {
+      return mutate({ kind: "removeRoute", id }, { expectedRevision });
     },
     setProfileRoute(profileId, routeId) {
       return mutate({ kind: "setProfileRoute", profileId, routeId });

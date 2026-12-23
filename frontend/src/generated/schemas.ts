@@ -1439,6 +1439,18 @@ export const BlockCatchAllReportSchema = z.object({
 export type BlockCatchAllReport = z.infer<typeof BlockCatchAllReportSchema>;
 
 
+export const BlockPlacementSchema = z.union([z.object({
+	kind: z.literal("after"),
+	id: z.string(),
+}), z.object({
+	kind: z.literal("before"),
+	id: z.string(),
+}), z.object({
+	kind: z.literal("end"),
+})]);
+export type BlockPlacement = z.infer<typeof BlockPlacementSchema>;
+
+
 export const CapabilitiesSchema = z.object({
 	bridge: z.string(),
 	xrayVersion: z.string(),
@@ -1515,14 +1527,33 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	newId: z.string(),
 	name: z.string(),
 }), z.object({
+	kind: z.literal("createRoutingRule"),
+	blockId: z.string(),
+	rule: RoutingRule_SerializeSchema,
+}), z.object({
+	kind: z.literal("createRuleBlockInRoute"),
+	block: RuleBlock_SerializeSchema,
+	routeId: z.string(),
+	placement: BlockPlacementSchema,
+}), z.object({
 	kind: z.literal("deduplicateProfiles"),
 	activeId: z.string().nullable(),
 	groupId: z.string().nullable(),
+}), z.object({
+	kind: z.literal("editRoutingRule"),
+	blockId: z.string(),
+	id: z.string(),
+	rule: RoutingRule_SerializeSchema,
 }), z.object({
 	kind: z.literal("ensureGroup"),
 	id: z.string(),
 	name: z.string(),
 	subId: z.string().nullable(),
+}), z.object({
+	kind: z.literal("forkRuleBlockInRoute"),
+	blockId: z.string(),
+	routeId: z.string(),
+	newBlock: RuleBlock_SerializeSchema,
 }), z.object({
 	kind: z.literal("importBackup"),
 	incoming: AppState_SerializeSchema,
@@ -1551,6 +1582,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	id: z.string(),
 	placement: RulePlacementSchema,
 }), z.object({
+	kind: z.literal("placeRouteBlock"),
+	routeId: z.string(),
+	blockId: z.string(),
+	placement: BlockPlacementSchema,
+}), z.object({
 	kind: z.literal("removeAssetFile"),
 	id: z.string(),
 }), z.object({
@@ -1566,6 +1602,14 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("removeRoute"),
 	id: z.string(),
 }), z.object({
+	kind: z.literal("removeRouteBlock"),
+	routeId: z.string(),
+	blockId: z.string(),
+}), z.object({
+	kind: z.literal("removeRouteBlocks"),
+	routeId: z.string(),
+	blockIds: z.array(z.string()),
+}), z.object({
 	kind: z.literal("removeRoutingRule"),
 	blockId: z.string(),
 	id: z.string(),
@@ -1578,6 +1622,10 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	deleteGroup: z.boolean(),
 }), z.object({
 	kind: z.literal("renameGroup"),
+	id: z.string(),
+	name: z.string(),
+}), z.object({
+	kind: z.literal("renameRuleBlock"),
 	id: z.string(),
 	name: z.string(),
 }), z.object({
@@ -1618,6 +1666,11 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	groupId: z.string(),
 	memberKey: z.string().nullable(),
 }), z.object({
+	kind: z.literal("setRouteBlockEnabled"),
+	routeId: z.string(),
+	blockId: z.string(),
+	enabled: z.boolean(),
+}), z.object({
 	kind: z.literal("setRouteFinalTarget"),
 	routeId: z.string(),
 	target: RouteTargetSchema,
@@ -1633,6 +1686,9 @@ export const MutationIntent_SerializeSchema = z.union([z.object({
 	kind: z.literal("setSubError"),
 	id: z.string(),
 	message: z.string(),
+}), z.object({
+	kind: z.literal("updateRoute"),
+	route: Route_SerializeSchema,
 }), z.object({
 	kind: z.literal("upsertAssetFile"),
 	asset: AssetFileSchema,
@@ -1898,14 +1954,33 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	newId: z.string(),
 	name: z.string(),
 }), z.object({
+	kind: z.literal("createRoutingRule"),
+	blockId: z.string(),
+	rule: RoutingRule_DeserializeSchema,
+}), z.object({
+	kind: z.literal("createRuleBlockInRoute"),
+	block: RuleBlock_DeserializeSchema,
+	routeId: z.string(),
+	placement: BlockPlacementSchema,
+}), z.object({
 	kind: z.literal("deduplicateProfiles"),
 	activeId: z.string().nullable().optional(),
 	groupId: z.string().nullable().optional(),
+}), z.object({
+	kind: z.literal("editRoutingRule"),
+	blockId: z.string(),
+	id: z.string(),
+	rule: RoutingRule_DeserializeSchema,
 }), z.object({
 	kind: z.literal("ensureGroup"),
 	id: z.string(),
 	name: z.string(),
 	subId: z.string().nullable().optional(),
+}), z.object({
+	kind: z.literal("forkRuleBlockInRoute"),
+	blockId: z.string(),
+	routeId: z.string(),
+	newBlock: RuleBlock_DeserializeSchema,
 }), z.object({
 	kind: z.literal("importBackup"),
 	incoming: AppState_DeserializeSchema,
@@ -1934,6 +2009,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	id: z.string(),
 	placement: RulePlacementSchema,
 }), z.object({
+	kind: z.literal("placeRouteBlock"),
+	routeId: z.string(),
+	blockId: z.string(),
+	placement: BlockPlacementSchema,
+}), z.object({
 	kind: z.literal("removeAssetFile"),
 	id: z.string(),
 }), z.object({
@@ -1949,6 +2029,14 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("removeRoute"),
 	id: z.string(),
 }), z.object({
+	kind: z.literal("removeRouteBlock"),
+	routeId: z.string(),
+	blockId: z.string(),
+}), z.object({
+	kind: z.literal("removeRouteBlocks"),
+	routeId: z.string(),
+	blockIds: z.array(z.string()),
+}), z.object({
 	kind: z.literal("removeRoutingRule"),
 	blockId: z.string(),
 	id: z.string(),
@@ -1961,6 +2049,10 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	deleteGroup: z.boolean().optional(),
 }), z.object({
 	kind: z.literal("renameGroup"),
+	id: z.string(),
+	name: z.string(),
+}), z.object({
+	kind: z.literal("renameRuleBlock"),
 	id: z.string(),
 	name: z.string(),
 }), z.object({
@@ -2001,6 +2093,11 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	groupId: z.string(),
 	memberKey: z.string().nullable().optional(),
 }), z.object({
+	kind: z.literal("setRouteBlockEnabled"),
+	routeId: z.string(),
+	blockId: z.string(),
+	enabled: z.boolean(),
+}), z.object({
 	kind: z.literal("setRouteFinalTarget"),
 	routeId: z.string(),
 	target: RouteTargetSchema,
@@ -2016,6 +2113,9 @@ export const MutationIntent_DeserializeSchema = z.union([z.object({
 	kind: z.literal("setSubError"),
 	id: z.string(),
 	message: z.string(),
+}), z.object({
+	kind: z.literal("updateRoute"),
+	route: Route_DeserializeSchema,
 }), z.object({
 	kind: z.literal("upsertAssetFile"),
 	asset: AssetFileSchema,

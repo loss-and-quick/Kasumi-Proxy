@@ -6,7 +6,7 @@
 // marked, and picking it here moves it.
 // ============================================================
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -32,9 +32,11 @@ import {
   routeGroups,
   routeProfiles,
 } from "../../lib/routes";
+import { errorCode, ReportedError } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { useOrderedProfiles } from "../profiles/order";
 import { routeName } from "./labels";
+import { canSaveRouteDraft } from "./routeSave";
 
 const SEARCH_FROM = 8;
 
@@ -60,9 +62,15 @@ export function RouteSheet({
   const saveRoute = useAppStore((s) => s.saveRoute);
   const addRoute = useAppStore((s) => s.addRoute);
   const removeRoute = useAppStore((s) => s.removeRoute);
+  const notify = useAppStore((s) => s.notify);
 
-  const route = routes.find((r) => r.id === routeId);
-  const creating = !route;
+  const revision = useAppStore((s) => s.stateRevision);
+  const [opening, setOpening] = useState(() => ({
+    route: routes.find((r) => r.id === routeId),
+    revision,
+  }));
+  const route = opening.route;
+  const creating = routeId === null;
   const [name, setName] = useState(() => route?.name ?? t("routes.newName", { n: routes.length }));
   const [start, setStart] = useState<"empty" | "copy">("empty");
   const [enabled, setEnabled] = useState(() => (route ? routeEnabled(route) : true));
@@ -99,7 +107,7 @@ export function RouteSheet({
   const routeOrder = useListWrite(...affected);
 
   const dirty =
-    creating ||
+    !route ||
     name !== route.name ||
     enabled !== routeEnabled(route) ||
     !sameSet(pickedGroups, routeGroups(route)) ||
@@ -111,25 +119,97 @@ export function RouteSheet({
     return next;
   };
 
-  const save = () =>
+  // A delayed completion must close only this sheet instance: if the user
+  // dismissed it and opened a replacement form, the old completion would
+  // otherwise close (and lose) the new draft.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    // Restore on setup too: StrictMode replays effects in development, and
+    // the cleanup alone would leave the flag cleared for this mount.
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const closeIfMounted = () => {
+    if (mountedRef.current) onClose();
+  };
+
+  const [conflicted, setConflicted] = useState(false);
+  const [unreconciled, setUnreconciled] = useState(false);
+  // A definite conflict reconciles the draft against the canonical route
+  // from the same snapshot that supplies the fresh revision: untouched
+  // fields refresh from canonical, edited fields keep the operator's values
+  // (the notice makes the next Save an explicit overwrite of competing
+  // edits). Ambiguous outcomes never advance anything.
+  const reconcilePastConflict = () => {
+    const state = useAppStore.getState();
+    // The recovery read may have failed or timed out, leaving the cache at
+    // the very revision that just conflicted: no reviewed snapshot exists
+    // yet, so the draft stays unreconciled (and unsavable) until the form is
+    // reopened against a fresh snapshot. Never claim a reconciliation the
+    // cache cannot support.
+    if (state.stateRevision <= opening.revision) {
+      setUnreconciled(true);
+      return;
+    }
+    const baseRoute = opening.route;
+    const canonical = baseRoute ? state.routes.find((r) => r.id === baseRoute.id) : undefined;
+    if (canonical && baseRoute) {
+      if (name === baseRoute.name) setName(canonical.name);
+      if (enabled === routeEnabled(baseRoute)) setEnabled(routeEnabled(canonical));
+      if (sameSet(pickedGroups, routeGroups(baseRoute)))
+        setPickedGroups(new Set(routeGroups(canonical)));
+      if (sameSet(pickedProfiles, routeProfiles(baseRoute)))
+        setPickedProfiles(new Set(routeProfiles(canonical)));
+    }
+    // A deleted route stays deleted: never fall back to the opening
+    // snapshot as a save target under the fresh revision.
+    setOpening({ route: canonical, revision: state.stateRevision });
+    setUnreconciled(false);
+    setConflicted(true);
+  };
+
+  const save = () => {
+    if (unreconciled) {
+      notify(t("routes.conflictUnreconciled"));
+      return;
+    }
+    if (!canSaveRouteDraft(routeId, !!route, () => notify(t("routes.missing")))) return;
     routeOrder.run(async () => {
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
-      if (route) {
-        await saveRoute({ ...route, name: trimmed, enabled, ...scope });
-      } else {
-        const id = await addRoute(trimmed, {
-          ...scope,
-          ...(start === "copy"
-            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-            : {}),
-        });
-        onCreated(id);
+      try {
+        if (route) {
+          await saveRoute({ ...route, name: trimmed, enabled, ...scope }, opening.revision);
+        } else if (creating) {
+          const id = await addRoute(
+            trimmed,
+            {
+              ...scope,
+              ...(start === "copy"
+                ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+                : {}),
+            },
+            opening.revision,
+          );
+          if (mountedRef.current) onCreated(id);
+        }
+      } catch (e: unknown) {
+        if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+          reconcilePastConflict();
+        }
+        throw e;
       }
-      onClose();
+      closeIfMounted();
     });
+  };
 
   const remove = async () => {
+    if (unreconciled) {
+      notify(t("routes.conflictUnreconciled"));
+      return;
+    }
     if (!route) return;
     const ok = await confirm({
       title: t("routes.deleteTitle", { name: route.name }),
@@ -137,7 +217,17 @@ export function RouteSheet({
       confirmLabel: t("routes.delete"),
     });
     if (!ok) return;
-    if (routeOrder.run(() => removeRoute(route.id))) onClose();
+    void routeOrder.run(async () => {
+      try {
+        await removeRoute(route.id, opening.revision);
+      } catch (e: unknown) {
+        if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+          reconcilePastConflict();
+        }
+        throw e;
+      }
+      closeIfMounted();
+    });
   };
 
   if (route && isDefaultRoute(route)) {
@@ -185,7 +275,9 @@ export function RouteSheet({
           icon={check(listed || (viaGroup && !other))}
           title={p.meta.remarks}
           sub={sub || undefined}
-          onClick={() => setPickedProfiles((s) => toggle(s, p.meta.id))}
+          onClick={() => {
+            if (!routeOrder.locked) setPickedProfiles((s) => toggle(s, p.meta.id));
+          }}
         />
       </div>
     );
@@ -194,7 +286,7 @@ export function RouteSheet({
   return (
     <Sheet
       open
-      title={creating ? t("routes.new") : routeName(route, t)}
+      title={route ? routeName(route, t) : t("routes.new")}
       onClose={onClose}
       beforeClose={async () =>
         !dirty ||
@@ -205,14 +297,33 @@ export function RouteSheet({
         })
       }
     >
-      <Field mono={false} label={t("routes.name")} value={name} onChange={setName} />
+      {unreconciled ? (
+        <div className="hint warn" style={{ marginBottom: 10 }}>
+          {t("routes.conflictUnreconciled")}
+        </div>
+      ) : (
+        conflicted && (
+          <div className="hint warn" style={{ marginBottom: 10 }}>
+            {t("routes.conflictTitle")} {t("routes.conflictBody")}
+          </div>
+        )
+      )}
+      <Field
+        mono={false}
+        label={t("routes.name")}
+        readOnly={routeOrder.locked}
+        value={name}
+        onChange={setName}
+      />
       {!creating && (
         <RowToggle
           icon="toggle_on"
           title={t("routes.enabled")}
           sub={t("routes.enabledSub")}
           on={enabled}
-          onChange={setEnabled}
+          onChange={(value) => {
+            if (!routeOrder.locked) setEnabled(value);
+          }}
         />
       )}
       {creating && routeBlocks(copyFrom).length > 0 && (
@@ -278,7 +389,9 @@ export function RouteSheet({
                   ]
                     .filter(Boolean)
                     .join(" · ")}
-                  onClick={() => setPickedGroups((s) => toggle(s, g.id))}
+                  onClick={() => {
+                    if (!routeOrder.locked) setPickedGroups((s) => toggle(s, g.id));
+                  }}
                   right={
                     members.length > 0 ? (
                       <IconBtn

@@ -26,6 +26,7 @@ use crate::route::{
     portable_outbound, reuse_equivalent_folded_block, same_block, set_profile_route,
     unique_block_id, unique_route_id, upsert_route,
 };
+use crate::singbox_config::matches_every_connection;
 use crate::state::{
     AdvancedSettings, AppState, AssetFile, BASE_GROUP_ID, Group, RoutingRule, Subscription,
 };
@@ -56,6 +57,19 @@ pub enum RulePlacement {
     After { id: String },
     /// At the end of the block.
     Append,
+}
+
+/// Where a block goes inside a route, addressed by the stable id of a neighbour
+/// rather than an index, so a concurrent reorder cannot retarget the edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BlockPlacement {
+    /// Directly before the route block with this id.
+    Before { id: String },
+    /// Directly after the route block with this id.
+    After { id: String },
+    /// At the end of the route.
+    End,
 }
 
 /// Group to create (or reuse case-insensitively by name) atomically when saving
@@ -270,6 +284,24 @@ pub enum MutationIntent {
         id: String,
         placement: RulePlacement,
     },
+    /// Insert a new rule into block `block_id`. A rule that does not match every
+    /// connection lands above the block's first enabled catch-all rule (it
+    /// could never match below it); one that does, or a block without a
+    /// catch-all, appends. The id must be fresh: this never replaces a rule.
+    #[serde(rename_all = "camelCase")]
+    CreateRoutingRule {
+        block_id: String,
+        rule: Box<RoutingRule>,
+    },
+    /// Replace rule `id` of block `block_id` in place, keeping its index. Unlike
+    /// [`MutationIntent::UpsertRoutingRule`] a rule that is gone is rejected
+    /// instead of being brought back at the end of the block.
+    #[serde(rename_all = "camelCase")]
+    EditRoutingRule {
+        block_id: String,
+        id: String,
+        rule: Box<RoutingRule>,
+    },
     /// Append (merge) or replace block `block_id`'s rules with `rules`.
     #[serde(rename_all = "camelCase")]
     ImportRoutingRules {
@@ -292,10 +324,64 @@ pub enum MutationIntent {
     UpsertRoute {
         route: Box<Route>,
     },
+    /// Replace an existing route; a missing id is rejected instead of
+    /// inserted, so editing a deleted route cannot resurrect it.
+    UpdateRoute {
+        route: Box<Route>,
+    },
     /// Remove a route; its profiles fall back to their group's route or the
     /// default. The default route stays.
     RemoveRoute {
         id: String,
+    },
+    /// Add block `block` (fresh id, rules included) to route `route_id` at
+    /// `placement` in one mutation: either both land or neither does.
+    #[serde(rename_all = "camelCase")]
+    CreateRuleBlockInRoute {
+        block: Box<RuleBlock>,
+        route_id: String,
+        placement: BlockPlacement,
+    },
+    /// Copy block `block_id` into `new_block` and point route `route_id`'s
+    /// reference at the copy in one mutation, keeping the reference's position
+    /// and enabled flag. The copy's id and rule ids are the caller's.
+    #[serde(rename_all = "camelCase")]
+    ForkRuleBlockInRoute {
+        block_id: String,
+        route_id: String,
+        new_block: Box<RuleBlock>,
+    },
+    /// Put block `block_id` at `placement` in route `route_id`: inserted when
+    /// the route does not list it, moved when it does (keeping its enabled
+    /// flag). A placement whose anchor is missing is rejected, never appended.
+    #[serde(rename_all = "camelCase")]
+    PlaceRouteBlock {
+        route_id: String,
+        block_id: String,
+        placement: BlockPlacement,
+    },
+    /// Take block `block_id` out of route `route_id` (the block itself stays).
+    #[serde(rename_all = "camelCase")]
+    RemoveRouteBlock {
+        route_id: String,
+        block_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveRouteBlocks {
+        route_id: String,
+        block_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RenameRuleBlock {
+        id: String,
+        name: String,
+    },
+    /// Switch block `block_id` on or off in route `route_id`.
+    #[serde(rename_all = "camelCase")]
+    SetRouteBlockEnabled {
+        route_id: String,
+        block_id: String,
+        enabled: bool,
     },
     /// Make a routing profile from a pasted `happ://routing` link the route of
     /// `group_id`, switched on when `activate`.
@@ -482,6 +568,70 @@ fn effective_saved_target(
     crate::proxy_group::resolve_route_target(typed.as_ref(), legacy, &profile_ids)
 }
 
+/// Check the destination a rule write will save, not just the typed field: a
+/// legacy `group:<missing>` with no typed target is saved as that group, and a
+/// typed group a conflicting legacy string replaces must not be validated in
+/// its place. A rule already stored with the same unresolved destination stays
+/// editable.
+fn validate_saved_rule_target(
+    state: &AppState,
+    block_id: &str,
+    rule: &RoutingRule,
+) -> Result<(), String> {
+    let effective = effective_saved_target(state, &rule.target, &rule.outbound_tag);
+    if effective.is_group() {
+        let unchanged = state
+            .rule_blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .and_then(|b| b.rules.iter().find(|r| r.id == rule.id))
+            .is_some_and(|prev| {
+                effective_saved_target(state, &prev.target, &prev.outbound_tag) == effective
+            });
+        if !unchanged {
+            return validate_route_target(state, &effective);
+        }
+    }
+    Ok(())
+}
+
+/// A block created or forked by the UI carries its own rule ids: they must be
+/// present and unique inside the block.
+fn validate_block_rule_ids(block: &RuleBlock) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::with_capacity(block.rules.len());
+    for rule in &block.rules {
+        if rule.id.trim().is_empty() {
+            return Err(format!("routing rule id is empty in block: {}", block.id));
+        }
+        if !seen.insert(rule.id.as_str()) {
+            return Err(format!(
+                "duplicate routing rule id in block {}: {}",
+                block.id, rule.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The anchor of a route-block placement must be in that route, and never the
+/// block being placed itself.
+fn validate_block_anchor(
+    route: &Route,
+    placement: &BlockPlacement,
+    moving: Option<&str>,
+) -> Result<(), String> {
+    let (BlockPlacement::Before { id } | BlockPlacement::After { id }) = placement else {
+        return Ok(());
+    };
+    if moving == Some(id.as_str()) {
+        return Err(format!("route block cannot move relative to itself: {id}"));
+    }
+    if !route.blocks.iter().any(|b| b.block_id == *id) {
+        return Err(format!("route block anchor not found: {}/{id}", route.id));
+    }
+    Ok(())
+}
+
 /// Validate invariants that must reject an invalid [`MutationIntent`] before
 /// applying or persisting it.
 pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
@@ -591,28 +741,14 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             validate_route_target(state, target)
         }
         MutationIntent::UpsertRoutingRule { block_id, rule } => {
-            // Validate the destination fixup will save, not just the typed
-            // field: a legacy `group:<missing>` with no typed target is saved
-            // as that group, and a typed group a conflicting legacy string
-            // replaces must not be validated in its place. A rule already
-            // stored with the same unresolved destination stays editable.
-            let effective = effective_saved_target(state, &rule.target, &rule.outbound_tag);
-            if effective.is_group() {
-                let unchanged = state
-                    .rule_blocks
-                    .iter()
-                    .find(|b| b.id == *block_id)
-                    .and_then(|b| b.rules.iter().find(|r| r.id == rule.id))
-                    .is_some_and(|prev| {
-                        effective_saved_target(state, &prev.target, &prev.outbound_tag) == effective
-                    });
-                if !unchanged {
-                    return validate_route_target(state, &effective);
-                }
-            }
-            Ok(())
+            validate_saved_rule_target(state, block_id, rule)
         }
-        MutationIntent::UpsertRoute { route } => {
+        MutationIntent::UpsertRoute { route } | MutationIntent::UpdateRoute { route } => {
+            if matches!(intent, MutationIntent::UpdateRoute { .. })
+                && !state.routes.iter().any(|r| r.id == route.id)
+            {
+                return Err(format!("route not found: {}", route.id));
+            }
             let effective =
                 effective_saved_target(state, &route.final_target, &route.final_outbound);
             if effective.is_group() {
@@ -763,6 +899,161 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
                 }
             }
             Ok(())
+        }
+        MutationIntent::CreateRoutingRule { block_id, rule } => {
+            let block = state
+                .rule_blocks
+                .iter()
+                .find(|b| b.id == *block_id)
+                .ok_or_else(|| format!("rule block not found: {block_id}"))?;
+            if rule.id.trim().is_empty() {
+                return Err("routing rule id is empty".into());
+            }
+            if block.rules.iter().any(|r| r.id == rule.id) {
+                return Err(format!(
+                    "routing rule already exists: {block_id}/{}",
+                    rule.id
+                ));
+            }
+            validate_saved_rule_target(state, block_id, rule)
+        }
+        MutationIntent::EditRoutingRule { block_id, id, rule } => {
+            let block = state
+                .rule_blocks
+                .iter()
+                .find(|b| b.id == *block_id)
+                .ok_or_else(|| format!("rule block not found: {block_id}"))?;
+            if !block.rules.iter().any(|r| r.id == *id) {
+                return Err(format!("routing rule not found: {block_id}/{id}"));
+            }
+            if rule.id != *id {
+                return Err(format!(
+                    "routing rule id cannot change: {id} -> {}",
+                    rule.id
+                ));
+            }
+            validate_saved_rule_target(state, block_id, rule)
+        }
+        MutationIntent::CreateRuleBlockInRoute {
+            block,
+            route_id,
+            placement,
+        } => {
+            if block.id.trim().is_empty() {
+                return Err("rule block id is empty".into());
+            }
+            if state.rule_blocks.iter().any(|b| b.id == block.id) {
+                return Err(format!("rule block already exists: {}", block.id));
+            }
+            validate_block_rule_ids(block)?;
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            if route.blocks.iter().any(|r| r.block_id == block.id) {
+                return Err(format!(
+                    "route already lists block: {route_id}/{}",
+                    block.id
+                ));
+            }
+            validate_block_anchor(route, placement, None)
+        }
+        MutationIntent::ForkRuleBlockInRoute {
+            block_id,
+            route_id,
+            new_block,
+        } => {
+            if !state.rule_blocks.iter().any(|b| b.id == *block_id) {
+                return Err(format!("rule block not found: {block_id}"));
+            }
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            if !route.blocks.iter().any(|r| r.block_id == *block_id) {
+                return Err(format!("route does not list block: {route_id}/{block_id}"));
+            }
+            if new_block.id.trim().is_empty() {
+                return Err("rule block id is empty".into());
+            }
+            if new_block.id == *block_id || state.rule_blocks.iter().any(|b| b.id == new_block.id) {
+                return Err(format!("rule block already exists: {}", new_block.id));
+            }
+            validate_block_rule_ids(new_block)
+        }
+        MutationIntent::PlaceRouteBlock {
+            route_id,
+            block_id,
+            placement,
+        } => {
+            if !state.rule_blocks.iter().any(|b| b.id == *block_id) {
+                return Err(format!("rule block not found: {block_id}"));
+            }
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            validate_block_anchor(route, placement, Some(block_id))
+        }
+        MutationIntent::RemoveRouteBlock { route_id, block_id } => {
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            if !route.blocks.iter().any(|r| r.block_id == *block_id) {
+                return Err(format!("route does not list block: {route_id}/{block_id}"));
+            }
+            Ok(())
+        }
+        MutationIntent::RemoveRouteBlocks {
+            route_id,
+            block_ids,
+        } => {
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            let mut seen = std::collections::HashSet::new();
+            for id in block_ids {
+                if !seen.insert(id) || !route.blocks.iter().any(|b| b.block_id == *id) {
+                    return Err(format!("invalid route block: {route_id}/{id}"));
+                }
+            }
+            if block_ids.is_empty() {
+                return Err("no route blocks selected".into());
+            }
+            Ok(())
+        }
+        MutationIntent::RenameRuleBlock { id, .. } => {
+            if !state.rule_blocks.iter().any(|b| b.id == *id) {
+                return Err(format!("rule block not found: {id}"));
+            }
+            Ok(())
+        }
+        MutationIntent::SetRouteBlockEnabled {
+            route_id, block_id, ..
+        } => {
+            let route = state
+                .routes
+                .iter()
+                .find(|r| r.id == *route_id)
+                .ok_or_else(|| format!("route not found: {route_id}"))?;
+            if !route.blocks.iter().any(|r| r.block_id == *block_id) {
+                return Err(format!("route does not list block: {route_id}/{block_id}"));
+            }
+            Ok(())
+        }
+        MutationIntent::ImportRoutingRules { block_id, .. } => {
+            if state.rule_blocks.iter().any(|b| b.id == *block_id) {
+                Ok(())
+            } else {
+                Err(format!("rule block not found: {block_id}"))
+            }
         }
         _ => Ok(()),
     }
@@ -1219,6 +1510,29 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 }
             }
         }
+        MutationIntent::CreateRoutingRule { block_id, rule } => {
+            if let Some(b) = block_mut(state, block_id) {
+                // Same classifier the catch-all report uses: a rule that keeps
+                // every condition matches everything, and below another such
+                // rule it would never see a connection.
+                let at = if matches_every_connection(rule) {
+                    b.rules.len()
+                } else {
+                    b.rules
+                        .iter()
+                        .position(|r| r.enabled && matches_every_connection(r))
+                        .unwrap_or(b.rules.len())
+                };
+                b.rules.insert(at, (**rule).clone());
+            }
+        }
+        MutationIntent::EditRoutingRule { block_id, id, rule } => {
+            if let Some(slot) =
+                block_mut(state, block_id).and_then(|b| b.rules.iter_mut().find(|r| r.id == *id))
+            {
+                *slot = (**rule).clone();
+            }
+        }
         MutationIntent::ImportRoutingRules {
             block_id,
             rules,
@@ -1241,12 +1555,68 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
                 r.blocks.retain(|b| b.block_id != *id);
             }
         }
-        MutationIntent::UpsertRoute { route } => {
+        MutationIntent::UpsertRoute { route } | MutationIntent::UpdateRoute { route } => {
             upsert_route(state, (**route).clone());
         }
         MutationIntent::RemoveRoute { id } => {
             if id != DEFAULT_ROUTE_ID {
                 state.routes.retain(|r| r.id != *id);
+            }
+        }
+        MutationIntent::CreateRuleBlockInRoute {
+            block,
+            route_id,
+            placement,
+        } => {
+            state.rule_blocks.push((**block).clone());
+            place_route_block(state, route_id, &block.id, placement);
+        }
+        MutationIntent::ForkRuleBlockInRoute {
+            block_id,
+            route_id,
+            new_block,
+        } => {
+            // Re-point the route first: a reference is only swapped once its
+            // replacement block is in the state, so no reader sees a dangling id.
+            state.rule_blocks.push((**new_block).clone());
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id)
+                && let Some(slot) = route.blocks.iter_mut().find(|b| b.block_id == *block_id)
+            {
+                slot.block_id = new_block.id.clone();
+            }
+        }
+        MutationIntent::PlaceRouteBlock {
+            route_id,
+            block_id,
+            placement,
+        } => place_route_block(state, route_id, block_id, placement),
+        MutationIntent::RemoveRouteBlock { route_id, block_id } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
+                route.blocks.retain(|b| b.block_id != *block_id);
+            }
+        }
+        MutationIntent::RemoveRouteBlocks {
+            route_id,
+            block_ids,
+        } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id) {
+                route.blocks.retain(|b| !block_ids.contains(&b.block_id));
+            }
+        }
+        MutationIntent::RenameRuleBlock { id, name } => {
+            if let Some(block) = block_mut(state, id) {
+                block.name = name.clone();
+            }
+        }
+        MutationIntent::SetRouteBlockEnabled {
+            route_id,
+            block_id,
+            enabled,
+        } => {
+            if let Some(route) = state.routes.iter_mut().find(|r| r.id == *route_id)
+                && let Some(slot) = route.blocks.iter_mut().find(|b| b.block_id == *block_id)
+            {
+                slot.enabled = *enabled;
             }
         }
         MutationIntent::ImportRoutingLink {
@@ -1368,6 +1738,48 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
 
 fn block_mut<'a>(state: &'a mut AppState, id: &str) -> Option<&'a mut RuleBlock> {
     state.rule_blocks.iter_mut().find(|b| b.id == id)
+}
+
+/// Insert or move `block_id` inside route `route_id` at `placement`, keeping the
+/// reference's enabled flag. Validation has already checked the anchor.
+fn place_route_block(
+    state: &mut AppState,
+    route_id: &str,
+    block_id: &str,
+    placement: &BlockPlacement,
+) {
+    let Some(route) = state.routes.iter_mut().find(|r| r.id == route_id) else {
+        return;
+    };
+    let existing = route.blocks.iter().position(|b| b.block_id == block_id);
+    let (reference, from) = match existing {
+        Some(index) => (route.blocks.remove(index), Some(index)),
+        None => (
+            RouteBlockRef {
+                block_id: block_id.to_string(),
+                enabled: true,
+            },
+            None,
+        ),
+    };
+    let at = match placement {
+        BlockPlacement::End => Some(route.blocks.len()),
+        BlockPlacement::Before { id } => route.blocks.iter().position(|b| b.block_id == *id),
+        BlockPlacement::After { id } => route
+            .blocks
+            .iter()
+            .position(|b| b.block_id == *id)
+            .map(|index| index + 1),
+    };
+    match at {
+        Some(at) => route.blocks.insert(at, reference),
+        // Applied without validation: the anchor is gone, so put the block
+        // back where it was rather than guessing a slot.
+        None => {
+            let at = from.unwrap_or(route.blocks.len()).min(route.blocks.len());
+            route.blocks.insert(at, reference);
+        }
+    }
 }
 
 /// Add a backup's groups, subscriptions, resource files, profiles, blocks and
@@ -2793,6 +3205,13 @@ mod tests {
             },
         );
         assert_eq!(rule_ids(&s), vec!["r3"]);
+        // A missing block rejects instead of silently applying nothing.
+        let missing = MutationIntent::ImportRoutingRules {
+            block_id: "gone".into(),
+            rules: vec![rule("r4")],
+            mode: ImportMode::Merge,
+        };
+        assert!(run_mutation_in_memory(&s, &missing, false).is_err());
     }
 
     #[test]
@@ -2863,6 +3282,322 @@ mod tests {
         assert_eq!(rule_ids(&s), vec!["r1", "r2"]);
     }
 
+    fn catch_all(id: &str) -> RoutingRule {
+        let mut r = rule(id);
+        r.port = Some("0-65535".into());
+        r
+    }
+
+    fn with_rules(rules: Vec<RoutingRule>) -> AppState {
+        let mut s = base();
+        s.rule_blocks = vec![RuleBlock {
+            id: "b1".into(),
+            name: "B".into(),
+            rules,
+            source_sub_id: None,
+        }];
+        s
+    }
+
+    fn mblock(id: &str, rules: &[&str]) -> RuleBlock {
+        RuleBlock {
+            id: id.into(),
+            name: id.into(),
+            rules: rules.iter().map(|r| rule(r)).collect(),
+            source_sub_id: None,
+        }
+    }
+
+    fn ref_of(id: &str, enabled: bool) -> crate::route::RouteBlockRef {
+        crate::route::RouteBlockRef {
+            block_id: id.into(),
+            enabled,
+        }
+    }
+
+    fn route_refs(s: &AppState) -> Vec<(&str, bool)> {
+        s.routes[0]
+            .blocks
+            .iter()
+            .map(|b| (b.block_id.as_str(), b.enabled))
+            .collect()
+    }
+
+    fn create_rule(id: &str) -> MutationIntent {
+        MutationIntent::CreateRoutingRule {
+            block_id: "b1".into(),
+            rule: Box::new(rule(id)),
+        }
+    }
+
+    #[test]
+    fn create_routing_rule_lands_above_the_first_enabled_catch_all() {
+        let s = with_rules(vec![rule("r1"), catch_all("all"), rule("r2")]);
+        // An ordinary rule goes above the catch-all, where it can still match.
+        let s = run_mutation_in_memory(&s, &create_rule("new"), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "new", "all", "r2"]);
+        // A second one goes above the catch-all too, below the first.
+        let s = run_mutation_in_memory(&s, &create_rule("new2"), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "new", "new2", "all", "r2"]);
+        // A rule that itself matches everything is appended like any other.
+        let intent = MutationIntent::CreateRoutingRule {
+            block_id: "b1".into(),
+            rule: Box::new(catch_all("all2")),
+        };
+        let s = run_mutation_in_memory(&s, &intent, false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "new", "new2", "all", "r2", "all2"]);
+        // No catch-all: plain append.
+        let s = with_rules(vec![rule("r1")]);
+        let s = run_mutation_in_memory(&s, &create_rule("new"), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "new"]);
+    }
+
+    #[test]
+    fn create_routing_rule_skips_disabled_catch_alls() {
+        let mut off = catch_all("off");
+        off.enabled = false;
+        let s = with_rules(vec![rule("r1"), off, catch_all("on")]);
+        let s = run_mutation_in_memory(&s, &create_rule("new"), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "off", "new", "on"]);
+    }
+
+    #[test]
+    fn create_routing_rule_never_replaces_an_existing_rule() {
+        let s = with_rules(vec![rule("r1")]);
+        assert!(run_mutation_in_memory(&s, &create_rule("r1"), false).is_err());
+        assert!(run_mutation_in_memory(&s, &create_rule(""), false).is_err());
+        assert_eq!(rule_ids(&s), vec!["r1"]);
+    }
+
+    #[test]
+    fn edit_routing_rule_replaces_in_place_and_never_resurrects() {
+        let s = with_rules(vec![rule("r1"), rule("r2"), catch_all("all")]);
+        let edit = |id: &str, rule: RoutingRule| MutationIntent::EditRoutingRule {
+            block_id: "b1".into(),
+            id: id.into(),
+            rule: Box::new(rule),
+        };
+        let mut edited = rule("r1");
+        edited.remarks = "edited".into();
+        let s = run_mutation_in_memory(&s, &edit("r1", edited), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "r2", "all"]);
+        assert_eq!(s.rule_blocks[0].rules[0].remarks, "edited");
+        // Even an edit that turns a rule into a catch-all keeps its index.
+        let s = run_mutation_in_memory(&s, &edit("r2", catch_all("r2")), false).unwrap();
+        assert_eq!(rule_ids(&s), vec!["r1", "r2", "all"]);
+        // A stale edit for a rule that is gone is rejected, not re-added at the end.
+        assert!(run_mutation_in_memory(&s, &edit("gone", rule("gone")), false).is_err());
+        assert_eq!(rule_ids(&s), vec!["r1", "r2", "all"]);
+        // The id of an edit cannot change.
+        assert!(run_mutation_in_memory(&s, &edit("r2", rule("other")), false).is_err());
+    }
+
+    #[test]
+    fn create_rule_block_in_route_is_one_mutation() {
+        let mut s = with_block(&["r1"]);
+        s.routes[0].blocks = vec![ref_of("b1", true)];
+        let intent = MutationIntent::CreateRuleBlockInRoute {
+            block: Box::new(mblock("b2", &["n1", "n2"])),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            placement: BlockPlacement::Before { id: "b1".into() },
+        };
+        let s = run_mutation_in_memory(&s, &intent, false).unwrap();
+        assert_eq!(route_refs(&s), vec![("b2", true), ("b1", true)]);
+        assert_eq!(
+            s.rule_blocks
+                .iter()
+                .find(|b| b.id == "b2")
+                .unwrap()
+                .rules
+                .len(),
+            2
+        );
+        // A missing anchor rejects the whole thing: no orphan block is left.
+        let bad = MutationIntent::CreateRuleBlockInRoute {
+            block: Box::new(mblock("b3", &["n3"])),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            placement: BlockPlacement::After { id: "gone".into() },
+        };
+        assert!(run_mutation_in_memory(&s, &bad, false).is_err());
+        assert!(!s.rule_blocks.iter().any(|b| b.id == "b3"));
+        // An id already taken, or repeated rule ids inside the block, are rejected.
+        let dup_block = MutationIntent::CreateRuleBlockInRoute {
+            block: Box::new(mblock("b1", &["n4"])),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            placement: BlockPlacement::End,
+        };
+        assert!(run_mutation_in_memory(&s, &dup_block, false).is_err());
+        let dup_rules = MutationIntent::CreateRuleBlockInRoute {
+            block: Box::new(mblock("b4", &["same", "same"])),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            placement: BlockPlacement::End,
+        };
+        assert!(run_mutation_in_memory(&s, &dup_rules, false).is_err());
+        assert!(!s.rule_blocks.iter().any(|b| b.id == "b4"));
+        // A route that does not exist rejects the block too.
+        let no_route = MutationIntent::CreateRuleBlockInRoute {
+            block: Box::new(mblock("b5", &["n5"])),
+            route_id: "nope".into(),
+            placement: BlockPlacement::End,
+        };
+        assert!(run_mutation_in_memory(&s, &no_route, false).is_err());
+        assert!(!s.rule_blocks.iter().any(|b| b.id == "b5"));
+    }
+
+    #[test]
+    fn fork_rule_block_in_route_swaps_the_reference_in_place() {
+        let mut s = with_block(&["r1", "r2"]);
+        s.rule_blocks.push(mblock("b0", &["x"]));
+        s.routes[0].blocks = vec![ref_of("b0", true), ref_of("b1", false)];
+        let intent = MutationIntent::ForkRuleBlockInRoute {
+            block_id: "b1".into(),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            new_block: Box::new(mblock("b9", &["n1", "n2"])),
+        };
+        let s = run_mutation_in_memory(&s, &intent, false).unwrap();
+        assert_eq!(route_refs(&s), vec![("b0", true), ("b9", false)]);
+        // The source block stays for the other routes sharing it.
+        assert!(s.rule_blocks.iter().any(|b| b.id == "b1"));
+        assert_eq!(
+            s.rule_blocks
+                .iter()
+                .find(|b| b.id == "b9")
+                .unwrap()
+                .rules
+                .len(),
+            2
+        );
+        // A source the route does not list, or a taken copy id, is rejected.
+        let missing = MutationIntent::ForkRuleBlockInRoute {
+            block_id: "b1".into(),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            new_block: Box::new(mblock("b10", &["n3"])),
+        };
+        assert!(run_mutation_in_memory(&s, &missing, false).is_err());
+        let taken = MutationIntent::ForkRuleBlockInRoute {
+            block_id: "b9".into(),
+            route_id: DEFAULT_ROUTE_ID.into(),
+            new_block: Box::new(mblock("b0", &["n3"])),
+        };
+        assert!(run_mutation_in_memory(&s, &taken, false).is_err());
+        assert_eq!(s.rule_blocks.len(), 3);
+    }
+
+    #[test]
+    fn batch_removal_and_fork_validate_before_mutation() {
+        let mut s = with_block(&["r1"]);
+        s.rule_blocks.push(mblock("b2", &[]));
+        s.routes[0].blocks = vec![ref_of("b1", true), ref_of("b2", false)];
+        let batch = |ids: &[&str]| MutationIntent::RemoveRouteBlocks {
+            route_id: DEFAULT_ROUTE_ID.into(),
+            block_ids: ids.iter().map(|id| (*id).into()).collect(),
+        };
+        assert!(run_mutation_in_memory(&s, &batch(&["b1", "gone"]), false).is_err());
+        assert_eq!(route_refs(&s), vec![("b1", true), ("b2", false)]);
+        assert!(run_mutation_in_memory(&s, &batch(&["b1", "b1"]), false).is_err());
+        let next = run_mutation_in_memory(&s, &batch(&["b1", "b2"]), false).unwrap();
+        assert!(route_refs(&next).is_empty());
+        for id in ["", "  "] {
+            let fork = MutationIntent::ForkRuleBlockInRoute {
+                block_id: "b1".into(),
+                route_id: DEFAULT_ROUTE_ID.into(),
+                new_block: Box::new(mblock(id, &[])),
+            };
+            assert!(run_mutation_in_memory(&s, &fork, false).is_err());
+        }
+        assert_eq!(s.rule_blocks.len(), 2);
+    }
+
+    #[test]
+    fn place_route_block_inserts_moves_and_keeps_enabled() {
+        let mut s = with_block(&["r1"]);
+        s.rule_blocks.push(mblock("b2", &["x"]));
+        s.rule_blocks.push(mblock("b3", &["y"]));
+        s.routes[0].blocks = vec![ref_of("b1", false), ref_of("b2", true)];
+        let place = |id: &str, placement| MutationIntent::PlaceRouteBlock {
+            route_id: DEFAULT_ROUTE_ID.into(),
+            block_id: id.into(),
+            placement,
+        };
+        let s = run_mutation_in_memory(&s, &place("b1", BlockPlacement::End), false).unwrap();
+        assert_eq!(route_refs(&s), vec![("b2", true), ("b1", false)]);
+        let s = run_mutation_in_memory(
+            &s,
+            &place("b3", BlockPlacement::Before { id: "b2".into() }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            route_refs(&s),
+            vec![("b3", true), ("b2", true), ("b1", false)]
+        );
+        // A missing anchor, a self anchor or a missing block changes nothing.
+        let before = route_refs(&s);
+        assert!(
+            run_mutation_in_memory(
+                &s,
+                &place("b1", BlockPlacement::After { id: "gone".into() }),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            run_mutation_in_memory(
+                &s,
+                &place("b1", BlockPlacement::Before { id: "b1".into() }),
+                false
+            )
+            .is_err()
+        );
+        assert!(run_mutation_in_memory(&s, &place("gone", BlockPlacement::End), false).is_err());
+        assert_eq!(route_refs(&s), before);
+    }
+
+    #[test]
+    fn remove_route_block_and_set_enabled_are_narrow() {
+        let mut s = with_block(&["r1"]);
+        s.rule_blocks.push(mblock("b2", &["x"]));
+        s.profiles
+            .push(with_id("trojan://pw@a.com:443#A", "a", "g-main"));
+        s.routes[0].profiles = vec!["a".into()];
+        s.routes[0].blocks = vec![ref_of("b1", true), ref_of("b2", true)];
+        let s = run_mutation_in_memory(
+            &s,
+            &MutationIntent::SetRouteBlockEnabled {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                block_id: "b1".into(),
+                enabled: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(route_refs(&s), vec![("b1", false), ("b2", true)]);
+        let s = run_mutation_in_memory(
+            &s,
+            &MutationIntent::RemoveRouteBlock {
+                route_id: DEFAULT_ROUTE_ID.into(),
+                block_id: "b2".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(route_refs(&s), vec![("b1", false)]);
+        // The block itself stays and the route's assignments are untouched.
+        assert!(s.rule_blocks.iter().any(|b| b.id == "b2"));
+        assert_eq!(s.routes[0].profiles, vec!["a"]);
+        assert!(
+            run_mutation_in_memory(
+                &s,
+                &MutationIntent::RemoveRouteBlock {
+                    route_id: DEFAULT_ROUTE_ID.into(),
+                    block_id: "b2".into(),
+                },
+                false
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn removing_a_block_takes_it_out_of_every_route() {
         let mut s = with_block(&["r1"]);
@@ -2885,6 +3620,44 @@ mod tests {
         apply_mutation(&mut s, &MutationIntent::RemoveRuleBlock { id: "b1".into() });
         assert!(s.rule_blocks.is_empty());
         assert!(s.routes.iter().all(|r| r.blocks.is_empty()));
+    }
+
+    #[test]
+    fn update_route_rejects_a_missing_route_instead_of_inserting_it() {
+        let s = with_block(&[]);
+        let ghost = Route {
+            id: "gone".into(),
+            name: "Ghost".into(),
+            ..crate::route::default_route()
+        };
+        let intent = MutationIntent::UpdateRoute {
+            route: Box::new(ghost.clone()),
+        };
+        assert!(run_mutation_in_memory(&s, &intent, false).is_err());
+        assert!(s.routes.iter().all(|r| r.id != "gone"));
+        // Upsert still creates, and update then replaces it in place.
+        let created = run_mutation_in_memory(
+            &s,
+            &MutationIntent::UpsertRoute {
+                route: Box::new(ghost.clone()),
+            },
+            false,
+        )
+        .unwrap();
+        let mut renamed = ghost;
+        renamed.name = "Renamed".into();
+        let updated = run_mutation_in_memory(
+            &created,
+            &MutationIntent::UpdateRoute {
+                route: Box::new(renamed),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            updated.routes.iter().find(|r| r.id == "gone").unwrap().name,
+            "Renamed"
+        );
     }
 
     #[test]

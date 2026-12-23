@@ -39,6 +39,29 @@ export type GraphEdge = {
 
 export const routeNodeId = (id: string) => `route:${id}`;
 export const blockNodeId = (id: string) => `block:${id}`;
+
+export function deletedRouteBlockIds(edges: readonly { target: string }[]): string[] {
+  return [
+    ...new Set(
+      edges.filter((edge) => edge.target.startsWith("block:")).map((edge) => edge.target.slice(6)),
+    ),
+  ];
+}
+
+export function startConnectionPlacement(
+  ids: readonly string[],
+  targetId: string,
+): import("../../generated/bindings").BlockPlacement | null {
+  if (ids[0] === targetId) return null;
+  return ids[0] === undefined ? { kind: "end" } : { kind: "before", id: ids[0] };
+}
+export function blockConnectionPlacement(
+  sourceId: string,
+  targetId: string,
+): import("../../generated/bindings").BlockPlacement | null {
+  return sourceId === targetId ? null : { kind: "after", id: sourceId };
+}
+
 /** Outbound node identity is the typed target (kind + id), so a profile
  *  literally named `group:foo` and proxy group `foo` never collapse into one
  *  node even though their legacy tags coincide. */

@@ -1205,6 +1205,11 @@ const en = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "Addresses or CIDRs of devices using the shared proxy port.",
   "routingSheet.delete": "Delete",
+  "routingSheet.conflictTitle": "This rule changed elsewhere since you opened it.",
+  "routingSheet.conflictBody":
+    "Your draft is untouched. Reloading discards it; keeping your draft only clears this notice, and the rule is saved when you press Save.",
+  "routingSheet.conflictReload": "Reload current rule",
+  "routingSheet.conflictOverwrite": "Keep my draft",
   // asset file sheet
   "assetSheet.addTitle": "Add resource file",
   "assetSheet.editTitle": "Edit resource file",
@@ -1379,7 +1384,7 @@ const en = {
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
   "store.write.revisionConflict":
-    "State changed before the move was saved, so it was not applied. Check the list and try again.",
+    "State changed before the save completed, so it was not applied. Check the list and try again.",
   "store.write.unconfirmed": "The save could not be confirmed. Check the list before trying again.",
   "store.routingEditNoRestart": "The running profile's route is untouched — no restart needed",
   "store.service.restarted": "Restarted",
@@ -1451,11 +1456,17 @@ const en = {
     "A route is the set of rules a profile runs with: its blocks are checked top to bottom and the first matching rule wins. Profiles no other route takes use the default route.",
   "routes.default": "Default",
   "routes.new": "New route",
+  "routes.missing": "This route no longer exists. Close this editor and select another route.",
   "routes.newName": "Route {n}",
   "routes.name": "Name",
   "routes.create": "Create",
   "routes.delete": "Delete route",
   "routes.deleteTitle": "Delete the route “{name}”?",
+  "routes.conflictTitle": "This route changed elsewhere since you opened it.",
+  "routes.conflictBody":
+    "Fields you did not edit now show the current route; your edited fields kept your values. Saving overwrites the changed fields with your choices.",
+  "routes.conflictUnreconciled":
+    "State changed elsewhere, but the current route could not be loaded yet. Close and reopen this form to review it before saving; your entries are kept here.",
   "routes.deleteBody":
     "Its profiles go back to their group's route or the default one. The blocks stay.",
   "routes.discardTitle": "Discard changes to this route?",

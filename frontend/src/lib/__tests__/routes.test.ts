@@ -1,15 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { buildRouteGraph } from "../../features/routes/graph";
+import {
+  blockConnectionPlacement,
+  buildRouteGraph,
+  deletedRouteBlockIds,
+  startConnectionPlacement,
+} from "../../features/routes/graph";
 import type { Route_Serialize, RoutingRule } from "../../generated/bindings";
 import { mergeSettings } from "../../store/defaults";
 import type { AppState } from "../bridge";
 import { applyMutation, buildRouteShare, parseRoutePackage } from "../kasumi-wasm";
 import { emptyProfile, type ProfileOf } from "../profile-utils";
 import {
+  blockPlacement,
   catchAllBlockIndex,
   catchAllRedundantOnScreen,
   DEFAULT_ROUTE_ID,
   newRoute,
+  placementAt,
   type RuleBlock,
 } from "../routes";
 
@@ -218,5 +225,35 @@ describe("routes", () => {
     );
     expect(asProfile.nodes.some((n) => n.id === "out:profile:group:foo")).toBe(true);
     expect(asProfile.nodes.some((n) => n.id === "out:proxyGroup:foo")).toBe(false);
+  });
+
+  it("addresses an insertion by the stable id now at that index", () => {
+    expect(placementAt(["a", "b"], 0)).toEqual({ kind: "before", id: "a" });
+    expect(placementAt(["a", "b"], 1)).toEqual({ kind: "before", id: "b" });
+    // Past the end (or an empty chain) is the end, never an index.
+    expect(placementAt(["a"], 1)).toEqual({ kind: "end" });
+    expect(placementAt([], 0)).toEqual({ kind: "end" });
+  });
+
+  it("derives one graph deletion batch and ignores an unchanged start link", () => {
+    expect(
+      deletedRouteBlockIds([
+        { target: "block:a" },
+        { target: "block:b" },
+        { target: "block:a" },
+        { target: "out:direct" },
+      ]),
+    ).toEqual(["a", "b"]);
+    expect(startConnectionPlacement(["a", "b"], "a")).toBeNull();
+    expect(startConnectionPlacement(["a", "b"], "b")).toEqual({ kind: "before", id: "a" });
+    expect(startConnectionPlacement([], "b")).toEqual({ kind: "end" });
+    expect(blockConnectionPlacement("a", "a")).toBeNull();
+    expect(blockConnectionPlacement("a", "b")).toEqual({ kind: "after", id: "a" });
+  });
+
+  it("maps a rule placement onto the block chain", () => {
+    expect(blockPlacement({ kind: "before", id: "b1" })).toEqual({ kind: "before", id: "b1" });
+    expect(blockPlacement({ kind: "after", id: "b1" })).toEqual({ kind: "after", id: "b1" });
+    expect(blockPlacement({ kind: "append" })).toEqual({ kind: "end" });
   });
 });
