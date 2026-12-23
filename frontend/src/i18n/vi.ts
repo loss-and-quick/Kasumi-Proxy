@@ -1433,6 +1433,9 @@ const vi = {
   "routes.create": "Tạo",
   "routes.delete": "Xóa tuyến",
   "routes.deleteTitle": "Xóa tuyến “{name}”?",
+  "routes.conflictTitle": "Tuyến này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
+  "routes.conflictBody":
+    "Các trường bạn không sửa giờ hiển thị tuyến hiện tại; các trường bạn đã sửa giữ nguyên giá trị của bạn. Lưu sẽ ghi đè các trường đã thay đổi bằng lựa chọn của bạn.",
   "routes.deleteBody":
     "Các hồ sơ của nó quay về tuyến của nhóm hoặc tuyến mặc định. Các khối vẫn được giữ.",
   "routes.discardTitle": "Bỏ các thay đổi của tuyến này?",

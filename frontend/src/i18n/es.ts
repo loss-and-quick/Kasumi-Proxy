@@ -1487,6 +1487,9 @@ const es = {
   "routes.create": "Crear",
   "routes.delete": "Eliminar ruta",
   "routes.deleteTitle": "¿Eliminar la ruta «{name}»?",
+  "routes.conflictTitle": "Esta ruta cambió en otro lugar desde que la abriste.",
+  "routes.conflictBody":
+    "Los campos que no editaste muestran ahora la ruta actual; los que editaste conservan tus valores. Guardar sobrescribe los campos cambiados con tus elecciones.",
   "routes.deleteBody":
     "Sus perfiles vuelven a la ruta de su grupo o a la predeterminada. Los bloques se conservan.",
   "routes.discardTitle": "¿Descartar los cambios de esta ruta?",

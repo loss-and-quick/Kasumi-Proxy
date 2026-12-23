@@ -1480,6 +1480,9 @@ const pt = {
   "routes.create": "Criar",
   "routes.delete": "Excluir rota",
   "routes.deleteTitle": "Excluir a rota “{name}”?",
+  "routes.conflictTitle": "Esta rota mudou noutro lugar desde que a abriu.",
+  "routes.conflictBody":
+    "Os campos que não editou mostram agora a rota atual; os que editou mantêm os seus valores. Guardar sobrescreve os campos alterados com as suas escolhas.",
   "routes.deleteBody":
     "Seus perfis voltam para a rota do grupo ou para a padrão. Os blocos continuam.",
   "routes.discardTitle": "Descartar as alterações desta rota?",

@@ -33,7 +33,14 @@ export function BlockNameField({
   revision: number;
   locked: boolean;
   label: string;
-  onRename: (id: string, name: string, revision: number, onSaved: () => void) => void;
+  onRename: (
+    id: string,
+    name: string,
+    revision: number,
+    onSaved: () => void,
+    /** A definite conflict: refresh the draft base to this canonical name/revision. */
+    onConflict?: (canonical: { name: string; revision: number }) => void,
+  ) => void;
   /** Reports whether an unsaved rename draft exists (parent keeps its sheet open). */
   onDraftChange?: (unsaved: boolean) => void;
 }) {
@@ -57,9 +64,18 @@ export function BlockNameField({
       update(null);
       return;
     }
-    onRename(request.id, request.name, request.revision, () => {
-      if (draftRef.current === current) update(null);
-    });
+    onRename(
+      request.id,
+      request.name,
+      request.revision,
+      () => {
+        if (draftRef.current === current) update(null);
+      },
+      (canonical) => {
+        if (draftRef.current === current)
+          update({ ...current, initial: canonical.name, revision: canonical.revision });
+      },
+    );
   };
   return (
     <Field

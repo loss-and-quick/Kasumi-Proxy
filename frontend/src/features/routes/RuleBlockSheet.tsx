@@ -66,10 +66,13 @@ export function RuleBlockSheet({
     rule: RoutingRule | null;
     revision: number;
     block: RuleBlock;
-    /** Set after a definite revision conflict: the canonical rule at that
-     *  moment (`null` when it is gone, or this was a create). The editor
-     *  reconciles explicitly before any retry advances the revision. */
-    conflictCanonical?: RoutingRule | null;
+    /** Set after a definite revision conflict: the canonical rule, block
+     *  and revision captured together from the one snapshot the operator
+     *  reviews (`canonical: null` when the rule is gone, or this was a
+     *  create). Retries bind to that snapshot, never to click-time state. */
+    conflict?: { canonical: RoutingRule | null; block: RuleBlock | null; revision: number };
+    /** Editor remount token: Reload increments it to reset the draft. */
+    session: number;
   } | null>(null);
   const [ioBlock, setIoBlock] = useState<RuleBlock | null>(null);
   // Delayed completions close only this sheet instance: if the operator
@@ -113,13 +116,16 @@ export function RuleBlockSheet({
   if (!block) return null;
 
   const markRuleConflict = (openedRule: RoutingRule | null) => {
+    const state = useAppStore.getState();
+    const liveBlock = state.ruleBlocks.find((b) => b.id === block.id) ?? null;
     const canonical = openedRule
-      ? (useAppStore
-          .getState()
-          .ruleBlocks.find((b) => b.id === block.id)
-          ?.rules.find((r) => r.id === openedRule.id) ?? null)
+      ? (liveBlock?.rules.find((r) => r.id === openedRule.id) ?? null)
       : null;
-    setRuleSheet((cur) => (cur ? { ...cur, conflictCanonical: canonical } : cur));
+    setRuleSheet((cur) =>
+      cur
+        ? { ...cur, conflict: { canonical, block: liveBlock, revision: state.stateRevision } }
+        : cur,
+    );
   };
 
   const saveRule = (rule: RoutingRule) => {
@@ -208,10 +214,19 @@ export function RuleBlockSheet({
           locked={rules.locked || routeOrder.locked}
           label={t("routes.block.name")}
           onDraftChange={setNameDraftUnsaved}
-          onRename={(id, name, baseRevision, onSaved) =>
+          onRename={(id, name, baseRevision, onSaved, onConflict) =>
             rules.run(async () => {
-              await renameRuleBlock(id, name, baseRevision);
-              onSaved();
+              try {
+                await renameRuleBlock(id, name, baseRevision);
+                onSaved();
+              } catch (e: unknown) {
+                if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+                  const state = useAppStore.getState();
+                  const live = state.ruleBlocks.find((b) => b.id === id);
+                  onConflict?.({ name: live?.name ?? name, revision: state.stateRevision });
+                }
+                throw e;
+              }
             })
           }
         />
@@ -246,10 +261,10 @@ export function RuleBlockSheet({
         <RuleList
           block={block}
           onEditRule={(rule) => {
-            if (!routeOrder.locked) setRuleSheet({ rule, revision, block });
+            if (!routeOrder.locked) setRuleSheet({ rule, revision, block, session: 0 });
           }}
           onAddRule={() => {
-            if (!routeOrder.locked) setRuleSheet({ rule: null, revision, block });
+            if (!routeOrder.locked) setRuleSheet({ rule: null, revision, block, session: 0 });
           }}
         />
 
@@ -273,38 +288,33 @@ export function RuleBlockSheet({
       {ruleSheet && (
         <Suspense fallback={null}>
           <RoutingRuleSheet
+            key={ruleSheet.session}
             open
             locked={rules.locked || routeOrder.locked}
             conflict={
-              ruleSheet.conflictCanonical === undefined
+              ruleSheet.conflict === undefined
                 ? undefined
                 : {
-                    canonical: ruleSheet.conflictCanonical,
-                    onReload: ruleSheet.conflictCanonical
+                    canonical: ruleSheet.conflict.canonical,
+                    onReload: ruleSheet.conflict.canonical
                       ? () =>
                           setRuleSheet((cur) =>
-                            cur?.conflictCanonical
+                            cur?.conflict?.canonical
                               ? {
-                                  rule: cur.conflictCanonical,
-                                  revision: useAppStore.getState().stateRevision,
-                                  block:
-                                    useAppStore
-                                      .getState()
-                                      .ruleBlocks.find((b) => b.id === block.id) ?? cur.block,
+                                  rule: cur.conflict.canonical,
+                                  revision: cur.conflict.revision,
+                                  block: cur.conflict.block ?? cur.block,
+                                  session: cur.session + 1,
                                 }
                               : cur,
                           )
                       : null,
                     onOverwrite:
-                      !ruleSheet.rule || ruleSheet.conflictCanonical
+                      !ruleSheet.rule || ruleSheet.conflict.canonical
                         ? () =>
                             setRuleSheet((cur) =>
-                              cur
-                                ? {
-                                    ...cur,
-                                    revision: useAppStore.getState().stateRevision,
-                                    conflictCanonical: undefined,
-                                  }
+                              cur?.conflict
+                                ? { ...cur, revision: cur.conflict.revision, conflict: undefined }
                                 : cur,
                             )
                         : null,

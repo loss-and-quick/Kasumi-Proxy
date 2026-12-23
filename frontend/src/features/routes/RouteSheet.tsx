@@ -135,16 +135,26 @@ export function RouteSheet({
     if (mountedRef.current) onClose();
   };
 
-  // A definite conflict leaves the form's own drafts (name, switch, picked
-  // groups/profiles) untouched and carries them onto the fresh canonical
-  // revision, so the operator reviews current ownership in the form and
-  // saves again explicitly. Ambiguous outcomes never advance anything.
-  const advanceOpeningPastConflict = () => {
+  const [conflicted, setConflicted] = useState(false);
+  // A definite conflict reconciles the draft against the canonical route
+  // from the same snapshot that supplies the fresh revision: untouched
+  // fields refresh from canonical, edited fields keep the operator's values
+  // (the notice makes the next Save an explicit overwrite of competing
+  // edits). Ambiguous outcomes never advance anything.
+  const reconcilePastConflict = () => {
     const state = useAppStore.getState();
-    setOpening((cur) => ({
-      route: cur.route ? state.routes.find((r) => r.id === cur.route?.id) : cur.route,
-      revision: state.stateRevision,
-    }));
+    const baseRoute = opening.route;
+    const canonical = baseRoute ? state.routes.find((r) => r.id === baseRoute.id) : undefined;
+    if (canonical && baseRoute) {
+      if (name === baseRoute.name) setName(canonical.name);
+      if (enabled === routeEnabled(baseRoute)) setEnabled(routeEnabled(canonical));
+      if (sameSet(pickedGroups, routeGroups(baseRoute)))
+        setPickedGroups(new Set(routeGroups(canonical)));
+      if (sameSet(pickedProfiles, routeProfiles(baseRoute)))
+        setPickedProfiles(new Set(routeProfiles(canonical)));
+    }
+    setOpening({ route: canonical ?? baseRoute, revision: state.stateRevision });
+    setConflicted(true);
   };
 
   const save = () => {
@@ -170,7 +180,7 @@ export function RouteSheet({
         }
       } catch (e: unknown) {
         if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
-          advanceOpeningPastConflict();
+          reconcilePastConflict();
         }
         throw e;
       }
@@ -191,7 +201,7 @@ export function RouteSheet({
         await removeRoute(route.id, opening.revision);
       } catch (e: unknown) {
         if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
-          advanceOpeningPastConflict();
+          reconcilePastConflict();
         }
         throw e;
       }
@@ -264,6 +274,11 @@ export function RouteSheet({
         })
       }
     >
+      {conflicted && (
+        <div className="hint warn" style={{ marginBottom: 10 }}>
+          {t("routes.conflictTitle")} {t("routes.conflictBody")}
+        </div>
+      )}
       <Field mono={false} label={t("routes.name")} value={name} onChange={setName} />
       {!creating && (
         <RowToggle

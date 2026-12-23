@@ -1374,6 +1374,9 @@ const zh = {
   "routes.create": "创建",
   "routes.delete": "删除路由",
   "routes.deleteTitle": "删除路由“{name}”？",
+  "routes.conflictTitle": "此路由自你打开后已在别处更改。",
+  "routes.conflictBody":
+    "你未编辑的字段现已显示当前路由；你编辑的字段保留你的值。保存将以你的选择覆盖已更改的字段。",
   "routes.deleteBody": "其配置将回到所在分组的路由或默认路由。规则块会保留。",
   "routes.discardTitle": "放弃对此路由的修改？",
   "routes.enabled": "启用路由",
