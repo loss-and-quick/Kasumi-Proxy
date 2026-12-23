@@ -1130,7 +1130,8 @@ const zh = {
   "routingSheet.sourceIpsHint": "使用共享代理端口的设备的地址或 CIDR。",
   "routingSheet.delete": "删除",
   "routingSheet.conflictTitle": "此规则自你打开后已在别处更改。",
-  "routingSheet.conflictBody": "你的草稿未受影响。重新加载将丢弃它；保留草稿仅清除此提示，规则将在你按下保存时保存。",
+  "routingSheet.conflictBody":
+    "你的草稿未受影响。重新加载将丢弃它；保留草稿仅清除此提示，规则将在你按下保存时保存。",
   "routingSheet.conflictReload": "重新加载当前规则",
   "routingSheet.conflictOverwrite": "保留我的草稿",
   // asset file sheet
