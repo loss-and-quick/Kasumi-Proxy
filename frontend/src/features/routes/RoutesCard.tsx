@@ -7,7 +7,7 @@
 
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import {
   Btn,
   Card,
@@ -123,7 +123,9 @@ export function RoutesCard() {
     target: RouteTarget;
   } | null>(null);
   const addAtRef = useRef(addAt);
-  addAtRef.current = addAt;
+  useLayoutEffect(() => {
+    addAtRef.current = addAt;
+  });
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
   // The pending order is scoped to the route it was dropped in, so switching

@@ -26,6 +26,7 @@ export function BlockNameField({
   locked,
   label,
   onRename,
+  onDraftChange,
 }: {
   blockId: string;
   name: string;
@@ -33,12 +34,15 @@ export function BlockNameField({
   locked: boolean;
   label: string;
   onRename: (id: string, name: string, revision: number, onSaved: () => void) => void;
+  /** Reports whether an unsaved rename draft exists (parent keeps its sheet open). */
+  onDraftChange?: (unsaved: boolean) => void;
 }) {
   const [draft, setDraft] = useState<NameDraft | null>(null);
   const draftRef = useRef<NameDraft | null>(null);
   const update = (next: NameDraft | null) => {
     draftRef.current = next;
     setDraft(next);
+    onDraftChange?.(next !== null && nameDraftSubmission(next) !== null);
   };
   const begin = () => {
     const next = beginNameDraft(draftRef.current, blockId, name, revision);

@@ -5,7 +5,7 @@
 // route it was opened from.
 // ============================================================
 
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -19,6 +19,7 @@ import {
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { type RuleBlock, routesUsing } from "../../lib/routes";
+import { errorCode, ReportedError } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { BlockNameField } from "./BlockNameField";
 import { routeName } from "./labels";
@@ -81,9 +82,16 @@ export function RuleBlockSheet({
     if (mountedRef.current) onClose();
   };
   const ruleSheetRef = useRef(ruleSheet);
-  ruleSheetRef.current = ruleSheet;
   const ioBlockRef = useRef(ioBlock);
-  ioBlockRef.current = ioBlock;
+  const nameDraftRef = useRef(false);
+  const [nameDraftUnsaved, setNameDraftUnsaved] = useState(false);
+  // Refs mirror committed state only: a discarded render must not leave a
+  // value here that async completions then trust.
+  useLayoutEffect(() => {
+    ruleSheetRef.current = ruleSheet;
+    ioBlockRef.current = ioBlock;
+    nameDraftRef.current = nameDraftUnsaved;
+  });
   const fallback = ruleSheet?.block ?? ioBlock;
   const block = liveBlock ?? (fallback?.id === blockId ? fallback : undefined);
 
@@ -105,8 +113,19 @@ export function RuleBlockSheet({
     // is rejected by the backend, not turned into a create that brings it back.
     if (!ruleSheet) return;
     rules.run(async () => {
-      if (ruleSheet.rule) await updateRoutingRule(block.id, rule.id, rule, ruleSheet.revision);
-      else await addRoutingRule(block.id, rule, ruleSheet.revision);
+      try {
+        if (ruleSheet.rule) await updateRoutingRule(block.id, rule.id, rule, ruleSheet.revision);
+        else await addRoutingRule(block.id, rule, ruleSheet.revision);
+      } catch (e: unknown) {
+        // A definite conflict (nothing written) carries the still-open
+        // draft onto the fresh canonical revision for an explicit
+        // re-save; ambiguous outcomes never do.
+        if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+          const fresh = useAppStore.getState().stateRevision;
+          setRuleSheet((cur) => (cur ? { ...cur, revision: fresh } : cur));
+        }
+        throw e;
+      }
       if (mountedRef.current) setRuleSheet(null);
     });
   };
@@ -117,7 +136,13 @@ export function RuleBlockSheet({
       await removeRouteBlock(route.id, block.id, revision);
       // Detachment closes this sheet only when no child draft was admitted
       // meanwhile; an open editor keeps its draft (the block still exists).
-      if (mountedRef.current && !ruleSheetRef.current && !ioBlockRef.current) onClose();
+      if (
+        mountedRef.current &&
+        !ruleSheetRef.current &&
+        !ioBlockRef.current &&
+        !nameDraftRef.current
+      )
+        onClose();
     });
   };
 
@@ -169,6 +194,7 @@ export function RuleBlockSheet({
           revision={revision}
           locked={rules.locked || routeOrder.locked}
           label={t("routes.block.name")}
+          onDraftChange={setNameDraftUnsaved}
           onRename={(id, name, baseRevision, onSaved) =>
             rules.run(async () => {
               await renameRuleBlock(id, name, baseRevision);
@@ -241,7 +267,15 @@ export function RuleBlockSheet({
             onSave={saveRule}
             onDelete={(id) =>
               rules.run(async () => {
-                await removeRoutingRule(block.id, id, ruleSheet.revision);
+                try {
+                  await removeRoutingRule(block.id, id, ruleSheet.revision);
+                } catch (e: unknown) {
+                  if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+                    const fresh = useAppStore.getState().stateRevision;
+                    setRuleSheet((cur) => (cur ? { ...cur, revision: fresh } : cur));
+                  }
+                  throw e;
+                }
                 if (mountedRef.current) setRuleSheet(null);
               })
             }
