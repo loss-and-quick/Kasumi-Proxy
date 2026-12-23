@@ -121,7 +121,11 @@ export function RouteSheet({
         const id = await addRoute(trimmed, {
           ...scope,
           ...(start === "copy"
-            ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+            ? {
+                blocks: routeBlocks(copyFrom),
+                finalOutbound: routeFinal(copyFrom),
+                finalTarget: copyFrom.finalTarget,
+              }
             : {}),
         });
         onCreated(id);
