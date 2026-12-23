@@ -61,7 +61,7 @@ export function BlockNameField({
     <Field
       mono={false}
       label={label}
-      value={draft?.text ?? name}
+      value={draft && draft.blockId === blockId ? draft.text : name}
       readOnly={locked}
       onFocus={begin}
       onChange={(text) => update({ ...begin(), text })}
@@ -69,6 +69,9 @@ export function BlockNameField({
       onKeyDown={(event) => {
         if (event.key === "Enter") event.currentTarget.blur();
         if (event.key === "Escape") {
+          // Consume the keystroke so the sheet's Escape-close does not also
+          // fire: the first Escape cancels the edit, a later one dismisses.
+          event.preventDefault();
           update(null);
           event.currentTarget.blur();
         }
