@@ -55,6 +55,13 @@ export function RoutingRulesIOSheet({
 
   const exportJson = useMemo(() => JSON.stringify(routingRules, null, 2), [routingRules]);
   const [importText, setImportText] = useState("");
+  const [fileReading, setFileReading] = useState(false);
+  // Mirrors for callbacks that outlive the render that created them (a file
+  // read or QR decode started before the import lock was taken).
+  const lockedRef = useRef(rulesWrite.locked);
+  lockedRef.current = rulesWrite.locked;
+  const textRef = useRef(importText);
+  textRef.current = importText;
   const [qrOpen, setQrOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const hasRules = routingRules.length > 0;
@@ -111,10 +118,13 @@ export function RoutingRulesIOSheet({
   }, []);
 
   const doImport = (mode: "merge" | "replace") => {
+    const submittedText = importText;
     rulesWrite.run(async () => {
       await importRoutingRules(blockId, parsed.rules, mode, revision);
       notify(t("rulesIo.summary", { count: parsed.rules.length }));
-      if (mountedRef.current) onClose();
+      // Close only when the text is still what was submitted: a late file
+      // read or scan result that landed meanwhile stays for the next import.
+      if (mountedRef.current && textRef.current === submittedText) onClose();
     });
   };
 
@@ -193,13 +203,16 @@ export function RoutingRulesIOSheet({
           <Btn
             variant="outline"
             icon="folder_open"
-            disabled={rulesWrite.locked}
+            disabled={rulesWrite.locked || fileReading}
             onClick={async () => {
+              setFileReading(true);
               try {
                 const text = await openTextFile({ filters: JSON_FILTER });
-                if (text !== null) setImportText(text);
+                if (text !== null && !lockedRef.current) setImportText(text);
               } catch (e) {
                 notify(t("common.openFileFailed", { error: errorMessage(e) }));
+              } finally {
+                setFileReading(false);
               }
             }}
           >
@@ -216,14 +229,14 @@ export function RoutingRulesIOSheet({
         </Btn>
         <Btn
           variant="outline"
-          disabled={!parsed.ok || rulesWrite.locked}
+          disabled={!parsed.ok || rulesWrite.locked || fileReading}
           onClick={() => doImport("merge")}
         >
           {t("backup.merge")}
         </Btn>
         <Btn
           variant="error"
-          disabled={!parsed.ok || rulesWrite.locked}
+          disabled={!parsed.ok || rulesWrite.locked || fileReading}
           onClick={async () => {
             const ok =
               !hasRules ||
@@ -256,7 +269,7 @@ export function RoutingRulesIOSheet({
             title={t("qr.scan.title")}
             onClose={() => setScannerOpen(false)}
             onResult={(text) => {
-              if (!rulesWrite.locked) setImportText(text);
+              if (!lockedRef.current) setImportText(text);
             }}
           />
         </Suspense>

@@ -80,6 +80,10 @@ export function RuleBlockSheet({
   const closeIfMounted = () => {
     if (mountedRef.current) onClose();
   };
+  const ruleSheetRef = useRef(ruleSheet);
+  ruleSheetRef.current = ruleSheet;
+  const ioBlockRef = useRef(ioBlock);
+  ioBlockRef.current = ioBlock;
   const fallback = ruleSheet?.block ?? ioBlock;
   const block = liveBlock ?? (fallback?.id === blockId ? fallback : undefined);
 
@@ -111,7 +115,9 @@ export function RuleBlockSheet({
     if (!route) return;
     void routeOrder.run(async () => {
       await removeRouteBlock(route.id, block.id, revision);
-      closeIfMounted();
+      // Detachment closes this sheet only when no child draft was admitted
+      // meanwhile; an open editor keeps its draft (the block still exists).
+      if (mountedRef.current && !ruleSheetRef.current && !ioBlockRef.current) onClose();
     });
   };
 
@@ -152,7 +158,7 @@ export function RuleBlockSheet({
             name="swap_vert"
             sm
             title={t("settings.routingImportExport")}
-            disabled={rules.locked}
+            disabled={rules.locked || routeOrder.locked}
             onClick={() => setIoBlock(block)}
           />
         }
@@ -161,7 +167,7 @@ export function RuleBlockSheet({
           blockId={block.id}
           name={block.name}
           revision={revision}
-          locked={rules.locked}
+          locked={rules.locked || routeOrder.locked}
           label={t("routes.block.name")}
           onRename={(id, name, baseRevision, onSaved) =>
             rules.run(async () => {
@@ -200,8 +206,12 @@ export function RuleBlockSheet({
 
         <RuleList
           block={block}
-          onEditRule={(rule) => setRuleSheet({ rule, revision, block })}
-          onAddRule={() => setRuleSheet({ rule: null, revision, block })}
+          onEditRule={(rule) => {
+            if (!routeOrder.locked) setRuleSheet({ rule, revision, block });
+          }}
+          onAddRule={() => {
+            if (!routeOrder.locked) setRuleSheet({ rule: null, revision, block });
+          }}
         />
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 20 }}>
@@ -225,7 +235,7 @@ export function RuleBlockSheet({
         <Suspense fallback={null}>
           <RoutingRuleSheet
             open
-            locked={rules.locked}
+            locked={rules.locked || routeOrder.locked}
             rule={ruleSheet.rule}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
