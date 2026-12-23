@@ -1541,8 +1541,6 @@ const ru = {
     "Сервис остановлен, потому что подписка активного профиля была удалена",
   "store.service.stoppedProviderConfigs":
     "Сервис остановлен, потому что активный профиль был среди удалённых конфигов Xray провайдера",
-  "store.service.stoppedBeforeBackupRestore":
-    "Сервис остановлен перед восстановлением резервной копии",
   "store.profile.copySuffix": "копия",
   "store.profile.imported": plural("count", {
     one: "Импортирован # профиль",

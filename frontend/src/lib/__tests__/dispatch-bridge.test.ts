@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Profile, ResolvedIdentity, Response_Serialize } from "../../generated/bindings";
+import type {
+  AppState_Serialize,
+  Profile,
+  ResolvedIdentity,
+  Response_Serialize,
+} from "../../generated/bindings";
 import { DEFAULT_ADVANCED_SETTINGS } from "../../generated/defaults";
 import { type AppState, parseServiceStatus } from "../bridge";
 import { createBridge, type Dispatch, type PushStreams } from "../dispatch-bridge";
@@ -111,6 +116,31 @@ describe("dispatch-bridge batch diagnostics", () => {
       cmd: "mutateAtRevision",
       expectedRevision: 7,
       intent,
+    });
+  });
+
+  it("importBackupAtRevision sends the required revision and never falls back", async () => {
+    const dispatch: Dispatch = vi.fn(async (cmd) => {
+      if (cmd.cmd === "importBackupAtRevision") {
+        return {
+          kind: "backupRestored",
+          value: { revision: 8, state: stateWith([]), skippedProfiles: 0 },
+        } as unknown as Response_Serialize;
+      }
+      throw new Error(`unexpected command ${cmd.cmd}`);
+    });
+    const bridge = createBridge(dispatch, noPush);
+    const backup = stateWith([]) as unknown as AppState_Serialize;
+
+    const reply = await bridge.importBackupAtRevision(7, backup, "replace");
+
+    expect(reply.revision).toBe(8);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith({
+      cmd: "importBackupAtRevision",
+      expectedRevision: 7,
+      backup,
+      mode: "replace",
     });
   });
 

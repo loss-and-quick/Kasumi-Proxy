@@ -1012,6 +1012,80 @@ async fn importing_a_backup_reports_the_profiles_left_out() {
     assert_eq!(state.profiles.len(), 1);
 }
 
+#[tokio::test]
+async fn conditional_import_with_a_stale_revision_changes_nothing() {
+    use kasumi_core::mutate::{Backup, ImportMode};
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &default_app_state())
+        .await
+        .unwrap();
+    let revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let mut incoming = default_app_state();
+    incoming.profiles = vec![sample_vless()];
+    for mode in [ImportMode::Replace, ImportMode::Merge] {
+        let calls_before = platform.calls.lock().unwrap().len();
+        let error = svc
+            .dispatch(Command::ImportBackupAtRevision {
+                expected_revision: revision + 1,
+                backup: Box::new(Backup {
+                    state: incoming.clone(),
+                    skipped_profiles: 0,
+                }),
+                mode,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::RevisionConflict);
+        // No lifecycle or reconciliation side effect ran for the loser.
+        assert_eq!(platform.calls.lock().unwrap().len(), calls_before);
+    }
+    let snapshot = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, revision);
+    assert!(snapshot.state.profiles.is_empty());
+}
+
+#[tokio::test]
+async fn conditional_import_at_the_current_revision_commits() {
+    use kasumi_core::mutate::{Backup, ImportMode};
+    let (platform, _d) = RecordingPlatform::new();
+    crate::state::seed_app_state(&*platform, &default_app_state())
+        .await
+        .unwrap();
+    let revision = crate::state::try_read_state_snapshot(&*platform)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let svc = Service::new(platform.clone() as Arc<dyn Platform>).await;
+    let mut incoming = default_app_state();
+    incoming.profiles = vec![sample_vless()];
+    let Response::BackupRestored(restored) = svc
+        .dispatch(Command::ImportBackupAtRevision {
+            expected_revision: revision,
+            backup: Box::new(Backup {
+                state: incoming,
+                skipped_profiles: 2,
+            }),
+            mode: ImportMode::Replace,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected backupRestored")
+    };
+    assert_eq!(restored.revision, revision + 1);
+    assert_eq!(restored.skipped_profiles, 2);
+    assert_eq!(restored.state.profiles.len(), 1);
+}
+
 /// Mutate the persisted settings through the service (the UI's write path).
 async fn set_settings(svc: &Service, edit: impl FnOnce(&mut kasumi_core::state::AdvancedSettings)) {
     let Response::State(reply) = svc.dispatch(Command::ReadState).await.unwrap() else {

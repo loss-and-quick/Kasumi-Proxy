@@ -284,6 +284,18 @@ pub enum Command {
         backup: Box<Backup>,
         mode: ImportMode,
     },
+    /// Like `ImportBackup`, but only against the snapshot at
+    /// `expected_revision`: a stale merge/replace fails with
+    /// `RevisionConflict` instead of being re-derived on newer state. A
+    /// conditional replace stops the data path only after its commit lands,
+    /// so a rejected replace touches no runtime state.
+    #[serde(rename_all = "camelCase")]
+    ImportBackupAtRevision {
+        expected_revision: u64,
+        #[specta(type = Box<AppState>)]
+        backup: Box<Backup>,
+        mode: ImportMode,
+    },
     #[serde(rename_all = "camelCase")]
     FetchSubscription {
         url: String,
@@ -1287,6 +1299,7 @@ pub async fn dispatch(
         Command::Mutate { .. }
         | Command::MutateAtRevision { .. }
         | Command::ImportBackup { .. }
+        | Command::ImportBackupAtRevision { .. }
         | Command::Start { .. }
         | Command::Stop
         | Command::Restart { .. }

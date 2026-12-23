@@ -1056,4 +1056,28 @@ ${stamp} [MOCK:${kind}] transport/internet: connection ends, reading error`);
       return { ...restored, revision, state: structuredClone(restored.state) };
     });
   },
+
+  importBackupAtRevision(expectedRevision, backup, mode) {
+    const input = structuredClone(backup);
+    return serialized(async () => {
+      if (expectedRevision !== revision) {
+        throw new CommandFailure(
+          "revisionConflict",
+          `state changed concurrently (expected revision ${expectedRevision}, found ${revision})`,
+        );
+      }
+      const restored = await wasm.importBackup(state, input, mode, false);
+      state = restored.state;
+      revision += 1;
+      // A conditional replace stops the service only after its commit lands.
+      if (
+        mode === "replace" &&
+        serviceState.state !== "stopped" &&
+        serviceState.state !== "failed"
+      ) {
+        await simStop();
+      }
+      return { ...restored, revision, state: structuredClone(restored.state) };
+    });
+  },
 };

@@ -82,12 +82,22 @@ state, keeps the original error and shows a neutral "could not be confirmed"
 notice instead of claiming the move failed. That recovery read is bounded for
 this path only; a stalled write RPC itself is still unbounded.
 
-## Backup replace
+## Backup import
 
-A replace stops the service before dispatching, so a running core never reads
-a half-replaced document. An ambiguous outcome afterwards does not restart
-it: the canonical re-read only refreshes the persisted slice. Restarting is
-a separate, explicit user action.
+Both merge and replace dispatch conditionally (`ImportBackupAtRevision`)
+against the snapshot the import was built from; a stale import conflicts
+with nothing written and is never replayed. A running core keeps its
+in-memory configuration until it stops, and the persisted document itself
+only ever changes by one atomic rename, so it never reads a half-replaced
+document. A conditional replace stops the service only after its commit
+lands (under the lifecycle serializer, so no start or reconcile can
+interleave); if that stop fails, the committed import stands and the
+failure is logged, not reported as a failed restore. An ambiguous outcome
+does not restart anything: the canonical re-read only refreshes the
+persisted slice. Restarting is a separate, explicit user action. A crash
+between the replace commit and its stop can leave the old core running on
+the old configuration until restarted; the persisted state is already the
+restored one.
 
 ## Why no exactly-once protocol
 

@@ -1287,7 +1287,6 @@ const zh = {
   "store.service.stoppedProfileDeleted": "活动配置被删除，因此服务已停止",
   "store.service.stoppedSubRemoved": "活动配置所属订阅被删除，因此服务已停止",
   "store.service.stoppedProviderConfigs": "活动配置是已删除的提供商 Xray 配置之一，因此服务已停止",
-  "store.service.stoppedBeforeBackupRestore": "恢复备份前已停止服务",
   "store.profile.copySuffix": "副本",
   "store.profile.imported": plural("count", {
     one: "已导入 # 个配置",

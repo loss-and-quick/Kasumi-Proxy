@@ -1395,7 +1395,6 @@ const en = {
     "Service stopped because the active profile's subscription was removed",
   "store.service.stoppedProviderConfigs":
     "Service stopped because the active profile was one of the provider's removed Xray configs",
-  "store.service.stoppedBeforeBackupRestore": "Service stopped before backup restore",
   "store.profile.copySuffix": "copy",
   "store.profile.imported": plural("count", {
     one: "Imported # profile",

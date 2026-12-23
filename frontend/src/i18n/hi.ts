@@ -1334,7 +1334,6 @@ const hi = {
   "store.service.stoppedSubRemoved": "सेवा रोक दी गई क्योंकि सक्रिय प्रोफ़ाइल की सदस्यता हटा दी गई थी",
   "store.service.stoppedProviderConfigs":
     "सेवा रोक दी गई क्योंकि सक्रिय प्रोफ़ाइल प्रोवाइडर के हटाए गए Xray कॉन्फ़िग में से एक थी",
-  "store.service.stoppedBeforeBackupRestore": "बैकअप पुनर्स्थापना से पहले सेवा रोक दी गई",
   "store.profile.copySuffix": "कॉपी",
   "store.profile.imported": plural("count", {
     one: "# प्रोफ़ाइल आयात की गई",

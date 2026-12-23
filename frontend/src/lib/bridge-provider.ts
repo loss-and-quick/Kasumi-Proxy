@@ -242,4 +242,7 @@ export const bridge: Bridge = {
   async importBackup(backup, mode) {
     return (await loadBridge()).importBackup(backup, mode);
   },
+  async importBackupAtRevision(expectedRevision, backup, mode) {
+    return (await loadBridge()).importBackupAtRevision(expectedRevision, backup, mode);
+  },
 };

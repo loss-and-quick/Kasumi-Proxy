@@ -370,6 +370,14 @@ export interface Bridge {
   // Restore a backup through the backend's migrations. Profiles that still don't
   // fit are left out and counted in `skippedProfiles`.
   importBackup(backup: AppState_Serialize, mode: ImportMode): Promise<BackupRestored>;
+  /** Conditional sibling of `importBackup`: only against `expectedRevision`.
+   *  A stale import rejects with `revisionConflict` and changes nothing; a
+   *  conditional replace stops the service only after its commit lands. */
+  importBackupAtRevision(
+    expectedRevision: number,
+    backup: AppState_Serialize,
+    mode: ImportMode,
+  ): Promise<BackupRestored>;
 }
 
 /** Parse a raw service-status payload into a typed `ServiceStatus`. */

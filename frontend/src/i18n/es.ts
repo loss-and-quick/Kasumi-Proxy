@@ -1396,7 +1396,6 @@ const es = {
     "El servicio se detuvo porque se eliminó la suscripción del perfil activo",
   "store.service.stoppedProviderConfigs":
     "El servicio se detuvo porque el perfil activo era una de las configuraciones de Xray del proveedor que se eliminaron",
-  "store.service.stoppedBeforeBackupRestore": "El servicio se detuvo antes de restaurar la copia",
   "store.profile.copySuffix": "copia",
   "store.profile.imported": plural("count", {
     one: "Se importó # perfil",

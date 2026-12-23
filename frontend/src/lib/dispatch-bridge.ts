@@ -493,6 +493,11 @@ export function createBridge(dispatch: Dispatch, push: PushStreams): Bridge {
       if (r.kind !== "backupRestored") wrongKind(r, "backupRestored");
       return r.value;
     },
+    async importBackupAtRevision(expectedRevision, backup, mode) {
+      const r = await dispatch({ cmd: "importBackupAtRevision", expectedRevision, backup, mode });
+      if (r.kind !== "backupRestored") wrongKind(r, "backupRestored");
+      return r.value;
+    },
   };
   return bridge;
 }

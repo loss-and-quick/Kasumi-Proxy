@@ -1347,7 +1347,6 @@ const vi = {
   "store.service.stoppedSubRemoved": "Dịch vụ đã dừng vì đăng ký của hồ sơ đang hoạt động đã bị gỡ",
   "store.service.stoppedProviderConfigs":
     "Dịch vụ đã dừng vì hồ sơ đang hoạt động là một trong các cấu hình Xray của nhà cung cấp đã bị xóa",
-  "store.service.stoppedBeforeBackupRestore": "Dịch vụ đã dừng trước khi khôi phục bản sao lưu",
   "store.profile.copySuffix": "bản sao",
   "store.profile.imported": plural("count", {
     one: "Đã nhập # hồ sơ",
