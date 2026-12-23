@@ -15,10 +15,10 @@ import {
 /** What every subscription fetch sends unless the subscription says otherwise. */
 export function SubscriptionRequestsSection({
   settings,
-  set,
+  patch,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  patch: (changes: Partial<RequestIdentityDefaults>) => Promise<void>;
 }) {
   const t = useT();
   const id = settings.requestIdentity;
@@ -30,7 +30,6 @@ export function SubscriptionRequestsSection({
     userAgent: "",
     client: "happ",
   });
-  const patch = (p: Partial<RequestIdentityDefaults>) => set("requestIdentity", { ...id, ...p });
   const desktop = getRuntimeBridgeMode() === "tauri";
   const sentUa = view?.headers.find((h) => h.name.toLowerCase() === "user-agent")?.value;
 

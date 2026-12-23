@@ -1377,6 +1377,12 @@ const es = {
   "store.service.selectActiveFirst": "Selecciona primero un perfil activo",
   "store.service.error": "Error del servicio: {error}",
   "store.write.failed": "No se pudo guardar: {error}",
+  "store.settings.revisionConflict":
+    "Los ajustes cambiaron antes de guardar, por lo que tus cambios no se aplicaron. Revisa los ajustes actuales antes de reintentar.",
+  "store.settings.unconfirmed":
+    "No se pudo confirmar el guardado de los ajustes. Revisa los ajustes actuales antes de reintentar.",
+  "store.settings.notReady":
+    "No se enviaron los ajustes porque el estado guardado no está disponible. Recarga antes de volver a editar.",
   "store.write.revisionConflict":
     "El estado cambió antes de guardar el movimiento, así que no se aplicó. Revisa la lista e inténtalo de nuevo.",
   "store.write.unconfirmed":

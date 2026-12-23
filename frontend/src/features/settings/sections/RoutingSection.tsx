@@ -10,6 +10,7 @@ import {
 import { useT } from "../../../i18n";
 import type { AdvancedSettings } from "../../../lib/bridge";
 import { getRuntimeBridgeMode } from "../../../lib/ksu-webui";
+import type { SetSetting } from "../../../store/useAppStore";
 import { RoutesCard } from "../../routes/RoutesCard";
 
 export function RoutingSection({
@@ -19,7 +20,7 @@ export function RoutingSection({
   onOpenAppFilter,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
   setRoutingMode: (mode: AdvancedSettings["routingMode"]) => void;
   onOpenAppFilter: () => void;
 }) {

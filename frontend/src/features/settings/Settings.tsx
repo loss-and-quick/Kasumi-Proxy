@@ -52,7 +52,11 @@ export default function Settings({
   const service = useAppStore((s) => s.service);
   const caps = useAppStore((s) => s.caps);
   const notify = useAppStore((s) => s.notify);
-  const setSetting = useAppStore((s) => s.setSetting);
+  const set = useAppStore((s) => s.setSetting);
+  const setCoreFor = useAppStore((s) => s.setCoreFor);
+  const setCoreMap = useAppStore((s) => s.setCoreMap);
+  const setTunFor = useAppStore((s) => s.setTunFor);
+  const patchRequestIdentity = useAppStore((s) => s.patchRequestIdentity);
   const addAssetFile = useAppStore((s) => s.addAssetFile);
   const updateAssetFile = useAppStore((s) => s.updateAssetFile);
   const removeAssetFile = useAppStore((s) => s.removeAssetFile);
@@ -85,13 +89,6 @@ export default function Settings({
 
   const coreFor = (protocol: Protocol): CoreEngine =>
     settings.coreByProtocol?.[protocol] ?? DEFAULT_CORE_BY_PROTOCOL[protocol];
-  const setCoreMap = (map: Partial<Record<Protocol, CoreEngine>>) =>
-    setSetting("coreByProtocol", map);
-  const setCoreFor = (protocol: Protocol, value: CoreEngine) =>
-    setSetting("coreByProtocol", { ...(settings.coreByProtocol ?? {}), [protocol]: value });
-
-  const set = <K extends keyof typeof settings>(key: K, value: (typeof settings)[K]) =>
-    setSetting(key, value);
   const bridgeMode = getRuntimeBridgeMode();
 
   const busyAssetSet = useMemo(() => new Set(busyAssets), [busyAssets]);
@@ -222,7 +219,7 @@ export default function Settings({
               setCoreFor={setCoreFor}
               setCoreMap={setCoreMap}
             />
-            <TunEngineSection settings={settings} set={set} />
+            <TunEngineSection settings={settings} set={set} setTunFor={setTunFor} />
           </>
         );
       case "network":
@@ -231,7 +228,7 @@ export default function Settings({
             <DnsSection settings={settings} set={set} />
             <ConnectionSection settings={settings} set={set} />
             <LocalPortsSection settings={settings} set={set} />
-            <SubscriptionRequestsSection settings={settings} set={set} />
+            <SubscriptionRequestsSection settings={settings} patch={patchRequestIdentity} />
           </>
         );
       case "resources":

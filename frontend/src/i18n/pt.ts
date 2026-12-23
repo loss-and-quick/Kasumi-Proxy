@@ -1371,6 +1371,12 @@ const pt = {
   "store.service.selectActiveFirst": "Selecione primeiro um perfil ativo",
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
+  "store.settings.revisionConflict":
+    "As configurações mudaram antes de salvar, então suas alterações não foram aplicadas. Revise as configurações atuais antes de tentar novamente.",
+  "store.settings.unconfirmed":
+    "Não foi possível confirmar o salvamento das configurações. Revise as configurações atuais antes de tentar novamente.",
+  "store.settings.notReady":
+    "As configurações não foram enviadas porque o estado salvo está indisponível. Recarregue antes de editar novamente.",
   "store.write.revisionConflict":
     "O estado mudou antes de salvar a movimentação, então ela não foi aplicada. Verifique a lista e tente novamente.",
   "store.write.unconfirmed":

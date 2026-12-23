@@ -1330,6 +1330,12 @@ const vi = {
   "store.service.selectActiveFirst": "Hãy chọn một hồ sơ đang hoạt động trước",
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
+  "store.settings.revisionConflict":
+    "Cài đặt đã thay đổi trước khi lưu nên các thay đổi của bạn chưa được áp dụng. Hãy xem lại cài đặt hiện tại trước khi thử lại.",
+  "store.settings.unconfirmed":
+    "Không thể xác nhận việc lưu cài đặt. Hãy xem lại cài đặt hiện tại trước khi thử lại.",
+  "store.settings.notReady":
+    "Cài đặt chưa được gửi vì trạng thái đã lưu không khả dụng. Hãy tải lại trước khi tiếp tục chỉnh sửa.",
   "store.write.revisionConflict":
     "Trạng thái đã thay đổi trước khi lưu thao tác di chuyển nên nó chưa được áp dụng. Hãy kiểm tra danh sách và thử lại.",
   "store.write.unconfirmed": "Không thể xác nhận đã lưu. Hãy kiểm tra danh sách trước khi thử lại.",

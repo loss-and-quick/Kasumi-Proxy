@@ -9,6 +9,7 @@ import { useT } from "../../../i18n";
 import type { AdvancedSettings, PortCollision } from "../../../lib/bridge";
 import { bridge } from "../../../lib/bridge-provider";
 import { getRuntimeBridgeMode } from "../../../lib/ksu-webui";
+import type { SetSetting } from "../../../store/useAppStore";
 
 const PORT_LABEL = {
   socks: "settings.socks",
@@ -24,7 +25,7 @@ export function LocalPortsSection({
   set,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
 }) {
   const t = useT();
   // The PAC port only applies to the desktop `pac` proxy mode.

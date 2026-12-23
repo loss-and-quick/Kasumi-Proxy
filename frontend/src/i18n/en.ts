@@ -1378,6 +1378,12 @@ const en = {
   "store.service.selectActiveFirst": "Select an active profile first",
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
+  "store.settings.revisionConflict":
+    "Settings changed before this save, so your changes were not applied. Review the current settings before trying again.",
+  "store.settings.unconfirmed":
+    "The settings save could not be confirmed. Review the current settings before trying again.",
+  "store.settings.notReady":
+    "Settings were not sent because the saved state is unavailable. Reload before editing again.",
   "store.write.revisionConflict":
     "State changed before the move was saved, so it was not applied. Check the list and try again.",
   "store.write.unconfirmed": "The save could not be confirmed. Check the list before trying again.",
