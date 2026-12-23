@@ -1590,7 +1590,7 @@ const ar = {
   "store.service.error": "خطأ في الخدمة: {error}",
   "store.write.failed": "تعذّر الحفظ: {error}",
   "store.write.revisionConflict":
-    "تغيّرت الحالة قبل حفظ النقل، لذا لم يتم تطبيقه. راجع القائمة وحاول مرة أخرى.",
+    "تغيّرت الحالة قبل اكتمال الحفظ، لذا لم يتم تطبيقه. راجع القائمة وحاول مرة أخرى.",
   "store.write.unconfirmed": "تعذّر تأكيد الحفظ. راجع القائمة قبل المحاولة مجددًا.",
   "store.routingEditNoRestart": "مسار الملف النشط لم يتأثر — لا حاجة إلى إعادة التشغيل",
   "store.service.restarted": "تمت إعادة التشغيل",

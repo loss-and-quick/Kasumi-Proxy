@@ -1276,7 +1276,7 @@ const zh = {
   "store.service.selectActiveFirst": "请先选择活动配置",
   "store.service.error": "服务错误：{error}",
   "store.write.failed": "保存失败：{error}",
-  "store.write.revisionConflict": "在保存移动之前状态已更改，因此未应用。请检查列表后重试。",
+  "store.write.revisionConflict": "保存完成之前状态已更改，因此未应用。请检查列表后重试。",
   "store.write.unconfirmed": "无法确认是否已保存。请检查列表后再试。",
   "store.routingEditNoRestart": "运行中档案的路由未受影响 — 无需重启",
   "store.service.restarted": "已重启",

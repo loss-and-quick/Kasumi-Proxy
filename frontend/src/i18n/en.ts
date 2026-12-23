@@ -1379,7 +1379,7 @@ const en = {
   "store.service.error": "Service error: {error}",
   "store.write.failed": "Couldn't save: {error}",
   "store.write.revisionConflict":
-    "State changed before the move was saved, so it was not applied. Check the list and try again.",
+    "State changed before the save completed, so it was not applied. Check the list and try again.",
   "store.write.unconfirmed": "The save could not be confirmed. Check the list before trying again.",
   "store.routingEditNoRestart": "The running profile's route is untouched — no restart needed",
   "store.service.restarted": "Restarted",

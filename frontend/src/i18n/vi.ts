@@ -1331,7 +1331,7 @@ const vi = {
   "store.service.error": "Lỗi dịch vụ: {error}",
   "store.write.failed": "Không lưu được: {error}",
   "store.write.revisionConflict":
-    "Trạng thái đã thay đổi trước khi lưu thao tác di chuyển nên nó chưa được áp dụng. Hãy kiểm tra danh sách và thử lại.",
+    "Trạng thái đã thay đổi trước khi lưu hoàn tất nên nó chưa được áp dụng. Hãy kiểm tra danh sách và thử lại.",
   "store.write.unconfirmed": "Không thể xác nhận đã lưu. Hãy kiểm tra danh sách trước khi thử lại.",
   "store.routingEditNoRestart":
     "Tuyến của hồ sơ đang chạy không bị ảnh hưởng — không cần khởi động lại",

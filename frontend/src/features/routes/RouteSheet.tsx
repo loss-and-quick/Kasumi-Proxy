@@ -6,7 +6,7 @@
 // marked, and picking it here moves it.
 // ============================================================
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -115,6 +115,20 @@ export function RouteSheet({
     return next;
   };
 
+  // A delayed completion must close only this sheet instance: if the user
+  // dismissed it and opened a replacement form, the old completion would
+  // otherwise close (and lose) the new draft.
+  const mountedRef = useRef(true);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
+  const closeIfMounted = () => {
+    if (mountedRef.current) onClose();
+  };
+
   const save = () => {
     if (!canSaveRouteDraft(routeId, !!route, () => notify(t("routes.missing")))) return;
     routeOrder.run(async () => {
@@ -133,9 +147,9 @@ export function RouteSheet({
           },
           opening.revision,
         );
-        onCreated(id);
+        if (mountedRef.current) onCreated(id);
       }
-      onClose();
+      closeIfMounted();
     });
   };
 
@@ -149,7 +163,7 @@ export function RouteSheet({
     if (!ok) return;
     void routeOrder.run(async () => {
       await removeRoute(route.id, opening.revision);
-      onClose();
+      closeIfMounted();
     });
   };
 

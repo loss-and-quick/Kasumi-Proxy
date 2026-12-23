@@ -1372,7 +1372,7 @@ const pt = {
   "store.service.error": "Erro do serviço: {error}",
   "store.write.failed": "Não foi possível salvar: {error}",
   "store.write.revisionConflict":
-    "O estado mudou antes de salvar a movimentação, então ela não foi aplicada. Verifique a lista e tente novamente.",
+    "O estado mudou antes de a gravação ser concluída, então ela não foi aplicada. Verifique a lista e tente novamente.",
   "store.write.unconfirmed":
     "Não foi possível confirmar o salvamento. Verifique a lista antes de tentar novamente.",
   "store.routingEditNoRestart":

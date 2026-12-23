@@ -427,6 +427,7 @@ export function RoutesCard() {
             title={t("routes.final.title")}
             value={pickingFinal.target}
             closeOnPick={false}
+            disabled={order.locked}
             onPick={(target) =>
               order.run(async () => {
                 await setRouteFinalTarget(pickingFinal.routeId, target, pickingFinal.revision);

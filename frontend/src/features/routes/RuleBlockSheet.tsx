@@ -211,6 +211,7 @@ export function RuleBlockSheet({
         <Suspense fallback={null}>
           <RoutingRuleSheet
             open
+            locked={rules.locked}
             rule={ruleSheet.rule}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
