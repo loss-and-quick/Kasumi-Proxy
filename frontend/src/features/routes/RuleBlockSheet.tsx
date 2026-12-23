@@ -19,6 +19,7 @@ import {
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { type RuleBlock, routeBlocks, routesUsing } from "../../lib/routes";
+import { uid } from "../../lib/utils";
 import { errorCode, ReportedError } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { BlockNameField } from "./BlockNameField";
@@ -244,32 +245,42 @@ export function RuleBlockSheet({
                   icon="content_copy"
                   style={{ marginTop: 4, marginLeft: -8 }}
                   disabled={routeOrder.locked || rules.locked}
-                  onClick={() =>
+                  onClick={() => {
+                    const copyId = uid();
                     void routeOrder.run(async () => {
                       try {
-                        const copyId = await forkRuleBlock(block.id, route.id, revision, block);
+                        await forkRuleBlock(block.id, route.id, revision, block, copyId);
                         if (mountedRef.current) onForked(copyId);
                       } catch (e: unknown) {
-                        // An ambiguous fork may have landed while its reply
-                        // was lost. If the canonical route no longer lists
-                        // the shared block, this editor is not editing the
-                        // copy: reconcile to the copy at the same slot, or
-                        // invalidate this sheet outright.
+                        const code = errorCode(e instanceof ReportedError ? e.cause : e);
+                        const definite = code === "revisionConflict" || code === "rejected";
                         const state = useAppStore.getState();
                         const liveRoute = state.routes.find((r) => r.id === route.id);
                         const liveRefs = liveRoute ? routeBlocks(liveRoute) : [];
-                        if (liveRoute && !liveRefs.some((r) => r.blockId === block.id)) {
-                          const at = routeBlocks(route).findIndex((r) => r.blockId === block.id);
-                          const copy = at >= 0 ? liveRefs[at] : undefined;
+                        if (!definite) {
+                          // Ambiguous: only the exact attempted copy id in
+                          // the canonical route proves the fork landed.
+                          // Anything else invalidates this editor rather
+                          // than leaving the shared original editable as
+                          // the presumed copy.
                           if (mountedRef.current) {
-                            if (copy) onForked(copy.blockId);
+                            if (liveRoute && liveRefs.some((r) => r.blockId === copyId))
+                              onForked(copyId);
                             else onClose();
                           }
+                        } else if (
+                          liveRoute &&
+                          !liveRefs.some((r) => r.blockId === block.id) &&
+                          mountedRef.current
+                        ) {
+                          // Definitively rejected, but the source is no
+                          // longer in this route: the sheet's target is gone.
+                          onClose();
                         }
                         throw e;
                       }
-                    })
-                  }
+                    });
+                  }}
                 >
                   {t("routes.block.fork", { route: routeName(route, t) })}
                 </Btn>
