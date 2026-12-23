@@ -3669,7 +3669,7 @@ describe("useAppStore", () => {
     });
     const route = newRoute("gone", "Draft");
     await expect(useAppStore.getState().saveRoute(route, 3)).rejects.toThrow();
-    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(3, { kind: "upsertRoute", route });
+    expect(bridge.mutateAtRevision).toHaveBeenCalledWith(3, { kind: "updateRoute", route });
     expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(2);
     expect(bridge.mutate).not.toHaveBeenCalled();
   });

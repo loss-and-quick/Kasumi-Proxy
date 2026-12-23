@@ -2465,7 +2465,9 @@ export const useAppStore = create<Store>((set, get) => {
       );
     },
     saveRoute(route, expectedRevision) {
-      return mutate({ kind: "upsertRoute", route }, { expectedRevision });
+      // Edits only: a route deleted meanwhile is rejected by the backend
+      // instead of being resurrected under its id. Creation stays upsert.
+      return mutate({ kind: "updateRoute", route }, { expectedRevision });
     },
     removeRouteBlocks(routeId, blockIds, expectedRevision) {
       return mutate({ kind: "removeRouteBlocks", routeId, blockIds }, { expectedRevision });

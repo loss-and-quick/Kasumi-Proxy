@@ -153,7 +153,9 @@ export function RouteSheet({
       if (sameSet(pickedProfiles, routeProfiles(baseRoute)))
         setPickedProfiles(new Set(routeProfiles(canonical)));
     }
-    setOpening({ route: canonical ?? baseRoute, revision: state.stateRevision });
+    // A deleted route stays deleted: never fall back to the opening
+    // snapshot as a save target under the fresh revision.
+    setOpening({ route: canonical, revision: state.stateRevision });
     setConflicted(true);
   };
 
@@ -254,7 +256,9 @@ export function RouteSheet({
           icon={check(listed || (viaGroup && !other))}
           title={p.meta.remarks}
           sub={sub || undefined}
-          onClick={() => setPickedProfiles((s) => toggle(s, p.meta.id))}
+          onClick={() => {
+            if (!routeOrder.locked) setPickedProfiles((s) => toggle(s, p.meta.id));
+          }}
         />
       </div>
     );
@@ -279,14 +283,22 @@ export function RouteSheet({
           {t("routes.conflictTitle")} {t("routes.conflictBody")}
         </div>
       )}
-      <Field mono={false} label={t("routes.name")} value={name} onChange={setName} />
+      <Field
+        mono={false}
+        label={t("routes.name")}
+        readOnly={routeOrder.locked}
+        value={name}
+        onChange={setName}
+      />
       {!creating && (
         <RowToggle
           icon="toggle_on"
           title={t("routes.enabled")}
           sub={t("routes.enabledSub")}
           on={enabled}
-          onChange={setEnabled}
+          onChange={(value) => {
+            if (!routeOrder.locked) setEnabled(value);
+          }}
         />
       )}
       {creating && routeBlocks(copyFrom).length > 0 && (
@@ -352,7 +364,9 @@ export function RouteSheet({
                   ]
                     .filter(Boolean)
                     .join(" · ")}
-                  onClick={() => setPickedGroups((s) => toggle(s, g.id))}
+                  onClick={() => {
+                    if (!routeOrder.locked) setPickedGroups((s) => toggle(s, g.id));
+                  }}
                   right={
                     members.length > 0 ? (
                       <IconBtn
