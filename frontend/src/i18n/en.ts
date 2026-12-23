@@ -1207,9 +1207,9 @@ const en = {
   "routingSheet.delete": "Delete",
   "routingSheet.conflictTitle": "This rule changed elsewhere since you opened it.",
   "routingSheet.conflictBody":
-    "Your draft is untouched. Reloading discards it; overwriting replaces the current rule with your draft.",
+    "Your draft is untouched. Reloading discards it; keeping your draft only clears this notice, and the rule is saved when you press Save.",
   "routingSheet.conflictReload": "Reload current rule",
-  "routingSheet.conflictOverwrite": "Overwrite with my draft",
+  "routingSheet.conflictOverwrite": "Keep my draft",
   // asset file sheet
   "assetSheet.addTitle": "Add resource file",
   "assetSheet.editTitle": "Edit resource file",

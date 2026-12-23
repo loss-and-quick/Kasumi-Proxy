@@ -1391,9 +1391,9 @@ const ar = {
   "routingSheet.delete": "حذف",
   "routingSheet.conflictTitle": "تغيّرت هذه القاعدة في مكان آخر منذ أن فتحتها.",
   "routingSheet.conflictBody":
-    "مسودتك لم تُمس. إعادة التحميل تتجاهلها؛ والكتابة فوقها تستبدل القاعدة الحالية بمسودتك.",
+    "مسودتك لم تُمس. إعادة التحميل تتجاهلها؛ والاحتفاظ بمسودتك يزيل هذا التنبيه فقط، وتُحفظ القاعدة عند الضغط على حفظ.",
   "routingSheet.conflictReload": "إعادة تحميل القاعدة الحالية",
-  "routingSheet.conflictOverwrite": "الكتابة فوقها بمسودتي",
+  "routingSheet.conflictOverwrite": "الاحتفاظ بمسودتي",
   // asset file sheet
   "assetSheet.addTitle": "إضافة ملف موارد",
   "assetSheet.editTitle": "تعديل ملف الموارد",

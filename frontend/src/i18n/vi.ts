@@ -1182,9 +1182,9 @@ const vi = {
   "routingSheet.delete": "Xóa",
   "routingSheet.conflictTitle": "Quy tắc này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
   "routingSheet.conflictBody":
-    "Bản nháp của bạn không bị ảnh hưởng. Tải lại sẽ loại bỏ nó; ghi đè sẽ thay quy tắc hiện tại bằng bản nháp của bạn.",
+    "Bản nháp của bạn không bị ảnh hưởng. Tải lại sẽ loại bỏ nó; giữ bản nháp chỉ xóa thông báo này, và quy tắc được lưu khi bạn nhấn Lưu.",
   "routingSheet.conflictReload": "Tải lại quy tắc hiện tại",
-  "routingSheet.conflictOverwrite": "Ghi đè bằng bản nháp của tôi",
+  "routingSheet.conflictOverwrite": "Giữ bản nháp của tôi",
   // asset file sheet
   "assetSheet.addTitle": "Thêm tệp tài nguyên",
   "assetSheet.editTitle": "Chỉnh sửa tệp tài nguyên",

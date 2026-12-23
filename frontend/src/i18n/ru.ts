@@ -1339,9 +1339,9 @@ const ru = {
   "routingSheet.delete": "Удалить",
   "routingSheet.conflictTitle": "Это правило изменилось в другом месте с момента открытия.",
   "routingSheet.conflictBody":
-    "Ваш черновик не изменён. Перезагрузка отбросит его; перезапись заменит текущее правило вашим черновиком.",
+    "Ваш черновик не изменён. Перезагрузка отбросит его; сохранение черновика лишь убирает это уведомление, а правило сохранится при нажатии «Сохранить».",
   "routingSheet.conflictReload": "Загрузить текущее правило",
-  "routingSheet.conflictOverwrite": "Перезаписать моим черновиком",
+  "routingSheet.conflictOverwrite": "Оставить мой черновик",
   // asset file sheet
   "assetSheet.addTitle": "Добавить файл ресурсов",
   "assetSheet.editTitle": "Редактировать файл ресурсов",

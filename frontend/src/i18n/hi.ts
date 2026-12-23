@@ -1168,9 +1168,9 @@ const hi = {
   "routingSheet.delete": "हटाएँ",
   "routingSheet.conflictTitle": "यह नियम आपके खोलने के बाद कहीं और बदल गया है।",
   "routingSheet.conflictBody":
-    "आपका मसौदा अछूता है। पुनः लोड करने से यह हट जाएगा; अधिलेखन वर्तमान नियम को आपके मसौदे से बदल देगा।",
+    "आपका मसौदा अछूता है। पुनः लोड करने से यह हट जाएगा; मसौदा रखने से केवल यह सूचना हटेगी, और नियम सहेजें दबाने पर सहेजा जाएगा।",
   "routingSheet.conflictReload": "वर्तमान नियम पुनः लोड करें",
-  "routingSheet.conflictOverwrite": "मेरे मसौदे से अधिलेखित करें",
+  "routingSheet.conflictOverwrite": "मेरा मसौदा रखें",
   // asset file sheet
   "assetSheet.addTitle": "रिसोर्स फ़ाइल जोड़ें",
   "assetSheet.editTitle": "रिसोर्स फ़ाइल संपादित करें",
