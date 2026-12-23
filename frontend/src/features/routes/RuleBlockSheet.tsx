@@ -150,8 +150,11 @@ export function RuleBlockSheet({
           revision={revision}
           locked={rules.locked}
           label={t("routes.block.name")}
-          onRename={(id, name, baseRevision) =>
-            rules.run(() => renameRuleBlock(id, name, baseRevision))
+          onRename={(id, name, baseRevision, onSaved) =>
+            rules.run(async () => {
+              await renameRuleBlock(id, name, baseRevision);
+              onSaved();
+            })
           }
         />
         {elsewhere.length > 0 && (

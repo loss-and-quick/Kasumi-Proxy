@@ -1,4 +1,23 @@
+import { useRef, useState } from "react";
 import { Field } from "../../components";
+
+type NameDraft = { blockId: string; initial: string; revision: number; text: string };
+
+export function beginNameDraft(
+  current: NameDraft | null,
+  blockId: string,
+  name: string,
+  revision: number,
+): NameDraft {
+  return current?.blockId === blockId ? current : { blockId, initial: name, revision, text: name };
+}
+
+export function nameDraftSubmission(draft: NameDraft) {
+  const name = draft.text.trim();
+  return name && name !== draft.initial
+    ? { id: draft.blockId, name, revision: draft.revision }
+    : null;
+}
 
 export function BlockNameField({
   blockId,
@@ -13,18 +32,46 @@ export function BlockNameField({
   revision: number;
   locked: boolean;
   label: string;
-  onRename: (id: string, name: string, revision: number) => void;
+  onRename: (id: string, name: string, revision: number, onSaved: () => void) => void;
 }) {
+  const [draft, setDraft] = useState<NameDraft | null>(null);
+  const draftRef = useRef<NameDraft | null>(null);
+  const update = (next: NameDraft | null) => {
+    draftRef.current = next;
+    setDraft(next);
+  };
+  const begin = () => {
+    const next = beginNameDraft(draftRef.current, blockId, name, revision);
+    if (next !== draftRef.current) update(next);
+    return next;
+  };
+  const commit = () => {
+    const current = draftRef.current;
+    if (!current) return;
+    const request = nameDraftSubmission(current);
+    if (!request) {
+      update(null);
+      return;
+    }
+    onRename(request.id, request.name, request.revision, () => {
+      if (draftRef.current === current) update(null);
+    });
+  };
   return (
     <Field
-      key={`${blockId}:${revision}`}
-      commitOnBlur
       mono={false}
       label={label}
-      value={name}
+      value={draft?.text ?? name}
       readOnly={locked}
-      onChange={(next) => {
-        if (next.trim() && next.trim() !== name) onRename(blockId, next.trim(), revision);
+      onFocus={begin}
+      onChange={(text) => update({ ...begin(), text })}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+        if (event.key === "Escape") {
+          update(null);
+          event.currentTarget.blur();
+        }
       }}
     />
   );
