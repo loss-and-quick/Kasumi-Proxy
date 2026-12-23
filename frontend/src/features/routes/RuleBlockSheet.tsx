@@ -5,7 +5,7 @@
 // route it was opened from.
 // ============================================================
 
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -67,6 +67,19 @@ export function RuleBlockSheet({
     block: RuleBlock;
   } | null>(null);
   const [ioBlock, setIoBlock] = useState<RuleBlock | null>(null);
+  // Delayed completions close only this sheet instance: if the operator
+  // dismissed it and opened a replacement sheet, a late completion from
+  // here must not close (and discard the draft of) the replacement.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const closeIfMounted = () => {
+    if (mountedRef.current) onClose();
+  };
   const fallback = ruleSheet?.block ?? ioBlock;
   const block = liveBlock ?? (fallback?.id === blockId ? fallback : undefined);
 
@@ -90,7 +103,7 @@ export function RuleBlockSheet({
     rules.run(async () => {
       if (ruleSheet.rule) await updateRoutingRule(block.id, rule.id, rule, ruleSheet.revision);
       else await addRoutingRule(block.id, rule, ruleSheet.revision);
-      setRuleSheet(null);
+      if (mountedRef.current) setRuleSheet(null);
     });
   };
 
@@ -98,7 +111,7 @@ export function RuleBlockSheet({
     if (!route) return;
     void routeOrder.run(async () => {
       await removeRouteBlock(route.id, block.id, revision);
-      onClose();
+      closeIfMounted();
     });
   };
 
@@ -120,7 +133,7 @@ export function RuleBlockSheet({
     void deletion.run(
       async () => {
         await removeRuleBlock(block.id, revision);
-        onClose();
+        closeIfMounted();
       },
       current.map((r) => routeOrderKey(r.id)),
     );
@@ -172,9 +185,10 @@ export function RuleBlockSheet({
                   style={{ marginTop: 4, marginLeft: -8 }}
                   disabled={routeOrder.locked || rules.locked}
                   onClick={() =>
-                    void routeOrder.run(async () =>
-                      onForked(await forkRuleBlock(block.id, route.id, revision, block)),
-                    )
+                    void routeOrder.run(async () => {
+                      const copyId = await forkRuleBlock(block.id, route.id, revision, block);
+                      if (mountedRef.current) onForked(copyId);
+                    })
                   }
                 >
                   {t("routes.block.fork", { route: routeName(route, t) })}
@@ -218,7 +232,7 @@ export function RuleBlockSheet({
             onDelete={(id) =>
               rules.run(async () => {
                 await removeRoutingRule(block.id, id, ruleSheet.revision);
-                setRuleSheet(null);
+                if (mountedRef.current) setRuleSheet(null);
               })
             }
           />
@@ -226,7 +240,12 @@ export function RuleBlockSheet({
       )}
       {ioBlock && (
         <Suspense fallback={null}>
-          <RoutingRulesIOSheet open blockId={block.id} onClose={() => setIoBlock(null)} />
+          <RoutingRulesIOSheet
+            key={block.id}
+            open
+            blockId={block.id}
+            onClose={() => setIoBlock(null)}
+          />
         </Suspense>
       )}
     </>

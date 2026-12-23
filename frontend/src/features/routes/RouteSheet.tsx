@@ -119,12 +119,14 @@ export function RouteSheet({
   // dismissed it and opened a replacement form, the old completion would
   // otherwise close (and lose) the new draft.
   const mountedRef = useRef(true);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // Restore on setup too: StrictMode replays effects in development, and
+    // the cleanup alone would leave the flag cleared for this mount.
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
   const closeIfMounted = () => {
     if (mountedRef.current) onClose();
   };

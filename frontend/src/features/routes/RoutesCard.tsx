@@ -396,6 +396,7 @@ export function RoutesCard() {
         )}
         {blockSheet && (
           <RuleBlockSheet
+            key={blockSheet}
             blockId={blockSheet}
             routeId={route.id}
             onClose={() => setBlockSheet(null)}
@@ -416,6 +417,7 @@ export function RoutesCard() {
         )}
         {routeSheet && (
           <RouteSheet
+            key={routeSheet.routeId ?? "create"}
             routeId={routeSheet.routeId}
             copyFrom={route}
             onClose={() => setRouteSheet(null)}

@@ -4,7 +4,7 @@
 // copy / QR / download to export, paste / scan QR with merge / replace to import.
 // ============================================================
 
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   Btn,
   confirm,
@@ -101,11 +101,20 @@ export function RoutingRulesIOSheet({
     };
   }, [importText, link, t]);
 
+  // A delayed completion closes only this sheet instance (see RuleBlockSheet).
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const doImport = (mode: "merge" | "replace") => {
     rulesWrite.run(async () => {
       await importRoutingRules(blockId, parsed.rules, mode, revision);
       notify(t("rulesIo.summary", { count: parsed.rules.length }));
-      onClose();
+      if (mountedRef.current) onClose();
     });
   };
 
