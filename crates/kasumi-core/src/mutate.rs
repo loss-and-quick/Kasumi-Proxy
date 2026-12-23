@@ -1038,6 +1038,13 @@ pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<()
             }
             Ok(())
         }
+        MutationIntent::ImportRoutingRules { block_id, .. } => {
+            if state.rule_blocks.iter().any(|b| b.id == *block_id) {
+                Ok(())
+            } else {
+                Err(format!("rule block not found: {block_id}"))
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -3188,6 +3195,13 @@ mod tests {
             },
         );
         assert_eq!(rule_ids(&s), vec!["r3"]);
+        // A missing block rejects instead of silently applying nothing.
+        let missing = MutationIntent::ImportRoutingRules {
+            block_id: "gone".into(),
+            rules: vec![rule("r4")],
+            mode: ImportMode::Merge,
+        };
+        assert!(run_mutation_in_memory(&s, &missing, false).is_err());
     }
 
     #[test]
