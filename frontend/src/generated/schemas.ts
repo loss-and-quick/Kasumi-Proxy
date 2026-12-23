@@ -1805,6 +1805,11 @@ export const Command_SerializeSchema = z.union([z.object({
 	backup: AppState_SerializeSchema,
 	mode: ImportModeSchema,
 }), z.object({
+	cmd: z.literal("importBackupAtRevision"),
+	expectedRevision: z.number(),
+	backup: AppState_SerializeSchema,
+	mode: ImportModeSchema,
+}), z.object({
 	cmd: z.literal("listApps"),
 }), z.object({
 	cmd: z.literal("listAssets"),
@@ -2219,6 +2224,11 @@ export const Command_DeserializeSchema = z.union([z.object({
 	span: z.number().nullable().optional(),
 }), z.object({
 	cmd: z.literal("importBackup"),
+	backup: AppState_DeserializeSchema,
+	mode: ImportModeSchema,
+}), z.object({
+	cmd: z.literal("importBackupAtRevision"),
+	expectedRevision: z.number(),
 	backup: AppState_DeserializeSchema,
 	mode: ImportModeSchema,
 }), z.object({

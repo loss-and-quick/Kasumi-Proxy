@@ -419,32 +419,14 @@ impl Service {
                 expected_revision,
                 intent,
             } => self.mutate_intent(*intent, Some(expected_revision)).await,
-            Command::ImportBackup { backup, mode } => {
-                let write = self.state_write.lock().await;
-                let Backup {
-                    state: incoming,
-                    skipped_profiles,
-                } = *backup;
-                let intent = MutationIntent::ImportBackup {
-                    incoming: Box::new(incoming),
-                    mode,
-                };
-                let committed = commands::run_mutation_committed(
-                    &*self.platform,
-                    &intent,
-                    &write,
-                    crate::state::CommitOrigin::BackupImport,
-                )
-                .await?;
-                drop(write);
-                self.reconcile_committed(&committed).await;
-                Ok(Response::BackupRestored(Box::new(
-                    crate::commands::BackupRestoredReply {
-                        state: committed.state,
-                        skipped_profiles,
-                        revision: committed.revision,
-                    },
-                )))
+            Command::ImportBackup { backup, mode } => self.import_backup(*backup, mode, None).await,
+            Command::ImportBackupAtRevision {
+                expected_revision,
+                backup,
+                mode,
+            } => {
+                self.import_backup(*backup, mode, Some(expected_revision))
+                    .await
             }
             Command::ApplySubscription { sub_id } => {
                 let outcome = sub_update::update_subscription(
@@ -587,6 +569,90 @@ impl Service {
             proxy_groups: self.proxy_group_statuses(self.core_live().await, None),
             state: committed.state,
         })))
+    }
+
+    /// The one import path for `ImportBackup` and its revision-guarded
+    /// sibling. A conditional replace commits first and stops the data path
+    /// only after the commit lands, all under the lifecycle serializer, so a
+    /// stale replace touches no runtime state and no start or reconcile can
+    /// interleave between the commit and the stop. A failed stop after a
+    /// landed commit is logged, never reported as a failed import. Merge
+    /// imports reconcile like any other commit.
+    async fn import_backup(
+        &self,
+        backup: Backup,
+        mode: kasumi_core::mutate::ImportMode,
+        expected_revision: Option<u64>,
+    ) -> Result<Response, CommandError> {
+        let Backup {
+            state: incoming,
+            skipped_profiles,
+        } = backup;
+        let is_replace = mode == kasumi_core::mutate::ImportMode::Replace;
+        let intent = MutationIntent::ImportBackup {
+            incoming: Box::new(incoming),
+            mode,
+        };
+        let committed = if is_replace && let Some(revision) = expected_revision {
+            let committed = {
+                let _serialize = self.serialize.lock().await;
+                let _reconcile = self.reconcile_lock.lock().await;
+                let write = self.state_write.lock().await;
+                let was_up = self.data_path_up().await;
+                let committed = commands::run_mutation_at_revision(
+                    &*self.platform,
+                    &intent,
+                    &write,
+                    revision,
+                    crate::state::CommitOrigin::BackupImport,
+                )
+                .await?;
+                drop(write);
+                if was_up && let Err(e) = self.run_lifecycle(LifecycleCmd::Stop).await {
+                    ks_warn!(
+                        crate::targets::SERVICE,
+                        "backup replace committed at revision {} but stopping the service failed: {e}",
+                        committed.revision
+                    );
+                }
+                committed
+            };
+            self.emit_status().await;
+            committed
+        } else {
+            let write = self.state_write.lock().await;
+            let committed = match expected_revision {
+                Some(revision) => {
+                    commands::run_mutation_at_revision(
+                        &*self.platform,
+                        &intent,
+                        &write,
+                        revision,
+                        crate::state::CommitOrigin::BackupImport,
+                    )
+                    .await
+                }
+                None => {
+                    commands::run_mutation_committed(
+                        &*self.platform,
+                        &intent,
+                        &write,
+                        crate::state::CommitOrigin::BackupImport,
+                    )
+                    .await
+                }
+            }?;
+            drop(write);
+            self.reconcile_committed(&committed).await;
+            committed
+        };
+        Ok(Response::BackupRestored(Box::new(
+            crate::commands::BackupRestoredReply {
+                state: committed.state,
+                skipped_profiles,
+                revision: committed.revision,
+            },
+        )))
     }
 
     /// Whether a core process is currently alive, from the same process-truth
