@@ -895,6 +895,7 @@ export const useAppStore = create<Store>((set, get) => {
   // that do reach it flip pending_restart and the status frame toasts the cue.
   const ROUTING_KINDS = new Set([
     "upsertRoute",
+    "updateRoute",
     "removeRoute",
     "setProfileRoute",
     "upsertRuleBlock",
@@ -936,6 +937,7 @@ export const useAppStore = create<Store>((set, get) => {
       routeBlocks(prevActiveRoute).some((r) => r.blockId === blockId);
     switch (intent.kind) {
       case "upsertRoute":
+      case "updateRoute":
         return intent.route.id === nextRouteId || intent.route.id === prevRouteId;
       case "removeRoute":
         return intent.id === nextRouteId || intent.id === prevRouteId;
