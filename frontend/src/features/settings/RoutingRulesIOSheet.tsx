@@ -181,6 +181,7 @@ export function RoutingRulesIOSheet({
       <SectionLabel>{t("rulesIo.import")}</SectionLabel>
       <Field
         label={t("rulesIo.importLabel")}
+        readOnly={rulesWrite.locked}
         value={importText}
         onChange={setImportText}
         area
@@ -192,6 +193,7 @@ export function RoutingRulesIOSheet({
           <Btn
             variant="outline"
             icon="folder_open"
+            disabled={rulesWrite.locked}
             onClick={async () => {
               try {
                 const text = await openTextFile({ filters: JSON_FILTER });
@@ -204,7 +206,12 @@ export function RoutingRulesIOSheet({
             {t("common.openFile")}
           </Btn>
         )}
-        <Btn variant="outline" icon="qr_code_scanner" onClick={() => setScannerOpen(true)}>
+        <Btn
+          variant="outline"
+          icon="qr_code_scanner"
+          disabled={rulesWrite.locked}
+          onClick={() => setScannerOpen(true)}
+        >
           {t("backup.scanQr")}
         </Btn>
         <Btn
@@ -249,7 +256,7 @@ export function RoutingRulesIOSheet({
             title={t("qr.scan.title")}
             onClose={() => setScannerOpen(false)}
             onResult={(text) => {
-              setImportText(text);
+              if (!rulesWrite.locked) setImportText(text);
             }}
           />
         </Suspense>

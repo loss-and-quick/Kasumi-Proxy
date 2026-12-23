@@ -122,6 +122,8 @@ export function RoutesCard() {
     revision: number;
     target: RouteTarget;
   } | null>(null);
+  const addAtRef = useRef(addAt);
+  addAtRef.current = addAt;
 
   const route = routes.find((r) => r.id === selectedId) ?? routes.find(isDefaultRoute);
   // The pending order is scoped to the route it was dropped in, so switching
@@ -408,10 +410,15 @@ export function RoutesCard() {
             routeId={addAt.routeId}
             placement={addAt.placement}
             revision={addAt.revision}
-            onClose={() => setAddAt(null)}
+            onClose={() => setAddAt((cur) => (cur === addAt ? null : cur))}
             onCreated={(id) => {
-              setAddAt(null);
-              setBlockSheet(id);
+              // Bind the delayed completion to the opening that started it:
+              // a stale insertion must not clear (or navigate away from) a
+              // replacement add-block sheet opened meanwhile.
+              if (addAtRef.current === addAt) {
+                setAddAt(null);
+                setBlockSheet(id);
+              }
             }}
           />
         )}
@@ -430,12 +437,15 @@ export function RoutesCard() {
             value={pickingFinal.target}
             closeOnPick={false}
             disabled={order.locked}
-            onPick={(target) =>
+            onPick={(target) => {
+              const started = pickingFinal;
               order.run(async () => {
-                await setRouteFinalTarget(pickingFinal.routeId, target, pickingFinal.revision);
-                setPickingFinal(null);
-              })
-            }
+                await setRouteFinalTarget(started.routeId, target, started.revision);
+                // Close only the picker that started the write; a picker
+                // opened meanwhile for another route stays open.
+                setPickingFinal((cur) => (cur === started ? null : cur));
+              });
+            }}
             onClose={() => setPickingFinal(null)}
           />
         )}
