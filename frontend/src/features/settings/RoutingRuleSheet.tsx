@@ -88,6 +88,7 @@ export function ruleTargetForDraft(draft: { target: RouteTarget }): RouteTarget 
 export function RoutingRuleSheet({
   open,
   locked = false,
+  conflict,
   rule,
   onClose,
   onSave,
@@ -96,6 +97,13 @@ export function RoutingRuleSheet({
   open: boolean;
   /** A save/delete for this sheet is in flight: the draft is frozen until it settles. */
   locked?: boolean;
+  /** A definite revision conflict: the operator reconciles explicitly
+   *  (reload the canonical rule, or overwrite it with this draft). */
+  conflict?: {
+    canonical: RoutingRule | null;
+    onReload: (() => void) | null;
+    onOverwrite: (() => void) | null;
+  } | null;
   rule: RoutingRule | null;
   onClose: () => void;
   onSave: (rule: RoutingRule) => void;
@@ -200,6 +208,25 @@ export function RoutingRuleSheet({
         </Btn>
       }
     >
+      {conflict && (
+        <div className="hint warn" style={{ marginBottom: 10 }}>
+          {t("routingSheet.conflictTitle")} {t("routingSheet.conflictBody")}
+          {(conflict.onReload || conflict.onOverwrite) && (
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              {conflict.onReload && (
+                <Btn variant="tonal" sm disabled={locked} onClick={conflict.onReload}>
+                  {t("routingSheet.conflictReload")}
+                </Btn>
+              )}
+              {conflict.onOverwrite && (
+                <Btn variant="outline" sm disabled={locked} onClick={conflict.onOverwrite}>
+                  {t("routingSheet.conflictOverwrite")}
+                </Btn>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {!hasCondition && (
         <div className="hint" style={{ marginBottom: 10 }}>
           {t("routingSheet.needCondition")}

@@ -1389,6 +1389,11 @@ const ar = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "عناوين أو CIDR للأجهزة التي تستخدم منفذ الوكيل المشترك.",
   "routingSheet.delete": "حذف",
+  "routingSheet.conflictTitle": "تغيّرت هذه القاعدة في مكان آخر منذ أن فتحتها.",
+  "routingSheet.conflictBody":
+    "مسودتك لم تُمس. إعادة التحميل تتجاهلها؛ والكتابة فوقها تستبدل القاعدة الحالية بمسودتك.",
+  "routingSheet.conflictReload": "إعادة تحميل القاعدة الحالية",
+  "routingSheet.conflictOverwrite": "الكتابة فوقها بمسودتي",
   // asset file sheet
   "assetSheet.addTitle": "إضافة ملف موارد",
   "assetSheet.editTitle": "تعديل ملف الموارد",

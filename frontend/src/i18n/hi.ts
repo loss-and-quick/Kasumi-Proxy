@@ -1166,6 +1166,11 @@ const hi = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "साझा प्रॉक्सी पोर्ट इस्तेमाल करने वाले डिवाइसों के पते या CIDR।",
   "routingSheet.delete": "हटाएँ",
+  "routingSheet.conflictTitle": "यह नियम आपके खोलने के बाद कहीं और बदल गया है।",
+  "routingSheet.conflictBody":
+    "आपका मसौदा अछूता है। पुनः लोड करने से यह हट जाएगा; अधिलेखन वर्तमान नियम को आपके मसौदे से बदल देगा।",
+  "routingSheet.conflictReload": "वर्तमान नियम पुनः लोड करें",
+  "routingSheet.conflictOverwrite": "मेरे मसौदे से अधिलेखित करें",
   // asset file sheet
   "assetSheet.addTitle": "रिसोर्स फ़ाइल जोड़ें",
   "assetSheet.editTitle": "रिसोर्स फ़ाइल संपादित करें",

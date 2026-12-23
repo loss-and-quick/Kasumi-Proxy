@@ -1337,6 +1337,11 @@ const ru = {
   "routingSheet.sourceIpsHint":
     "Адреса или CIDR устройств, которые пользуются общим портом прокси.",
   "routingSheet.delete": "Удалить",
+  "routingSheet.conflictTitle": "Это правило изменилось в другом месте с момента открытия.",
+  "routingSheet.conflictBody":
+    "Ваш черновик не изменён. Перезагрузка отбросит его; перезапись заменит текущее правило вашим черновиком.",
+  "routingSheet.conflictReload": "Загрузить текущее правило",
+  "routingSheet.conflictOverwrite": "Перезаписать моим черновиком",
   // asset file sheet
   "assetSheet.addTitle": "Добавить файл ресурсов",
   "assetSheet.editTitle": "Редактировать файл ресурсов",

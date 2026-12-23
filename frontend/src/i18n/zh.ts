@@ -1129,6 +1129,10 @@ const zh = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "使用共享代理端口的设备的地址或 CIDR。",
   "routingSheet.delete": "删除",
+  "routingSheet.conflictTitle": "此规则自你打开后已在别处更改。",
+  "routingSheet.conflictBody": "你的草稿未受影响。重新加载将丢弃它；覆盖将以你的草稿替换当前规则。",
+  "routingSheet.conflictReload": "重新加载当前规则",
+  "routingSheet.conflictOverwrite": "用我的草稿覆盖",
   // asset file sheet
   "assetSheet.addTitle": "添加资源文件",
   "assetSheet.editTitle": "编辑资源文件",

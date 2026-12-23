@@ -1223,6 +1223,11 @@ const es = {
   "routingSheet.sourceIpsHint":
     "Direcciones o CIDR de los dispositivos que usan el puerto proxy compartido.",
   "routingSheet.delete": "Eliminar",
+  "routingSheet.conflictTitle": "Esta regla cambió en otro lugar desde que la abriste.",
+  "routingSheet.conflictBody":
+    "Tu borrador está intacto. Recargarla lo descarta; sobrescribir reemplaza la regla actual por tu borrador.",
+  "routingSheet.conflictReload": "Recargar la regla actual",
+  "routingSheet.conflictOverwrite": "Sobrescribir con mi borrador",
   // asset file sheet
   "assetSheet.addTitle": "Añadir archivo de recursos",
   "assetSheet.editTitle": "Editar archivo de recursos",

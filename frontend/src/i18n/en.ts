@@ -1205,6 +1205,11 @@ const en = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "Addresses or CIDRs of devices using the shared proxy port.",
   "routingSheet.delete": "Delete",
+  "routingSheet.conflictTitle": "This rule changed elsewhere since you opened it.",
+  "routingSheet.conflictBody":
+    "Your draft is untouched. Reloading discards it; overwriting replaces the current rule with your draft.",
+  "routingSheet.conflictReload": "Reload current rule",
+  "routingSheet.conflictOverwrite": "Overwrite with my draft",
   // asset file sheet
   "assetSheet.addTitle": "Add resource file",
   "assetSheet.editTitle": "Edit resource file",

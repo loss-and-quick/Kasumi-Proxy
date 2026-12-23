@@ -1217,6 +1217,11 @@ const pt = {
   "routingSheet.sourceIpsHint":
     "Endereços ou CIDRs dos dispositivos que usam a porta de proxy compartilhada.",
   "routingSheet.delete": "Excluir",
+  "routingSheet.conflictTitle": "Esta regra mudou noutro lugar desde que a abriu.",
+  "routingSheet.conflictBody":
+    "O seu rascunho está intacto. Recarregá-lo descarta-o; sobrescrever substitui a regra atual pelo seu rascunho.",
+  "routingSheet.conflictReload": "Recarregar a regra atual",
+  "routingSheet.conflictOverwrite": "Sobrescrever com o meu rascunho",
   // asset file sheet
   "assetSheet.addTitle": "Adicionar arquivo de recurso",
   "assetSheet.editTitle": "Editar arquivo de recurso",

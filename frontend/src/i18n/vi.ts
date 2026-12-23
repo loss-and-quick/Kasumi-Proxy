@@ -1180,6 +1180,11 @@ const vi = {
   "routingSheet.sourceIpsPh": "192.168.1.0/24",
   "routingSheet.sourceIpsHint": "Địa chỉ hoặc CIDR của các thiết bị dùng cổng proxy chia sẻ.",
   "routingSheet.delete": "Xóa",
+  "routingSheet.conflictTitle": "Quy tắc này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
+  "routingSheet.conflictBody":
+    "Bản nháp của bạn không bị ảnh hưởng. Tải lại sẽ loại bỏ nó; ghi đè sẽ thay quy tắc hiện tại bằng bản nháp của bạn.",
+  "routingSheet.conflictReload": "Tải lại quy tắc hiện tại",
+  "routingSheet.conflictOverwrite": "Ghi đè bằng bản nháp của tôi",
   // asset file sheet
   "assetSheet.addTitle": "Thêm tệp tài nguyên",
   "assetSheet.editTitle": "Chỉnh sửa tệp tài nguyên",

@@ -66,6 +66,10 @@ export function RuleBlockSheet({
     rule: RoutingRule | null;
     revision: number;
     block: RuleBlock;
+    /** Set after a definite revision conflict: the canonical rule at that
+     *  moment (`null` when it is gone, or this was a create). The editor
+     *  reconciles explicitly before any retry advances the revision. */
+    conflictCanonical?: RoutingRule | null;
   } | null>(null);
   const [ioBlock, setIoBlock] = useState<RuleBlock | null>(null);
   // Delayed completions close only this sheet instance: if the operator
@@ -108,6 +112,16 @@ export function RuleBlockSheet({
 
   if (!block) return null;
 
+  const markRuleConflict = (openedRule: RoutingRule | null) => {
+    const canonical = openedRule
+      ? (useAppStore
+          .getState()
+          .ruleBlocks.find((b) => b.id === block.id)
+          ?.rules.find((r) => r.id === openedRule.id) ?? null)
+      : null;
+    setRuleSheet((cur) => (cur ? { ...cur, conflictCanonical: canonical } : cur));
+  };
+
   const saveRule = (rule: RoutingRule) => {
     // What the sheet was opened for decides: an edit of a rule deleted meanwhile
     // is rejected by the backend, not turned into a create that brings it back.
@@ -117,12 +131,11 @@ export function RuleBlockSheet({
         if (ruleSheet.rule) await updateRoutingRule(block.id, rule.id, rule, ruleSheet.revision);
         else await addRoutingRule(block.id, rule, ruleSheet.revision);
       } catch (e: unknown) {
-        // A definite conflict (nothing written) carries the still-open
-        // draft onto the fresh canonical revision for an explicit
-        // re-save; ambiguous outcomes never do.
+        // A definite conflict (nothing written) marks the editor for an
+        // explicit reconcile against the canonical rule; ambiguous
+        // outcomes never do.
         if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
-          const fresh = useAppStore.getState().stateRevision;
-          setRuleSheet((cur) => (cur ? { ...cur, revision: fresh } : cur));
+          markRuleConflict(ruleSheet.rule);
         }
         throw e;
       }
@@ -262,6 +275,41 @@ export function RuleBlockSheet({
           <RoutingRuleSheet
             open
             locked={rules.locked || routeOrder.locked}
+            conflict={
+              ruleSheet.conflictCanonical === undefined
+                ? undefined
+                : {
+                    canonical: ruleSheet.conflictCanonical,
+                    onReload: ruleSheet.conflictCanonical
+                      ? () =>
+                          setRuleSheet((cur) =>
+                            cur?.conflictCanonical
+                              ? {
+                                  rule: cur.conflictCanonical,
+                                  revision: useAppStore.getState().stateRevision,
+                                  block:
+                                    useAppStore
+                                      .getState()
+                                      .ruleBlocks.find((b) => b.id === block.id) ?? cur.block,
+                                }
+                              : cur,
+                          )
+                      : null,
+                    onOverwrite:
+                      !ruleSheet.rule || ruleSheet.conflictCanonical
+                        ? () =>
+                            setRuleSheet((cur) =>
+                              cur
+                                ? {
+                                    ...cur,
+                                    revision: useAppStore.getState().stateRevision,
+                                    conflictCanonical: undefined,
+                                  }
+                                : cur,
+                            )
+                        : null,
+                  }
+            }
             rule={ruleSheet.rule}
             onClose={() => setRuleSheet(null)}
             onSave={saveRule}
@@ -271,8 +319,7 @@ export function RuleBlockSheet({
                   await removeRoutingRule(block.id, id, ruleSheet.revision);
                 } catch (e: unknown) {
                   if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
-                    const fresh = useAppStore.getState().stateRevision;
-                    setRuleSheet((cur) => (cur ? { ...cur, revision: fresh } : cur));
+                    markRuleConflict(ruleSheet.rule);
                   }
                   throw e;
                 }

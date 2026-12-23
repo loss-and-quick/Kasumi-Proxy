@@ -32,6 +32,7 @@ import {
   routeGroups,
   routeProfiles,
 } from "../../lib/routes";
+import { errorCode, ReportedError } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { useOrderedProfiles } from "../profiles/order";
 import { routeName } from "./labels";
@@ -64,7 +65,10 @@ export function RouteSheet({
   const notify = useAppStore((s) => s.notify);
 
   const revision = useAppStore((s) => s.stateRevision);
-  const [opening] = useState(() => ({ route: routes.find((r) => r.id === routeId), revision }));
+  const [opening, setOpening] = useState(() => ({
+    route: routes.find((r) => r.id === routeId),
+    revision,
+  }));
   const route = opening.route;
   const creating = routeId === null;
   const [name, setName] = useState(() => route?.name ?? t("routes.newName", { n: routes.length }));
@@ -131,25 +135,44 @@ export function RouteSheet({
     if (mountedRef.current) onClose();
   };
 
+  // A definite conflict leaves the form's own drafts (name, switch, picked
+  // groups/profiles) untouched and carries them onto the fresh canonical
+  // revision, so the operator reviews current ownership in the form and
+  // saves again explicitly. Ambiguous outcomes never advance anything.
+  const advanceOpeningPastConflict = () => {
+    const state = useAppStore.getState();
+    setOpening((cur) => ({
+      route: cur.route ? state.routes.find((r) => r.id === cur.route?.id) : cur.route,
+      revision: state.stateRevision,
+    }));
+  };
+
   const save = () => {
     if (!canSaveRouteDraft(routeId, !!route, () => notify(t("routes.missing")))) return;
     routeOrder.run(async () => {
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
       const scope = { groups: [...pickedGroups], profiles: [...pickedProfiles] };
-      if (route) {
-        await saveRoute({ ...route, name: trimmed, enabled, ...scope }, opening.revision);
-      } else if (creating) {
-        const id = await addRoute(
-          trimmed,
-          {
-            ...scope,
-            ...(start === "copy"
-              ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
-              : {}),
-          },
-          opening.revision,
-        );
-        if (mountedRef.current) onCreated(id);
+      try {
+        if (route) {
+          await saveRoute({ ...route, name: trimmed, enabled, ...scope }, opening.revision);
+        } else if (creating) {
+          const id = await addRoute(
+            trimmed,
+            {
+              ...scope,
+              ...(start === "copy"
+                ? { blocks: routeBlocks(copyFrom), finalOutbound: routeFinal(copyFrom) }
+                : {}),
+            },
+            opening.revision,
+          );
+          if (mountedRef.current) onCreated(id);
+        }
+      } catch (e: unknown) {
+        if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+          advanceOpeningPastConflict();
+        }
+        throw e;
       }
       closeIfMounted();
     });
@@ -164,7 +187,14 @@ export function RouteSheet({
     });
     if (!ok) return;
     void routeOrder.run(async () => {
-      await removeRoute(route.id, opening.revision);
+      try {
+        await removeRoute(route.id, opening.revision);
+      } catch (e: unknown) {
+        if (errorCode(e instanceof ReportedError ? e.cause : e) === "revisionConflict") {
+          advanceOpeningPastConflict();
+        }
+        throw e;
+      }
       closeIfMounted();
     });
   };
