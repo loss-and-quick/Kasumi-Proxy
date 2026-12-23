@@ -9,12 +9,15 @@ import { create } from "zustand";
 import type {
   AppState_Serialize,
   BlockPlacement,
+  CoreEngine,
   DiagnosticScopeInput,
   Profile,
+  Protocol,
   Route,
   Route_Serialize,
   RulePlacement,
   TestKind,
+  TunEngine,
 } from "../generated/bindings";
 import { SCHEMA_VERSION } from "../generated/defaults";
 import { translateCurrent } from "../i18n";
@@ -511,6 +514,12 @@ export function persistPingInvalidations(at: Record<string, number>): boolean {
 const TOAST_LIMIT = 3;
 const TOAST_DURATION_MS = 2600;
 
+export type SettingKey = Exclude<
+  keyof AdvancedSettings,
+  "appFilter" | "coreByProtocol" | "tunByCore" | "requestIdentity"
+>;
+export type SetSetting = <K extends SettingKey>(k: K, v: AdvancedSettings[K]) => Promise<void>;
+
 interface Store extends AppState {
   service: ServiceStatus;
   uploadRate: number;
@@ -743,8 +752,12 @@ interface Store extends AppState {
   downloadAsset: (id: string, mode?: ResourceUpdateMode) => Promise<void>;
 
   // settings
-  setSetting: <K extends keyof AdvancedSettings>(k: K, v: AdvancedSettings[K]) => Promise<void>;
+  setSetting: SetSetting;
   setAppFilterMode: (key: string, mode: "force-proxy" | "bypass" | null) => Promise<void>;
+  setCoreFor: (protocol: Protocol, core: CoreEngine) => Promise<void>;
+  setCoreMap: (map: NonNullable<AdvancedSettings["coreByProtocol"]>) => Promise<void>;
+  setTunFor: (core: CoreEngine, engine: TunEngine) => Promise<void>;
+  patchRequestIdentity: (patch: Partial<AdvancedSettings["requestIdentity"]>) => Promise<void>;
 
   // backup
   importBackup: (json: string, mode: "merge" | "replace") => Promise<void>;
@@ -831,6 +844,8 @@ export const useAppStore = create<Store>((set, get) => {
   // re-read, a subscription apply that fetched before a newer edit committed)
   // therefore cannot overwrite newer state, whatever order replies land in.
   let appliedRevision: number | null = null;
+  let settingsFailureGeneration = 0;
+  let settingsRecoveredGeneration = 0;
   // Live-switch supersession: only the newest switch request may publish its
   // verification (status frame sync, success/mismatch toast). A sheet-local
   // guard would reset on close/reopen; the store epoch survives both.
@@ -1022,15 +1037,18 @@ export const useAppStore = create<Store>((set, get) => {
   // the read itself is not cancelled, so a late reply still applies through
   // applyState's revision guard. The legacy path keeps its unbounded wait.
   const CONDITIONAL_RECOVERY_DEADLINE_MS = 5_000;
+  const readCanonicalState = async (): Promise<void> => {
+    const failureGeneration = settingsFailureGeneration;
+    const applied = applyState(await bridge.readState());
+    // A read started before a failed write cannot establish its outcome.
+    if (applied && failureGeneration === settingsFailureGeneration) {
+      settingsRecoveredGeneration = failureGeneration;
+    }
+  };
   const rehydrateAfterFailedWrite = async (deadlineMs?: number): Promise<void> => {
-    const read = bridge
-      .readState()
-      .then((snapshot) => {
-        applyState(snapshot);
-      })
-      .catch((e: unknown) => {
-        logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
-      });
+    const read = readCanonicalState().catch((e: unknown) => {
+      logWarn("could not re-read canonical state after a failed write", {}, errorStack(e));
+    });
     if (deadlineMs === undefined) {
       await read;
       return;
@@ -1123,25 +1141,74 @@ export const useAppStore = create<Store>((set, get) => {
     intent: MutationIntent,
     opts?: { notifyRouting?: boolean; expectedRevision?: number },
   ): Promise<void> => mutateState(intent, opts).then(() => undefined);
-  // Settings edits are merged and written in order. Each write sends the whole
-  // settings block, built from the store, which only updates once the backend
-  // answers; two edits in a row (or in one tick) would otherwise each start from
-  // the old block and the second would undo the first.
-  let settingsPatch: Partial<AdvancedSettings> | null = null;
-  let settingsChain: Promise<void> = Promise.resolve();
-  const writeSettings = (patch: Partial<AdvancedSettings>): Promise<void> => {
-    const startsFlush = settingsPatch === null;
-    settingsPatch = { ...(settingsPatch ?? {}), ...patch };
-    if (startsFlush) {
-      settingsChain = settingsChain
-        .catch(() => {})
-        .then(() => {
-          const merged = settingsPatch ?? {};
-          settingsPatch = null;
-          return mutate({ kind: "setSettings", settings: { ...get().settings, ...merged } });
+  type SettingsEdit = (settings: AdvancedSettings) => AdvancedSettings;
+  type SettingsBatch = {
+    edits: SettingsEdit[];
+    resolve: () => void;
+    reject: (error: unknown) => void;
+    promise: Promise<void>;
+  };
+  let pendingSettings: SettingsBatch | null = null;
+  let settingsFlushing = false;
+  const flushSettings = async (): Promise<void> => {
+    while (pendingSettings !== null) {
+      const batch = pendingSettings;
+      pendingSettings = null;
+      const snapshot = get();
+      if (
+        !snapshot.hydrated ||
+        snapshot.hydrateError !== null ||
+        settingsRecoveredGeneration !== settingsFailureGeneration
+      ) {
+        const error = new Error("Settings require a fresh canonical state before saving");
+        get().notify(translateCurrent("store.settings.notReady"));
+        batch.reject(new ReportedError(error));
+        continue;
+      }
+      // Build the full CAS payload and its revision from the same applied snapshot.
+      const settings = batch.edits.reduce((current, edit) => edit(current), snapshot.settings);
+      try {
+        const result = await bridge.mutateAtRevision(snapshot.stateRevision, {
+          kind: "setSettings",
+          settings,
         });
+        applyState(result);
+        batch.resolve();
+      } catch (error: unknown) {
+        settingsFailureGeneration += 1;
+        const code = errorCode(error);
+        get().notify(
+          code === "revisionConflict"
+            ? translateCurrent("store.settings.revisionConflict")
+            : code === null || code === "outcomeUnknown"
+              ? translateCurrent("store.settings.unconfirmed")
+              : writeFailureNotice(error, true),
+        );
+        await rehydrateAfterFailedWrite(CONDITIONAL_RECOVERY_DEADLINE_MS);
+        batch.reject(new ReportedError(error));
+      }
     }
-    return settingsChain;
+    settingsFlushing = false;
+  };
+  const writeSettings = (edit: SettingsEdit): Promise<void> => {
+    if (pendingSettings === null) {
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<void>((accept, fail) => {
+        resolve = accept;
+        reject = fail;
+      });
+      pendingSettings = { edits: [], promise, resolve, reject };
+    }
+    pendingSettings.edits.push(edit);
+    const result = pendingSettings.promise.then(() => undefined);
+    // Fire-and-forget controls rely on the store's notice; awaiters still reject.
+    void result.catch(() => {});
+    if (!settingsFlushing) {
+      settingsFlushing = true;
+      void Promise.resolve().then(flushSettings);
+    }
+    return result;
   };
   // Fetch one subscription and reflect the result (the body of `updateSub`).
   const fetchSub = async (id: string): Promise<void> => {
@@ -1318,7 +1385,7 @@ export const useAppStore = create<Store>((set, get) => {
   // snapshot would replace this refreshed state.
   const onDaemonSubApplied = async (info: SubAppliedEvent) => {
     try {
-      applyState(await bridge.readState());
+      await readCanonicalState();
     } catch {
       return;
     }
@@ -1334,7 +1401,7 @@ export const useAppStore = create<Store>((set, get) => {
       // only this read carries, and the discarded recovery snapshot must not
       // be the only source for them. The revision guard in applyState drops
       // this snapshot if a newer mutation landed while the read was pending.
-      applyState(await bridge.readState());
+      await readCanonicalState();
       get().refreshReadiness();
     } catch {
       return;
@@ -1437,7 +1504,7 @@ export const useAppStore = create<Store>((set, get) => {
     // and a failed read leaves the caller's original error intact.
     async refreshState() {
       try {
-        applyState(await bridge.readState());
+        await readCanonicalState();
       } catch {
         // The caller keeps and reports its original error.
       }
@@ -1453,6 +1520,7 @@ export const useAppStore = create<Store>((set, get) => {
         bridge.onStatus((service) => syncService(service));
       }
       let snapshot: StateSnapshot;
+      const failureGeneration = settingsFailureGeneration;
       try {
         snapshot = await bridge.readState();
       } catch (e: unknown) {
@@ -1526,6 +1594,9 @@ export const useAppStore = create<Store>((set, get) => {
         });
       } else {
         appliedRevision = snapshot.revision;
+        if (failureGeneration === settingsFailureGeneration) {
+          settingsRecoveredGeneration = failureGeneration;
+        }
         set({
           ...state,
           // Omitted on the wire after removal: clear the previous values
@@ -2007,7 +2078,7 @@ export const useAppStore = create<Store>((set, get) => {
           // replay of the failed run) so a retry validates against it. The
           // original error survives a failed read.
           try {
-            applyState(await bridge.readState());
+            await readCanonicalState();
           } catch {
             // keep runError
           }
@@ -2538,15 +2609,43 @@ export const useAppStore = create<Store>((set, get) => {
     },
 
     setSetting(k, v) {
-      return writeSettings({ [k]: v });
+      return writeSettings((settings) => ({ ...settings, [k]: v }));
     },
 
     setAppFilterMode(key, mode) {
-      // Start from an edit still waiting to be written, so quick taps add up.
-      const appFilter = { ...(settingsPatch?.appFilter ?? get().settings.appFilter ?? {}) };
-      if (mode === null) delete appFilter[key];
-      else appFilter[key] = mode;
-      return writeSettings({ appFilter });
+      return writeSettings((settings) => {
+        const appFilter = { ...settings.appFilter };
+        if (mode === null) delete appFilter[key];
+        else appFilter[key] = mode;
+        return { ...settings, appFilter };
+      });
+    },
+
+    setCoreFor(protocol: Protocol, core: CoreEngine) {
+      return writeSettings((settings) => ({
+        ...settings,
+        coreByProtocol: { ...settings.coreByProtocol, [protocol]: core },
+      }));
+    },
+
+    setCoreMap(map: NonNullable<AdvancedSettings["coreByProtocol"]>) {
+      const coreByProtocol = { ...map };
+      return writeSettings((settings) => ({ ...settings, coreByProtocol }));
+    },
+
+    setTunFor(core: CoreEngine, engine: TunEngine) {
+      return writeSettings((settings) => ({
+        ...settings,
+        tunByCore: { ...settings.tunByCore, [core]: engine },
+      }));
+    },
+
+    patchRequestIdentity(patch: Partial<AdvancedSettings["requestIdentity"]>) {
+      const changes = { ...patch };
+      return writeSettings((settings) => ({
+        ...settings,
+        requestIdentity: { ...settings.requestIdentity, ...changes },
+      }));
     },
 
     async importBackup(json, mode) {

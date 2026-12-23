@@ -16,6 +16,7 @@ import {
   setAutostartEnabled,
 } from "../../../lib/autostart";
 import type { AdvancedSettings } from "../../../lib/bridge";
+import type { SetSetting } from "../../../store/useAppStore";
 
 /** Desktop-only "start with the system" toggle (OS-level, via the shell's
  * autostart commands). Renders nothing where unsupported (the Android WebUI). */
@@ -56,7 +57,7 @@ export function SystemSection({
   onOpenLogs,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
   onOpenBackup: () => void;
   onOpenLogs: () => void;
 }) {

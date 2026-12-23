@@ -11,6 +11,7 @@ import type { SingboxFragment } from "../../../generated/bindings";
 import { SINGBOX_FRAGMENT_OPTS } from "../../../generated/defaults";
 import { type DictKey, useT } from "../../../i18n";
 import type { AdvancedSettings } from "../../../lib/bridge";
+import type { SetSetting } from "../../../store/useAppStore";
 
 // Labels for the sing-box fragment methods; the methods themselves come from Rust.
 const SINGBOX_FRAGMENT_LABEL: Record<SingboxFragment, DictKey> = {
@@ -24,7 +25,7 @@ export function ConnectionSection({
   set,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
 }) {
   const t = useT();
 

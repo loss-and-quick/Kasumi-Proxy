@@ -856,8 +856,12 @@ describe("useAppStore", () => {
 
   it("setSetting keeps both of two edits made back to back", async () => {
     useAppStore.setState({
+      hydrated: true,
       settings: { ...DEFAULT_SETTINGS, socksUsername: "u", socksPassword: "p" },
     });
+    const emulate = bridge.mutate.getMockImplementation();
+    if (!emulate) throw new Error("missing mutation emulator");
+    bridge.mutateAtRevision.mockImplementation((_revision, intent) => emulate(intent));
     const { setSetting } = useAppStore.getState();
     // Turning SOCKS auth off clears both fields in one tick.
     void setSetting("socksUsername", undefined);
@@ -870,11 +874,365 @@ describe("useAppStore", () => {
   });
 
   it("a rejected write is reported to the user once", async () => {
-    useAppStore.setState({ settings: DEFAULT_SETTINGS, toasts: [] });
-    bridge.mutate.mockRejectedValueOnce(new Error("disk full"));
+    useAppStore.setState({ settings: DEFAULT_SETTINGS, toasts: [], hydrated: true });
+    bridge.mutateAtRevision.mockRejectedValueOnce(new Error("disk full"));
     await expect(useAppStore.getState().setSetting("tunMtu", 1400)).rejects.toThrow("disk full");
-    const toasts = useAppStore.getState().toasts.map((x) => x.msg);
-    expect(toasts.filter((x) => x.includes("disk full"))).toHaveLength(1);
+    const toasts = useAppStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].msg).toContain("could not be confirmed");
+  });
+
+  describe("conditional settings batches", () => {
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((accept, fail) => {
+        resolve = accept;
+        reject = fail;
+      });
+      return { promise, resolve, reject };
+    };
+    const settingsAt = (index: number): AdvancedSettings => {
+      const intent = bridge.mutateAtRevision.mock.calls[index]?.[1];
+      if (intent?.kind !== "setSettings") throw new Error("expected a settings batch");
+      return intent.settings;
+    };
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    beforeEach(() => {
+      useAppStore.setState({ hydrated: true, stateRevision: 7, settings: DEFAULT_SETTINGS });
+      mockRevision = 7;
+    });
+
+    it("coalesces one tick, binds the exact snapshot revision and gives each caller a promise", async () => {
+      const reply = deferred<StateSnapshot>();
+      bridge.mutateAtRevision.mockReturnValue(reply.promise);
+      const { setSetting } = useAppStore.getState();
+      const first = setSetting("tunMtu", 1300);
+      const second = setSetting("tunMtu", 1400);
+      const third = setSetting("socksUsername", undefined);
+      expect(first).not.toBe(second);
+      expect(second).not.toBe(third);
+      await settle();
+      expect(bridge.mutateAtRevision).toHaveBeenCalledExactlyOnceWith(7, {
+        kind: "setSettings",
+        settings: { ...DEFAULT_SETTINGS, tunMtu: 1400, socksUsername: undefined },
+      });
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      reply.resolve(snap(makeState({ settings: settingsAt(0) }), 8));
+      await Promise.all([first, second, third]);
+      expect(useAppStore.getState().settings.tunMtu).toBe(1400);
+    });
+
+    it("keeps in-flight edits and queued per-app sets/removals in independent batches", async () => {
+      const firstReply = deferred<StateSnapshot>();
+      const secondReply = deferred<StateSnapshot>();
+      bridge.mutateAtRevision
+        .mockReturnValueOnce(firstReply.promise)
+        .mockReturnValueOnce(secondReply.promise);
+      useAppStore.setState({
+        settings: { ...DEFAULT_SETTINGS, appFilter: { "exe:remove": "bypass" } },
+      });
+      const { setAppFilterMode } = useAppStore.getState();
+      const first = setAppFilterMode("exe:same", "bypass");
+      const retained = setAppFilterMode("exe:retained", "force-proxy");
+      await settle();
+      const second = setAppFilterMode("exe:same", "force-proxy");
+      const third = setAppFilterMode("exe:other", "bypass");
+      const removal = setAppFilterMode("exe:remove", null);
+      const undone = setAppFilterMode("exe:temporary", "bypass");
+      const undo = setAppFilterMode("exe:temporary", null);
+      let queuedSettled = false;
+      void second.then(() => {
+        queuedSettled = true;
+      });
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      firstReply.resolve(snap(makeState({ settings: settingsAt(0) }), 8));
+      await first;
+      await settle();
+      expect(queuedSettled).toBe(false);
+      expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(8);
+      expect(settingsAt(1).appFilter).toEqual({
+        "exe:same": "force-proxy",
+        "exe:retained": "force-proxy",
+        "exe:other": "bypass",
+      });
+      secondReply.resolve(snap(makeState({ settings: settingsAt(1) }), 9));
+      await Promise.all([retained, second, third, removal, undone, undo]);
+      expect(queuedSettled).toBe(true);
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(2);
+    });
+
+    it("builds queued nested edits on a newer external snapshot, never a late old success", async () => {
+      const firstReply = deferred<StateSnapshot>();
+      const secondReply = deferred<StateSnapshot>();
+      bridge.mutateAtRevision
+        .mockReturnValueOnce(firstReply.promise)
+        .mockReturnValueOnce(secondReply.promise);
+      const { setCoreFor, setTunFor, patchRequestIdentity, setAppFilterMode } =
+        useAppStore.getState();
+      const first = setCoreFor("vless", "sing-box");
+      await settle();
+      const queued = [
+        setCoreFor("trojan", "sing-box"),
+        setTunFor("xray", "hev"),
+        patchRequestIdentity({ sendHwid: false }),
+        setAppFilterMode("exe:remove", null),
+        setAppFilterMode("exe:queued", "force-proxy"),
+      ];
+      const external = {
+        ...DEFAULT_SETTINGS,
+        coreByProtocol: { vless: "xray", vmess: "sing-box" },
+        tunByCore: { "sing-box": "singbox-tun" },
+        requestIdentity: { ...DEFAULT_SETTINGS.requestIdentity, userAgent: "ExampleClient/1" },
+        appFilter: { "exe:external": "bypass", "exe:remove": "force-proxy" },
+      } satisfies AdvancedSettings;
+      bridge.readState.mockResolvedValueOnce(snap(makeState({ settings: external }), 10));
+      await useAppStore.getState().refreshState();
+      firstReply.resolve(snap(makeState({ settings: settingsAt(0) }), 8));
+      await first;
+      await settle();
+      expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(10);
+      expect(settingsAt(1).coreByProtocol).toEqual({
+        vless: "xray",
+        vmess: "sing-box",
+        trojan: "sing-box",
+      });
+      expect(settingsAt(1).tunByCore).toEqual({ "sing-box": "singbox-tun", xray: "hev" });
+      expect(settingsAt(1).appFilter).toEqual({
+        "exe:external": "bypass",
+        "exe:queued": "force-proxy",
+      });
+      expect(settingsAt(1).requestIdentity).toMatchObject({
+        userAgent: "ExampleClient/1",
+        sendHwid: false,
+      });
+      secondReply.resolve(snap(makeState({ settings: settingsAt(1) }), 11));
+      await Promise.all(queued);
+    });
+
+    it.each([
+      "conflict",
+      "lost reply",
+    ])("never replays a %s batch and dispatches queued operations only after canonical recovery", async (kind) => {
+      const { CommandFailure } = await import("./errors");
+      const original =
+        kind === "conflict"
+          ? new CommandFailure("revisionConflict", "concurrent write")
+          : new Error("reply lost");
+      const firstReply = deferred<StateSnapshot>();
+      const recovery = deferred<StateSnapshot>();
+      const secondReply = deferred<StateSnapshot>();
+      bridge.mutateAtRevision
+        .mockReturnValueOnce(firstReply.promise)
+        .mockReturnValueOnce(secondReply.promise);
+      bridge.readState.mockReturnValueOnce(recovery.promise);
+      const first = useAppStore.getState().setAppFilterMode("exe:failed", "bypass");
+      const failure = first.catch((error: unknown) => error);
+      await settle();
+      const queued = useAppStore.getState().setAppFilterMode("exe:remove", null);
+      const added = useAppStore.getState().setAppFilterMode("exe:queued", "force-proxy");
+      firstReply.reject(original);
+      await settle();
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      recovery.resolve(
+        snap(
+          makeState({
+            settings: {
+              ...DEFAULT_SETTINGS,
+              appFilter: {
+                "exe:external": "bypass",
+                "exe:remove": "force-proxy",
+                ...(kind === "lost reply" ? { "exe:failed": "bypass" as const } : {}),
+              },
+            },
+          }),
+          9,
+        ),
+      );
+      expect(await failure).toMatchObject({ cause: original });
+      await settle();
+      expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(9);
+      expect(settingsAt(1).appFilter).toEqual({
+        "exe:external": "bypass",
+        "exe:queued": "force-proxy",
+        ...(kind === "lost reply" ? { "exe:failed": "bypass" } : {}),
+      });
+      const { translateCurrent } = await import("../i18n");
+      expect(useAppStore.getState().toasts.map((toast) => toast.msg)).toEqual([
+        translateCurrent(
+          kind === "conflict" ? "store.settings.revisionConflict" : "store.settings.unconfirmed",
+        ),
+      ]);
+      secondReply.resolve(snap(makeState({ settings: settingsAt(1) }), 10));
+      await Promise.all([queued, added]);
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(2);
+      expect(bridge.mutate).not.toHaveBeenCalled();
+    });
+
+    it("rejects every promise in a failed batch without poisoning the next batch result", async () => {
+      const original = new Error("reply lost");
+      bridge.mutateAtRevision.mockRejectedValueOnce(original);
+      bridge.readState.mockResolvedValueOnce(snap(makeState(), 8));
+      const { setSetting } = useAppStore.getState();
+      const first = setSetting("tunMtu", 1300);
+      const second = setSetting("mux", true);
+      const outcomes = await Promise.allSettled([first, second]);
+      expect(outcomes).toEqual([
+        { status: "rejected", reason: expect.objectContaining({ cause: original }) },
+        { status: "rejected", reason: expect.objectContaining({ cause: original }) },
+      ]);
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      bridge.mutateAtRevision.mockResolvedValueOnce(snap(makeState(), 9));
+      await setSetting("tunMtu", 1500);
+      expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(8);
+    });
+
+    it("conflicts with an unseen backend write after the last read instead of pairing stale settings with its revision", async () => {
+      const { CommandFailure } = await import("./errors");
+      bridge.mutateAtRevision.mockImplementation(async (expectedRevision) => {
+        expect(expectedRevision).toBe(7);
+        throw new CommandFailure("revisionConflict", "backend is at revision 8");
+      });
+      const external = {
+        ...DEFAULT_SETTINGS,
+        tunMtu: 1450,
+        appFilter: { "exe:external": "bypass" as const },
+      };
+      bridge.readState.mockResolvedValueOnce(snap(makeState({ settings: external }), 8));
+      const error = await useAppStore
+        .getState()
+        .setSetting("tunMtu", 1300)
+        .catch((error: unknown) => error);
+      expect(error).toMatchObject({ cause: { code: "revisionConflict" } });
+      expect(useAppStore.getState().settings).toMatchObject(external);
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      expect(bridge.readState).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails queued and subsequent edits closed after failed recovery, preserving the original error", async () => {
+      const reply = deferred<StateSnapshot>();
+      const original = new Error("original lost reply");
+      bridge.mutateAtRevision.mockReturnValueOnce(reply.promise);
+      bridge.readState.mockRejectedValueOnce(new Error("read unavailable"));
+      const first = useAppStore.getState().setSetting("tunMtu", 1300);
+      const failure = first.catch((error: unknown) => error);
+      await settle();
+      const queued = useAppStore.getState().setAppFilterMode("queued", "bypass");
+      reply.reject(original);
+      expect(await failure).toMatchObject({ cause: original, message: original.message });
+      await expect(queued).rejects.toThrow("fresh canonical state");
+      await expect(useAppStore.getState().setSetting("tunMtu", 1400)).rejects.toThrow(
+        "fresh canonical state",
+      );
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      bridge.readState.mockResolvedValueOnce(snap(makeState(), 8));
+      await useAppStore.getState().refreshState();
+      bridge.mutateAtRevision.mockResolvedValueOnce(
+        snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1450 } }), 9),
+      );
+      await useAppStore.getState().setSetting("tunMtu", 1450);
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not let a read started before the failure unblock edits after recovery fails", async () => {
+      const oldRead = deferred<StateSnapshot>();
+      const recovery = deferred<StateSnapshot>();
+      const original = new Error("reply lost after commit");
+      bridge.readState.mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(recovery.promise);
+      const refresh = useAppStore.getState().refreshState();
+      bridge.mutateAtRevision.mockRejectedValueOnce(original);
+      const first = useAppStore.getState().setSetting("tunMtu", 1300);
+      const failure = first.catch((error: unknown) => error);
+      await settle();
+      const queued = useAppStore.getState().setSetting("tunMtu", 1400);
+      oldRead.resolve(snap(makeState(), 7));
+      await refresh;
+      recovery.reject(new Error("recovery unavailable"));
+      expect(await failure).toMatchObject({ cause: original });
+      await expect(queued).rejects.toThrow("fresh canonical state");
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      const messages = useAppStore.getState().toasts.map((toast) => toast.msg);
+      expect(messages[0]).toContain("settings save could not be confirmed");
+      expect(messages[1]).toContain("Settings were not sent");
+    });
+
+    it("bounds recovery, rejects waiting edits, and only admits new edits after the late read applies", async () => {
+      vi.useFakeTimers();
+      try {
+        const recovery = deferred<StateSnapshot>();
+        const original = new Error("reply lost");
+        bridge.mutateAtRevision.mockRejectedValueOnce(original);
+        bridge.readState.mockReturnValueOnce(recovery.promise);
+        const first = useAppStore.getState().setSetting("tunMtu", 1300);
+        const failure = first.catch((error: unknown) => error);
+        await settle();
+        const queued = useAppStore.getState().setSetting("tunMtu", 1400);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await failure).toMatchObject({ cause: original });
+        await expect(queued).rejects.toThrow("fresh canonical state");
+        expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+        recovery.resolve(snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1500 } }), 8));
+        await settle();
+        expect(useAppStore.getState().settings.tunMtu).toBe(1500);
+        bridge.mutateAtRevision.mockResolvedValueOnce(snap(makeState(), 9));
+        await useAppStore.getState().setAppFilterMode("new", "bypass");
+        expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(8);
+        expect(settingsAt(1).tunMtu).toBe(1500);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not use an older recovery snapshot after a newer read has applied", async () => {
+      const recovery = deferred<StateSnapshot>();
+      bridge.mutateAtRevision.mockRejectedValueOnce(new Error("lost reply"));
+      bridge.readState.mockReturnValueOnce(recovery.promise);
+      const failed = useAppStore
+        .getState()
+        .setSetting("tunMtu", 1300)
+        .catch((error: unknown) => error);
+      await settle();
+      const queued = useAppStore.getState().setAppFilterMode("new", "bypass");
+      bridge.readState.mockResolvedValueOnce(
+        snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1550 } }), 12),
+      );
+      await useAppStore.getState().refreshState();
+      recovery.resolve(snap(makeState({ settings: { ...DEFAULT_SETTINGS, tunMtu: 1400 } }), 8));
+      bridge.mutateAtRevision.mockResolvedValueOnce(snap(makeState(), 13));
+      await failed;
+      await queued;
+      expect(bridge.mutateAtRevision.mock.calls[1][0]).toBe(12);
+      expect(settingsAt(1).tunMtu).toBe(1550);
+    });
+
+    it("does not dispatch before the startup read applies or after a failed hydration", async () => {
+      useAppStore.setState({ hydrated: false });
+      const startup = deferred<StateSnapshot>();
+      bridge.readState.mockReturnValueOnce(startup.promise);
+      const hydration = useAppStore.getState().hydrate();
+      await expect(useAppStore.getState().setSetting("tunMtu", 1300)).rejects.toThrow(
+        "fresh canonical state",
+      );
+      expect(bridge.mutateAtRevision).not.toHaveBeenCalled();
+      const startupNotice = useAppStore.getState().toasts.at(-1)?.msg;
+      expect(startupNotice).toContain("Settings were not sent");
+      expect(startupNotice).not.toContain("confirmed");
+      startup.resolve(
+        snap(makeState({ version: "test", settings: { ...DEFAULT_SETTINGS, tunMtu: 1450 } }), 20),
+      );
+      await hydration;
+      bridge.mutateAtRevision.mockResolvedValueOnce(snap(makeState(), 21));
+      await useAppStore.getState().setAppFilterMode("app", "bypass");
+      expect(bridge.mutateAtRevision.mock.calls[0][0]).toBe(20);
+      expect(settingsAt(0).tunMtu).toBe(1450);
+      useAppStore.setState({ hydrateError: "unreadable" });
+      await expect(useAppStore.getState().setSetting("tunMtu", 1300)).rejects.toThrow(
+        "fresh canonical state",
+      );
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("mutation outcomes", () => {

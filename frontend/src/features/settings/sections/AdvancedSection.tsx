@@ -9,13 +9,14 @@ import {
 } from "../../../generated/defaults";
 import { useT } from "../../../i18n";
 import type { AdvancedSettings } from "../../../lib/bridge";
+import type { SetSetting } from "../../../store/useAppStore";
 
 export function AdvancedSection({
   settings,
   set,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
 }) {
   const t = useT();
 

@@ -1589,6 +1589,12 @@ const ar = {
   "store.service.selectActiveFirst": "اختر ملفًا تعريفيًا نشطًا أولًا",
   "store.service.error": "خطأ في الخدمة: {error}",
   "store.write.failed": "تعذّر الحفظ: {error}",
+  "store.settings.revisionConflict":
+    "تغيّرت الإعدادات قبل الحفظ، لذا لم تُطبّق تغييراتك. راجع الإعدادات الحالية قبل المحاولة مجددًا.",
+  "store.settings.unconfirmed":
+    "تعذّر تأكيد حفظ الإعدادات. راجع الإعدادات الحالية قبل المحاولة مجددًا.",
+  "store.settings.notReady":
+    "لم تُرسل الإعدادات لأن الحالة المحفوظة غير متاحة. أعد التحميل قبل التعديل مجددًا.",
   "store.write.revisionConflict":
     "تغيّرت الحالة قبل حفظ النقل، لذا لم يتم تطبيقه. راجع القائمة وحاول مرة أخرى.",
   "store.write.unconfirmed": "تعذّر تأكيد الحفظ. راجع القائمة قبل المحاولة مجددًا.",

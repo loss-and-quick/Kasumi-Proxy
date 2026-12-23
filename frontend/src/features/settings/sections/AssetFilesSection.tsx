@@ -13,6 +13,7 @@ import {
 import type { AssetFile } from "../../../generated/bindings";
 import { useFormatters, useT } from "../../../i18n";
 import type { AdvancedSettings } from "../../../lib/bridge";
+import type { SetSetting } from "../../../store/useAppStore";
 import { confirmAssetDelete } from "../confirmations";
 import { formatUpdatedAt } from "../helpers";
 import { RESOURCE_LINKS } from "../resource-links";
@@ -41,7 +42,7 @@ export function AssetFilesSection({
   openNewAsset: () => void;
   onEditAsset: (asset: AssetFile) => void;
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
   addResourceLink: (remarks: string, url: string) => void;
   removeAssetFile: (id: string) => void;
 }) {

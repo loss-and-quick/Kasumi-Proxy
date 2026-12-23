@@ -24,7 +24,7 @@ import {
 import { type DictKey, useT } from "../../../i18n";
 import type { AdvancedSettings } from "../../../lib/bridge";
 import { getRuntimeBridgeMode } from "../../../lib/ksu-webui";
-import { useAppStore } from "../../../store/useAppStore";
+import { type SetSetting, type SettingKey, useAppStore } from "../../../store/useAppStore";
 
 // Display labels for the TUN engines. Presentation only; the selectable engines,
 // per-core defaults and validity all come from the generated `TUN_BY_CORE`
@@ -53,9 +53,11 @@ const ENGINES: TunEngine[] = [...new Set(CORE_ENGINE_OPTS.flatMap((c) => TUN_BY_
 export function TunEngineSection({
   settings,
   set,
+  setTunFor,
 }: {
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
+  setTunFor: (core: CoreEngine, value: TunEngine) => Promise<void>;
 }) {
   const t = useT();
   // Tethering clients exist only on the phone; the desktop has no hotspot to proxy.
@@ -65,8 +67,6 @@ export function TunEngineSection({
 
   const tunFor = (core: CoreEngine): TunEngine =>
     settings.tunByCore?.[core] ?? TUN_BY_CORE[core].default;
-  const setTunFor = (core: CoreEngine, value: TunEngine) =>
-    set("tunByCore", { ...(settings.tunByCore ?? {}), [core]: value });
 
   // Settings of the engines actually in use, each field once, with the engines
   // that read it (tun2socks and hev share the UDP timeout and TCP buffer).
@@ -194,7 +194,7 @@ function TunKnobRow({
   spec: TunKnobSpec;
   hint: string;
   settings: AdvancedSettings;
-  set: <K extends keyof AdvancedSettings>(key: K, value: AdvancedSettings[K]) => void;
+  set: SetSetting;
 }) {
   const t = useT();
   const labelKey = KNOB_LABEL[spec.field];
@@ -202,8 +202,7 @@ function TunKnobRow({
   // The spec says what kind of value the field holds; the settings type can't
   // narrow on a runtime field name, so read and write through a plain record.
   const current = (settings as Record<string, unknown>)[spec.field];
-  const write = (value: string | number) =>
-    set(spec.field as keyof AdvancedSettings, value as never);
+  const write = (value: string | number) => set(spec.field as SettingKey, value as never);
 
   const isChoice = spec.kind === "choice";
   return (
