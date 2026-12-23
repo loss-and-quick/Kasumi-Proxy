@@ -18,7 +18,7 @@ import {
 } from "../../components";
 import type { RoutingRule } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
-import { type RuleBlock, routesUsing } from "../../lib/routes";
+import { type RuleBlock, routeBlocks, routesUsing } from "../../lib/routes";
 import { errorCode, ReportedError } from "../../store/errors";
 import { useAppStore } from "../../store/useAppStore";
 import { BlockNameField } from "./BlockNameField";
@@ -246,8 +246,28 @@ export function RuleBlockSheet({
                   disabled={routeOrder.locked || rules.locked}
                   onClick={() =>
                     void routeOrder.run(async () => {
-                      const copyId = await forkRuleBlock(block.id, route.id, revision, block);
-                      if (mountedRef.current) onForked(copyId);
+                      try {
+                        const copyId = await forkRuleBlock(block.id, route.id, revision, block);
+                        if (mountedRef.current) onForked(copyId);
+                      } catch (e: unknown) {
+                        // An ambiguous fork may have landed while its reply
+                        // was lost. If the canonical route no longer lists
+                        // the shared block, this editor is not editing the
+                        // copy: reconcile to the copy at the same slot, or
+                        // invalidate this sheet outright.
+                        const state = useAppStore.getState();
+                        const liveRoute = state.routes.find((r) => r.id === route.id);
+                        const liveRefs = liveRoute ? routeBlocks(liveRoute) : [];
+                        if (liveRoute && !liveRefs.some((r) => r.blockId === block.id)) {
+                          const at = routeBlocks(route).findIndex((r) => r.blockId === block.id);
+                          const copy = at >= 0 ? liveRefs[at] : undefined;
+                          if (mountedRef.current) {
+                            if (copy) onForked(copy.blockId);
+                            else onClose();
+                          }
+                        }
+                        throw e;
+                      }
                     })
                   }
                 >

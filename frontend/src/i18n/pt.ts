@@ -1483,6 +1483,8 @@ const pt = {
   "routes.conflictTitle": "Esta rota mudou noutro lugar desde que a abriu.",
   "routes.conflictBody":
     "Os campos que não editou mostram agora a rota atual; os que editou mantêm os seus valores. Guardar sobrescreve os campos alterados com as suas escolhas.",
+  "routes.conflictUnreconciled":
+    "O estado mudou noutro lugar, mas a rota atual ainda não pôde ser carregada. Feche e reabra este formulário para a rever antes de guardar; as suas entradas mantêm-se aqui.",
   "routes.deleteBody":
     "Seus perfis voltam para a rota do grupo ou para a padrão. Os blocos continuam.",
   "routes.discardTitle": "Descartar as alterações desta rota?",

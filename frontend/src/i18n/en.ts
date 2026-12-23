@@ -1465,6 +1465,8 @@ const en = {
   "routes.conflictTitle": "This route changed elsewhere since you opened it.",
   "routes.conflictBody":
     "Fields you did not edit now show the current route; your edited fields kept your values. Saving overwrites the changed fields with your choices.",
+  "routes.conflictUnreconciled":
+    "State changed elsewhere, but the current route could not be loaded yet. Close and reopen this form to review it before saving; your entries are kept here.",
   "routes.deleteBody":
     "Its profiles go back to their group's route or the default one. The blocks stay.",
   "routes.discardTitle": "Discard changes to this route?",

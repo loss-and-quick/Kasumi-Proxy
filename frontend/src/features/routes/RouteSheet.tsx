@@ -136,6 +136,7 @@ export function RouteSheet({
   };
 
   const [conflicted, setConflicted] = useState(false);
+  const [unreconciled, setUnreconciled] = useState(false);
   // A definite conflict reconciles the draft against the canonical route
   // from the same snapshot that supplies the fresh revision: untouched
   // fields refresh from canonical, edited fields keep the operator's values
@@ -143,6 +144,15 @@ export function RouteSheet({
   // edits). Ambiguous outcomes never advance anything.
   const reconcilePastConflict = () => {
     const state = useAppStore.getState();
+    // The recovery read may have failed or timed out, leaving the cache at
+    // the very revision that just conflicted: no reviewed snapshot exists
+    // yet, so the draft stays unreconciled (and unsavable) until the form is
+    // reopened against a fresh snapshot. Never claim a reconciliation the
+    // cache cannot support.
+    if (state.stateRevision <= opening.revision) {
+      setUnreconciled(true);
+      return;
+    }
     const baseRoute = opening.route;
     const canonical = baseRoute ? state.routes.find((r) => r.id === baseRoute.id) : undefined;
     if (canonical && baseRoute) {
@@ -156,10 +166,15 @@ export function RouteSheet({
     // A deleted route stays deleted: never fall back to the opening
     // snapshot as a save target under the fresh revision.
     setOpening({ route: canonical, revision: state.stateRevision });
+    setUnreconciled(false);
     setConflicted(true);
   };
 
   const save = () => {
+    if (unreconciled) {
+      notify(t("routes.conflictUnreconciled"));
+      return;
+    }
     if (!canSaveRouteDraft(routeId, !!route, () => notify(t("routes.missing")))) return;
     routeOrder.run(async () => {
       const trimmed = name.trim() || t("routes.newName", { n: routes.length });
@@ -191,6 +206,10 @@ export function RouteSheet({
   };
 
   const remove = async () => {
+    if (unreconciled) {
+      notify(t("routes.conflictUnreconciled"));
+      return;
+    }
     if (!route) return;
     const ok = await confirm({
       title: t("routes.deleteTitle", { name: route.name }),
@@ -278,10 +297,16 @@ export function RouteSheet({
         })
       }
     >
-      {conflicted && (
+      {unreconciled ? (
         <div className="hint warn" style={{ marginBottom: 10 }}>
-          {t("routes.conflictTitle")} {t("routes.conflictBody")}
+          {t("routes.conflictUnreconciled")}
         </div>
+      ) : (
+        conflicted && (
+          <div className="hint warn" style={{ marginBottom: 10 }}>
+            {t("routes.conflictTitle")} {t("routes.conflictBody")}
+          </div>
+        )
       )}
       <Field
         mono={false}

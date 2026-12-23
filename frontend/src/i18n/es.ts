@@ -1490,6 +1490,8 @@ const es = {
   "routes.conflictTitle": "Esta ruta cambió en otro lugar desde que la abriste.",
   "routes.conflictBody":
     "Los campos que no editaste muestran ahora la ruta actual; los que editaste conservan tus valores. Guardar sobrescribe los campos cambiados con tus elecciones.",
+  "routes.conflictUnreconciled":
+    "El estado cambió en otro lugar, pero aún no se pudo cargar la ruta actual. Cierre y vuelva a abrir este formulario para revisarla antes de guardar; sus datos se conservan aquí.",
   "routes.deleteBody":
     "Sus perfiles vuelven a la ruta de su grupo o a la predeterminada. Los bloques se conservan.",
   "routes.discardTitle": "¿Descartar los cambios de esta ruta?",

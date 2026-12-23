@@ -1436,6 +1436,8 @@ const vi = {
   "routes.conflictTitle": "Tuyến này đã thay đổi ở nơi khác kể từ khi bạn mở nó.",
   "routes.conflictBody":
     "Các trường bạn không sửa giờ hiển thị tuyến hiện tại; các trường bạn đã sửa giữ nguyên giá trị của bạn. Lưu sẽ ghi đè các trường đã thay đổi bằng lựa chọn của bạn.",
+  "routes.conflictUnreconciled":
+    "Trạng thái đã thay đổi ở nơi khác nhưng chưa tải được tuyến hiện tại. Hãy đóng và mở lại biểu mẫu này để xem xét trước khi lưu; dữ liệu bạn nhập vẫn được giữ tại đây.",
   "routes.deleteBody":
     "Các hồ sơ của nó quay về tuyến của nhóm hoặc tuyến mặc định. Các khối vẫn được giữ.",
   "routes.discardTitle": "Bỏ các thay đổi của tuyến này?",

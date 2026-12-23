@@ -1377,6 +1377,8 @@ const zh = {
   "routes.conflictTitle": "此路由自你打开后已在别处更改。",
   "routes.conflictBody":
     "你未编辑的字段现已显示当前路由；你编辑的字段保留你的值。保存将以你的选择覆盖已更改的字段。",
+  "routes.conflictUnreconciled":
+    "状态已在别处更改，但当前路由尚无法加载。请关闭并重新打开此表单以便在保存前查看；你在此输入的内容已保留。",
   "routes.deleteBody": "其配置将回到所在分组的路由或默认路由。规则块会保留。",
   "routes.discardTitle": "放弃对此路由的修改？",
   "routes.enabled": "启用路由",
