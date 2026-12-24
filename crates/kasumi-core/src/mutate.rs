@@ -46,16 +46,15 @@ pub enum ImportMode {
     Replace,
 }
 
-/// Where [`MutationIntent::MoveRoutingRule`] puts the moved rule, addressed by
-/// the stable id of a neighbour rather than an index.
+/// Stable neighbour placement shared by folder and routing-rule moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RulePlacement {
-    /// Directly before the rule with this id.
+    /// Directly before the item with this id.
     Before { id: String },
-    /// Directly after the rule with this id.
+    /// Directly after the item with this id.
     After { id: String },
-    /// At the end of the block.
+    /// At the end of the list.
     Append,
 }
 
@@ -155,6 +154,11 @@ pub enum MutationIntent {
     ReorderGroups {
         from: u32,
         to: u32,
+    },
+    /// Move a folder by stable id, never moving or targeting before the base group.
+    MoveGroup {
+        id: String,
+        placement: RulePlacement,
     },
 
     // ---- proxy groups ----
@@ -637,6 +641,28 @@ fn validate_block_anchor(
 pub fn validate_mutation(state: &AppState, intent: &MutationIntent) -> Result<(), String> {
     match intent {
         MutationIntent::EnsureGroup { id, name, .. } => validate_new_group_id(state, id, name),
+        MutationIntent::MoveGroup { id, placement } => {
+            if !state.groups.iter().any(|group| group.id == *id) {
+                return Err(format!("group not found: {id}"));
+            }
+            if id == BASE_GROUP_ID {
+                return Err("base group cannot move".into());
+            }
+            if let RulePlacement::Before { id: anchor } | RulePlacement::After { id: anchor } =
+                placement
+            {
+                if anchor == id {
+                    return Err(format!("group cannot move relative to itself: {id}"));
+                }
+                if !state.groups.iter().any(|group| group.id == *anchor) {
+                    return Err(format!("group anchor not found: {anchor}"));
+                }
+                if anchor == BASE_GROUP_ID && matches!(placement, RulePlacement::Before { .. }) {
+                    return Err("group cannot move before the base group".into());
+                }
+            }
+            Ok(())
+        }
         MutationIntent::UpsertSub {
             create_group: Some(spec),
             ..
@@ -1243,6 +1269,12 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             move_item_by_index(&mut state.groups, from, (*to as usize).max(pinned));
         }
 
+        MutationIntent::MoveGroup { id, placement } => {
+            if validate_mutation(state, intent).is_ok() {
+                move_item_by_id(&mut state.groups, id, placement);
+            }
+        }
+
         MutationIntent::UpsertProxyGroup { group } => {
             let mut group = (**group).clone();
             if group.mode == ProxyGroupMode::AutoLatency {
@@ -1489,25 +1521,8 @@ pub fn apply_mutation(state: &mut AppState, intent: &MutationIntent) {
             id,
             placement,
         } => {
-            if let Some(b) = block_mut(state, block_id)
-                && let Some(from) = b.rules.iter().position(|r| r.id == *id)
-            {
-                let moved = b.rules.remove(from);
-                let at = match placement {
-                    RulePlacement::Append => Some(b.rules.len()),
-                    RulePlacement::Before { id: anchor } => {
-                        b.rules.iter().position(|r| r.id == *anchor)
-                    }
-                    RulePlacement::After { id: anchor } => {
-                        b.rules.iter().position(|r| r.id == *anchor).map(|i| i + 1)
-                    }
-                };
-                match at {
-                    Some(at) => b.rules.insert(at, moved),
-                    // Applied without validation: the anchor is gone, so keep
-                    // the order the caller had rather than guessing a slot.
-                    None => b.rules.insert(from.min(b.rules.len()), moved),
-                }
+            if let Some(b) = block_mut(state, block_id) {
+                move_item_by_id(&mut b.rules, id, placement);
             }
         }
         MutationIntent::CreateRoutingRule { block_id, rule } => {
@@ -2367,6 +2382,11 @@ fn upsert_profile_front(profiles: &mut Vec<Profile>, mut profile: Profile) {
 trait HasId {
     fn entity_id(&self) -> &str;
 }
+impl HasId for Group {
+    fn entity_id(&self) -> &str {
+        &self.id
+    }
+}
 impl HasId for Subscription {
     fn entity_id(&self) -> &str {
         &self.id
@@ -2399,6 +2419,26 @@ fn upsert_by_id<T: HasId>(items: &mut Vec<T>, item: T) {
     } else {
         items.push(item);
     }
+}
+
+fn move_item_by_id<T: HasId>(items: &mut [T], id: &str, placement: &RulePlacement) {
+    let Some(from) = items.iter().position(|item| item.entity_id() == id) else {
+        return;
+    };
+    let to = match placement {
+        RulePlacement::Append => items.len() - 1,
+        RulePlacement::Before { id: anchor } | RulePlacement::After { id: anchor } => {
+            let Some(at) = items.iter().position(|item| item.entity_id() == anchor) else {
+                return;
+            };
+            if at == from {
+                return;
+            }
+            let after = usize::from(matches!(placement, RulePlacement::After { .. }));
+            at + after - usize::from(from < at)
+        }
+    };
+    move_item_by_index(items, from, to);
 }
 
 /// Move `items[from]` to index `to`, clamping out-of-range / no-op moves to nothing.
@@ -2790,6 +2830,127 @@ mod tests {
         // Trying to move g-main itself is a no-op.
         apply_mutation(&mut s, &MutationIntent::ReorderGroups { from: 0, to: 2 });
         assert_eq!(s.groups[0].id, "g-main");
+    }
+
+    fn with_groups(ids: &[&str]) -> AppState {
+        let mut state = default_app_state();
+        state.groups = ids
+            .iter()
+            .map(|id| Group {
+                id: (*id).into(),
+                name: (*id).into(),
+                sub_id: None,
+            })
+            .collect();
+        state
+    }
+
+    #[test]
+    fn move_group_places_before_after_and_at_end() {
+        let mut state = with_groups(&[BASE_GROUP_ID, "a", "b", "c"]);
+        for (id, placement, expected) in [
+            (
+                "c",
+                RulePlacement::Before { id: "a".into() },
+                vec![BASE_GROUP_ID, "c", "a", "b"],
+            ),
+            (
+                "c",
+                RulePlacement::After { id: "b".into() },
+                vec![BASE_GROUP_ID, "a", "b", "c"],
+            ),
+            (
+                "a",
+                RulePlacement::Append,
+                vec![BASE_GROUP_ID, "b", "c", "a"],
+            ),
+            (
+                "a",
+                RulePlacement::After {
+                    id: BASE_GROUP_ID.into(),
+                },
+                vec![BASE_GROUP_ID, "a", "b", "c"],
+            ),
+        ] {
+            state = run_mutation_in_memory(
+                &state,
+                &MutationIntent::MoveGroup {
+                    id: id.into(),
+                    placement,
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                state
+                    .groups
+                    .iter()
+                    .map(|group| group.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn move_group_rejects_missing_ids_self_anchors_and_base_group_boundaries() {
+        let state = with_groups(&[BASE_GROUP_ID, "a", "b"]);
+        for (id, placement) in [
+            ("gone", RulePlacement::Append),
+            ("a", RulePlacement::Before { id: "gone".into() }),
+            ("a", RulePlacement::After { id: "gone".into() }),
+            ("a", RulePlacement::Before { id: "a".into() }),
+            ("a", RulePlacement::After { id: "a".into() }),
+            (BASE_GROUP_ID, RulePlacement::Append),
+            (BASE_GROUP_ID, RulePlacement::Before { id: "a".into() }),
+            (BASE_GROUP_ID, RulePlacement::After { id: "b".into() }),
+            (
+                "b",
+                RulePlacement::Before {
+                    id: BASE_GROUP_ID.into(),
+                },
+            ),
+        ] {
+            let intent = MutationIntent::MoveGroup {
+                id: id.into(),
+                placement,
+            };
+            assert!(run_mutation_in_memory(&state, &intent, false).is_err());
+            let mut unchecked = state.clone();
+            apply_mutation(&mut unchecked, &intent);
+            assert_eq!(unchecked.groups, state.groups);
+        }
+    }
+
+    #[test]
+    fn move_group_preserves_movable_order_when_legacy_base_group_is_not_first() {
+        let state = with_groups(&["a", BASE_GROUP_ID, "b", "c"]);
+        let moved = run_mutation_in_memory(
+            &state,
+            &MutationIntent::MoveGroup {
+                id: "c".into(),
+                placement: RulePlacement::Before { id: "a".into() },
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            moved
+                .groups
+                .iter()
+                .filter(|group| group.id != BASE_GROUP_ID)
+                .map(|group| group.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "a", "b"]
+        );
+        assert_eq!(
+            moved
+                .groups
+                .iter()
+                .filter(|group| group.id == BASE_GROUP_ID)
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -3338,6 +3338,90 @@ describe("useAppStore", () => {
     );
   });
 
+  describe("conditional folder moves", () => {
+    const groups = (ids: string[]) => ids.map((id) => ({ id, name: id }));
+
+    it.each([
+      { kind: "before", id: "a" } as const,
+      { kind: "after", id: "b" } as const,
+      { kind: "append" } as const,
+    ])("sends stable placement $kind against the displayed revision", async (placement) => {
+      useAppStore.setState({ groups: groups(["g-main", "a", "b", "c"]), stateRevision: 7 });
+      bridge.mutateAtRevision.mockResolvedValue(
+        snap(makeState({ groups: groups(["g-main", "c", "a", "b"]) }), 8),
+      );
+
+      await useAppStore.getState().moveGroup("c", placement, 7);
+
+      expect(bridge.mutateAtRevision).toHaveBeenCalledExactlyOnceWith(7, {
+        kind: "moveGroup",
+        id: "c",
+        placement,
+      });
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      expect(useAppStore.getState().stateRevision).toBe(8);
+    });
+
+    it("keeps two same-base writes conditional and never replays the conflict", async () => {
+      const { CommandFailure, ReportedError } = await import("./errors");
+      const conflict = new CommandFailure("revisionConflict", "state changed concurrently");
+      const canonical = snap(makeState({ groups: groups(["g-main", "b", "c", "a"]) }), 8);
+      useAppStore.setState({ groups: groups(["g-main", "a", "b", "c"]), stateRevision: 7 });
+      bridge.mutateAtRevision.mockResolvedValueOnce(canonical).mockRejectedValueOnce(conflict);
+      bridge.readState.mockResolvedValue(canonical);
+
+      const [first, second] = await Promise.allSettled([
+        useAppStore.getState().moveGroup("a", { kind: "append" }, 7),
+        useAppStore.getState().moveGroup("b", { kind: "append" }, 7),
+      ]);
+
+      expect(first.status).toBe("fulfilled");
+      expect(second.status).toBe("rejected");
+      if (second.status !== "rejected" || !(second.reason instanceof ReportedError)) {
+        throw new Error("expected reported conflict");
+      }
+      expect(second.reason.cause).toBe(conflict);
+      expect(bridge.mutateAtRevision.mock.calls).toEqual([
+        [7, { kind: "moveGroup", id: "a", placement: { kind: "append" } }],
+        [7, { kind: "moveGroup", id: "b", placement: { kind: "append" } }],
+      ]);
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      expect(bridge.readState).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().groups.map((group) => group.id)).toEqual([
+        "g-main",
+        "b",
+        "c",
+        "a",
+      ]);
+      expect(useAppStore.getState().stateRevision).toBe(8);
+    });
+
+    it("recovers a lost reply without replay or legacy fallback and keeps the original error", async () => {
+      const { ReportedError } = await import("./errors");
+      const lost = new Error("channel closed");
+      useAppStore.setState({ groups: groups(["g-main", "a", "b"]), stateRevision: 7 });
+      bridge.mutateAtRevision.mockRejectedValue(lost);
+      bridge.readState.mockResolvedValue(
+        snap(makeState({ groups: groups(["g-main", "b", "a"]) }), 8),
+      );
+
+      const error = await useAppStore
+        .getState()
+        .moveGroup("a", { kind: "append" }, 7)
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ReportedError);
+      if (!(error instanceof ReportedError)) throw new Error("expected ReportedError");
+      expect(error.cause).toBe(lost);
+      expect(error.message).toBe("channel closed");
+      expect(bridge.mutateAtRevision).toHaveBeenCalledTimes(1);
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      expect(bridge.readState).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().groups.map((group) => group.id)).toEqual(["g-main", "b", "a"]);
+      expect(useAppStore.getState().stateRevision).toBe(8);
+    });
+  });
+
   it("moveRoutingRule sends a conditional write at the captured revision and never falls back to the legacy mutate", async () => {
     useAppStore.setState({
       ruleBlocks: [

@@ -1450,6 +1450,8 @@ export type MutationIntent_Deserialize =
 ({ kind: "removeGroup"; id: string }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**  Reorder by index; `g-main` stays pinned at 0. */
 ({ kind: "reorderGroups"; from: number; to: number }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never } |
+/**  Move a folder by stable id, never moving or targeting before the base group. */
+({ kind: "moveGroup"; id: string; placement: RulePlacement }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**
  *  Add or replace a proxy group (by `id`). Explicit members are stored as
  *  given and re-resolved by the write fixups; dynamic membership is
@@ -1643,6 +1645,8 @@ export type MutationIntent_Serialize =
 ({ kind: "removeGroup"; id: string }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**  Reorder by index; `g-main` stays pinned at 0. */
 ({ kind: "reorderGroups"; from: number; to: number }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; group?: never; groupId?: never; id?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; placement?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never } |
+/**  Move a folder by stable id, never moving or targeting before the base group. */
+({ kind: "moveGroup"; id: string; placement: RulePlacement }) & { accept?: never; activate?: never; activeId?: never; asset?: never; at?: never; block?: never; blockId?: never; blockIds?: never; createGroup?: never; deleteGroup?: never; digests?: never; enabled?: never; from?: never; group?: never; groupId?: never; ids?: never; incoming?: never; memberKey?: never; message?: never; mode?: never; name?: never; newBlock?: never; newId?: never; original?: never; package?: never; profile?: never; profileId?: never; profiles?: never; remarks?: never; route?: never; routeId?: never; routing?: never; rule?: never; ruleId?: never; rules?: never; settings?: never; state?: never; subId?: never; subscription?: never; target?: never; to?: never } |
 /**
  *  Add or replace a proxy group (by `id`). Explicit members are stored as
  *  given and re-resolved by the write fixups; dynamic membership is
@@ -2811,16 +2815,13 @@ export type RuleBlock_Serialize = {
 /**  Transport scope of a routing rule. */
 export type RuleNetwork = "tcp" | "udp" | "tcp,udp";
 
-/**
- *  Where [`MutationIntent::MoveRoutingRule`] puts the moved rule, addressed by
- *  the stable id of a neighbour rather than an index.
- */
+/**  Stable neighbour placement shared by folder and routing-rule moves. */
 export type RulePlacement =
-/**  Directly before the rule with this id. */
+/**  Directly before the item with this id. */
 { kind: "before"; id: string } |
-/**  Directly after the rule with this id. */
+/**  Directly after the item with this id. */
 { kind: "after"; id: string } |
-/**  At the end of the block. */
+/**  At the end of the list. */
 { kind: "append" };
 
 /**

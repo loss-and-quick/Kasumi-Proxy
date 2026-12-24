@@ -13,6 +13,7 @@ import {
 import type { Group } from "../../generated/bindings";
 import { useFormatters, useT } from "../../i18n";
 import { useAppStore } from "../../store/useAppStore";
+import { resolveRuleMove } from "../routes/ruleMove";
 
 const DeleteGroupDialog = lazy(() =>
   import("./DeleteGroupDialog").then((module) => ({ default: module.DeleteGroupDialog })),
@@ -28,7 +29,8 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   const addGroup = useAppStore((s) => s.addGroup);
   const renameGroup = useAppStore((s) => s.renameGroup);
   const removeGroup = useAppStore((s) => s.removeGroup);
-  const reorderGroups = useAppStore((s) => s.reorderGroups);
+  const moveGroup = useAppStore((s) => s.moveGroup);
+  const stateRevision = useAppStore((s) => s.stateRevision);
 
   const sensors = useSortableSensors();
 
@@ -48,12 +50,17 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
     subscriptions.filter((s) => s.groupId === id).map((s) => s.remarks);
   // The rows keep the dropped order while the backend answers; the projection
   // holds ids, so a rename or a group added elsewhere still shows through.
-  const order = useTransientOrder(groups, (g) => g.id, "folders");
-  const { locked, items: orderedGroups } = order;
-  // g-main stays pinned at the top and out of the sortable set.
-  const mainGroup = orderedGroups.find((g) => g.id === "g-main");
-  const sortableGroups = orderedGroups.filter((g) => g.id !== "g-main");
+  // g-main stays pinned visually, even in legacy snapshots where it is not first.
+  const mainGroup = groups.find((g) => g.id === "g-main");
+  const movableGroups = groups.filter((g) => g.id !== "g-main");
+  const order = useTransientOrder(movableGroups, (g) => g.id, "folders");
+  const { locked, items: sortableGroups } = order;
   const sortableIds = sortableGroups.map((g) => g.id);
+  const dragBase = useRef<{ ids: string[]; revision: number } | null>(null);
+
+  function onDragStart() {
+    dragBase.current = locked ? null : { ids: sortableIds, revision: stateRevision };
+  }
 
   function createGroup() {
     const name = newName.trim();
@@ -67,13 +74,19 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
   }
 
   function onDragEnd({ active, over }: DragEndEvent) {
-    if (locked || !over || active.id === over.id) return;
-    // Canonical indices: a reorder is relative, and a second drop while one is
-    // pending is refused instead of being compounded onto it.
-    const from = groups.findIndex((g) => g.id === active.id);
-    const to = groups.findIndex((g) => g.id === over.id);
-    if (from === -1 || to === -1) return;
-    order.move(from, to, () => reorderGroups(from, to));
+    const base = dragBase.current;
+    dragBase.current = null;
+    if (locked || !over || !base) return;
+    const move = resolveRuleMove(
+      base,
+      { ids: sortableIds, revision: stateRevision },
+      String(active.id),
+      String(over.id),
+    );
+    if (!move) return;
+    order.move(move.from, move.to, () =>
+      moveGroup(String(active.id), move.placement, base.revision),
+    );
   }
 
   function renderRow(group: Group, bindings?: SortableBindings) {
@@ -194,7 +207,15 @@ export function ManageGroupsSheet({ open, onClose }: { open: boolean; onClose: (
         />
       </div>
 
-      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragStart={onDragStart}
+        onDragCancel={() => {
+          dragBase.current = null;
+        }}
+        onDragEnd={onDragEnd}
+      >
         <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
           {mainGroup && <div key={mainGroup.id}>{renderRow(mainGroup)}</div>}
           {sortableGroups.map((group) => (

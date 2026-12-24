@@ -597,7 +597,9 @@ interface Store extends AppState {
   resolveGroup: (choice: GroupChoice, fallbackName: string, subId?: string) => Promise<string>;
   renameGroup: (id: string, name: string) => Promise<void>;
   removeGroup: (id: string) => Promise<void>;
+  /** Legacy index-based caller; interactive dragging uses moveGroup. */
   reorderGroups: (from: number, to: number) => Promise<void>;
+  moveGroup: (id: string, placement: RulePlacement, expectedRevision: number) => Promise<void>;
 
   // proxy groups (native core groups, distinct from the folders above)
   /** Make a profile or a proxy group the active target, restarting a running core onto it. */
@@ -2132,6 +2134,9 @@ export const useAppStore = create<Store>((set, get) => {
     },
     reorderGroups(from, to) {
       return mutate({ kind: "reorderGroups", from, to });
+    },
+    moveGroup(id, placement, expectedRevision) {
+      return mutate({ kind: "moveGroup", id, placement }, { expectedRevision });
     },
     async removeGroup(id) {
       if (id === "g-main") return;
