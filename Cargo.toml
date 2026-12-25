@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.dependencies]
-happ-sub = { git = "https://github.com/loss-and-quick/happ-sub", rev = "7871b2d1d42d1adc9f5420ddda2b83b71412ff31", default-features = false, features = ["body-crypt"] }
+happ-sub = { git = "https://github.com/loss-and-quick/happ-sub", rev = "981ef4a6b7c2b9d51f35b178dfef4147d0198b56", default-features = false, features = ["body-crypt"] }
 
 [workspace.package]
 # Placeholder — the real product version is module/module.prop (single source of
