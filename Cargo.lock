@@ -1946,7 +1946,7 @@ dependencies = [
 [[package]]
 name = "happ-sub"
 version = "0.1.0"
-source = "git+https://github.com/loss-and-quick/happ-sub?rev=7871b2d1d42d1adc9f5420ddda2b83b71412ff31#7871b2d1d42d1adc9f5420ddda2b83b71412ff31"
+source = "git+https://github.com/loss-and-quick/happ-sub?rev=981ef4a6b7c2b9d51f35b178dfef4147d0198b56#981ef4a6b7c2b9d51f35b178dfef4147d0198b56"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
